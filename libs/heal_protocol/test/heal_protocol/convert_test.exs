@@ -124,40 +124,70 @@ defmodule HealProtocol.ConvertTest do
            }) == %{"x" => nil}
   end
 
+  defp pin(keypair), do: %{algorithm: keypair.algorithm, public: keypair.public}
+
   test "envelopes verify only with the pinned key, and only untampered" do
     keys = Envelope.generate_keypair()
     other = Envelope.generate_keypair()
     step = %V1.TreatmentStep{treatment_id: "t", patient: "p", remedy: "r", nonce: "n"}
-    env = Envelope.sign(step, "k1", keys.private)
+    env = Envelope.sign(step, "k1", keys)
 
-    assert {:ok, ^step} = Envelope.verify(env, %{"k1" => keys.public})
-    assert {:error, :bad_signature} = Envelope.verify(env, %{"k1" => other.public})
-    assert {:error, :bad_signature} = Envelope.verify(env, %{"k2" => keys.public})
-
-    assert {:error, :bad_signature} =
-             Envelope.verify(%{env | signature: "short"}, %{"k1" => keys.public})
+    assert env.algorithm == "ml-dsa-87"
+    assert {:ok, ^step} = Envelope.verify(env, %{"k1" => pin(keys)})
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k1" => pin(other)})
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k2" => pin(keys)})
 
     assert {:error, :bad_signature} =
-             Envelope.verify(%{env | payload: env.payload <> "x"}, %{"k1" => keys.public})
+             Envelope.verify(%{env | signature: "short"}, %{"k1" => pin(keys)})
+
+    assert {:error, :bad_signature} =
+             Envelope.verify(%{env | payload: env.payload <> "x"}, %{"k1" => pin(keys)})
 
     assert {:error, :bad_signature} = Envelope.verify(:not_an_envelope, %{})
   end
 
+  test "every algorithm signs and verifies; Ed25519 only when allowed" do
+    step = %V1.TreatmentStep{treatment_id: "t", patient: "p", remedy: "r", nonce: "n"}
+
+    for alg <- [:ml_dsa_87, :ecdsa_p384_sha384, :ed25519] do
+      keys = Envelope.generate_keypair(alg)
+      env = Envelope.sign(step, "k", keys)
+      assert env.algorithm == Envelope.name(alg)
+      assert {:ok, ^step} = Envelope.verify(env, %{"k" => pin(keys)}, [alg])
+    end
+
+    ed = Envelope.generate_keypair(:ed25519)
+    env = Envelope.sign(step, "k", ed)
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k" => pin(ed)})
+    assert Envelope.default_allowed() == [:ml_dsa_87, :ecdsa_p384_sha384]
+  end
+
+  test "an envelope can't claim a different algorithm than its pinned key" do
+    keys = Envelope.generate_keypair(:ml_dsa_87)
+    env = Envelope.sign(%V1.TreatmentStep{patient: "p"}, "k", keys)
+
+    for claimed <- ["ed25519", "ecdsa-p384-sha384", "rsa-1024", ""] do
+      assert {:error, :bad_signature} =
+               Envelope.verify(%{env | algorithm: claimed}, %{"k" => pin(keys)})
+    end
+  end
+
   test "a validly signed payload that isn't a step is still a bad signature" do
-    keys = Envelope.generate_keypair()
+    keys = Envelope.generate_keypair(:ecdsa_p384_sha384)
     junk = <<255, 255, 255>>
 
     env = %V1.SignedEnvelope{
       payload: junk,
       key_id: "k",
-      signature: :crypto.sign(:eddsa, :none, junk, [keys.private, :ed25519])
+      algorithm: "ecdsa-p384-sha384",
+      signature: :crypto.sign(:ecdsa, :sha384, junk, [keys.private, :secp384r1])
     }
 
-    assert {:error, :bad_signature} = Envelope.verify(env, %{"k" => keys.public})
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k" => pin(keys)})
   end
 
   test "protocol version compatibility is by major version" do
-    assert HealProtocol.version() == "1.0"
+    assert HealProtocol.version() == "1.1"
     assert HealProtocol.compatible?("1.0")
     assert HealProtocol.compatible?("1.7")
     refute HealProtocol.compatible?("2.0")
@@ -173,10 +203,10 @@ defmodule HealProtocol.ConvertTest do
     keys = Envelope.generate_keypair()
 
     env =
-      Envelope.sign(%V1.TreatmentStep{patient: "p", remedy: "r", nonce: "n"}, "k", keys.private)
+      Envelope.sign(%V1.TreatmentStep{patient: "p", remedy: "r", nonce: "n"}, "k", keys)
 
     ctx = %{
-      keys: %{"k" => keys.public},
+      keys: %{"k" => pin(keys)},
       patient: "p",
       now: DateTime.utc_now(),
       seen_nonce?: fn _ -> false end,
@@ -187,5 +217,13 @@ defmodule HealProtocol.ConvertTest do
     }
 
     assert {:reject, :expired} = HealProtocol.Admission.admit(env, ctx)
+  end
+
+  test "the TLS profile: TLS 1.3, one AES-256 suite, hybrid post-quantum group first" do
+    opts = HealProtocol.TLS.ssl_opts()
+    assert opts[:versions] == [:"tlsv1.3"]
+    assert [%{cipher: :aes_256_gcm, prf: :sha384}] = HealProtocol.TLS.ciphers()
+    assert [:secp384r1mlkem1024, :secp384r1] = HealProtocol.TLS.groups()
+    assert :ecdsa_secp384r1_sha384 in opts[:signature_algs]
   end
 end

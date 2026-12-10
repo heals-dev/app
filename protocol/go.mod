@@ -1,6 +1,6 @@
 module github.com/heals-dev/app/protocol
 
-go 1.26.0
+go 1.27
 
 require (
 	google.golang.org/grpc v1.85.1

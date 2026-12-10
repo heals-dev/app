@@ -2,15 +2,19 @@
 #
 #   cd libs/heal_protocol && mix run ../../protocol/conformance/generate.exs
 #
-# The key below is derived from a public, fixed seed. It is for test vectors
-# only and must never sign a real treatment.
+# The keys are generated fresh for test vectors only and must never sign a
+# real treatment. ML-DSA signing is randomized, so regenerating changes the
+# file; that's expected.
 
 alias Heals.V1.TreatmentStep
 alias HealProtocol.{Convert, Envelope}
 
-seed = :crypto.hash(:sha256, "heals conformance test key - never use for real treatments")
-keys = Envelope.keypair_from_seed(seed)
-key_id = "conformance-test"
+keys = %{
+  "mldsa-test" => Envelope.generate_keypair(:ml_dsa_87),
+  "ecdsa-test" => Envelope.generate_keypair(:ecdsa_p384_sha384),
+  "ed25519-test" => Envelope.generate_keypair(:ed25519)
+}
+
 now = ~U[2026-12-10 12:00:00Z]
 hex = &Base.encode16(&1, case: :lower)
 
@@ -35,7 +39,7 @@ step = fn overrides ->
   )
 end
 
-sign = fn s -> Envelope.sign(s, key_id, keys.private) end
+sign = fn s, key_id -> Envelope.sign(s, key_id, keys[key_id]) end
 b64 = fn env -> env |> Heals.V1.SignedEnvelope.encode() |> Base.encode64() end
 
 base_ctx = %{
@@ -45,30 +49,41 @@ base_ctx = %{
   "registered" => ["quarantine_message", "restart_pod"],
   "kill_switch" => false,
   "within_limits" => true,
-  "valid_params" => true
+  "valid_params" => true,
+  "allowed_algorithms" => ["ml-dsa-87", "ecdsa-p384-sha384"]
 }
 
-good = sign.(step.(%{}))
+good = sign.(step.(%{}), "mldsa-test")
 tampered = %{good | payload: good.payload <> <<0>>}
 unknown_key = %{good | key_id: "someone-else"}
+# A valid ML-DSA signature, relabelled: the pinned key says ml-dsa-87.
+relabelled = %{good | algorithm: "ed25519"}
 
+# {name, envelope, context overrides, expected admission, signature valid?}
 cases = [
-  {"admitted", good, %{}, "ok"},
-  {"tampered payload", tampered, %{}, "bad_signature"},
-  {"unknown key id", unknown_key, %{}, "bad_signature"},
+  {"admitted with ML-DSA-87", good, %{}, "ok", true},
+  {"admitted with ECDSA P-384", sign.(step.(%{}), "ecdsa-test"), %{}, "ok", true},
+  {"Ed25519 is refused by default", sign.(step.(%{}), "ed25519-test"), %{}, "bad_signature", true},
+  {"Ed25519 is admitted only when explicitly allowed", sign.(step.(%{}), "ed25519-test"),
+   %{"allowed_algorithms" => ["ml-dsa-87", "ed25519"]}, "ok", true},
+  {"an envelope claiming another algorithm than its pinned key", relabelled, %{}, "bad_signature", false},
+  {"tampered payload", tampered, %{}, "bad_signature", false},
+  {"unknown key id", unknown_key, %{}, "bad_signature", false},
   {"bad signature wins over every other failure", tampered,
-   %{"patient" => "other", "kill_switch" => true, "valid_params" => false}, "bad_signature"},
-  {"wrong patient", good, %{"patient" => "payments"}, "patient_mismatch"},
-  {"wrong patient wins over expiry", sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -120))})),
-   %{"patient" => "payments"}, "patient_mismatch"},
-  {"expired", sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -120))})), %{}, "expired"},
+   %{"patient" => "other", "kill_switch" => true, "valid_params" => false}, "bad_signature", false},
+  {"wrong patient", good, %{"patient" => "payments"}, "patient_mismatch", true},
+  {"wrong patient wins over expiry",
+   sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -120))}), "mldsa-test"),
+   %{"patient" => "payments"}, "patient_mismatch", true},
+  {"expired", sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -120))}), "mldsa-test"), %{},
+   "expired", true},
   {"expired within the 30 s skew is still admitted",
-   sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -10))})), %{}, "ok"},
-  {"replayed nonce", good, %{"seen_nonces_hex" => [hex.(:crypto.hash(:md5, "nonce-1"))]}, "replay"},
-  {"remedy not registered", sign.(step.(%{remedy: "drop_database"})), %{}, "unknown_remedy"},
-  {"kill switch on", good, %{"kill_switch" => true}, "kill_switch"},
-  {"over local limits", good, %{"within_limits" => false}, "rate_limited"},
-  {"remedy rejects its params", good, %{"valid_params" => false}, "invalid_params"}
+   sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -10))}), "mldsa-test"), %{}, "ok", true},
+  {"replayed nonce", good, %{"seen_nonces_hex" => [hex.(:crypto.hash(:md5, "nonce-1"))]}, "replay", true},
+  {"remedy not registered", sign.(step.(%{remedy: "drop_database"}), "mldsa-test"), %{}, "unknown_remedy", true},
+  {"kill switch on", good, %{"kill_switch" => true}, "kill_switch", true},
+  {"over local limits", good, %{"within_limits" => false}, "rate_limited", true},
+  {"remedy rejects its params", good, %{"valid_params" => false}, "invalid_params", true}
 ]
 
 fingerprints =
@@ -78,20 +93,30 @@ fingerprints =
         {"patient_zero", "supervisor_gave_up", "Elixir.PatientZero.Orders.Supervisor", ""},
         {"payments", "vital", "db_pool", "primary"}
       ] do
-    {:ok, sig} = HealCore.Signal.new(%{patient: p, kind: String.to_existing_atom(k), source: s, subject: if(sub == "", do: nil, else: sub)})
+    {:ok, sig} =
+      HealCore.Signal.new(%{patient: p, kind: String.to_existing_atom(k), source: s, subject: if(sub == "", do: nil, else: sub)})
+
     %{"patient" => p, "kind" => k, "source" => s, "subject" => sub, "fingerprint" => HealCore.Signal.fingerprint(sig)}
   end
 
 vectors = %{
   "about" =>
-    "heals probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
-  "key_id" => key_id,
-  "public_key_hex" => hex.(keys.public),
+    "heals probe protocol v1.1 conformance vectors. Keys were generated for these vectors only: test use only.",
+  "keys" =>
+    for {id, k} <- Enum.sort(keys) do
+      %{"key_id" => id, "algorithm" => Envelope.name(k.algorithm), "public_key_hex" => hex.(k.public)}
+    end,
   "fingerprints" => fingerprints,
   "admission_order" => Enum.map(HealProtocol.Admission.order(), &Atom.to_string/1),
   "admission" =>
-    for {name, env, ctx, expect} <- cases do
-      %{"name" => name, "envelope_b64" => b64.(env), "context" => Map.merge(base_ctx, ctx), "expect" => expect}
+    for {name, env, ctx, expect, valid} <- cases do
+      %{
+        "name" => name,
+        "envelope_b64" => b64.(env),
+        "context" => Map.merge(base_ctx, ctx),
+        "expect" => expect,
+        "signature_valid" => valid
+      }
     end
 }
 

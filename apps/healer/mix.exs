@@ -28,6 +28,7 @@ defmodule Healer.MixProject do
       {:heal_core, path: "../../libs/heal_core"},
       {:heal_protocol, path: "../../libs/heal_protocol"},
       {:heal_probe, path: "../../libs/heal_probe", only: :test},
+      {:x509, "~> 0.8", only: :test},
       {:grpc_server, "~> 1.1"},
       {:grpc, "~> 1.1"},
       {:mint, "~> 1.9"},

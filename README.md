@@ -84,6 +84,17 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   signals; the patient is the `heals.patient` resource attribute or `service.name`.
 - Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>`.
 
+Mutual TLS between probes and the healer (TLS 1.3, hybrid post-quantum key
+exchange, P-384 certificates; see `heals-dev/docs`: `15-cryptography.md`):
+
+```sh
+tools/dev/certs.sh                # dev CA, healer, patient and operator certificates
+```
+
+It prints the environment for the healer (`HEALS_TLS_CERT`, `HEALS_TLS_KEY`,
+`HEALS_TLS_CA`) and the probe options. Without TLS the healer only binds to
+loopback.
+
 Ask a running app what's going on (read-only):
 
 ```sh

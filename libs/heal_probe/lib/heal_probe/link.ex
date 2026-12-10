@@ -8,7 +8,9 @@ defmodule HealProbe.Link do
   failure it reconnects with exponential backoff and jitter; the collector
   keeps buffering meanwhile.
 
-  Phase 1: plaintext, for a healer on localhost. mTLS comes with probe identities.
+  With `tls: [certfile:, keyfile:, cacertfile:]` the link uses mutual TLS: the
+  certificate names this probe's patient, and the CA pins the healer. Without
+  it the link is plaintext, which the healer only accepts on loopback.
   """
   use GenServer
 
@@ -46,6 +48,7 @@ defmodule HealProbe.Link do
      %{
        addr: Keyword.fetch!(opts, :healer),
        patient: Keyword.fetch!(opts, :patient),
+       tls: Keyword.get(opts, :tls),
        status: :disconnected,
        channel: nil,
        stream: nil,
@@ -77,7 +80,7 @@ defmodule HealProbe.Link do
 
   @impl true
   def handle_info(:connect, %{status: :disconnected} = s) do
-    with {:ok, channel} <- GRPC.Stub.connect(s.addr, adapter: GRPC.Client.Adapters.Mint),
+    with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
          {:ok, stream} <- open_stream(channel, s) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
@@ -160,6 +163,21 @@ defmodule HealProbe.Link do
   def terminate(_reason, s) do
     disconnect(s)
     :ok
+  end
+
+  defp connect_opts(nil), do: [adapter: GRPC.Client.Adapters.Mint]
+
+  # mTLS: our client certificate proves who we are; the CA pins the healer.
+  defp connect_opts(tls) do
+    ssl =
+      [
+        certfile: Keyword.fetch!(tls, :certfile),
+        keyfile: Keyword.fetch!(tls, :keyfile),
+        cacertfile: Keyword.fetch!(tls, :cacertfile),
+        verify: :verify_peer
+      ] ++ HealProtocol.TLS.ssl_opts()
+
+    [adapter: GRPC.Client.Adapters.Mint, cred: GRPC.Credential.new(ssl: ssl)]
   end
 
   defp open_stream(channel, s) do

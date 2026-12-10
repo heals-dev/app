@@ -5,16 +5,21 @@ defmodule Healer.ProbeLink.Server do
   """
   use GRPC.Server, service: Heals.V1.ProbeLink.Service
 
+  alias Healer.ProbeLink.Identity
   alias Healer.ProbeLink.Session
 
   @spec connect(Enumerable.t(), GRPC.Server.Stream.t()) :: any()
   def connect(requests, stream) do
     final =
-      Enum.reduce_while(requests, Session.new(stream), fn message, session ->
-        {verdict, replies, session} = Session.handle(message, session)
-        Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
-        {verdict, session}
-      end)
+      Enum.reduce_while(
+        requests,
+        Session.new(stream, Identity.of_stream(stream)),
+        fn message, session ->
+          {verdict, replies, session} = Session.handle(message, session)
+          Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
+          {verdict, session}
+        end
+      )
 
     Session.close(final)
   end

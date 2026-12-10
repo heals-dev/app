@@ -1,0 +1,223 @@
+defmodule Healer.MTLSTest do
+  @moduledoc "Probe identity from client certificates, end to end over TLS."
+  use Healer.DataCase, async: false
+
+  alias Healer.ProbeLink.{Identity, TLS}
+  alias Healer.TestPKI
+
+  @moduletag :capture_log
+  @port 17_447
+
+  setup do
+    dir = Path.join(System.tmp_dir!(), "heals-pki-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{pki: TestPKI.ca(dir)}
+  end
+
+  defp with_probe_link(changes) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.merge(cfg, changes))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+  end
+
+  defp start_tls_healer(pki) do
+    tls = Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
+    {:ok, adapter_opts} = TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls)
+
+    start_supervised!(
+      {GRPC.Server.Supervisor,
+       servers: [Healer.ProbeLink.Server],
+       port: @port,
+       start_server: true,
+       adapter_opts: adapter_opts}
+    )
+  end
+
+  defp start_probe(patient, client) do
+    start_supervised!(
+      {HealProbe,
+       patient: patient,
+       healer: "localhost:#{@port}",
+       tls: Keyword.take(client, [:certfile, :keyfile, :cacertfile]),
+       flush_ms: 20}
+    )
+  end
+
+  defp connected?(patient), do: Registry.lookup(Healer.SessionRegistry, patient) != []
+
+  describe "identity from a certificate" do
+    test "patient and multi-patient probe identities", %{pki: pki} do
+      assert {:patient, "checkout"} =
+               Identity.from_der(
+                 TestPKI.client(pki, "a", "spiffe://heals.dev/patient/checkout")[:der]
+               )
+
+      assert {:probe, "k8s"} =
+               Identity.from_der(TestPKI.client(pki, "b", "spiffe://heals.dev/probe/k8s")[:der])
+    end
+
+    test "another trust domain, other URIs, no SAN or junk are unknown", %{pki: pki} do
+      assert :unknown =
+               Identity.from_der(
+                 TestPKI.client(pki, "c", "spiffe://evil.example/patient/checkout")[:der]
+               )
+
+      assert :unknown =
+               Identity.from_der(TestPKI.client(pki, "d", "spiffe://heals.dev/admin/root")[:der])
+
+      assert :unknown = Identity.from_der(TestPKI.client(pki, "e", nil)[:der])
+      assert :unknown = Identity.from_der("not a certificate")
+    end
+
+    test "what each identity may report for" do
+      with_probe_link(multi_patient_probes: %{"k8s" => :any, "edge" => ["a", "b"]})
+
+      assert Identity.allows?(:none, "anything")
+      assert Identity.allows?({:patient, "a"}, "a")
+      refute Identity.allows?({:patient, "a"}, "b")
+      assert Identity.allows?({:probe, "k8s"}, "whatever")
+      assert Identity.allows?({:probe, "edge"}, "b")
+      refute Identity.allows?({:probe, "edge"}, "c")
+      refute Identity.allows?({:probe, "unlisted"}, "a")
+      refute Identity.allows?(:unknown, "a")
+    end
+
+    test "a plain stream has no identity" do
+      assert :none = Identity.of_stream(nil)
+    end
+  end
+
+  describe "transport rules" do
+    test "plaintext only on loopback" do
+      assert {:ok, [ip: {127, 0, 0, 1}]} = TLS.adapter_opts(ip: {127, 0, 0, 1})
+      assert {:ok, _} = TLS.adapter_opts(ip: {0, 0, 0, 0, 0, 0, 0, 1})
+
+      assert {:error, "ProbeLink without TLS may only bind to loopback, not 0.0.0.0" <> _} =
+               TLS.adapter_opts(ip: {0, 0, 0, 0})
+    end
+
+    test "with TLS, client certificates are required", %{pki: pki} do
+      {:ok, opts} =
+        TLS.adapter_opts(
+          ip: {0, 0, 0, 0},
+          tls: Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
+        )
+
+      ssl = opts[:cred].ssl
+      assert ssl[:verify] == :verify_peer
+      assert ssl[:fail_if_no_peer_cert] == true
+    end
+  end
+
+  describe "over TLS" do
+    test "a probe whose certificate names its patient connects and is welcomed", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      start_probe(p, TestPKI.client(pki, "probe", "spiffe://heals.dev/patient/#{p}"))
+
+      eventually(fn -> connected?(p) end, 5_000)
+      assert {:ok, %{"process_count" => _}} = Healer.Introspect.query(p, "vm")
+    end
+
+    test "a certificate for another patient is refused", %{pki: pki, patient: p} do
+      start_tls_healer(pki)
+      start_probe(p, TestPKI.client(pki, "probe", "spiffe://heals.dev/patient/someone-else"))
+
+      Process.sleep(800)
+      refute connected?(p)
+      refute HealProbe.Link.status().status == :ready
+    end
+
+    test "a certificate from another CA never gets a session", %{pki: pki, patient: p} do
+      start_tls_healer(pki)
+
+      start_probe(
+        p,
+        TestPKI.client(pki, "probe", "spiffe://heals.dev/patient/#{p}", foreign_ca: true)
+      )
+
+      Process.sleep(800)
+      refute connected?(p)
+    end
+
+    test "a multi-patient probe connects only for the patients it is allowed", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(multi_patient_probes: %{"k8s" => [p]})
+      start_tls_healer(pki)
+      start_probe(p, TestPKI.client(pki, "k8s", "spiffe://heals.dev/probe/k8s"))
+      eventually(fn -> connected?(p) end, 5_000)
+
+      with_probe_link(multi_patient_probes: %{"k8s" => ["only-this-one"]})
+      stop_supervised!(HealProbe)
+      eventually(fn -> not connected?(p) end, 5_000)
+      start_probe(p, TestPKI.client(pki, "k8s2", "spiffe://heals.dev/probe/k8s"))
+
+      Process.sleep(800)
+      refute connected?(p)
+    end
+  end
+
+  describe "TLS profile (NSA PP-26-4956, CNSA 2.0)" do
+    defp handshake(pki, extra) do
+      client = TestPKI.client(pki, "hs", "spiffe://heals.dev/patient/hs")
+
+      opts =
+        [certfile: client[:certfile], keyfile: client[:keyfile], cacertfile: client[:cacertfile]] ++
+          [verify: :verify_peer, alpn_advertised_protocols: ["h2"]] ++ extra
+
+      case :ssl.connect(~c"localhost", @port, opts, 5_000) do
+        {:ok, socket} ->
+          {:ok, info} = :ssl.connection_information(socket, [:protocol, :selected_cipher_suite])
+          :ssl.close(socket)
+          {:ok, info}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+
+    test "our profile negotiates TLS 1.3 with AES-256-GCM / SHA-384", %{pki: pki} do
+      start_tls_healer(pki)
+      assert {:ok, info} = handshake(pki, HealProtocol.TLS.ssl_opts())
+      assert info[:protocol] == :"tlsv1.3"
+      assert %{cipher: :aes_256_gcm, prf: :sha384} = info[:selected_cipher_suite]
+    end
+
+    test "a client offering only the hybrid post-quantum group connects", %{pki: pki} do
+      start_tls_healer(pki)
+
+      assert {:ok, _} =
+               handshake(pki, versions: [:"tlsv1.3"], supported_groups: [:secp384r1mlkem1024])
+    end
+
+    test "TLS 1.2, weaker curves and AES-128 are refused", %{pki: pki} do
+      start_tls_healer(pki)
+
+      assert {:error, {:tls_alert, {:protocol_version, _}}} =
+               handshake(pki, versions: [:"tlsv1.2"])
+
+      assert {:error, {:tls_alert, {:insufficient_security, _}}} =
+               handshake(pki, versions: [:"tlsv1.3"], supported_groups: [:x25519, :secp256r1])
+
+      aes128 =
+        :ssl.filter_cipher_suites(:ssl.cipher_suites(:all, :"tlsv1.3"),
+          cipher: &(&1 == :aes_128_gcm)
+        )
+
+      assert {:error, {:tls_alert, {:insufficient_security, _}}} =
+               handshake(pki, versions: [:"tlsv1.3"], ciphers: aes128)
+    end
+
+    test "the profile itself" do
+      opts = HealProtocol.TLS.ssl_opts()
+      assert opts[:versions] == [:"tlsv1.3"]
+      assert opts[:supported_groups] == [:secp384r1mlkem1024, :secp384r1]
+      assert HealProtocol.TLS.groups() == opts[:supported_groups]
+      assert [%{cipher: :aes_256_gcm}] = opts[:ciphers]
+    end
+  end
+end

@@ -12,8 +12,13 @@ config :healer, Healer.Repo,
   pool_size: 10
 
 config :healer, :probe_link,
-  # Phase 1: plaintext and bound to localhost only. mTLS arrives with probe identities.
+  # Without tls, the endpoint only starts on loopback. With tls, every probe
+  # needs a client certificate (spiffe://heals.dev/patient/<name> or /probe/<id>).
   ip: {127, 0, 0, 1},
+  tls: nil,
+  trust_domain: "heals.dev",
+  # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
+  multi_patient_probes: %{},
   port: 7443,
   start: config_env() != :test
 

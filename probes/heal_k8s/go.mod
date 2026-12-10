@@ -1,6 +1,6 @@
 module github.com/heals-dev/app/probes/heal_k8s
 
-go 1.26.0
+go 1.27
 
 require (
 	github.com/heals-dev/app/protocol v0.0.0

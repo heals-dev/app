@@ -1312,10 +1312,14 @@ func (x *TreatmentStep) GetNonce() []byte {
 }
 
 type SignedEnvelope struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Payload       []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`          // serialized TreatmentStep
-	KeyId         string                 `protobuf:"bytes,2,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"` // which pinned healer key signed it
-	Signature     []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`      // Ed25519 over payload
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Payload   []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`          // serialized TreatmentStep
+	KeyId     string                 `protobuf:"bytes,2,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"` // which pinned healer key signed it
+	Signature []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`      // over payload, with `algorithm`
+	// "ml-dsa-87" (CNSA 2.0, default), "ecdsa-p384-sha384" (CNSA 1.0) or
+	// "ed25519" (legacy; refused unless a probe explicitly allows it). Must
+	// match the algorithm the probe pinned for key_id. Added in protocol 1.1.
+	Algorithm     string `protobuf:"bytes,4,opt,name=algorithm,proto3" json:"algorithm,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1369,6 +1373,13 @@ func (x *SignedEnvelope) GetSignature() []byte {
 		return x.Signature
 	}
 	return nil
+}
+
+func (x *SignedEnvelope) GetAlgorithm() string {
+	if x != nil {
+		return x.Algorithm
+	}
+	return ""
 }
 
 type TreatmentRequest struct {
@@ -1709,11 +1720,12 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\n" +
 	"expires_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x14\n" +
 	"\x05nonce\x18\n" +
-	" \x01(\fR\x05nonce\"_\n" +
+	" \x01(\fR\x05nonce\"}\n" +
 	"\x0eSignedEnvelope\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12\x1c\n" +
-	"\tsignature\x18\x03 \x01(\fR\tsignature\"H\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
+	"\talgorithm\x18\x04 \x01(\tR\talgorithm\"H\n" +
 	"\x10TreatmentRequest\x124\n" +
 	"\benvelope\x18\x01 \x01(\v2\x18.heals.v1.SignedEnvelopeR\benvelope\"\x91\x02\n" +
 	"\x0fTreatmentResult\x12!\n" +

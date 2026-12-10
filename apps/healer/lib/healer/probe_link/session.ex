@@ -14,17 +14,20 @@ defmodule Healer.ProbeLink.Session do
     * A signal that fails in triage is counted as rejected; the rest of the
       batch and the session carry on.
 
-  Phase 1 runs without transport authentication (localhost only). With mTLS,
-  the patient will come from the probe's certificate, not from `Hello`.
+  With mTLS the probe's certificate decides which patient(s) it may report
+  for (`Healer.ProbeLink.Identity`); a Hello naming any other patient is
+  refused. Without TLS (loopback only) the Hello is trusted.
   """
 
   require Logger
 
+  alias Healer.ProbeLink.Identity
   alias HealProtocol.Convert
   alias Heals.V1
 
   defstruct state: :awaiting_hello,
             stream: nil,
+            identity: :none,
             session_id: nil,
             patient: nil,
             probe_kind: nil,
@@ -36,9 +39,12 @@ defmodule Healer.ProbeLink.Session do
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
 
-  @doc "A new session. `stream` is the gRPC stream, used to push queries (`Healer.Introspect`)."
-  @spec new(term()) :: t()
-  def new(stream \\ nil), do: %__MODULE__{stream: stream}
+  @doc """
+  A new session. `stream` is the gRPC stream, used to push queries
+  (`Healer.Introspect`); `identity` comes from the probe's certificate.
+  """
+  @spec new(term(), Identity.t()) :: t()
+  def new(stream \\ nil, identity \\ :none), do: %__MODULE__{stream: stream, identity: identity}
 
   @spec handle(V1.ProbeMessage.t(), t()) :: result()
   def handle(%V1.ProbeMessage{body: {:hello, hello}}, %{state: :awaiting_hello} = s),
@@ -86,6 +92,12 @@ defmodule Healer.ProbeLink.Session do
              "healer speaks #{HealProtocol.version()}, probe sent #{inspect(h.protocol_version)}"
            ),
          :ok <- check(h.patient != "", "missing_patient", "Hello must name the patient"),
+         :ok <-
+           check(
+             Identity.allows?(s.identity, h.patient),
+             "not_authorized",
+             "this probe's certificate does not allow patient #{inspect(h.patient)}"
+           ),
          {:ok, remedies} <- remedies(h.remedies) do
       cfg = Application.fetch_env!(:healer, :triage)
       id = Ecto.UUID.generate()

@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"log/slog"
 	"os"
@@ -28,6 +29,10 @@ func main() {
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig file; empty means in-cluster, then $KUBECONFIG")
 	namespace := flag.String("namespace", "", "namespace to watch; empty means all")
 	verbose := flag.Bool("v", false, "debug logging")
+	tlsCert := flag.String("tls-cert", "", "client certificate for mutual TLS (spiffe://heals.dev/probe/<id>)")
+	tlsKey := flag.String("tls-key", "", "client certificate key")
+	tlsCA := flag.String("tls-ca", "", "CA certificate that signed the healer's certificate")
+	tlsServerName := flag.String("tls-server-name", "", "name in the healer's certificate, when --healer is an IP address")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -50,7 +55,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	links := link.NewManager(ctx, link.Config{Addr: *healer, ProbeVersion: version, Log: log})
+	var tlsCfg *tls.Config
+	if *tlsCert != "" {
+		if tlsCfg, err = link.ClientTLS(*tlsCert, *tlsKey, *tlsCA); err != nil {
+			log.Error("tls", "err", err)
+			os.Exit(1)
+		}
+		tlsCfg.ServerName = *tlsServerName
+	}
+
+	links := link.NewManager(ctx, link.Config{Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg})
 	go report(ctx, links, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer)

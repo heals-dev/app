@@ -4,12 +4,15 @@
 // is unreachable; when it is full the oldest are dropped and counted, and the
 // count goes out with the next batch.
 //
-// Phase 1: plaintext to a healer on a trusted network. mTLS comes with probe
-// identities.
+// With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
+// 1.3, hybrid post-quantum key exchange); its certificate names the probe
+// (spiffe://heals.dev/probe/k8s). Without it the link is plaintext, which the
+// healer only accepts on loopback.
 package link
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,12 +22,13 @@ import (
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // ProtocolVersion is the probe protocol version this link speaks.
-const ProtocolVersion = "1.0"
+const ProtocolVersion = "1.1"
 
 // Config for one patient's link.
 type Config struct {
@@ -35,6 +39,7 @@ type Config struct {
 	FlushEvery   time.Duration // default 500ms
 	MinBackoff   time.Duration // default 500ms
 	MaxBackoff   time.Duration // default 30s
+	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
 	Log          *slog.Logger
 }
 
@@ -126,7 +131,11 @@ func (l *Link) Run(ctx context.Context) {
 
 func (l *Link) session(ctx context.Context) error {
 	l.setStatus("connecting", "")
-	conn, err := grpc.NewClient(l.cfg.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	creds := insecure.NewCredentials()
+	if l.cfg.TLS != nil {
+		creds = credentials.NewTLS(l.cfg.TLS)
+	}
+	conn, err := grpc.NewClient(l.cfg.Addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return err
 	}

@@ -17,11 +17,14 @@ defmodule HealProbe do
       `:telemetry` rules (`HealProbe.TelemetryRules`).
     * `:healer`: `"host:port"` of the healer. With it, signals stream there
       (`HealProbe.Link`). Without it they are collected and discarded.
+    * `:tls`: `[certfile:, keyfile:, cacertfile:]` for mutual TLS with the
+      healer. The certificate must name this patient
+      (`spiffe://heals.dev/patient/<name>`).
     * `:telemetry`: telemetry rules, see `HealProbe.TelemetryRules`.
     * `:max_buffer`, `:batch_size`, `:flush_ms`: collector tuning.
 
-  The probe dials out; the app opens no port. Phase 1 links are plaintext to
-  a local healer; mTLS and signed treatments come next. Treatments are not
+  The probe dials out; the app opens no port. Links use mutual TLS when `:tls`
+  is given; signed treatments come next. Treatments are not
   accepted from the healer yet: remedies only run through `run/2`.
 
   The probe must stay safe to ship in production: no LLM, no dynamic code,

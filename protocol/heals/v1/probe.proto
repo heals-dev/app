@@ -160,7 +160,11 @@ message TreatmentStep {
 message SignedEnvelope {
   bytes payload = 1;    // serialized TreatmentStep
   string key_id = 2;    // which pinned healer key signed it
-  bytes signature = 3;  // Ed25519 over payload
+  bytes signature = 3;  // over payload, with `algorithm`
+  // "ml-dsa-87" (CNSA 2.0, default), "ecdsa-p384-sha384" (CNSA 1.0) or
+  // "ed25519" (legacy; refused unless a probe explicitly allows it). Must
+  // match the algorithm the probe pinned for key_id. Added in protocol 1.1.
+  string algorithm = 4;
 }
 
 message TreatmentRequest {

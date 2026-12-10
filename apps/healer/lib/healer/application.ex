@@ -14,6 +14,8 @@ defmodule Healer.Application do
   """
   use Application
 
+  alias Healer.ProbeLink.TLS
+
   @impl true
   def start(_type, _args) do
     children =
@@ -53,13 +55,19 @@ defmodule Healer.Application do
     cfg = Application.fetch_env!(:healer, :probe_link)
 
     if cfg[:start] do
-      [
-        {GRPC.Server.Supervisor,
-         servers: [Healer.ProbeLink.Server],
-         port: cfg[:port],
-         start_server: true,
-         adapter_opts: [ip: cfg[:ip]]}
-      ]
+      case TLS.adapter_opts(cfg) do
+        {:ok, adapter_opts} ->
+          [
+            {GRPC.Server.Supervisor,
+             servers: [Healer.ProbeLink.Server],
+             port: cfg[:port],
+             start_server: true,
+             adapter_opts: adapter_opts}
+          ]
+
+        {:error, reason} ->
+          raise ArgumentError, reason
+      end
     else
       []
     end

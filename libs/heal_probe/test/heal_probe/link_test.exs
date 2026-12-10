@@ -93,7 +93,7 @@ defmodule HealProbe.LinkTest do
     assert_receive {:healer_got, {:hello, hello}}, 2_000
     assert hello.patient == "link-test"
     assert hello.probe_kind == "beam"
-    assert hello.protocol_version == "1.0"
+    assert hello.protocol_version == HealProtocol.version()
     assert [%V1.RemedyDescriptor{name: "restart_child", domain: :DOMAIN_APP}] = hello.remedies
 
     wait_until(fn -> HealProbe.Link.status().status == :ready end)
@@ -164,6 +164,22 @@ defmodule HealProbe.LinkTest do
     assert HealProtocol.JSON.from_struct(results["q1"].result)["process_count"] > 0
     assert %{ok: false, error: "unknown query: get_state"} = results["q2"]
     assert length(HealProtocol.JSON.from_struct(results["q3"].result)["processes"]) == 2
+  end
+
+  test "with TLS settings and no reachable healer, the link keeps retrying" do
+    start_supervised!(
+      {HealProbe,
+       patient: "tls-test",
+       healer: "127.0.0.1:1",
+       tls: [
+         certfile: "/nonexistent/c.pem",
+         keyfile: "/nonexistent/k.pem",
+         cacertfile: "/nonexistent/ca.pem"
+       ]}
+    )
+
+    Process.sleep(300)
+    assert %{status: :disconnected} = HealProbe.Link.status()
   end
 
   test "send_batch without a link running reports not connected" do

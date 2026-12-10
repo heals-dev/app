@@ -43,8 +43,18 @@ defmodule HealProtocol.ConformanceTest do
     seen = MapSet.new(c["seen_nonces_hex"], &Base.decode16!(&1, case: :lower))
     {:ok, now, 0} = DateTime.from_iso8601(c["now"])
 
+    keys =
+      Map.new(@vectors["keys"], fn k ->
+        {k["key_id"],
+         %{
+           algorithm: algorithm(k["algorithm"]),
+           public: Base.decode16!(k["public_key_hex"], case: :lower)
+         }}
+      end)
+
     %{
-      keys: %{@vectors["key_id"] => Base.decode16!(@vectors["public_key_hex"], case: :lower)},
+      keys: keys,
+      allowed_algorithms: Enum.map(c["allowed_algorithms"], &algorithm/1),
       patient: c["patient"],
       now: now,
       seen_nonce?: &MapSet.member?(seen, &1),
@@ -54,4 +64,8 @@ defmodule HealProtocol.ConformanceTest do
       validate: fn _ -> if c["valid_params"], do: :ok, else: {:error, :bad} end
     }
   end
+
+  defp algorithm("ml-dsa-87"), do: :ml_dsa_87
+  defp algorithm("ecdsa-p384-sha384"), do: :ecdsa_p384_sha384
+  defp algorithm("ed25519"), do: :ed25519
 end

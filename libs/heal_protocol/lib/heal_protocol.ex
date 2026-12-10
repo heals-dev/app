@@ -5,11 +5,13 @@ defmodule HealProtocol do
     * `Heals.V1.*`: messages generated from `protocol/heals/v1/probe.proto`.
       Don't edit them; run `protocol/gen.sh`.
     * `HealProtocol.Convert`: between `HealCore` types and wire messages.
-    * `HealProtocol.Envelope`: Ed25519 signing and verification of treatment steps.
+    * `HealProtocol.Envelope`: signing and verification of treatment steps
+      (ML-DSA-87 by default; algorithm-agile).
+    * `HealProtocol.TLS`: the TLS 1.3 profile with hybrid post-quantum key exchange.
     * `HealProtocol.Admission`: the ordered checks a probe runs before any remedy.
   """
 
-  @version "1.0"
+  @version "1.1"
 
   @doc "The protocol version this library speaks."
   @spec version() :: String.t()

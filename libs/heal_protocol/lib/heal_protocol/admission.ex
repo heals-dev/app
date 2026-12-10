@@ -9,7 +9,9 @@ defmodule HealProtocol.Admission do
 
   ## Context
 
-    * `:keys`: pinned healer public keys, `%{key_id => public_key}`
+    * `:keys`: pinned healer keys, `%{key_id => %{algorithm: alg, public: key}}`
+    * `:allowed_algorithms` (optional): defaults to ML-DSA-87 and ECDSA P-384
+      (`HealProtocol.Envelope.default_allowed/0`); Ed25519 only if listed
     * `:patient`: this probe's patient name (string)
     * `:now`: the current time (`DateTime`)
     * `:seen_nonce?`: `(nonce -> boolean)`, true if already used
@@ -71,7 +73,11 @@ defmodule HealProtocol.Admission do
   def to_wire(reason), do: :"REJECT_REASON_#{reason |> Atom.to_string() |> String.upcase()}"
 
   defp signature(envelope, ctx) do
-    case Envelope.verify(envelope, ctx.keys) do
+    case Envelope.verify(
+           envelope,
+           ctx.keys,
+           Map.get(ctx, :allowed_algorithms, Envelope.default_allowed())
+         ) do
       {:ok, step} -> {:ok, step}
       {:error, :bad_signature} -> {:reject, :bad_signature}
     end
