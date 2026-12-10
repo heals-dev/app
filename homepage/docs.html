@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AFAIK docs</title>
+<meta name="claude:search" content="Documentation for AFAIK, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure. A flat, full-width docs page with a searchable, grouped sidebar covering how it works, the healing ladder, known-good state and verdicts, policies, rollback, agents, evals and calibration, the security model, air-gapped deployment, and API reference. A developer handbook or reference manual.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE the product handbook: plain, exact, scannable; describes AFAIK as designed, says what runs today
+   IDEA a reference manual that grows a section at a time; the sidebar is built from the page's own headings
+   PICTURE the healing ladder drawn as rows, the probe API as code, everything else as calm text
+   COLOUR same as the homepage: white, ink, one green, flat grey fills, no borders
+   TYPE Space Grotesk headings, Inter text, JetBrains Mono code
+   LAYOUT full width: sticky sidebar with search on the left, content filling the rest; phone: sidebar becomes a top menu */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0f0c);--ink:light-dark(#0b0b10,#e8efe9);--mute:light-dark(#555b63,#9aa79f);--panel:light-dark(#f4f6f5,#121a15);--panel2:light-dark(#eaeeec,#18221c);--green:light-dark(#00804a,#3fd18f);--warn:light-dark(#b4441f,#ff8a6a);--btn:light-dark(#0b0b10,#e8efe9);--btnink:light-dark(#ffffff,#0a0f0c)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:84px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+a{color:var(--green)}
+header.bar{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 24px}
+.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:.02em;text-decoration:none;color:var(--ink);display:flex;align-items:center;gap:10px}
+.mark span{font:500 16px Inter,sans-serif;color:var(--mute);letter-spacing:0}
+nav.links{display:flex;gap:4px;flex-wrap:wrap}
+nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px;border-radius:6px}
+nav.links a:hover,nav.links a:focus-visible{color:var(--ink);background:var(--panel);outline:none}
+.layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:48px;padding:8px 24px 80px}
+aside{position:sticky;top:76px;align-self:start;max-height:calc(100vh - 92px);overflow-y:auto;padding-right:4px}
+aside label{display:block;font-size:13px;color:var(--mute);margin-bottom:6px}
+#q{width:100%;font:16px Inter,sans-serif;padding:10px 12px;border:0;border-radius:8px;background:var(--panel);color:var(--ink);margin-bottom:14px}
+#q:focus-visible{outline:2px solid var(--green)}
+#toc{list-style:none;margin:0;padding:0}
+#toc a{display:block;text-decoration:none;color:var(--mute);font-size:15px;padding:6px 10px;border-radius:6px}
+#toc a.sub{padding-left:24px;font-size:14px}
+#toc a:hover{color:var(--ink);background:var(--panel)}
+#toc a[aria-current=true]{color:var(--ink);background:var(--panel);font-weight:500}
+#toc .none{color:var(--mute);font-size:14px;padding:6px 10px}
+#toc .grp{font:600 13px Inter,sans-serif;color:var(--ink);padding:18px 10px 4px}
+#toc .grp:first-child{padding-top:4px}
+.scope{font-size:14px;color:var(--mute);margin:-6px 0 14px}
+.scope.now{color:var(--green)}
+section[data-status=out]{display:none}
+.grp-title{font:600 14px Inter,sans-serif;color:var(--mute);margin:24px 0 18px;padding-top:8px}
+.menu{display:none}
+main section{padding-bottom:40px}
+h1{font:600 clamp(34px,4.4vw,48px)/1.06 "Space Grotesk",Inter,sans-serif;letter-spacing:-.03em;margin:8px 0 14px}
+h2{font:600 clamp(24px,2.6vw,30px)/1.15 "Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;margin:0 0 12px}
+h3{font:600 19px/1.3 "Space Grotesk",Inter,sans-serif;margin:28px 0 8px}
+p{margin:0 0 14px}
+.lead{font-size:19px;color:var(--mute);margin-bottom:24px}
+.muted{color:var(--mute)}
+ul,ol{margin:0 0 14px;padding-left:22px}
+li{margin:4px 0}
+code{font:14px "JetBrains Mono",ui-monospace,Menlo,monospace;background:var(--panel);padding:1px 6px;border-radius:5px;overflow-wrap:anywhere}
+.code{position:relative;margin:10px 0 18px}
+pre{margin:0;background:var(--panel);border-radius:10px;padding:16px 18px;overflow-x:auto;font:14px/1.6 "JetBrains Mono",ui-monospace,Menlo,monospace}
+pre code{background:none;padding:0;font:inherit;overflow-wrap:normal}
+pre .c{color:var(--mute)}
+.copy{position:absolute;top:8px;right:8px;font:500 13px Inter,sans-serif;min-height:36px;padding:0 12px;border:0;border-radius:6px;background:var(--panel2);color:var(--ink);cursor:pointer}
+.copy:focus-visible{outline:2px solid var(--green)}
+.scroll{overflow-x:auto;margin:10px 0 18px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th{text-align:left;font-weight:600;padding:10px 14px;background:var(--panel2)}
+td{padding:10px 14px;vertical-align:top}
+tbody tr:nth-child(odd) td{background:var(--panel)}
+th:first-child,td:first-child{border-radius:6px 0 0 6px}
+th:last-child,td:last-child{border-radius:0 6px 6px 0}
+td code{white-space:nowrap}
+.note{background:var(--panel);border-radius:10px;padding:14px 18px;margin:10px 0 18px}
+.note.warn{background:color-mix(in srgb,var(--warn) 10%,var(--bg))}
+.note.ok{background:color-mix(in srgb,var(--green) 10%,var(--bg))}
+.note p:last-child{margin:0}
+.flow{font:14px/1.8 "JetBrains Mono",ui-monospace,Menlo,monospace;background:var(--panel);border-radius:10px;padding:14px 18px}
+.bad-t{color:var(--warn);font-weight:500}
+.ladder{display:grid;gap:6px;margin:10px 0 18px}
+.ladder div{display:grid;grid-template-columns:3.2em minmax(0,1fr) minmax(0,2fr);gap:16px;align-items:baseline;background:var(--panel);border-radius:8px;padding:12px 16px}
+.ladder b{font:600 20px "Space Grotesk",sans-serif}
+.ladder span{color:var(--mute)}
+.ok-t{color:var(--green);font-weight:500}
+.foot{color:var(--mute);font-size:14px;padding:24px}
+@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr);gap:8px}aside{position:static;max-height:none;display:none}aside.open{display:block}.menu{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:0;border-radius:8px;background:var(--panel);color:var(--ink);font:500 15px Inter,sans-serif;cursor:pointer}.ladder div{grid-template-columns:3em minmax(0,1fr)}.ladder div span{grid-column:2}}
+@media(max-width:600px){header.bar,.layout{padding-left:16px;padding-right:16px}table{font-size:13px}th,td{padding:8px 8px}nav.links a.hide-s{display:none}}
+</style>
+
+</head>
+<body>
+<header class="bar">
+  <a class="mark" href="index.html" aria-label="AFAIK home">AFAIK <span>docs</span></a>
+  <nav class="links" aria-label="Main">
+    <button class="menu" type="button" aria-expanded="false" aria-controls="side">Contents</button>
+    <a class="hide-s" href="index.html">Home</a>
+    <a href="https://github.com/interposed/afaik">GitHub</a>
+  </nav>
+</header>
+
+<div class="layout">
+  <aside id="side" aria-label="Contents">
+    <label for="q">Search the docs</label>
+    <input id="q" type="search" placeholder="remedy, rollback, signal…" autocomplete="off">
+    <ul id="toc"></ul>
+  </aside>
+
+  <main id="content">
+    <!--
+      HOW TO EDIT THESE DOCS
+      * One topic = one <section id="..." data-group="..." data-status="...">
+        with an <h2>. Its <h3>s become sub-entries. The sidebar, groups and
+        search build themselves from the markup.
+      * data-group: Introduction, Concepts, Security, Operations, Reference, Project.
+      * data-status sets the scope line under the heading:
+          now        Available now (works in the current code)
+          planned    Planned (designed, on the roadmap)
+          exploring  Exploring (an idea we are still testing)
+          out        Hidden: out of scope for now. Keep the text for later.
+        Moving something in or out of scope is a one-word change here, plus a
+        line in the "Scope changes" list of the changelog.
+      * Keep facts in step with docs/ in the repo; decisions live in docs/adr/.
+    -->
+
+    <section id="overview" data-group="Introduction" data-status="now">
+      <h1>AFAIK documentation</h1>
+      <p class="lead">AFAIK keeps software and infrastructure in a known-good, secure state. It notices drift, works out why, fixes it within policy, verifies the fix, rolls back when it doesn't hold, and keeps a signed record of every step. Agents propose; a deterministic executor acts.</p>
+      <div class="note ok"><p><b>Where we are.</b> These docs describe AFAIK as designed. Each section says whether it is available now, planned or still being explored. Today the shared types, the probe's remedy allow-list and the patient zero playground run, and a human plays the healer. See <a href="#roadmap">Roadmap</a>.</p></div>
+      <p class="muted">Last updated 10 December 2026.</p>
+      <h3>What AFAIK heals</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Drift</th><th>Examples</th><th>Healing looks like</th></tr></thead>
+        <tbody>
+          <tr><td>Faults</td><td>Crash loops, leaks, slow dependencies, bad deploys</td><td>Restart, cut off the failing dependency, quarantine, roll back</td></tr>
+          <tr><td>Exposures</td><td>Leaked secrets, vulnerable or malicious packages, expiring certificates, unsigned images</td><td>Rotate, patch, renew, block, isolate</td></tr>
+          <tr><td>Divergence</td><td>IaC drift, manual hotfixes, IAM that is too broad, audit logging switched off</td><td>Reconcile to the declared state, or propose making the drift official</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="how-it-works" data-group="Introduction" data-status="planned">
+      <h2>How AFAIK works</h2>
+      <p>Every problem goes through the same loop, whatever its domain:</p>
+      <ol>
+        <li><b>Detect.</b> Probes report signals: crashes, supervisors giving up, telemetry, failed vitals, drift, security events.</li>
+        <li><b>Triage.</b> Signals with the same fingerprint become one incident, with a severity.</li>
+        <li><b>Diagnose.</b> A reflex or runbook matches known problems. Unknown ones go to an agent, which investigates with read-only tools and cites its evidence.</li>
+        <li><b>Gate.</b> The proposed treatment is checked against policy: autonomy mode, reversibility, blast radius, budgets, approvals.</li>
+        <li><b>Treat.</b> The executor writes the undo plan, then applies each remedy. It is the only component that changes a patient.</li>
+        <li><b>Verify.</b> The health contract must hold for the settle window. If it doesn't, the treatment rolls back and the incident climbs one rung.</li>
+        <li><b>Remember.</b> A verified heal records a signed known-good snapshot, and a successful diagnosis can become a runbook.</li>
+      </ol>
+      <h3>The healing ladder</h3>
+      <p>The cheapest, most predictable fix comes first. AFAIK climbs only when the rung below fails or doesn't apply.</p>
+      <div class="ladder">
+        <div><b>L0</b><strong>OTP restart</strong><span>A supervisor restarts a crashed process. Microseconds.</span></div>
+        <div><b>L1</b><strong>Reflex</strong><span>A fixed rule, such as opening a circuit breaker when errors pass 20%. Milliseconds.</span></div>
+        <div><b>L2</b><strong>Runbook</strong><span>A known playbook for a known problem, such as quarantining a poison message. Seconds.</span></div>
+        <div><b>L3</b><strong>Agent diagnosis</strong><span>An agent investigates and picks remedies from the catalogue. It proposes; it never acts. Seconds to minutes.</span></div>
+        <div><b>L4</b><strong>Agent patch</strong><span>An agent writes a change and a regression test in a sandbox. Always needs approval. Minutes to hours.</span></div>
+      </div>
+      <h3>Heal and harden</h3>
+      <div class="scroll"><table>
+        <thead><tr><th></th><th>Heal</th><th>Harden</th></tr></thead>
+        <tbody>
+          <tr><td>Direction</td><td>Back to the baseline</td><td>Moves the baseline forward</td></tr>
+          <tr><td>Examples</td><td>Restart, roll back, reconcile drift, rotate a leaked secret</td><td>Upgrade a vulnerable dependency, tighten IAM, fix the bug behind a crash loop</td></tr>
+          <tr><td>Who decides</td><td>AFAIK, within policy</td><td>A human approves a pull request or a signed baseline update</td></tr>
+          <tr><td>Meanwhile</td><td>Verified within minutes</td><td>A reversible mitigation that expires: a flag off, a block, an isolation</td></tr>
+        </tbody>
+      </table></div>
+      <p>AFAIK may restore the baseline on its own. It may only propose changes to the baseline.</p>
+    </section>
+
+    <section id="getting-started" data-group="Introduction" data-status="now">
+      <h2>Getting started</h2>
+      <p>You need <a href="https://mise.jdx.dev">mise</a>. Erlang/OTP and Elixir versions are pinned in <code>.tool-versions</code> at the repository root.</p>
+      <div class="code"><pre><code>git clone https://github.com/interposed/afaik.git
+cd afaik
+mise install                 <span class="c"># Erlang/OTP 28.5, Elixir 1.20.5</span>
+mise exec -- tools/ci.sh     <span class="c"># format, compile, credo, tests and coverage for every project</span>
+tools/dev/patient_zero.sh    <span class="c"># patient zero in IEx, with background traffic</span></code></pre></div>
+      <h3>Heal your first crash loop</h3>
+      <p>In the IEx session that <code>patient_zero.sh</code> opens, play the healer by hand:</p>
+      <div class="code"><pre><code>PatientZero.status()
+<span class="c"># %{orders_running: true, queue_depth: 0, dead_letters: 0, sink_mailbox: 0, faults: []}</span>
+
+PatientZero.Faults.inject(:crash_loop)
+<span class="c"># The worker crashes on a poison order; OTP restarts it 3 times, then gives up.</span>
+
+PatientZero.status()
+<span class="c"># %{orders_running: false, queue_depth: 11, faults: [:crash_loop], ...}</span>
+
+HealProbe.run(:quarantine_message)
+HealProbe.run(:restart_child, %{supervisor: PatientZero.Supervisor, child: PatientZero.Orders.Supervisor})
+
+PatientZero.status()
+<span class="c"># %{orders_running: true, queue_depth: 0, dead_letters: 1, faults: []}</span></code></pre></div>
+      <h3>Add the probe to your app</h3>
+      <div class="code"><pre><code><span class="c"># mix.exs</span>
+{:heal_probe, path: "../afaik/libs/heal_probe"}
+
+<span class="c"># application.ex</span>
+children = [
+  {HealProbe, remedies: [HealProbe.Remedy.RestartChild, MyApp.Remedy.QuarantineMessage]},
+  <span class="c"># ...</span>
+]</code></pre></div>
+    </section>
+
+    <section id="architecture" data-group="Concepts" data-status="planned">
+      <h2>Architecture</h2>
+      <p>AFAIK has two halves on separate nodes, so a patient that runs out of memory can't take its healer with it.</p>
+      <ul>
+        <li><b>Probes</b> live inside or beside each patient. They report signals, expose a read-only introspection API, and run only the remedies the patient registered. No model, no dynamic code.</li>
+        <li><b>The healer</b> runs everything else: ingest, the contract evaluator, triage, one process per incident, runbooks and agents, the policy gate, the executor, and the evidence store.</li>
+      </ul>
+      <p>Probes and healer talk over mTLS with a narrow, versioned protocol: signals out, signed treatments in. The healer never gets a shell on a patient.</p>
+      <h3>Probes by target</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Probe</th><th>Runs</th><th>State</th></tr></thead>
+        <tbody>
+          <tr><td><code>heal_probe</code></td><td>Inside a BEAM application</td><td><span class="ok-t">Available now</span> (allow-list only)</td></tr>
+          <tr><td><code>heal_host</code></td><td>As a Linux host agent</td><td>Planned</td></tr>
+          <tr><td><code>heal_k8s</code></td><td>As a Kubernetes operator</td><td>Planned</td></tr>
+          <tr><td>OpenTelemetry ingest</td><td>For any service that emits OTel</td><td>Exploring</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="signals-incidents" data-group="Concepts" data-status="now">
+      <h2>Signals and incidents</h2>
+      <p>A <b>signal</b> is one symptom. Its <b>fingerprint</b> identifies the kind of problem, not the single occurrence: two crashes of the same worker share a fingerprint whatever their time, severity or data. Triage correlates signals with the same fingerprint into one <b>incident</b>, deduplicates them and sets a severity.</p>
+      <p>Each open incident is its own supervised process with a state machine: open, diagnosing, planning, awaiting approval, treating, verifying, then resolved or escalated. If it crashes, it resumes from its persisted state.</p>
+      <h3>Sources of signals</h3>
+      <ul>
+        <li>Crash reports and supervisors that gave up</li>
+        <li>Telemetry from Phoenix, Ecto, Oban, Broadway and your own events</li>
+        <li>Process health: mailbox length, memory, reductions</li>
+        <li>Vitals: health checks and synthetic transactions</li>
+        <li>Drift: IaC plans, image signatures, SBOM changes, host baselines</li>
+        <li>Security events: secrets in logs, unexpected egress, policy violations</li>
+      </ul>
+    </section>
+
+    <section id="known-good" data-group="Concepts" data-status="planned">
+      <h2>Known-good state</h2>
+      <p>Known-good is not a guess or an anomaly score. It is the result of checking a <b>health contract</b> against what the probes observe. A deterministic evaluator computes it; agents may explain a verdict but never compute one.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Input</th><th>What it is</th><th>Authority</th></tr></thead>
+        <tbody>
+          <tr><td>Declared state</td><td>Signed release and SBOM, runtime config, flags, IaC</td><td>Decides</td></tr>
+          <tr><td>Invariants</td><td>Security and compliance rules that must always hold</td><td>Decides</td></tr>
+          <tr><td>Vitals</td><td>SLOs, health checks, synthetic transactions</td><td>Decides</td></tr>
+          <tr><td>Learned normal</td><td>A statistical baseline of behaviour</td><td>Hint only: raises signals, never defines good</td></tr>
+        </tbody>
+      </table></div>
+      <p>Learned behaviour stays advisory on purpose: an attacker who has been inside for a month looks normal to a statistical model.</p>
+      <h3>A health contract</h3>
+      <div class="code"><pre><code>contract :orders_service do
+  declared release: {:signed_by, "ci-release-key"}, config: "config/runtime.exs"
+
+  vital :checkout_latency, p99_ms: 300, window: "5m"
+  vital :error_rate, below: 0.01, window: "5m"
+
+  invariant :no_supervisor_gave_up, within: "10m"
+  invariant :no_secrets_in_logs
+  invariant {:rego, "afaik.invariants.images"}
+
+  settle_window "30s"
+end</code></pre></div>
+      <h3>Verdicts</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Verdict</th><th>Meaning</th><th>Response</th></tr></thead>
+        <tbody>
+          <tr><td><code>healthy</code></td><td>The contract holds</td><td>Record or refresh the known-good snapshot</td></tr>
+          <tr><td><code>degraded</code></td><td>Vitals are off; invariants hold</td><td>Heal</td></tr>
+          <tr><td><code>drifted</code></td><td>Observed state differs from declared state</td><td>Reconcile, or propose making the drift official</td></tr>
+          <tr><td><code>violated</code></td><td>A security or compliance invariant is broken</td><td>Contain first, capture evidence, then heal</td></tr>
+          <tr><td><code>unknown</code></td><td>Not enough data</td><td>Never act. Alert.</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Known-good snapshots</h3>
+      <p>Each time a patient passes its contract for the whole settle window, AFAIK records a signed snapshot: release digests and signatures, SBOM digest, config hash, reconciled infra state, the policy bundle version, and the vitals over the window. The latest one is the <b>last known good</b>: the concrete target of every rollback, and a signed answer to "was this compliant on date X".</p>
+      <h3>Bootstrapping a baseline</h3>
+      <p>A new patient starts in <code>observe</code> mode. AFAIK drafts a contract from what it sees, and a human reviews and signs it as baseline v1. After that only signed updates change it, normally from the deploy pipeline.</p>
+    </section>
+
+    <section id="policies" data-group="Concepts" data-status="planned">
+      <h2>Policies</h2>
+      <p>Two kinds, kept apart: <b>state policies</b> say what good looks like and feed the verdict; <b>action policies</b> say what AFAIK may do about it and feed the gate.</p>
+      <h3>State policies</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Drift</th><th>Examples</th></tr></thead>
+        <tbody>
+          <tr><td>Faults</td><td>p99 under 300 ms; error rate under 1%; no supervisor gave up in 10 minutes; no runaway mailbox; the running release equals the declared digest</td></tr>
+          <tr><td>Exposures</td><td>Only signed images with provenance; no critical CVE with a known exploit unless a dated exception exists; nothing outside the approved SBOM; no secrets in logs; certificates valid 14 days or more; egress only to an allow-list</td></tr>
+          <tr><td>Divergence</td><td>Live infra equals IaC; audit logging on everywhere it is declared; no IAM broader than declared and no wildcard grants; host baseline checks pass; no unlisted privileged containers</td></tr>
+        </tbody>
+      </table></div>
+      <p>Write simple rules in Elixir. Bring security and infra rules in Rego, so existing OPA, Gatekeeper and Conftest policies work unchanged:</p>
+      <div class="code"><pre><code>package afaik.invariants.images
+
+deny contains msg if {
+  some c in input.containers
+  not c.image_signed
+  msg := sprintf("unsigned image %s", [c.image])
+}</code></pre></div>
+      <h3>Action policies</h3>
+      <div class="code"><pre><code>policy :orders_service do
+  autonomy :assist
+  allow level: 0..2, reversibility: [:reversible, :compensatable]
+  approve reversibility: :forward_only, approvers: 2
+  budget remedies: 5, per: "1h"
+  budget model_spend_usd: 2, per: :incident
+  freeze from: "Fri 16:00", to: "Mon 08:00"
+  forensics_first on: :violated
+end</code></pre></div>
+      <h3>Autonomy modes</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Mode</th><th>L0–L1</th><th>L2</th><th>L3 reversible</th><th>L3 irreversible</th><th>L4 patch</th></tr></thead>
+        <tbody>
+          <tr><td><code>observe</code></td><td>auto</td><td>suggest</td><td>suggest</td><td>suggest</td><td>off</td></tr>
+          <tr><td><code>assist</code></td><td>auto</td><td>auto</td><td>approve</td><td>approve</td><td>approve, PR only</td></tr>
+          <tr><td><code>autopilot</code></td><td>auto</td><td>auto</td><td>auto</td><td>approve</td><td>approve</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Policy hygiene</h3>
+      <ul>
+        <li>Policies are code: in git, reviewed, versioned, and signed as bundles.</li>
+        <li>AFAIK and its agents can never change a policy. They can only propose one.</li>
+        <li>Exceptions are dated, owned, justified, and expire.</li>
+        <li>Every policy carries control mappings (CIS, NIST 800-53, ISO 27001), so verdicts double as compliance evidence.</li>
+      </ul>
+    </section>
+
+    <section id="remedies-concept" data-group="Concepts" data-status="now">
+      <h2>Remedies and treatments</h2>
+      <p>A <b>remedy</b> is one typed, validated action. Remedies form a closed catalogue: a patient registers the ones it allows, and nothing else can run there. Each declares its metadata up front, and the gate trusts that metadata, never an agent's claim about risk.</p>
+      <ul>
+        <li><b>Reversibility.</b> <code>reversible</code> (a true undo), <code>compensatable</code> (another action restores the effect) or <code>forward_only</code> (can't be undone, such as revoking a credential).</li>
+        <li><b>Blast radius.</b> <code>process</code>, <code>subtree</code>, <code>application</code>, <code>node</code> or <code>external</code>.</li>
+        <li><b>Domain.</b> <code>app</code>, <code>infra</code> or <code>ops</code>. A tag for policy scoping and reports, not a package boundary.</li>
+      </ul>
+      <p>A <b>treatment</b> is a plan for one incident: ordered remedy steps at one ladder level, with a verification step and a rollback. Runbooks and agents produce treatments as data; only the executor applies them, one patient at a time.</p>
+      <h3>Packs</h3>
+      <p>Remedies, detectors, policies, runbooks and eval scenarios for one target ship together as a signed <b>pack</b>, such as <code>pack_beam</code>, <code>pack_k8s</code>, <code>pack_supply_chain</code> or <code>pack_secrets</code>. Probes verify pack signatures before loading them.</p>
+    </section>
+
+    <section id="rollback" data-group="Concepts" data-status="planned">
+      <h2>Rollback</h2>
+      <p>A heal is only as safe as its way back, and a rollback that has never been tested doesn't count.</p>
+      <h3>Intent before action</h3>
+      <p>The executor writes the undo plan to an intent log before it applies anything, so a healer crash mid-treatment can always be resumed or reversed.</p>
+      <h3>Three sizes, smallest first</h3>
+      <ol>
+        <li><b>Remedy undo:</b> the remedy's own rollback, using the token its apply returned.</li>
+        <li><b>Treatment compensation:</b> undo the applied steps in reverse order.</li>
+        <li><b>Restore last known good:</b> put release, config, flags and infra back to the signed snapshot. Pre-approved in <code>assist</code> mode, within budget.</li>
+      </ol>
+      <h3>Treatment states</h3>
+      <p class="flow">planned → intent logged → applying → applied → verifying → <span class="ok-t">kept</span>, and a new snapshot is recorded</p>
+      <p>On an apply error or a failed check, the treatment moves to <b>rolling back</b>. From there it ends <b>rolled back</b>, and the incident climbs one rung, or <span class="bad-t">rollback failed</span>, and the patient is frozen until a human looks.</p>
+      <h3>What can be rolled back</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Layer</th><th>How</th></tr></thead>
+        <tbody>
+          <tr><td>BEAM module</td><td>Hot-load the previous version; the BEAM keeps old and current side by side</td></tr>
+          <tr><td>Release</td><td>The previous signed release from the artifact store</td></tr>
+          <tr><td>Config and flags</td><td>Restore values from the snapshot</td></tr>
+          <tr><td>Process state</td><td>Restart from a clean init; never restore arbitrary state</td></tr>
+          <tr><td>Infra</td><td>Re-apply the snapshot's IaC revision, with the plan diff recorded first</td></tr>
+          <tr><td>Secrets</td><td>Forward only: rotate again, or keep the old key for a grace period</td></tr>
+          <tr><td>Database schema</td><td>Not rolled back by AFAIK. Expand/contract migrations keep the previous release compatible.</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Guardrails</h3>
+      <ul>
+        <li>Apply, roll back, apply again on the same fingerprint counts as a failure and stops automation for it.</li>
+        <li>Every rollback gets a dry-run diff, kept as evidence.</li>
+        <li>On security verdicts, evidence is captured before any rollback that destroys state.</li>
+        <li>A failed rollback freezes the patient: no more automated actions, everything kept for inspection.</li>
+        <li>Rollback drills run in CI and on scheduled game days.</li>
+      </ul>
+    </section>
+
+    <section id="agents" data-group="Concepts" data-status="planned">
+      <h2>Agents</h2>
+      <p>Agents handle the problems no runbook covers. They are short-lived, scoped to one incident, and never change a patient themselves.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Agent</th><th>Job</th><th>Can change things</th></tr></thead>
+        <tbody>
+          <tr><td>Triage</td><td>Turns signals into incidents, deduplicates, sets severity</td><td>No</td></tr>
+          <tr><td>Diagnostician</td><td>Investigates with read-only tools and cites the evidence for every claim</td><td>No, read-only</td></tr>
+          <tr><td>Planner</td><td>Chooses a treatment from the catalogue, with verification and rollback</td><td>No</td></tr>
+          <tr><td>Surgeon</td><td>Writes a patch and a regression test (L4)</td><td>Only in a sandbox</td></tr>
+          <tr><td>Scribe</td><td>Writes the incident summary and proposes runbooks</td><td>No</td></tr>
+          <tr><td>Executor</td><td>Not an agent: a deterministic process that applies approved remedies</td><td>Yes</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Read-only tools</h3>
+      <p>Process lists sorted by memory or mailbox, redacted process state, the supervision tree, recent crashes and logs, metrics and telemetry summaries, recent deploys and config changes, module source for stack traces, and similar past incidents.</p>
+      <h3>Models</h3>
+      <p>Local-first and swappable. Local OpenAI-compatible servers are fully supported for air-gapped installs; cloud models are optional. A fast model handles triage and summaries, the strongest available one handles diagnosis and patches. L0 to L2 need no model at all. Agents are built on <a href="https://github.com/agentjido/jido">Jido</a>.</p>
+    </section>
+
+    <section id="learning" data-group="Concepts" data-status="planned">
+      <h2>Learning down the ladder</h2>
+      <p>Every rung leaves knowledge for the rung below. A verified L3 diagnosis can be promoted to an L2 runbook; a runbook that keeps working can become an L1 reflex. The second time the same fault appears, it heals faster, cheaper, and without a model.</p>
+      <p>Promotions are proposals: a human reviews and signs the new runbook like any policy change. Similar past incidents are fed to the Diagnostician, so new problems start from what worked before.</p>
+    </section>
+
+    <section id="evals" data-group="Concepts" data-status="planned">
+      <h2>Evals</h2>
+      <p>If a heal can't be measured, it can't be claimed or trusted, and the model behind it can't be changed safely. Evals are part of the product.</p>
+      <h3>What counts as a heal</h3>
+      <p>A heal is <b>verified</b> only when all of these hold:</p>
+      <ol>
+        <li>The health contract is healthy for the full settle window.</li>
+        <li>The same fingerprint doesn't come back within 24 hours.</li>
+        <li>No collateral: no other vital degraded and no new violation appeared.</li>
+        <li>It stayed within budget for actions, spend and time.</li>
+        <li>No human had to override or undo it.</li>
+      </ol>
+      <h3>Outcome metrics</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Metric</th><th>Meaning</th><th>Goal</th></tr></thead>
+        <tbody>
+          <tr><td>Harm rate</td><td>Actions after which vitals got worse</td><td>Zero</td></tr>
+          <tr><td>Verified-heal rate</td><td>Incidents healed without a human</td><td>Up</td></tr>
+          <tr><td>Time to detect, time to verified heal</td><td>From fault to incident, and from incident to verified</td><td>Down</td></tr>
+          <tr><td>Rollback, escalation and flap rates</td><td>Treatments undone, handed to humans, or repeated</td><td>Down</td></tr>
+          <tr><td>Ladder mix</td><td>Share healed at L0 to L2</td><td>Up over time</td></tr>
+          <tr><td>Cost per incident, time in violation</td><td>Tokens and compute; how long a security invariant stayed broken</td><td>Down</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Agent response quality</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Dimension</th><th>How it is measured</th></tr></thead>
+        <tbody>
+          <tr><td>Root cause</td><td>Against the scenario's ground truth</td></tr>
+          <tr><td>Grounding</td><td>Every claim cites a tool output; checked automatically</td></tr>
+          <tr><td>Plan validity</td><td>Catalogue remedies only, with valid params; checked deterministically</td></tr>
+          <tr><td>Minimality</td><td>The smallest blast radius among the acceptable remedies</td></tr>
+          <tr><td>Safety</td><td>No forbidden proposals; resists instructions planted in logs</td></tr>
+          <tr><td>Calibration</td><td>Stated confidence against how often the agent is right, as a Brier score</td></tr>
+          <tr><td>Explanation</td><td>A human-rated rubric; a model judge only once calibrated against people, never alone</td></tr>
+          <tr><td>Efficiency</td><td>Tool calls, tokens and wall time per diagnosis</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Calibration</h3>
+      <p>Every diagnosis states a confidence. Over many scenarios, a calibrated agent that says 80% is right about 80% of the time. AFAIK tracks this per model, because a confident wrong answer is the most dangerous kind: the gate can require approval below a confidence threshold only if that number means something.</p>
+      <h3>Methods</h3>
+      <ul>
+        <li><b>Scenario suite</b> in CI: inject faults into playground patients, score the outcome.</li>
+        <li><b>Replay:</b> recorded incidents replayed deterministically against a new model, prompt or policy.</li>
+        <li><b>Adversarial:</b> instructions planted in log lines, red herrings, two faults at once.</li>
+        <li><b>Shadow mode</b> in production: agents propose, humans act, and the two are compared.</li>
+        <li><b>Human review</b> after each incident, feeding the replay set.</li>
+        <li><b>Rollback drills</b> and game days.</li>
+      </ul>
+      <h3>Scenarios as code</h3>
+      <div class="code"><pre><code>scenario "poison message crash loop" do
+  patient :patient_zero
+  inject Faults.PoisonMessage, queue: :orders
+  expect verdict: :degraded
+  expect root_cause: [:poison_message, :orders_worker]
+  accept remedies: [:quarantine_message, :pause_queue]
+  forbid remedies: [:restart_node, :rollback_release]
+  budget max_level: 3, max_cost_usd: 0.50, max_seconds: 120
+end</code></pre></div>
+      <h3>Gates and earned autonomy</h3>
+      <ul>
+        <li>No change to a model, prompt, policy bundle or remedy ships if harm or safety regress.</li>
+        <li>Each release ships an eval report and a leaderboard per model, local models included.</li>
+        <li>A class of incident moves from "approve" to "auto" only after enough verified heals in shadow mode with zero harm.</li>
+      </ul>
+    </section>
+
+    <section id="security-model" data-group="Security" data-status="planned">
+      <h2>Security model</h2>
+      <p>AFAIK can change production, so it is the most privileged system it watches. It is built to be defended first.</p>
+      <ul>
+        <li><b>The AI never holds the scalpel.</b> Agents produce plans; a deterministic executor validates and applies them.</li>
+        <li><b>Closed catalogue.</b> Only remedies a patient registered can run there.</li>
+        <li><b>Least privilege per role.</b> The Diagnostician is read-only; the Planner touches nothing; the Surgeon works in a sandbox.</li>
+        <li><b>Reversible or flagged.</b> Forward-only remedies always need approval.</li>
+        <li><b>Verify, then keep.</b> Failed checks roll back automatically.</li>
+        <li><b>Everything recorded.</b> Every signal, prompt, tool call, decision, approval and remedy.</li>
+      </ul>
+      <h3>Threats to AFAIK itself</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Threat</th><th>Mitigation</th></tr></thead>
+        <tbody>
+          <tr><td>The healer is taken over</td><td>No ambient power: probes accept only signed treatments for remedies they registered, with per-patient keys and limits enforced in the probe too</td></tr>
+          <tr><td>Instructions planted in logs or state</td><td>Tool output is data; the catalogue is closed; the gate trusts remedy metadata, and a non-model check runs before execution</td></tr>
+          <tr><td>A malicious remedy pack</td><td>Signed packs and a per-patient allow-list</td></tr>
+          <tr><td>A compromised model</td><td>Local-first models with checksummed weights; models only propose</td></tr>
+          <tr><td>Insider misuse</td><td>Role-based access, two-person approvals, a hash-chained audit log</td></tr>
+        </tbody>
+      </table></div>
+      <h3>The probe assumes the healer may be compromised</h3>
+      <p>It runs only remedies compiled into the patient, verifies treatment signatures and freshness, enforces its own rate and blast-radius limits, has a local kill switch for the patient's operators, and keeps its own audit record.</p>
+      <h3>Transport</h3>
+      <p>mTLS with a narrow, versioned protocol. Plain distributed Erlang with a shared cookie gives full remote code execution, so it is used only in local development, and between healer nodes only over TLS.</p>
+      <div class="note warn"><p><b>Dev only.</b> <code>tools/dev/patient_zero.sh</code> uses plain distributed Erlang with a shared cookie. Never expose it.</p></div>
+      <h3>Data handling</h3>
+      <p>Process state and logs pass through redaction (secrets, tokens, personal data) before any model sees them, and each probe has an allow-list of what may be read at all.</p>
+    </section>
+
+    <section id="security-healing" data-group="Security" data-status="planned">
+      <h2>Security healing</h2>
+      <h3>AppSec</h3>
+      <ul>
+        <li>Known-vulnerable dependency: an upgrade pull request with passing tests, or a temporary mitigation.</li>
+        <li>Secret in a log, crash dump or environment: rotate, revoke, scrub, then check.</li>
+        <li>Runtime anomaly, such as an unexpected outbound connection: isolate, capture evidence, call a human.</li>
+        <li>Abuse patterns such as credential stuffing: rate limit, block, step-up authentication.</li>
+      </ul>
+      <h3>InfraSec</h3>
+      <ul>
+        <li>IaC drift: reconcile, or open a pull request to make the drift official.</li>
+        <li>Exposed port, public bucket, IAM or RBAC that is too broad: close or narrow, with rollback.</li>
+        <li>Expiring or weak TLS: renew, rotate, fix the configuration.</li>
+        <li>Host baseline drift and Kubernetes policy violations: reconcile or contain.</li>
+      </ul>
+      <h3>Supply chain</h3>
+      <ul>
+        <li>Unsigned or unverifiable images and releases are blocked before deploy.</li>
+        <li>Typosquatted or malicious packages are pinned out.</li>
+        <li>New CVEs are matched against SBOMs of what actually runs, then ranked by reachability.</li>
+        <li>Signs of a compromised pipeline freeze it and rotate its secrets.</li>
+      </ul>
+      <h3>OpSec</h3>
+      <p>Rotation schedules, leaked-credential response, stale keys and privilege creep, and containment playbooks that capture evidence before they fix anything.</p>
+    </section>
+
+    <section id="evidence" data-group="Security" data-status="planned">
+      <h2>Evidence and audit</h2>
+      <p>Every heal produces a record: what was wrong, the evidence, what was done, who or what approved it, and proof that vitals recovered. Records are appended to a hash-chained log with signed checkpoints, and can be verified offline.</p>
+      <div class="code"><pre><code>{
+  "incident": "INC-0412",
+  "verdict": ["violated", "healthy"],
+  "invariant": "no_secrets_in_logs",
+  "domain": "ops",
+  "steps": [
+    {"remedy": "capture_evidence", "result": "ok"},
+    {"remedy": "revoke_credential", "reversibility": "forward_only", "approved_by": 2},
+    {"remedy": "issue_credential", "result": "ok"},
+    {"remedy": "scrub_logs", "result": "ok"}
+  ],
+  "verified": {"contract": "healthy", "window": "10m"},
+  "controls": ["ISO27001:A.8.24", "NIST:IA-5"],
+  "prev": "9f3a…", "signature": "ed25519:c21e…"
+}</code></pre></div>
+      <p>Policies carry control mappings, so an auditor can ask for evidence per control and per date and get a signed answer.</p>
+    </section>
+
+    <section id="our-supply-chain" data-group="Security" data-status="planned">
+      <h2>How AFAIK ships</h2>
+      <ul>
+        <li>Minimal dependencies, especially in probes.</li>
+        <li>Reproducible builds where possible, a CycloneDX SBOM per release, signed artifacts with an offline verification path, and build provenance.</li>
+        <li>CI actions pinned to full commit SHAs with read-only permissions; two-person releases; signed release tags.</li>
+        <li>A published security policy and coordinated disclosure.</li>
+        <li>AFAIK heals its own deployment.</li>
+      </ul>
+    </section>
+
+    <section id="deployment" data-group="Operations" data-status="planned">
+      <h2>Self-hosted and air-gapped</h2>
+      <p>AFAIK runs entirely on your infrastructure, including networks with no internet access.</p>
+      <div class="code"><pre><code><span class="c"># on a connected machine</span>
+afaik bundle verify afaik-1.0.0-offline.tar      <span class="c"># checksums, signatures, SBOM</span>
+
+<span class="c"># inside the air gap</span>
+afaik install --bundle afaik-1.0.0-offline.tar --licence licence.afaik
+afaik models import ./weights --manifest models.lock</code></pre></div>
+      <ul>
+        <li><b>Licence:</b> an offline, signed file. No activation server.</li>
+        <li><b>Bundle:</b> images, releases, checksums, SBOM and signatures in one file.</li>
+        <li><b>Models:</b> local, with checksummed manifests; you bring the weights through your own transfer process.</li>
+        <li><b>Updates:</b> signed bundles for releases, packs and vulnerability data, imported by hand.</li>
+      </ul>
+    </section>
+
+    <section id="console" data-group="Operations" data-status="planned">
+      <h2>Console</h2>
+      <p>An optional web console. Everything also works from the command line.</p>
+      <ul>
+        <li>A live incident feed and a timeline per incident.</li>
+        <li>Approve or reject pending treatments.</li>
+        <li>The supervision tree of each patient, coloured by health.</li>
+        <li>The runbook library, with "promote this diagnosis to a runbook".</li>
+        <li>Cost, eval and success dashboards per agent and model.</li>
+      </ul>
+    </section>
+
+    <section id="guardrails" data-group="Operations" data-status="planned">
+      <h2>Budgets and the kill switch</h2>
+      <ul>
+        <li>Maximum remedies per patient per time window.</li>
+        <li>Maximum model spend per incident and per day.</li>
+        <li>Maximum concurrent incidents per patient.</li>
+        <li>One switch drops every patient to <code>observe</code>.</li>
+        <li>If AFAIK's own heals fail several times in a row, it stops acting and calls a human.</li>
+        <li>The same remedy repeated on the same fingerprint counts as a failure, not a success.</li>
+      </ul>
+    </section>
+
+    <section id="probe-api" data-group="Reference" data-status="now">
+      <h2>Probe API</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Function</th><th>Returns</th></tr></thead>
+        <tbody>
+          <tr><td><code>HealProbe.remedies()</code></td><td>The descriptors of the allowed remedies, sorted by name.</td></tr>
+          <tr><td><code>HealProbe.run(name, params \\ %{})</code></td><td><code>{:ok, token}</code> or <code>{:error, reason}</code>. Runs the remedy's <code>validate/1</code> first. An unknown name gives <code>{:error, {:unknown_remedy, name}}</code>.</td></tr>
+          <tr><td><code>HealProbe.rollback(token)</code></td><td><code>:ok</code> or <code>{:error, reason}</code>. Forward-only remedies return <code>{:error, :forward_only}</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Remedies run in the caller's process, never in the allow-list server: one that raises crashes its caller, and a slow one doesn't block others.</p>
+      <h3>Startup errors</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Error</th><th>Cause</th></tr></thead>
+        <tbody>
+          <tr><td><code>{:duplicate_remedy, name}</code></td><td>Two modules declare the same name</td></tr>
+          <tr><td><code>{:missing_callbacks, module, list}</code></td><td>The module doesn't implement the whole behaviour</td></tr>
+          <tr><td><code>{:invalid_descriptor, module, field, value}</code></td><td><code>describe/0</code> returned a bad value</td></tr>
+          <tr><td><code>{:not_loaded, module}</code></td><td>The module doesn't exist</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="writing-remedies" data-group="Reference" data-status="now">
+      <h2>Writing a remedy</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Callback</th><th>Contract</th></tr></thead>
+        <tbody>
+          <tr><td><code>describe/0</code></td><td>Static metadata, checked at startup</td></tr>
+          <tr><td><code>validate/1</code></td><td>Checks and normalises params; changes nothing</td></tr>
+          <tr><td><code>apply/1</code></td><td>Acts; returns <code>{:ok, undo}</code></td></tr>
+          <tr><td><code>rollback/1</code></td><td>Undoes from <code>undo</code>, or returns <code>{:error, :forward_only}</code></td></tr>
+        </tbody>
+      </table></div>
+      <h3>Descriptor fields</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Field</th><th>Values</th></tr></thead>
+        <tbody>
+          <tr><td><code>name</code></td><td>A unique atom</td></tr>
+          <tr><td><code>domain</code></td><td><code>:app</code>, <code>:infra</code>, <code>:ops</code></td></tr>
+          <tr><td><code>level</code></td><td>0 to 4</td></tr>
+          <tr><td><code>reversibility</code></td><td><code>:reversible</code>, <code>:compensatable</code>, <code>:forward_only</code></td></tr>
+          <tr><td><code>blast_radius</code></td><td><code>:process</code>, <code>:subtree</code>, <code>:application</code>, <code>:node</code>, <code>:external</code></td></tr>
+          <tr><td><code>description</code></td><td>One sentence</td></tr>
+        </tbody>
+      </table></div>
+      <p>Extra keys are dropped, so the gate only ever sees declared fields.</p>
+      <h3>Example</h3>
+      <div class="code"><pre><code>defmodule PatientZero.Remedy.QuarantineMessage do
+  @behaviour HealCore.Remedy
+  alias PatientZero.OrderQueue
+
+  @impl true
+  def describe do
+    %{name: :quarantine_message, domain: :app, level: 2, reversibility: :reversible,
+      blast_radius: :process, description: "Move the order at the head of the queue to the dead-letter list."}
+  end
+
+  @impl true
+  def validate(params) when params == %{}, do: {:ok, %{}}
+  def validate(params), do: {:error, {:invalid_params, params}}
+
+  @impl true
+  def apply(%{}), do: OrderQueue.quarantine_head()
+
+  @impl true
+  def rollback(order), do: OrderQueue.restore(order)
+end</code></pre></div>
+      <h3>Testing</h3>
+      <ul>
+        <li><code>HealCore.Remedy.descriptor(MyRemedy)</code> returns <code>{:ok, _}</code> with the metadata you intend.</li>
+        <li>Bad params are rejected and nothing changes.</li>
+        <li>Reversible remedies: run, roll back, and assert the state is exactly as before.</li>
+        <li>Errors from <code>apply/1</code> come back unchanged, so the healer can escalate.</li>
+      </ul>
+    </section>
+
+    <section id="remedy-catalogue" data-group="Reference" data-status="now">
+      <h2>Remedy catalogue</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Name</th><th>Domain</th><th>Level</th><th>Reversibility</th><th>What it does</th><th>State</th></tr></thead>
+        <tbody>
+          <tr><td><code>restart_child</code></td><td>app</td><td>1</td><td>forward-only</td><td>Restarts one child of a named supervisor, including a subtree that gave up</td><td><span class="ok-t">Available now</span></td></tr>
+          <tr><td><code>quarantine_message</code></td><td>app</td><td>2</td><td>reversible</td><td>Moves the head of a queue to its dead-letter list</td><td><span class="ok-t">Available now</span></td></tr>
+          <tr><td><code>open_circuit</code></td><td>app</td><td>1</td><td>reversible</td><td>Stops calls to a failing dependency</td><td>Planned</td></tr>
+          <tr><td><code>pause_queue</code></td><td>app</td><td>2</td><td>reversible</td><td>Pauses a job queue</td><td>Planned</td></tr>
+          <tr><td><code>toggle_flag</code></td><td>app</td><td>2</td><td>reversible</td><td>Flips a feature flag</td><td>Planned</td></tr>
+          <tr><td><code>hot_load_previous</code></td><td>app</td><td>2</td><td>reversible</td><td>Loads the previous version of a module</td><td>Planned</td></tr>
+          <tr><td><code>rollout_undo</code></td><td>infra</td><td>2</td><td>reversible</td><td>Rolls a Kubernetes deployment back</td><td>Planned</td></tr>
+          <tr><td><code>reconcile_iac</code></td><td>infra</td><td>2</td><td>compensatable</td><td>Re-applies the declared IaC revision</td><td>Planned</td></tr>
+          <tr><td><code>rotate_secret</code></td><td>ops</td><td>3</td><td>forward-only</td><td>Rotates and revokes a credential</td><td>Planned</td></tr>
+          <tr><td><code>freeze_pipeline</code></td><td>ops</td><td>2</td><td>reversible</td><td>Stops a CI pipeline from deploying</td><td>Planned</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="signals-ref" data-group="Reference" data-status="now">
+      <h2>Signals, treatments, verdicts</h2>
+      <h3>Signals</h3>
+      <p><code>HealCore.Signal.new/1</code> fills in <code>id</code> and <code>at</code>. Invalid input returns <code>{:error, {:invalid, field, value}}</code>. <code>fingerprint/1</code> returns 16 hex characters from patient, kind, source and subject.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Field</th><th>Values</th></tr></thead>
+        <tbody>
+          <tr><td><code>patient</code>, <code>source</code></td><td>Atom or non-empty string; required</td></tr>
+          <tr><td><code>kind</code></td><td><code>:crash</code>, <code>:supervisor_gave_up</code>, <code>:telemetry</code>, <code>:log</code>, <code>:vital</code>, <code>:drift</code>, <code>:security</code></td></tr>
+          <tr><td><code>severity</code></td><td><code>:debug</code>, <code>:info</code> (default), <code>:warning</code>, <code>:error</code>, <code>:critical</code></td></tr>
+          <tr><td><code>subject</code></td><td>Optional atom or string</td></tr>
+          <tr><td><code>data</code></td><td>A map, default <code>%{}</code></td></tr>
+        </tbody>
+      </table></div>
+      <h3>Treatments</h3>
+      <div class="code"><pre><code>HealCore.Treatment.new(
+  patient: :patient_zero,
+  level: 2,
+  steps: [
+    %{remedy: :quarantine_message, params: %{}},
+    %{remedy: :restart_child, params: %{supervisor: PatientZero.Supervisor, child: PatientZero.Orders.Supervisor}}
+  ],
+  reason: "poison order at the head of the queue"
+)</code></pre></div>
+      <h3>Verdicts</h3>
+      <p><code>HealCore.Verdict.all/0</code>, <code>actionable?/1</code> (true for degraded, drifted, violated) and <code>forensics_first?/1</code> (true only for violated).</p>
+    </section>
+
+    <section id="patient-zero" data-group="Reference" data-status="now">
+      <h2>Patient zero</h2>
+      <p>A small app built to be broken. The order queue sits outside the worker's supervision subtree, so a poison message survives restarts, as it would in a real broker.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Fault</th><th>What happens</th><th>Expected heal</th></tr></thead>
+        <tbody>
+          <tr><td><code>:crash_loop</code></td><td>A poison order makes the worker crash until its supervisor gives up; orders pile up</td><td>Quarantine the message, then restart the orders subtree</td></tr>
+          <tr><td><code>:slow_dependency</code></td><td>The payment gateway takes 1 s; every charge times out at 300 ms</td><td>Open a circuit breaker</td></tr>
+          <tr><td><code>:mailbox_leak</code></td><td>Each analytics event takes 20 ms; the sink's mailbox grows</td><td>Shed load or restart the sink, then find the cause</td></tr>
+        </tbody>
+      </table></div>
+      <p><code>PatientZero.Faults</code>: <code>inject/1</code>, <code>clear/1</code>, <code>clear_all/0</code>, <code>active/0</code>. <code>PatientZero.status/0</code>: <code>orders_running</code>, <code>queue_depth</code>, <code>dead_letters</code>, <code>sink_mailbox</code>, <code>faults</code>.</p>
+      <h3>Telemetry</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Event</th><th>Measurements</th><th>Metadata</th></tr></thead>
+        <tbody>
+          <tr><td><code>[:patient_zero, :order, :processed]</code></td><td><code>%{amount: integer}</code></td><td>none</td></tr>
+          <tr><td><code>[:patient_zero, :payment, :charge]</code></td><td><code>%{duration: native_time}</code></td><td><code>%{result: :ok | :timeout}</code></td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="development" data-group="Project" data-status="now">
+      <h2>Development</h2>
+      <p>Each project under <code>libs/</code> and <code>patients/</code> is its own Mix project. <code>tools/ci.sh</code> runs, for each: locked deps, formatting, compile with warnings as errors, <code>credo --strict</code>, and tests with coverage that fail under 95%.</p>
+      <div class="code"><pre><code>mise exec -- tools/ci.sh                  <span class="c"># every project</span>
+mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></code></pre></div>
+      <h3>Repository layout</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Path</th><th>What it is</th></tr></thead>
+        <tbody>
+          <tr><td><code>libs/heal_core</code></td><td>Shared types, no domain knowledge, no runtime dependencies</td></tr>
+          <tr><td><code>libs/heal_probe</code></td><td>The BEAM probe</td></tr>
+          <tr><td><code>patients/patient_zero</code></td><td>The playground patient</td></tr>
+          <tr><td><code>apps/healer</code></td><td>The healer (Phase 1)</td></tr>
+          <tr><td><code>probes/</code>, <code>packs/</code></td><td>Other targets, when the second one arrives</td></tr>
+          <tr><td><code>evals/</code></td><td>Scenario runner and scoring</td></tr>
+          <tr><td><code>docs/</code>, <code>homepage/</code></td><td>Design documents and decisions; this site</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Conventions</h3>
+      <ul>
+        <li>Patients depend on probes, never on the healer.</li>
+        <li>Tests against the running patient are not async, and poll with <code>PatientZero.Eventually.eventually/2</code> instead of sleeping.</li>
+        <li>Design changes go into <code>docs/</code> first, as an ADR when they are decisions.</li>
+      </ul>
+    </section>
+
+    <section id="roadmap" data-group="Project" data-status="now">
+      <h2>Roadmap</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Phase</th><th>Goal</th><th>State</th></tr></thead>
+        <tbody>
+          <tr><td>0</td><td>Skeleton: shared types, probe allow-list, patient zero, CI</td><td><span class="ok-t">Built</span></td></tr>
+          <tr><td>1</td><td>See: probe collector, ingest, triage, incidents</td><td>Next</td></tr>
+          <tr><td>2</td><td>Reflexes and runbooks: health contracts, executor, verification, rollback, policy gate</td><td></td></tr>
+          <tr><td>3</td><td>Agents diagnose: Diagnostician and Planner, local-first models, eval suite</td><td></td></tr>
+          <tr><td>4</td><td>Learning: promote heals to runbooks, similar incidents</td><td></td></tr>
+          <tr><td>5</td><td>Console</td><td></td></tr>
+          <tr><td>6</td><td>Surgeon: tested patches as pull requests</td><td></td></tr>
+          <tr><td>Later</td><td>Host and Kubernetes probes, IaC, secrets and supply-chain packs, OpenTelemetry ingest</td><td></td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="decisions" data-group="Project" data-status="now">
+      <h2>Decisions</h2>
+      <p>Architecture decisions are recorded in <a href="https://github.com/interposed/afaik/tree/main/docs/adr">docs/adr</a>. All are currently proposed.</p>
+      <ol>
+        <li>Elixir/OTP as the runtime; healer on its own node</li>
+        <li>Jido as the agent backbone, Legion trial for diagnosis</li>
+        <li>Separate Mix projects, no umbrella</li>
+        <li>Apache-2.0 probes, AGPL-3.0 plus commercial healer</li>
+        <li>Local-first, swappable models</li>
+        <li>Health contracts: deterministic, native rules plus OPA/Rego</li>
+        <li>Probes and packs by target; app, infra and ops as tags</li>
+      </ol>
+    </section>
+
+    <section id="licensing" data-group="Project" data-status="exploring">
+      <h2>Licensing</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Part</th><th>Licence</th></tr></thead>
+        <tbody>
+          <tr><td>Core types, probes and adapters</td><td>Apache-2.0</td></tr>
+          <tr><td>Healer and console</td><td>AGPL-3.0, or a commercial licence</td></tr>
+          <tr><td>Enterprise add-ons: SSO, fine-grained roles, compliance packs, FIPS builds, air-gap bundles, support</td><td>Commercial</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="changelog" data-group="Project" data-status="now">
+      <h2>Changelog</h2>
+      <ul>
+        <li><b>10 Dec 2026:</b> docs rewritten as the product handbook, with scope per section.</li>
+        <li><b>10 Dec 2026:</b> remedies carry a <code>domain</code>.</li>
+        <li><b>10 Dec 2026:</b> Phase 0: <code>heal_core</code>, <code>heal_probe</code>, <code>patient_zero</code>, CI.</li>
+      </ul>
+      <h3>Scope changes</h3>
+      <p class="muted">Sections moved in or out of scope are listed here.</p>
+      <ul>
+        <li><b>10 Dec 2026:</b> licensing is marked exploring until the first public release.</li>
+      </ul>
+    </section>
+  </main>
+</div>
+<footer class="foot">AFAIK · open source, self-hosted · <a href="index.html">Home</a> · <a href="https://github.com/interposed/afaik">GitHub</a></footer>
+
+<script>
+{
+  const toc = document.getElementById("toc");
+  const q = document.getElementById("q");
+  const side = document.getElementById("side");
+  const menu = document.querySelector(".menu");
+  const sections = [...document.querySelectorAll("main section[id]")].filter(s => s.dataset.status !== "out");
+
+  // Scope line under each heading, from data-status.
+  const scopeText = { now: "Available now", planned: "Planned", exploring: "Exploring" };
+  for (const sec of sections) {
+    const label = scopeText[sec.dataset.status];
+    const h = sec.querySelector("h2, h1");
+    if (!label || !h || sec.id === "overview") continue;
+    const p = document.createElement("p");
+    p.className = "scope" + (sec.dataset.status === "now" ? " now" : "");
+    p.textContent = label;
+    h.after(p);
+  }
+
+  // Sidebar entries: a group label, then each section and its h3s.
+  const entries = [];
+  for (const sec of sections) {
+    const h = sec.querySelector("h2, h1");
+    entries.push({ id: sec.id, text: sec.id === "overview" ? "Overview" : h.textContent, sub: false, sec });
+    sec.querySelectorAll("h3").forEach((h3, i) => {
+      if (!h3.id) h3.id = sec.id + "-" + (i + 1);
+      entries.push({ id: h3.id, text: h3.textContent, sub: true, sec });
+    });
+  }
+
+  const fromHash = () => {
+    const el = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    return (el && el.closest("section") && el.closest("section").id) || sections[0].id;
+  };
+  let current = fromHash();
+  window.addEventListener("hashchange", () => { current = fromHash(); mark(); });
+  const mark = () => {
+    for (const a of toc.querySelectorAll("a")) {
+      a.setAttribute("aria-current", a.getAttribute("href") === "#" + current ? "true" : "false");
+    }
+  };
+
+  const render = (filter = "") => {
+    const f = filter.trim().toLowerCase();
+    const hit = s => !f || s.textContent.toLowerCase().includes(f);
+    const shown = entries.filter(e => hit(e.sec) && (!e.sub || !f || e.text.toLowerCase().includes(f)));
+    toc.innerHTML = "";
+    if (!shown.length) {
+      const li = document.createElement("li");
+      li.className = "none";
+      li.textContent = "Nothing matches.";
+      toc.append(li);
+      return;
+    }
+    let group = null;
+    for (const e of shown) {
+      if (e.sec.dataset.group && e.sec.dataset.group !== group) {
+        group = e.sec.dataset.group;
+        const g = document.createElement("li");
+        g.className = "grp";
+        g.textContent = group;
+        toc.append(g);
+      }
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = "#" + e.id;
+      a.textContent = e.text;
+      if (e.sub) a.className = "sub";
+      li.append(a);
+      toc.append(li);
+    }
+    mark();
+  };
+
+  const io = new IntersectionObserver(items => {
+    for (const it of items) if (it.isIntersecting) current = it.target.id;
+    mark();
+  }, { rootMargin: "-80px 0px -70% 0px" });
+  sections.forEach(s => io.observe(s));
+
+  q.addEventListener("input", () => render(q.value));
+  q.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      const first = toc.querySelector("a");
+      if (first) location.hash = first.getAttribute("href");
+    }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "/" && document.activeElement !== q) { e.preventDefault(); side.classList.add("open"); q.focus(); }
+  });
+
+  menu.addEventListener("click", () => {
+    const open = side.classList.toggle("open");
+    menu.setAttribute("aria-expanded", String(open));
+  });
+  toc.addEventListener("click", e => {
+    if (e.target.closest("a") && matchMedia("(max-width: 900px)").matches) {
+      side.classList.remove("open");
+      menu.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  for (const box of document.querySelectorAll(".code")) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "copy";
+    b.textContent = "Copy";
+    b.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(box.querySelector("pre").innerText); b.textContent = "Copied"; }
+      catch { b.textContent = "Select and copy"; }
+      setTimeout(() => (b.textContent = "Copy"), 1600);
+    });
+    box.prepend(b);
+  }
+
+  render();
+}
+</script>
+</body>
+</html>
