@@ -35,7 +35,7 @@ kind, each show up as one incident with the right fingerprint.
 - Health contracts and verdicts; executor with intent log; verification; rollback; policy gate
 - Kubernetes remedies: roll back a rollout, restart, scale, isolate with a NetworkPolicy, revert a ConfigMap
 - OpenFeature flag remedy
-- **SDKs v0: Go and Python** (vitals and remedies, dial-out, signature checks), with the conformance suite
+- **SDKs v0: Go, Python and Rust** (vitals and remedies, dial-out, signature checks), with the conformance suite
 - `examples/polyglot-shop` on kind: checkout (Go), payments (Python), notifications (TypeScript), plus patient zero
 
 **Demo:** a bad deploy of checkout is rolled back and verified with no human;
@@ -45,7 +45,7 @@ a poison message in payments is quarantined through the Python SDK.
 
 - Jido incident cases, Diagnostician and Planner, local-first models, cost tracking
 - Eval suite over every polyglot-shop and patient-zero fault; Legion spike
-- **TypeScript, Java and Rust SDKs**, right after Go and Python settle the API
+- **TypeScript and Java SDKs**, right after Go, Python and Rust settle the API
 
 ## Phase 4 — Learning down the ladder
 
