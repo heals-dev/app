@@ -14,12 +14,14 @@ defmodule Healer.Application do
   """
   use Application
 
+  alias Healer.Healing.Signer
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
   @impl true
   def start(_type, _args) do
     :ok = check_otp(HealProtocol.Runtime.check(), System.get_env("HEALS_ALLOW_VULNERABLE_OTP"))
+    :ok = Signer.load()
 
     children =
       [
@@ -28,6 +30,10 @@ defmodule Healer.Application do
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
+        Healer.Healing.IntentLog,
+        {Registry, keys: :unique, name: Healer.TreatmentRegistry},
+        {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
+        Healer.Healing,
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
       ] ++ probe_link() ++ http_ingest()

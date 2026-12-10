@@ -45,6 +45,13 @@ defmodule HealProbe.LinkTest do
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
             {:cont, nil}
 
+          {{:hello, _}, :treat} ->
+            w = %V1.Welcome{session_id: "s-t", max_batch_size: 500, heartbeat_seconds: 60}
+            GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
+
+            send_treatments(stream)
+            {:cont, nil}
+
           {{:signals, batch}, ack_mode} when ack_mode in [:ack, :retry_once] ->
             ack(stream, batch, ack_mode)
             {:cont, nil}
@@ -58,6 +65,13 @@ defmodule HealProbe.LinkTest do
             {:cont, nil}
         end
       end)
+    end
+
+    defp send_treatments(stream) do
+      for envelope <- :persistent_term.get({__MODULE__, :envelopes}) do
+        request = %V1.TreatmentRequest{envelope: envelope}
+        GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:treatment, request}})
+      end
     end
 
     defp ack(stream, batch, mode) do
@@ -217,8 +231,75 @@ defmodule HealProbe.LinkTest do
     assert %{status: :disconnected} = HealProbe.Link.status()
   end
 
+  test "a treatment that finishes while disconnected is logged, not lost silently" do
+    start_probe()
+    Process.sleep(100)
+    assert %{status: :disconnected} = HealProbe.Link.status()
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(
+          Process.whereis(HealProbe.Link),
+          {:treatment_done, %V1.TreatmentResult{treatment_id: "t-late"}}
+        )
+
+        Process.sleep(50)
+      end)
+
+    assert log =~ "t-late finished while disconnected"
+  end
+
   test "send_batch without a link running reports not connected" do
     assert {:error, :not_connected} = HealProbe.Link.send_batch([], 0)
+  end
+
+  test "a signed treatment from the healer runs, and its result goes back" do
+    pair = HealProtocol.Envelope.generate_keypair(:ml_dsa_87)
+
+    {:ok, sup} =
+      Supervisor.start_link([{Agent, fn -> 1 end}], strategy: :one_for_one, name: :link_treat_sup)
+
+    on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
+
+    step = fn index, remedy, params ->
+      now = DateTime.utc_now()
+
+      %V1.TreatmentStep{
+        treatment_id: "t-link",
+        step_index: index,
+        patient: "link-test",
+        action: :ACTION_APPLY,
+        remedy: remedy,
+        params: HealProtocol.JSON.to_struct(params),
+        issued_at: HealProtocol.Convert.timestamp(now),
+        expires_at: HealProtocol.Convert.timestamp(DateTime.add(now, 60)),
+        nonce: :crypto.strong_rand_bytes(16)
+      }
+      |> HealProtocol.Envelope.sign("healer-1", pair)
+    end
+
+    :persistent_term.put({FakeHealer, :envelopes}, [
+      step.(0, "restart_child", %{"supervisor" => "link_treat_sup", "child" => "Elixir.Agent"}),
+      step.(1, "drop_tables", %{})
+    ])
+
+    on_exit(fn -> :persistent_term.erase({FakeHealer, :envelopes}) end)
+    mode(:treat)
+    start_healer()
+    start_probe(healer_keys: %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}})
+
+    results =
+      for _ <- 1..2, into: %{} do
+        assert_receive {:healer_got, {:treatment_result, r}}, 5_000
+        {r.step_index, r}
+      end
+
+    assert %V1.TreatmentResult{treatment_id: "t-link", outcome: :OUTCOME_APPLIED} = results[0]
+
+    assert %V1.TreatmentResult{
+             outcome: :OUTCOME_REJECTED,
+             reject_reason: :REJECT_REASON_UNKNOWN_REMEDY
+           } = results[1]
   end
 
   describe "delivery acknowledgements" do

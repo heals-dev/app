@@ -65,11 +65,13 @@ defmodule HealProbe.Queries do
         Process.list()
         |> Enum.flat_map(&sample(&1, key))
         |> Enum.sort_by(&elem(&1, 1), :desc)
-        |> Enum.take(limit)
-        |> Enum.flat_map(fn {pid, value} ->
+        # Described in rank order; a process that ended since it was ranked is
+        # skipped and the next one fills its place.
+        |> Stream.flat_map(fn {pid, value} ->
           # Report the value that was ranked, so order and numbers agree.
           pid |> facts() |> List.wrap() |> Enum.map(&Map.put(&1, Atom.to_string(key), value))
         end)
+        |> Enum.take(limit)
 
       {:ok, %{"by" => Atom.to_string(key), "processes" => top}}
     end

@@ -31,6 +31,11 @@ defmodule HealProtocol.Envelope do
 
   @default_allowed [:ml_dsa_87, :ecdsa_p384_sha384]
 
+  @doc "The algorithm for a wire name, e.g. `\"ml-dsa-87\"`."
+  @spec algorithm(String.t()) :: {:ok, algorithm()} | :error
+  def algorithm(name) when is_binary(name), do: Map.fetch(@by_name, name)
+  def algorithm(_), do: :error
+
   @doc "Algorithms accepted unless a probe configures otherwise (CNSA 2.0 and 1.0)."
   @spec default_allowed() :: [algorithm()]
   def default_allowed, do: @default_allowed

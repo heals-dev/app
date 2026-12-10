@@ -40,7 +40,54 @@ config :healer, :triage,
   close_stale_on_start: config_env() != :test,
   heartbeat_seconds: 15
 
+config :healer, :healing,
+  # Off in tests unless a test turns it on.
+  enabled: config_env() != :test,
+  # observe | assist | autopilot (docs/05-safety-and-guardrails.md); per patient in modes.
+  mode: :assist,
+  modes: %{},
+  # HEALS_KILL_SWITCH=1: every patient drops to observe.
+  kill_switch: false,
+  # Health verdict window, settle window after a treatment, per-step deadline.
+  window_ms: 60_000,
+  settle_ms: 30_000,
+  step_timeout_ms: 15_000,
+  # The same incident is not re-proposed within this time.
+  cooldown_ms: 60_000,
+  limits: %{per_patient: 3, per_fingerprint: 2, window_ms: 10 * 60 * 1000}
+
+# The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates
+# one on first start; probes pin tools/dev/keys/healer.pub.json.
+config :healer, :signing,
+  key_file:
+    if(config_env() == :dev, do: Path.expand("../../../tools/dev/keys/healer.key.json", __DIR__)),
+  key_id: "healer-dev",
+  generate_if_missing: config_env() == :dev
+
+# Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks).
+config :healer, :runbooks, [
+  %{
+    name: "patient_zero/orders_gave_up",
+    patient: "patient_zero",
+    kind: "supervisor_gave_up",
+    source: "Elixir.PatientZero.Orders.Supervisor",
+    reason: "The orders supervisor gave up: quarantine the poison order, restart the subtree.",
+    steps: [
+      %{remedy: "quarantine_message", params: %{}},
+      %{
+        remedy: "restart_child",
+        params: %{"supervisor" => "Elixir.PatientZero.Supervisor", "child" => "{{source}}"}
+      }
+    ]
+  }
+]
+
 if config_env() == :test do
   config :healer, Healer.Repo, pool: Ecto.Adapters.SQL.Sandbox
   config :logger, level: :warning
+
+  config :healer, :signing,
+    key_file: Path.join(System.tmp_dir!(), "heals-test-keys/healer.key.json"),
+    key_id: "healer-test",
+    generate_if_missing: true
 end

@@ -1,0 +1,66 @@
+defmodule Healer.Healing.Policy do
+  @moduledoc """
+  The policy gate (`docs/05-safety-and-guardrails.md`): may this treatment
+  run now, and does it need a human? Pure, so every rule has a test.
+
+  Checked in order; the first that applies decides:
+
+  1. Healer kill switch on → the patient is treated as `observe`.
+  2. No signing key → `deny :no_signing_key`.
+  3. Verdict not `:degraded` → `deny :verdict_<verdict>` (never act on
+     `:unknown`; nothing to heal when `:healthy`).
+  4. A step names a remedy no connected probe offers → `deny`.
+  5. The patient is frozen (a rollback failed) → `deny :frozen`.
+  6. Budgets: too many treatments for the patient in the window →
+     `deny :budget`; the same fingerprint treated again → `deny :flapping`.
+  7. Autonomy, by the treatment's level (its highest step) and whether every
+     step can be undone:
+
+      | Mode | L0–L1 | L2 | L3 reversible | L3 irreversible | L4 |
+      |------|-------|----|---------------|-----------------|----|
+      | observe | auto | suggest | suggest | suggest | deny |
+      | assist | auto | auto | approve | approve | approve |
+      | autopilot | auto | auto | auto | approve | approve |
+
+  The levels and reversibility come from the remedies' own descriptors (sent
+  by the probe in Hello), never from a runbook's or an agent's claim.
+  """
+
+  @type decision :: :auto | :approve | :suggest | :deny
+  @type mode :: :observe | :assist | :autopilot
+
+  @spec decide([map()], map()) :: {decision(), atom() | String.t()}
+  def decide(steps, ctx) do
+    mode = if ctx.kill_switch?, do: :observe, else: ctx.mode
+    descriptors = Enum.map(steps, &Map.get(ctx.descriptors, &1.remedy))
+
+    cond do
+      not ctx.signer_ready? -> {:deny, :no_signing_key}
+      ctx.verdict != :degraded -> {:deny, :"verdict_#{ctx.verdict}"}
+      nil in descriptors -> {:deny, "remedy_not_offered:" <> missing(steps, ctx)}
+      ctx.frozen? -> {:deny, :frozen}
+      ctx.recent_for_patient >= ctx.limits.per_patient -> {:deny, :budget}
+      ctx.recent_for_fingerprint >= ctx.limits.per_fingerprint -> {:deny, :flapping}
+      true -> autonomy(mode, level(descriptors), reversible?(descriptors))
+    end
+  end
+
+  @doc "A treatment's level: its highest step."
+  @spec level([map()]) :: 0..4
+  def level(descriptors), do: descriptors |> Enum.map(& &1.level) |> Enum.max(fn -> 0 end)
+
+  defp reversible?(descriptors), do: Enum.all?(descriptors, &(&1.reversibility != :forward_only))
+
+  defp autonomy(_mode, level, _rev) when level <= 1, do: {:auto, :low_level}
+  defp autonomy(:observe, 4, _rev), do: {:deny, :observe_mode}
+  defp autonomy(:observe, _level, _rev), do: {:suggest, :observe_mode}
+  defp autonomy(_mode, 2, _rev), do: {:auto, :level_2}
+  defp autonomy(:autopilot, 3, true), do: {:auto, :autopilot_reversible}
+  defp autonomy(_mode, _level, _rev), do: {:approve, :needs_approval}
+
+  defp missing(steps, ctx),
+    do:
+      steps
+      |> Enum.reject(&Map.has_key?(ctx.descriptors, &1.remedy))
+      |> Enum.map_join(",", & &1.remedy)
+end

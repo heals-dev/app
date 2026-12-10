@@ -1,0 +1,51 @@
+defmodule Healer.Healing.Treatment do
+  @moduledoc """
+  A treatment as the healer records it: the runbook that proposed it, the
+  policy decision, its steps (with undo refs and outcomes once they run) and
+  where it is in the state machine (`docs/11-rollback.md`):
+
+      proposed ─┬─► denied
+                ├─► awaiting_approval ─► (approve) ─┐
+                └─► approved ──────────────────────┴─► applying ─► verifying ─┬─► kept
+                                          │                                    │
+                                          └─ step failed ──────────────────────┴─► rolling_back ─┬─► rolled_back
+                                                                                                  └─► rollback_failed
+  """
+  use Ecto.Schema
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @timestamps_opts [type: :utc_datetime_usec]
+
+  @type t :: %__MODULE__{}
+
+  schema "treatments" do
+    field :patient, :string
+    field :incident_id, :binary_id
+    field :fingerprint, :string
+    field :runbook, :string
+    field :level, :integer
+    field :steps, {:array, :map}
+    field :state, :string
+    field :decision, :string
+    field :reason, :string
+    timestamps()
+  end
+end
+
+defmodule Healer.Healing.IntentEntry do
+  @moduledoc "One entry in the hash-chained intent log."
+  use Ecto.Schema
+
+  @primary_key {:seq, :integer, autogenerate: false}
+
+  @type t :: %__MODULE__{}
+
+  schema "intent_log" do
+    field :treatment_id, :binary_id
+    field :event, :string
+    field :data, :map
+    field :at, :utc_datetime_usec
+    field :prev_hash, :binary
+    field :hash, :binary
+  end
+end

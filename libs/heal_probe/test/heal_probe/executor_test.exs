@@ -1,0 +1,287 @@
+defmodule HealProbe.ExecutorTest do
+  @moduledoc "Signed treatment steps: every admission check, apply, rollback and failure."
+  use ExUnit.Case, async: false
+
+  alias HealProbe.Executor
+  alias HealProtocol.{Convert, Envelope, JSON}
+  alias Heals.V1.{TreatmentResult, TreatmentStep}
+
+  @moduletag :capture_log
+
+  defmodule Tally do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :tally,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Adds to a counter."
+      }
+
+    # JSON numbers arrive as floats (protobuf Struct).
+    def validate(%{"by" => by}) when is_number(by) and by > 0 and round(by) == by,
+      do: {:ok, %{by: round(by)}}
+
+    def validate(%{"boom" => true}), do: {:ok, :boom}
+    def validate(_), do: {:error, :need_positive_by}
+    def apply(:boom), do: raise("remedy blew up")
+    def apply(%{by: by}), do: {:ok, Agent.get_and_update(__MODULE__, &{by, &1 + by})}
+    def rollback(by), do: Agent.update(__MODULE__, &(&1 - by))
+  end
+
+  defmodule Stuck do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :stuck,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Can't be undone."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, :token}
+    def rollback(_), do: {:error, :stuck}
+  end
+
+  defmodule Sleepy do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :sleepy,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Hangs."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: Process.sleep(:infinity)
+    def rollback(_), do: :ok
+  end
+
+  setup do
+    start_supervised!(%{id: Tally, start: {Agent, :start_link, [fn -> 0 end, [name: Tally]]}})
+    pair = Envelope.generate_keypair(:ml_dsa_87)
+    pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
+    start_supervised!({HealProbe.Remedies, [Tally, Stuck, Sleepy, HealProbe.Remedy.RestartChild]})
+
+    start_supervised!(
+      {Executor,
+       patient: "p", healer_keys: pinned, max_treatments_per_minute: 4, run_timeout_ms: 200}
+    )
+
+    %{pair: pair}
+  end
+
+  defp step(overrides) do
+    now = DateTime.utc_now()
+
+    struct!(
+      %TreatmentStep{
+        treatment_id: "t1",
+        step_index: 0,
+        patient: "p",
+        action: :ACTION_APPLY,
+        remedy: "tally",
+        params: JSON.to_struct(%{"by" => 2}),
+        issued_at: Convert.timestamp(now),
+        expires_at: Convert.timestamp(DateTime.add(now, 60)),
+        nonce: :crypto.strong_rand_bytes(16)
+      },
+      overrides
+    )
+  end
+
+  defp send_step(pair, overrides \\ []),
+    do: Executor.handle(Envelope.sign(step(overrides), "healer-1", pair))
+
+  defp tally, do: Agent.get(Tally, & &1)
+
+  test "an admitted step runs; its undo_ref rolls it back", %{pair: pair} do
+    assert %TreatmentResult{outcome: :OUTCOME_APPLIED, undo_ref: ref, treatment_id: "t1"} =
+             send_step(pair)
+
+    assert byte_size(ref) == 32
+    assert tally() == 2
+
+    assert %TreatmentResult{outcome: :OUTCOME_ROLLED_BACK} =
+             send_step(pair, action: :ACTION_ROLLBACK, undo_ref: ref, step_index: 1, params: nil)
+
+    assert tally() == 0
+
+    # The same undo_ref can't be used twice.
+    assert %TreatmentResult{
+             outcome: :OUTCOME_REJECTED,
+             reject_reason: :REJECT_REASON_INVALID_PARAMS
+           } =
+             send_step(pair, action: :ACTION_ROLLBACK, undo_ref: ref, params: nil)
+  end
+
+  test "each admission check refuses, in order, and nothing runs", %{pair: pair} do
+    other = Envelope.generate_keypair(:ml_dsa_87)
+    past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))
+
+    assert %{reject_reason: :REJECT_REASON_BAD_SIGNATURE} =
+             Executor.handle(Envelope.sign(step([]), "healer-1", other))
+
+    assert %{reject_reason: :REJECT_REASON_PATIENT_MISMATCH} = send_step(pair, patient: "q")
+    assert %{reject_reason: :REJECT_REASON_EXPIRED} = send_step(pair, expires_at: past)
+
+    assert %{reject_reason: :REJECT_REASON_UNKNOWN_REMEDY} =
+             send_step(pair, remedy: "format_disk")
+
+    assert %{reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, params: JSON.to_struct(%{"by" => -1}))
+
+    nonce = :crypto.strong_rand_bytes(16)
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair, nonce: nonce)
+    assert %{reject_reason: :REJECT_REASON_REPLAY} = send_step(pair, nonce: nonce)
+
+    :ok = Executor.kill_switch(true)
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+    :ok = Executor.kill_switch(false)
+
+    assert tally() == 2
+  end
+
+  test "the local rate limit holds", %{pair: pair} do
+    for _ <- 1..4, do: assert(%{outcome: :OUTCOME_APPLIED} = send_step(pair))
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
+  end
+
+  test "a remedy that raises is a failure, and the probe carries on", %{pair: pair} do
+    assert %{outcome: :OUTCOME_FAILED, detail: detail} =
+             send_step(pair, params: JSON.to_struct(%{"boom" => true}))
+
+    assert detail =~ "remedy blew up"
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a forward-only remedy applies but can't be rolled back", %{pair: pair} do
+    {:ok, sup} =
+      Supervisor.start_link([{Agent, fn -> :v1 end}],
+        strategy: :one_for_one,
+        name: :exec_test_sup
+      )
+
+    on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
+    params = JSON.to_struct(%{"supervisor" => "exec_test_sup", "child" => "Elixir.Agent"})
+
+    assert %{outcome: :OUTCOME_APPLIED, undo_ref: ref} =
+             send_step(pair, remedy: "restart_child", params: params)
+
+    assert %{outcome: :OUTCOME_FAILED, detail: ":forward_only"} =
+             send_step(pair,
+               remedy: "restart_child",
+               action: :ACTION_ROLLBACK,
+               undo_ref: ref,
+               params: nil
+             )
+
+    unknown =
+      JSON.to_struct(%{
+        "supervisor" => "no_such_sup_#{System.unique_integer([:positive])}",
+        "child" => "x"
+      })
+
+    assert %{reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, remedy: "restart_child", params: unknown)
+  end
+
+  test "without pinned keys nothing runs" do
+    stop_supervised!(Executor)
+    start_supervised!({Executor, patient: "p"})
+    pair = Envelope.generate_keypair(:ml_dsa_87)
+    assert %{reject_reason: :REJECT_REASON_BAD_SIGNATURE} = send_step(pair)
+    assert tally() == 0
+  end
+
+  test "rollbacks must name the remedy they undo; odd actions and envelopes are refused", %{
+    pair: pair
+  } do
+    %{undo_ref: ref} = send_step(pair)
+
+    assert %{reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair,
+               action: :ACTION_ROLLBACK,
+               undo_ref: ref,
+               remedy: "stuck",
+               params: nil
+             )
+
+    assert %{reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, action: :ACTION_UNSPECIFIED)
+
+    garbage = %Heals.V1.SignedEnvelope{
+      payload: <<255, 255>>,
+      key_id: "healer-1",
+      signature: "x",
+      algorithm: "ml-dsa-87"
+    }
+
+    assert %{
+             outcome: :OUTCOME_REJECTED,
+             reject_reason: :REJECT_REASON_BAD_SIGNATURE,
+             treatment_id: ""
+           } = Executor.handle(garbage)
+  end
+
+  test "an undo that fails is reported as failed", %{pair: pair} do
+    %{undo_ref: ref} = send_step(pair, remedy: "stuck", params: nil)
+
+    assert %{outcome: :OUTCOME_FAILED, detail: ":stuck"} =
+             send_step(pair,
+               remedy: "stuck",
+               action: :ACTION_ROLLBACK,
+               undo_ref: ref,
+               params: nil
+             )
+  end
+
+  test "keys come from public key files; a bad file stops the probe from starting" do
+    dir = Path.join(System.tmp_dir!(), "heals-exec-keys-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    :ok =
+      HealProtocol.Keys.generate(
+        Path.join(dir, "h.key.json"),
+        Path.join(dir, "h.pub.json"),
+        "healer-1"
+      )
+
+    {:ok, {_, pair}} = HealProtocol.Keys.read_private(Path.join(dir, "h.key.json"))
+
+    stop_supervised!(Executor)
+    start_supervised!({Executor, patient: "p", healer_keys: [Path.join(dir, "h.pub.json")]})
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+
+    stop_supervised!(Executor)
+
+    assert {:error, _} =
+             start_supervised(
+               {Executor, patient: "p", healer_keys: [Path.join(dir, "missing.json")]}
+             )
+  end
+
+  test "the public kill switch", %{pair: pair} do
+    :ok = HealProbe.kill_switch(true)
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+    :ok = HealProbe.kill_switch(false)
+  end
+
+  test "a remedy that hangs is stopped at the deadline and reported as failed", %{pair: pair} do
+    assert %{outcome: :OUTCOME_FAILED, detail: ":timeout"} =
+             send_step(pair, remedy: "sleepy", params: nil)
+
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+end

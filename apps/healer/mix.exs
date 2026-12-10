@@ -12,7 +12,12 @@ defmodule Healer.MixProject do
       aliases: aliases(),
       test_coverage: [
         summary: [threshold: 95],
-        ignore_modules: [Healer.DataCase, Healer.TestPKI, ~r/^Opentelemetry\.Proto\./]
+        ignore_modules: [
+          Healer.DataCase,
+          Healer.TestPKI,
+          ~r/^Healer\.TestRemedies/,
+          ~r/^Opentelemetry\.Proto\./
+        ]
       ],
       description: "The heals healer: ingest, triage and incidents (Phase 1)."
     ]

@@ -21,11 +21,18 @@ defmodule HealProbe do
       healer. The certificate must name this patient
       (`spiffe://heals.dev/patient/<name>`).
     * `:telemetry`: telemetry rules, see `HealProbe.TelemetryRules`.
+    * `:healer_keys`: paths of the healer's public signing keys to pin
+      (`HealProtocol.Keys`). Without them no treatment from the healer runs.
+    * `:kill_switch`: start with treatments refused (default `false`);
+      flip it at runtime with `HealProbe.kill_switch/1`.
+    * `:max_treatments_per_minute`: local rate limit (default 6).
     * `:max_buffer`, `:batch_size`, `:flush_ms`: collector tuning.
 
   The probe dials out; the app opens no port. Links use mutual TLS when `:tls`
-  is given; signed treatments come next. Treatments are not
-  accepted from the healer yet: remedies only run through `run/2`.
+  is given. Treatments from the healer run only after the admission checks
+  (`HealProbe.Executor`): a valid signature from a pinned key, this patient,
+  fresh, not replayed, a registered remedy, kill switch off, within the rate
+  limit, and the remedy's own validation.
 
   The probe must stay safe to ship in production: no LLM, no dynamic code,
   and nothing runs here that the patient did not register.
@@ -44,4 +51,7 @@ defmodule HealProbe do
 
   @doc "Undoes a remedy using the token that `run/2` returned."
   defdelegate rollback(token), to: HealProbe.Remedies
+
+  @doc "The local kill switch: with it on, no treatment from the healer runs."
+  defdelegate kill_switch(on?), to: HealProbe.Executor
 end

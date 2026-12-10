@@ -9,7 +9,10 @@ defmodule HealProbe.Remedy.RestartChild do
   A restart can't be undone, because the old process state is gone, so this
   remedy is `:forward_only`, with a blast radius of one subtree.
 
-  Params: `%{supervisor: registered_name, child: child_id}`.
+  Params: `%{supervisor: registered_name, child: child_id}`. From the healer
+  they arrive as JSON, `%{"supervisor" => "Elixir.MyApp.Sup", "child" =>
+  "Elixir.MyApp.Worker"}`: names are matched against existing atoms only, so a
+  treatment can never create one.
   """
   @behaviour HealCore.Remedy
 
@@ -26,6 +29,13 @@ defmodule HealProbe.Remedy.RestartChild do
   end
 
   @impl true
+  def validate(%{"supervisor" => sup, "child" => child})
+      when is_binary(sup) and is_binary(child) do
+    with {:ok, sup} <- existing(sup), {:ok, child} <- existing(child) do
+      validate(%{supervisor: sup, child: child})
+    end
+  end
+
   def validate(%{supervisor: sup, child: child} = params) when is_atom(sup) do
     with pid when is_pid(pid) <- Process.whereis(sup),
          true <- supervisor?(pid) || {:error, {:not_a_supervisor, sup}},
@@ -52,6 +62,12 @@ defmodule HealProbe.Remedy.RestartChild do
 
   @impl true
   def rollback(_undo), do: {:error, :forward_only}
+
+  defp existing(name) do
+    {:ok, String.to_existing_atom(name)}
+  rescue
+    ArgumentError -> {:error, {:unknown_name, name}}
+  end
 
   # Checked before any call to the process: sending a supervisor call to a
   # process that isn't a supervisor could crash it.

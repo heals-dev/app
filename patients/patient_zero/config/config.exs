@@ -6,3 +6,11 @@ config :patient_zero, traffic: config_env() != :test
 
 # The healer the probe streams signals to. Dev only; tests run without one.
 config :patient_zero, healer: if(config_env() == :dev, do: "127.0.0.1:7443")
+
+# The healer keys this probe trusts for treatments (dev: written by the healer).
+config :patient_zero,
+  healer_keys:
+    if(config_env() == :dev,
+      do: [Path.expand("../../../tools/dev/keys/healer.pub.json", __DIR__)],
+      else: []
+    )

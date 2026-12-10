@@ -1,0 +1,163 @@
+defmodule Healer.HealingTest do
+  @moduledoc """
+  End to end over real gRPC: an incident, a runbook, the policy gate, signed
+  steps run by a real probe, the settle window, and rollback.
+  """
+  use Healer.DataCase, async: false
+
+  alias Healer.Healing
+  alias Healer.Healing.{IntentLog, Signer}
+  alias Healer.TestRemedies
+
+  @moduletag :capture_log
+  @port 17_445
+
+  setup %{patient: p} do
+    start_supervised!(
+      {GRPC.Server.Supervisor,
+       servers: [Healer.ProbeLink.Server],
+       port: @port,
+       start_server: true,
+       adapter_opts: [ip: {127, 0, 0, 1}]}
+    )
+
+    healing = Application.fetch_env!(:healer, :healing)
+    runbooks = Application.get_env(:healer, :runbooks)
+
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.merge(healing, enabled: true, settle_ms: 400, step_timeout_ms: 3_000)
+    )
+
+    on_exit(fn ->
+      Application.put_env(:healer, :healing, healing)
+      Application.put_env(:healer, :runbooks, runbooks)
+    end)
+
+    {:ok, _} = TestRemedies.start()
+    %{patient: p}
+  end
+
+  defp runbook(patient, steps, source \\ "e2e") do
+    Application.put_env(:healer, :runbooks, [
+      %{name: "test/#{source}", patient: patient, kind: "crash", source: source, steps: steps}
+    ])
+  end
+
+  defp connect(p) do
+    key_file = Application.fetch_env!(:healer, :signing)[:key_file]
+
+    start_supervised!(
+      {HealProbe,
+       patient: p,
+       healer: "127.0.0.1:#{@port}",
+       healer_keys: [Signer.public_file(key_file)],
+       remedies: [TestRemedies.Bump, TestRemedies.Picky, TestRemedies.Risky],
+       flush_ms: 20}
+    )
+
+    eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) != [] end, 5_000)
+  end
+
+  defp crash(p, source \\ "e2e"),
+    do: {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash, source: source}))
+
+  defp treatment(p, states) do
+    eventually(
+      fn ->
+        case Healing.treatments(p) do
+          [%{state: state} | _] -> state in states
+          [] -> false
+        end
+      end,
+      8_000
+    )
+
+    hd(Healing.treatments(p))
+  end
+
+  defp events(t), do: t.id |> IntentLog.for_treatment() |> Enum.map(& &1.event)
+
+  test "a degraded patient is treated, verified healthy, and the treatment is kept", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["kept"])
+    assert t.decision == "auto"
+    assert [%{"remedy" => "bump", "outcome" => "applied", "undo_ref" => ref}] = t.steps
+    assert byte_size(ref) == 32
+    assert TestRemedies.count() == 1
+    assert events(t) == ~w(proposed apply_intent applied verifying kept)
+    assert :ok = IntentLog.verify()
+  end
+
+  test "a patient that fails again during the settle window is rolled back", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "bump", params: %{"by" => 2}}])
+    connect(p)
+    crash(p)
+
+    treatment(p, ["verifying"])
+    assert TestRemedies.count() == 3
+    crash(p)
+
+    t = treatment(p, ["rolled_back"])
+    assert TestRemedies.count() == 0
+    assert Enum.map(t.steps, & &1["outcome"]) == ["rolled_back", "rolled_back"]
+    assert "not_healthy" in events(t)
+    assert Enum.count(events(t), &(&1 == "undone")) == 2
+  end
+
+  test "a step the probe refuses rolls back the steps before it", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{}}, %{remedy: "picky", params: %{}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["rolled_back"])
+    assert [%{"outcome" => "rolled_back"}, %{"outcome" => "rejected:invalid_params"}] = t.steps
+    assert TestRemedies.count() == 0
+    assert "step_failed" in events(t)
+  end
+
+  test "a level 3 treatment waits for approval in assist mode", %{patient: p} do
+    runbook(p, [%{remedy: "risky", params: %{}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["awaiting_approval"])
+    assert t.decision == "approve"
+    assert TestRemedies.count() == 0
+
+    assert :ok = Healing.approve(t.id)
+    assert {:error, {:not_awaiting, _}} = Healing.approve(t.id)
+    assert %{state: "kept"} = treatment(p, ["kept"])
+    assert TestRemedies.count() == 1
+  end
+
+  test "without a connected probe the verdict is unknown and nothing is done", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{}}])
+    crash(p)
+
+    t = treatment(p, ["denied"])
+    assert t.reason =~ "verdict_unknown"
+    assert events(t) == ["proposed"]
+  end
+
+  test "a rollback that fails freezes the patient", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{}}])
+    connect(p)
+    TestRemedies.fail_undo()
+    crash(p)
+
+    treatment(p, ["verifying"])
+    crash(p)
+    assert %{state: "rollback_failed"} = treatment(p, ["rollback_failed"])
+
+    runbook(p, [%{remedy: "bump", params: %{}}], "e2e-2")
+    crash(p, "e2e-2")
+    eventually(fn -> length(Healing.treatments(p)) == 2 end, 5_000)
+    assert [%{state: "denied", reason: reason} | _] = Healing.treatments(p)
+    assert reason =~ "frozen"
+  end
+end

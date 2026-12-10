@@ -13,6 +13,9 @@ defmodule HealCore.Remedy do
     * `describe/0` returns static metadata. The policy gate trusts this
       metadata, never an agent's claim about risk.
     * `validate/1` checks and normalises params. It must not change anything.
+      Params from the healer arrive as JSON: string keys, strings, booleans,
+      and numbers as floats (`2` arrives as `2.0`). Turn names into atoms only
+      with `String.to_existing_atom/1`.
     * `apply/1` performs the action and returns an undo token.
     * `rollback/1` takes that token and undoes the action. A `:forward_only`
       remedy returns `{:error, :forward_only}`.

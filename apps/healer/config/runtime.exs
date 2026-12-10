@@ -1,5 +1,17 @@
 import Config
 
+if key = System.get_env("HEALS_SIGNING_KEY") do
+  config :healer, :signing, key_file: key, generate_if_missing: false
+end
+
+if System.get_env("HEALS_KILL_SWITCH") == "1" do
+  config :healer, :healing, kill_switch: true
+end
+
+if mode = System.get_env("HEALS_AUTONOMY") do
+  config :healer, :healing, mode: String.to_existing_atom(mode)
+end
+
 if url = System.get_env("DATABASE_URL") do
   config :healer, Healer.Repo, url: url
 end

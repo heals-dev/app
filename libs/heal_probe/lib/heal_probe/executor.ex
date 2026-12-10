@@ -1,0 +1,248 @@
+defmodule HealProbe.Executor do
+  @moduledoc """
+  Runs signed treatment steps from the healer, after the admission checks
+  (`HealProtocol.Admission`, in their fixed order):
+
+  bad signature → another patient → expired → replayed nonce → remedy not
+  registered here → local kill switch on → over the local rate limit →
+  the remedy's own validation.
+
+  Only then does the step run: `ACTION_APPLY` runs the remedy and keeps its
+  undo data here, behind an opaque `undo_ref`; `ACTION_ROLLBACK` takes an
+  `undo_ref` and undoes that step. Steps run one at a time.
+
+  The healer's public keys are pinned in the probe's config
+  (`healer_keys: ["path/to/healer.pub.json"]`, see `HealProtocol.Keys`).
+  Without pinned keys every treatment is refused as `bad_signature`.
+
+  Params arrive as JSON (string keys and values); each remedy's `validate/1`
+  turns them into what it needs and never creates atoms.
+  """
+  use GenServer
+
+  require Logger
+
+  alias HealProtocol.{Admission, Convert, Keys}
+  alias Heals.V1.{SignedEnvelope, TreatmentResult, TreatmentStep}
+
+  @default_rate 6
+  @window_ms 60_000
+  @run_timeout 10_000
+  @skew_seconds 30
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "Admits and runs one signed step. Always answers with a `TreatmentResult`."
+  @spec handle(SignedEnvelope.t()) :: TreatmentResult.t()
+  def handle(%SignedEnvelope{} = envelope),
+    do: GenServer.call(__MODULE__, {:handle, envelope}, @run_timeout + 1_000)
+
+  @doc "Turns the local kill switch on or off. With it on, no treatment runs."
+  @spec kill_switch(boolean()) :: :ok
+  def kill_switch(on?) when is_boolean(on?), do: GenServer.call(__MODULE__, {:kill_switch, on?})
+
+  @impl true
+  def init(opts) do
+    case keys(Keyword.get(opts, :healer_keys, [])) do
+      {:ok, keys} ->
+        {:ok,
+         %{
+           patient: Keyword.fetch!(opts, :patient),
+           keys: keys,
+           kill_switch: Keyword.get(opts, :kill_switch, false),
+           max_per_minute: Keyword.get(opts, :max_treatments_per_minute, @default_rate),
+           run_timeout: Keyword.get(opts, :run_timeout_ms, @run_timeout),
+           nonces: %{},
+           undo: %{},
+           recent: []
+         }}
+
+      {:error, reason} ->
+        {:stop, {:healer_keys, reason}}
+    end
+  end
+
+  @impl true
+  def handle_call({:kill_switch, on?}, _from, s), do: {:reply, :ok, %{s | kill_switch: on?}}
+
+  def handle_call({:handle, envelope}, _from, s) do
+    now = DateTime.utc_now()
+    s = prune(s, now)
+
+    case Admission.admit(envelope, context(s, now)) do
+      {:ok, step} ->
+        s = %{s | nonces: Map.put(s.nonces, step.nonce, expiry(step)), recent: [now | s.recent]}
+        {result, s} = run(step, s)
+        audit(step, result)
+        {:reply, result, s}
+
+      {:reject, reason} ->
+        result = rejected(envelope, reason)
+        Logger.warning("heal_probe: treatment refused: #{reason}")
+        {:reply, result, s}
+    end
+  end
+
+  defp context(s, now) do
+    %{
+      keys: s.keys,
+      patient: s.patient,
+      now: now,
+      seen_nonce?: &Map.has_key?(s.nonces, &1),
+      registered?: &registered?/1,
+      kill_switch?: s.kill_switch,
+      within_limits?: fn _step -> length(s.recent) < s.max_per_minute end,
+      validate: &validate(&1, s)
+    }
+  end
+
+  defp registered?(name),
+    do: Enum.any?(HealProbe.Remedies.list(), &(Atom.to_string(&1.name) == name))
+
+  # A rollback names a step this probe applied; an apply must pass the
+  # remedy's own validation.
+  defp validate(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref, remedy: remedy}, s) do
+    case Map.fetch(s.undo, ref) do
+      {:ok, {name, _}} ->
+        if(Atom.to_string(name) == remedy, do: :ok, else: {:error, :wrong_remedy})
+
+      :error ->
+        {:error, :unknown_undo_ref}
+    end
+  end
+
+  defp validate(%TreatmentStep{action: :ACTION_APPLY} = step, _s) do
+    with {:ok, module} <- module(step.remedy),
+         {:ok, _} <- module.validate(params(step)),
+         do: :ok
+  end
+
+  defp validate(_step, _s), do: {:error, :unknown_action}
+
+  defp run(%TreatmentStep{action: :ACTION_APPLY} = step, s) do
+    {name, _} = remedy_name(step.remedy)
+
+    case timed(fn -> HealProbe.Remedies.run(name, params(step)) end, s.run_timeout) do
+      {{:ok, token}, ms} ->
+        ref = 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
+
+        {result(step, :OUTCOME_APPLIED, ms, undo_ref: ref),
+         %{s | undo: Map.put(s.undo, ref, token)}}
+
+      {{:error, reason}, ms} ->
+        {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
+    end
+  end
+
+  defp run(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref} = step, s) do
+    token = Map.fetch!(s.undo, ref)
+
+    case timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout) do
+      {:ok, ms} ->
+        {result(step, :OUTCOME_ROLLED_BACK, ms, undo_ref: ref),
+         %{s | undo: Map.delete(s.undo, ref)}}
+
+      {{:error, reason}, ms} ->
+        {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
+    end
+  end
+
+  # The remedy runs in its own process with a deadline, so a stuck remedy
+  # can't hold the executor forever.
+  defp timed(fun, timeout) do
+    started = System.monotonic_time(:millisecond)
+    task = Task.async(fn -> safe(fun) end)
+
+    outcome =
+      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+        {:ok, value} -> value
+        nil -> {:error, :timeout}
+      end
+
+    {outcome, System.monotonic_time(:millisecond) - started}
+  end
+
+  defp safe(fun) do
+    fun.()
+  rescue
+    e -> {:error, {:raised, Exception.message(e)}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  defp module(remedy) do
+    case remedy_name(remedy) do
+      {name, true} -> HealProbe.Remedies.module(name)
+      _ -> {:error, :unknown_remedy}
+    end
+  end
+
+  # Registered remedy names are atoms that already exist.
+  defp remedy_name(remedy) do
+    {String.to_existing_atom(remedy), true}
+  rescue
+    ArgumentError -> {nil, false}
+  end
+
+  defp params(step), do: HealProtocol.JSON.from_struct(step.params)
+
+  defp result(step, outcome, ms, extra) do
+    struct!(
+      %TreatmentResult{
+        treatment_id: step.treatment_id,
+        step_index: step.step_index,
+        outcome: outcome,
+        duration_ms: ms
+      },
+      extra
+    )
+  end
+
+  # A refused envelope may not even decode; answer with what can be read.
+  defp rejected(%SignedEnvelope{payload: payload}, reason) do
+    step =
+      try do
+        TreatmentStep.decode(payload)
+      rescue
+        _ -> %TreatmentStep{}
+      end
+
+    %TreatmentResult{
+      treatment_id: step.treatment_id,
+      step_index: step.step_index,
+      outcome: :OUTCOME_REJECTED,
+      reject_reason: Admission.to_wire(reason)
+    }
+  end
+
+  defp expiry(step) do
+    case Convert.from_timestamp(step.expires_at) do
+      {:ok, at} -> DateTime.add(at, @skew_seconds)
+      _ -> DateTime.add(DateTime.utc_now(), 3600)
+    end
+  end
+
+  # Forget nonces once their step can no longer be admitted anyway.
+  defp prune(s, now) do
+    cutoff = DateTime.add(now, -@window_ms, :millisecond)
+
+    %{
+      s
+      | nonces: Map.reject(s.nonces, fn {_, until} -> DateTime.compare(until, now) == :lt end),
+        recent: Enum.filter(s.recent, &(DateTime.compare(&1, cutoff) == :gt))
+    }
+  end
+
+  defp audit(step, result) do
+    Logger.info(
+      "heal_probe: treatment #{step.treatment_id} step #{step.step_index} #{step.action} " <>
+        "#{step.remedy}: #{result.outcome}#{if result.detail != "", do: " (#{result.detail})"}"
+    )
+  end
+
+  defp keys([]), do: {:ok, %{}}
+  defp keys(%{} = pinned), do: {:ok, pinned}
+  defp keys(paths) when is_list(paths), do: Keys.read_pinned(paths)
+
+  defp short(reason), do: reason |> inspect(limit: 5) |> String.slice(0, 200)
+end

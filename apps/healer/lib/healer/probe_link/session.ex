@@ -84,7 +84,17 @@ defmodule Healer.ProbeLink.Session do
     {:cont, [], s}
   end
 
-  # Treatment results arrive with Phase 2; accepted and ignored for now.
+  # A treatment step's result: handed to the executor driving that treatment,
+  # and only if it is for this probe's patient.
+  def handle(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
+    case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
+      [{executor, patient}] when patient == s.patient -> send(executor, {:treatment_result, r})
+      _ -> :ok
+    end
+
+    {:cont, [], s}
+  end
+
   def handle(%V1.ProbeMessage{}, s), do: {:cont, [], s}
 
   @doc "Ends the session: unregisters the probe."
@@ -116,6 +126,7 @@ defmodule Healer.ProbeLink.Session do
           probe_kind: h.probe_kind,
           probe_version: h.probe_version,
           remedies: Enum.map(remedies, & &1.name),
+          descriptors: remedies,
           queries: h.queries,
           stream: s.stream,
           connected_at: DateTime.utc_now()

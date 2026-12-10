@@ -1,0 +1,34 @@
+defmodule HealProtocol.KeysTest do
+  use ExUnit.Case, async: true
+
+  alias HealProtocol.{Envelope, Keys}
+  alias Heals.V1.TreatmentStep
+
+  setup do
+    dir = Path.join(System.tmp_dir!(), "heals-keys-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{priv: Path.join(dir, "healer.key.json"), pub: Path.join(dir, "healer.pub.json")}
+  end
+
+  test "a generated key signs what the pinned public file verifies", %{priv: priv, pub: pub} do
+    assert :ok = Keys.generate(priv, pub, "healer-1")
+    assert {:ok, %{mode: mode}} = File.stat(priv)
+    assert Bitwise.band(mode, 0o077) == 0
+
+    {:ok, {"healer-1", pair}} = Keys.read_private(priv)
+    {:ok, pinned} = Keys.read_pinned([pub])
+    assert %{"healer-1" => %{algorithm: :ml_dsa_87}} = pinned
+    refute File.read!(pub) =~ "private"
+
+    envelope = Envelope.sign(%TreatmentStep{treatment_id: "t", patient: "p"}, "healer-1", pair)
+    assert {:ok, %TreatmentStep{treatment_id: "t"}} = Envelope.verify(envelope, pinned)
+  end
+
+  test "bad files are errors, not keys", %{pub: pub} do
+    File.mkdir_p!(Path.dirname(pub))
+    File.write!(pub, ~s({"key_id": "k", "algorithm": "rot13", "public": "AA=="}))
+    assert {:error, {^pub, {:unknown_algorithm, "rot13"}}} = Keys.read_pinned([pub])
+    assert {:error, _} = Keys.read_pinned(["/nonexistent.json"])
+    assert {:error, _} = Keys.read_private("/nonexistent.json")
+  end
+end

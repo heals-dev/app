@@ -179,7 +179,30 @@ defmodule HealProbe.Link do
     end
   end
 
+  # A signed treatment step: admitted and run by HealProbe.Executor in its
+  # own process, so the link keeps reading; the result goes back on the stream.
+  def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s) do
+    link = self()
+    spawn(fn -> send(link, {:treatment_done, HealProbe.Executor.handle(envelope)}) end)
+    {:noreply, s}
+  end
+
   def handle_info({:reply, _other}, s), do: {:noreply, s}
+
+  def handle_info({:treatment_done, result}, %{status: :ready} = s) do
+    case transmit(s, {:treatment_result, result}) do
+      {:ok, s} -> {:noreply, s}
+      {:error, _reason, s} -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:treatment_done, result}, s) do
+    Logger.warning(
+      "heal_probe: treatment #{result.treatment_id} finished while disconnected; result not sent"
+    )
+
+    {:noreply, s}
+  end
 
   def handle_info({:query_done, id, result}, s) do
     case Map.pop(s.queries, id) do

@@ -47,6 +47,10 @@ defmodule HealProbe.Remedies do
     with {:ok, module} <- lookup(name), do: module.rollback(undo)
   end
 
+  @doc "The module registered under `name`."
+  @spec module(atom()) :: {:ok, module()} | {:error, {:unknown_remedy, atom()}}
+  def module(name) when is_atom(name), do: lookup(name)
+
   defp lookup(name) do
     case GenServer.call(__MODULE__, {:lookup, name}) do
       {:ok, _module} = found -> found

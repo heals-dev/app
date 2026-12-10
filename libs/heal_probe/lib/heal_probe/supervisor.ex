@@ -29,8 +29,12 @@ defmodule HealProbe.Supervisor do
   # Without a patient the probe is just the allow-list (Phase 0 behaviour).
   defp collection(opts) do
     case Keyword.get(opts, :patient) do
-      nil -> []
-      patient -> [collector(opts)] ++ link(opts, patient) ++ [hooks(opts, patient)]
+      nil ->
+        []
+
+      patient ->
+        [collector(opts), executor(opts, patient)] ++
+          link(opts, patient) ++ [hooks(opts, patient)]
     end
   end
 
@@ -59,6 +63,17 @@ defmodule HealProbe.Supervisor do
              Keyword.take(opts, [:max_pending])}
         ]
     end
+  end
+
+  defp executor(opts, patient) do
+    {HealProbe.Executor,
+     [patient: patient] ++
+       Keyword.take(opts, [
+         :healer_keys,
+         :kill_switch,
+         :max_treatments_per_minute,
+         :run_timeout_ms
+       ])}
   end
 
   defp hooks(opts, patient),

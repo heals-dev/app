@@ -24,6 +24,7 @@ defmodule PatientZero.Application do
         {HealProbe,
          patient: "patient_zero",
          healer: Application.get_env(:patient_zero, :healer),
+         healer_keys: healer_keys(),
          remedies: [HealProbe.Remedy.RestartChild, PatientZero.Remedy.QuarantineMessage],
          telemetry: [
            %{
@@ -43,5 +44,13 @@ defmodule PatientZero.Application do
 
   defp traffic do
     if Application.get_env(:patient_zero, :traffic, false), do: [PatientZero.Traffic], else: []
+  end
+
+  # The healer's public signing key, pinned so its treatments can run here.
+  # Dev: tools/dev/keys/healer.pub.json, written when the healer first starts.
+  defp healer_keys do
+    :patient_zero
+    |> Application.get_env(:healer_keys, [])
+    |> Enum.filter(&File.exists?/1)
   end
 end
