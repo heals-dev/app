@@ -1,0 +1,144 @@
+defmodule HealProbe.QueriesTest do
+  use ExUnit.Case, async: true
+
+  alias HealProbe.Queries
+
+  defmodule Holder do
+    @moduledoc false
+    use GenServer
+    def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
+    # State that must never leave the app.
+    def init(:ok), do: {:ok, %{password: "hunter2"}}
+  end
+
+  test "lists the queries it answers" do
+    assert Queries.names() == ["vm", "top_processes", "process_info", "supervision_tree"]
+  end
+
+  test "vm reports counts, limits and memory" do
+    {:ok, vm} = Queries.run("vm", %{})
+    assert vm["process_count"] > 0 and vm["process_count"] <= vm["process_limit"]
+    assert vm["atom_count"] <= vm["atom_limit"]
+    assert vm["memory"]["total"] > 0
+    assert is_binary(vm["otp_release"])
+  end
+
+  test "top_processes sorts, limits and validates" do
+    {:ok, %{"by" => "memory", "processes" => procs}} =
+      Queries.run("top_processes", %{"limit" => 5})
+
+    assert length(procs) == 5
+    mems = Enum.map(procs, & &1["memory"])
+    assert mems == Enum.sort(mems, :desc)
+
+    {:ok, %{"by" => "message_queue_len"}} =
+      Queries.run("top_processes", %{"by" => "message_queue_len", "limit" => 1.0})
+
+    {:ok, %{"processes" => [_ | _]}} = Queries.run("top_processes", %{"by" => "reductions"})
+
+    assert {:error, "by must be one of" <> _} = Queries.run("top_processes", %{"by" => "state"})
+    assert {:error, "limit must be 1-50"} = Queries.run("top_processes", %{"limit" => 500})
+  end
+
+  test "a process with a large mailbox tops the mailbox list" do
+    pid = spawn(fn -> receive do: (:never -> :ok) end)
+    for i <- 1..5_000, do: send(pid, {:msg, i})
+
+    {:ok, %{"processes" => [top | _]}} =
+      Queries.run("top_processes", %{"by" => "message_queue_len", "limit" => 1})
+
+    assert top["pid"] == inspect(pid)
+    assert top["message_queue_len"] == 5_000
+    Process.exit(pid, :kill)
+  end
+
+  test "process_info describes a registered process without its state" do
+    name = :"heals_queries_test_#{System.unique_integer([:positive])}"
+    {:ok, _} = start_supervised({Holder, name})
+
+    {:ok, info} = Queries.run("process_info", %{"name" => Atom.to_string(name)})
+    assert info["name"] == inspect(name)
+    assert info["status"] in ["waiting", "running", "runnable"]
+    refute inspect(info) =~ "hunter2"
+
+    assert Map.keys(info) |> Enum.sort() ==
+             ~w(current_function links memory message_queue_len name pid reductions status)
+  end
+
+  test "unknown names are errors, and never create atoms" do
+    before = :erlang.system_info(:atom_count)
+    never_seen = "heals_never_an_atom_" <> Base.encode16(:crypto.strong_rand_bytes(8))
+
+    assert {:error, "no process registered as " <> _} =
+             Queries.run("process_info", %{"name" => never_seen})
+
+    assert {:error, "no process registered as " <> _} =
+             Queries.run("process_info", %{"name" => "Elixir.Enum"})
+
+    assert {:error, "a registered name is required"} = Queries.run("process_info", %{})
+    assert :erlang.system_info(:atom_count) == before
+  end
+
+  test "supervision_tree nests to the requested depth" do
+    {:ok, sup} =
+      Supervisor.start_link(
+        [
+          %{
+            id: :inner,
+            start:
+              {Supervisor, :start_link,
+               [
+                 [%{id: :leaf, start: {Agent, :start_link, [fn -> 1 end]}}],
+                 [strategy: :one_for_one]
+               ]},
+            type: :supervisor
+          }
+        ],
+        strategy: :one_for_one,
+        name: HealsQueriesTestSup
+      )
+
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{
+        "supervisor" => "Elixir.HealsQueriesTestSup",
+        "depth" => 2
+      })
+
+    assert [
+             %{
+               "id" => ":inner",
+               "type" => "supervisor",
+               "running" => true,
+               "children" => [%{"id" => ":leaf"}]
+             }
+           ] = tree["children"]
+
+    {:ok, shallow} =
+      Queries.run("supervision_tree", %{
+        "supervisor" => "Elixir.HealsQueriesTestSup",
+        "depth" => 1
+      })
+
+    refute Map.has_key?(hd(shallow["children"]), "children")
+
+    assert {:error, "depth must be 1-4"} =
+             Queries.run("supervision_tree", %{
+               "supervisor" => "Elixir.HealsQueriesTestSup",
+               "depth" => 9
+             })
+  end
+
+  test "supervision_tree refuses a process that isn't a supervisor" do
+    name = :"heals_not_sup_#{System.unique_integer([:positive])}"
+    {:ok, _} = start_supervised({Holder, name})
+
+    assert {:error, "not a supervisor: " <> _} =
+             Queries.run("supervision_tree", %{"supervisor" => Atom.to_string(name)})
+  end
+
+  test "an unknown query is an error" do
+    assert {:error, "unknown query: get_state"} = Queries.run("get_state", %{})
+  end
+end

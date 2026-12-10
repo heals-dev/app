@@ -26,6 +26,14 @@ defmodule HealProbe.LinkTest do
 
             {:halt, nil}
 
+          {{:hello, _}, :query} ->
+            w = %V1.Welcome{session_id: "s-q", max_batch_size: 500, heartbeat_seconds: 60}
+            GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
+
+            ask_queries(stream)
+
+            {:cont, nil}
+
           {{:hello, _}, :welcome} ->
             w = %V1.Welcome{session_id: "s-1", max_batch_size: 500, heartbeat_seconds: 1}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
@@ -35,6 +43,17 @@ defmodule HealProbe.LinkTest do
             {:cont, nil}
         end
       end)
+    end
+
+    defp ask_queries(stream) do
+      for {id, name, args} <- [
+            {"q1", "vm", %{}},
+            {"q2", "get_state", %{}},
+            {"q3", "top_processes", %{"limit" => 2}}
+          ] do
+        q = %V1.Query{query_id: id, name: name, args: HealProtocol.JSON.to_struct(args)}
+        GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:query, q}})
+      end
     end
   end
 
@@ -125,6 +144,26 @@ defmodule HealProbe.LinkTest do
     start_healer()
     assert_receive {:healer_got, {:hello, _}}, 5_000
     assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [_]}}}, 5_000
+  end
+
+  test "answers the healer's queries, including errors for unknown ones" do
+    :persistent_term.put({FakeHealer, :mode}, :query)
+    start_healer()
+    start_probe()
+
+    assert_receive {:healer_got, {:hello, hello}}, 2_000
+    assert hello.queries == HealProbe.Queries.names()
+
+    results =
+      for _ <- 1..3, into: %{} do
+        assert_receive {:healer_got, {:query_result, r}}, 3_000
+        {r.query_id, r}
+      end
+
+    assert %{ok: true} = results["q1"]
+    assert HealProtocol.JSON.from_struct(results["q1"].result)["process_count"] > 0
+    assert %{ok: false, error: "unknown query: get_state"} = results["q2"]
+    assert length(HealProtocol.JSON.from_struct(results["q3"].result)["processes"]) == 2
   end
 
   test "send_batch without a link running reports not connected" do

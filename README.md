@@ -7,7 +7,7 @@ policy, and proves it. It starts with cheap, deterministic fixes and escalates
 to AI agents only when those run out. Agents propose; a deterministic executor
 acts. Built on Elixir/OTP, designed to run air-gapped.
 
-**Status: Phase 1 in progress.** The BEAM probe and the Kubernetes probe stream signals to the healer, which opens incidents. Design docs live in [heals-dev/docs](https://github.com/heals-dev/docs) and the website in [heals-dev/homepage](https://github.com/heals-dev/homepage); locally they sit next to this repo (`../docs`, `../homepage`).
+**Status: Phase 1 complete.** The BEAM probe, the Kubernetes probe, Alertmanager and OpenTelemetry feed the healer, which opens incidents and can ask a BEAM probe read-only questions. Phase 2 (acting) is next. Design docs live in [heals-dev/docs](https://github.com/heals-dev/docs) and the website in [heals-dev/homepage](https://github.com/heals-dev/homepage); locally they sit next to this repo (`../docs`, `../homepage`).
 
 ## Repository
 
@@ -83,6 +83,16 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`. Error logs and error spans become
   signals; the patient is the `heals.patient` resource attribute or `service.name`.
 - Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>`.
+
+Ask a running app what's going on (read-only):
+
+```sh
+tools/dev/ask.sh                  # starts the healer; run patient zero alongside
+```
+
+It answers `vm`, `top_processes` (by memory, mailbox or reductions),
+`process_info` and `supervision_tree`: counters and names only, never process
+state or messages.
 
 In Phase 1 a human still applies the fixes. Later phases detect, decide and apply those
 same remedies automatically, inside the guardrails in `heals-dev/docs`: `05-safety-and-guardrails.md`.

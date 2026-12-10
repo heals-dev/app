@@ -6,6 +6,7 @@ defmodule Healer.Application do
       ├── Healer.Repo                 incidents and signal events
       ├── Healer.SessionRegistry      connected probes, by patient (duplicate keys: replicas)
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
+      ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
       ├── Task                        closes incidents that went quiet while the healer was down
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
@@ -20,6 +21,7 @@ defmodule Healer.Application do
         Healer.Repo,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
+        {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}

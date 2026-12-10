@@ -10,7 +10,7 @@ defmodule Healer.ProbeLink.Server do
   @spec connect(Enumerable.t(), GRPC.Server.Stream.t()) :: any()
   def connect(requests, stream) do
     final =
-      Enum.reduce_while(requests, Session.new(), fn message, session ->
+      Enum.reduce_while(requests, Session.new(stream), fn message, session ->
         {verdict, replies, session} = Session.handle(message, session)
         Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
         {verdict, session}

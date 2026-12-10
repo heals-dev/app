@@ -18,6 +18,8 @@ defmodule HealProbe.Link do
   alias Heals.V1
 
   @min_backoff 500
+  @max_queries 4
+  @query_timeout 2_000
   @max_backoff 30_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -50,6 +52,7 @@ defmodule HealProbe.Link do
        reader: nil,
        session_id: nil,
        heartbeat_ms: 15_000,
+       queries: %{},
        backoff: @min_backoff
      }}
   end
@@ -101,7 +104,40 @@ defmodule HealProbe.Link do
     {:noreply, s |> disconnect() |> retry(@max_backoff)}
   end
 
+  # A read-only question from the healer, answered in a separate process with
+  # a deadline; at most @max_queries at once. A crash or a timeout is answered
+  # as an error; an answer that arrives after its deadline is dropped.
+  def handle_info({:reply, {:query, q}}, s) do
+    if map_size(s.queries) >= @max_queries do
+      {:noreply, answer(s, q.query_id, {:error, "busy"})}
+    else
+      link = self()
+      args = HealProtocol.JSON.from_struct(q.args)
+      worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, args)}) end)
+      Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
+      {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
+    end
+  end
+
   def handle_info({:reply, _other}, s), do: {:noreply, s}
+
+  def handle_info({:query_done, id, result}, s) do
+    case Map.pop(s.queries, id) do
+      {nil, _} -> {:noreply, s}
+      {_worker, rest} -> {:noreply, answer(%{s | queries: rest}, id, result)}
+    end
+  end
+
+  def handle_info({:query_deadline, id}, s) do
+    case Map.pop(s.queries, id) do
+      {nil, _} ->
+        {:noreply, s}
+
+      {worker, rest} ->
+        Process.exit(worker, :kill)
+        {:noreply, answer(%{s | queries: rest}, id, {:error, "query timed out"})}
+    end
+  end
 
   def handle_info(:heartbeat, %{status: :ready} = s) do
     Process.send_after(self(), :heartbeat, s.heartbeat_ms)
@@ -132,7 +168,8 @@ defmodule HealProbe.Link do
       probe_kind: "beam",
       probe_version: to_string(Application.spec(:heal_probe, :vsn) || "dev"),
       protocol_version: HealProtocol.version(),
-      remedies: Enum.map(remedies(), &Convert.descriptor_to_wire/1)
+      remedies: Enum.map(remedies(), &Convert.descriptor_to_wire/1),
+      queries: HealProbe.Queries.names()
     }
 
     stream = V1.ProbeLink.Stub.connect(channel)
@@ -160,6 +197,32 @@ defmodule HealProbe.Link do
         exit({:stream_error, error})
     end
   end
+
+  defp run_query(name, args) do
+    HealProbe.Queries.run(name, args)
+  rescue
+    _ -> {:error, "query failed"}
+  catch
+    _, _ -> {:error, "query failed"}
+  end
+
+  defp answer(%{status: :ready} = s, id, result) do
+    reply =
+      case result do
+        {:ok, map} ->
+          %V1.QueryResult{query_id: id, ok: true, result: HealProtocol.JSON.to_struct(map)}
+
+        {:error, msg} ->
+          %V1.QueryResult{query_id: id, ok: false, error: msg}
+      end
+
+    case transmit(s, {:query_result, reply}) do
+      {:ok, s} -> s
+      {:error, _reason, s} -> s
+    end
+  end
+
+  defp answer(s, _id, _result), do: s
 
   defp transmit(s, body) do
     {:ok, %{s | stream: GRPC.Stub.send_request(s.stream, %V1.ProbeMessage{body: body})}}

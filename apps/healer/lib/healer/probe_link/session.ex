@@ -24,6 +24,7 @@ defmodule Healer.ProbeLink.Session do
   alias Heals.V1
 
   defstruct state: :awaiting_hello,
+            stream: nil,
             session_id: nil,
             patient: nil,
             probe_kind: nil,
@@ -35,8 +36,9 @@ defmodule Healer.ProbeLink.Session do
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
 
-  @spec new() :: t()
-  def new, do: %__MODULE__{}
+  @doc "A new session. `stream` is the gRPC stream, used to push queries (`Healer.Introspect`)."
+  @spec new(term()) :: t()
+  def new(stream \\ nil), do: %__MODULE__{stream: stream}
 
   @spec handle(V1.ProbeMessage.t(), t()) :: result()
   def handle(%V1.ProbeMessage{body: {:hello, hello}}, %{state: :awaiting_hello} = s),
@@ -54,7 +56,21 @@ defmodule Healer.ProbeLink.Session do
     do:
       {:cont, [reply({:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}})], s}
 
-  # Treatment and query results arrive with Phase 2; accepted and ignored for now.
+  # The answer to a query the healer asked: handed to the waiting caller.
+  # Answers to unknown or finished queries are dropped.
+  def handle(%V1.ProbeMessage{body: {:query_result, r}}, s) do
+    case Registry.lookup(Healer.QueryRegistry, r.query_id) do
+      [{caller, patient}] when patient == s.patient ->
+        send(caller, {:query_result, r.query_id, r})
+
+      _ ->
+        :ok
+    end
+
+    {:cont, [], s}
+  end
+
+  # Treatment results arrive with Phase 2; accepted and ignored for now.
   def handle(%V1.ProbeMessage{}, s), do: {:cont, [], s}
 
   @doc "Ends the session: unregisters the probe."
@@ -80,6 +96,8 @@ defmodule Healer.ProbeLink.Session do
           probe_kind: h.probe_kind,
           probe_version: h.probe_version,
           remedies: Enum.map(remedies, & &1.name),
+          queries: h.queries,
+          stream: s.stream,
           connected_at: DateTime.utc_now()
         })
 
