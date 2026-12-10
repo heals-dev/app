@@ -84,6 +84,14 @@ config :healer, :runbooks, [
     ]
   },
   %{
+    name: "payments/poison_message",
+    patient: "payments",
+    kind: "crash",
+    source: "payments-consumer",
+    reason: "A poison payment blocks the queue: quarantine it.",
+    steps: [%{remedy: "quarantine_message", params: %{}}]
+  },
+  %{
     name: "checkout/payment_gateway_down",
     patient: "checkout",
     kind: "crash",
