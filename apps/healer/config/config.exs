@@ -23,10 +23,11 @@ config :healer, :probe_link,
   start: config_env() != :test
 
 config :healer, :http_ingest,
-  # Alertmanager webhook and OTLP/HTTP JSON. Localhost only by default;
-  # set HEALS_INGEST_TOKEN to require a bearer token.
+  # Alertmanager webhook and OTLP/HTTP JSON. Without tls it only starts on
+  # loopback; set HEALS_INGEST_TOKEN to require a bearer token.
   ip: {127, 0, 0, 1},
   port: 7480,
+  tls: nil,
   token: nil,
   start: config_env() != :test
 

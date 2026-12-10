@@ -38,16 +38,25 @@ defmodule Healer.ProbeLink.Identity do
 
   @type t :: :none | {:patient, String.t()} | {:probe, String.t()} | :unknown
 
-  @doc "The identity behind a gRPC stream: `:none` without TLS."
-  @spec of_stream(term()) :: t()
-  def of_stream(%{adapter: adapter, payload: payload}) do
+  @doc """
+  The identity behind a gRPC stream. `:none` (trust the Hello) only when the
+  endpoint runs without TLS; with TLS, a stream without a readable client
+  certificate is `:unknown` and may report for no one (fail closed).
+  """
+  @spec of_stream(term(), boolean()) :: t()
+  def of_stream(stream, tls? \\ false)
+
+  def of_stream(%{adapter: adapter, payload: payload}, tls?) do
     case adapter.get_cert(payload) do
       der when is_binary(der) -> from_der(der)
-      _ -> :none
+      _ -> no_cert(tls?)
     end
   end
 
-  def of_stream(_), do: :none
+  def of_stream(_, tls?), do: no_cert(tls?)
+
+  defp no_cert(true), do: :unknown
+  defp no_cert(false), do: :none
 
   @doc "The identity in a DER certificate; `:unknown` if it names none."
   @spec from_der(binary(), String.t()) :: t()

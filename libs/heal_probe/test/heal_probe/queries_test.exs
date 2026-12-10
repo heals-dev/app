@@ -66,7 +66,6 @@ defmodule HealProbe.QueriesTest do
   end
 
   test "unknown names are errors, and never create atoms" do
-    before = :erlang.system_info(:atom_count)
     never_seen = "heals_never_an_atom_" <> Base.encode16(:crypto.strong_rand_bytes(8))
 
     assert {:error, "no process registered as " <> _} =
@@ -76,7 +75,8 @@ defmodule HealProbe.QueriesTest do
              Queries.run("process_info", %{"name" => "Elixir.Enum"})
 
     assert {:error, "a registered name is required"} = Queries.run("process_info", %{})
-    assert :erlang.system_info(:atom_count) == before
+    # Checked by name: the VM-wide atom count moves with other async tests.
+    assert_raise ArgumentError, fn -> String.to_existing_atom(never_seen) end
   end
 
   test "supervision_tree nests to the requested depth" do

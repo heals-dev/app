@@ -4,6 +4,11 @@ if url = System.get_env("DATABASE_URL") do
   config :healer, Healer.Repo, url: url
 end
 
+# Required for any database host that isn't loopback (Healer.Repo).
+if ca = System.get_env("HEALS_DB_CA") do
+  config :healer, Healer.Repo, ssl_cacertfile: ca
+end
+
 if cert = System.get_env("HEALS_TLS_CERT") do
   config :healer, :probe_link,
     tls: [
@@ -27,6 +32,16 @@ if probes = System.get_env("HEALS_MULTI_PATIENT_PROBES") do
     end
 
   config :healer, :probe_link, multi_patient_probes: parsed
+end
+
+if cert = System.get_env("HEALS_INGEST_TLS_CERT") do
+  config :healer, :http_ingest,
+    tls: [certfile: cert, keyfile: System.fetch_env!("HEALS_INGEST_TLS_KEY")]
+end
+
+if ip = System.get_env("HEALS_INGEST_IP") do
+  {:ok, parsed} = ip |> String.to_charlist() |> :inet.parse_address()
+  config :healer, :http_ingest, ip: parsed
 end
 
 if token = System.get_env("HEALS_INGEST_TOKEN") do

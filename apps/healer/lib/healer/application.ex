@@ -14,10 +14,13 @@ defmodule Healer.Application do
   """
   use Application
 
+  alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
   @impl true
   def start(_type, _args) do
+    :ok = check_otp(HealProtocol.Runtime.check(), System.get_env("HEALS_ALLOW_VULNERABLE_OTP"))
+
     children =
       [
         Healer.Repo,
@@ -33,6 +36,26 @@ defmodule Healer.Application do
   end
 
   @doc false
+  # The healer carries fixes and holds the signing keys: it refuses to run on an
+  # OTP that lacks a known security fix, unless an operator overrides it.
+  def check_otp(:ok, _override), do: :ok
+
+  def check_otp({:vulnerable, version, floor}, "1") do
+    require Logger
+
+    Logger.error(
+      "Running on Erlang/OTP #{version}, which lacks security fixes (need #{floor}); allowed by HEALS_ALLOW_VULNERABLE_OTP=1"
+    )
+
+    :ok
+  end
+
+  def check_otp({:vulnerable, version, floor}, _override) do
+    raise "Erlang/OTP #{version} lacks security fixes: upgrade to #{floor} or later " <>
+            "(or set HEALS_ALLOW_VULNERABLE_OTP=1 to run anyway)"
+  end
+
+  @doc false
   def close_stale_on_start do
     if Application.fetch_env!(:healer, :triage)[:close_stale_on_start] do
       Healer.Incidents.close_stale()
@@ -45,7 +68,10 @@ defmodule Healer.Application do
     cfg = Application.fetch_env!(:healer, :http_ingest)
 
     if cfg[:start] do
-      [{Bandit, plug: Healer.Ingest.Router, ip: cfg[:ip], port: cfg[:port]}]
+      case Transport.bandit_opts(cfg) do
+        {:ok, opts} -> [{Bandit, opts}]
+        {:error, reason} -> raise ArgumentError, reason
+      end
     else
       []
     end

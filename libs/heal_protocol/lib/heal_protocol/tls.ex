@@ -10,15 +10,16 @@ defmodule HealProtocol.TLS do
     * **Key exchange: `secp384r1mlkem1024` first** (P-384 + ML-KEM-1024 hybrid,
       RFC 10024), **then `secp384r1`**. Weaker curves (X25519, P-256) and
       finite-field groups are not offered.
-    * **Signatures: ECDSA P-384 with SHA-384**, or RSA-PSS with SHA-384 for
-      RSA-3072 certificates.
+    * **Signatures: ML-DSA-87 first** (CNSA 2.0, FIPS 204), then ECDSA P-384
+      with SHA-384, or RSA-PSS with SHA-384 for RSA-3072 certificates.
 
-  Certificates should be P-384 (or RSA-3072) signed with SHA-384. PQC
-  (ML-DSA) certificates follow when the TLS stacks support them.
+  Certificates are ML-DSA-87, or P-384 (or RSA-3072) signed with SHA-384 while
+  a PKI can't issue ML-DSA yet. ML-DSA certificates need Erlang/OTP 28.5.0.10
+  or later (GHSA-89j7-9chq-5cc9; see `HealProtocol.Runtime`).
   """
 
   @groups [:secp384r1mlkem1024, :secp384r1]
-  @signature_algs [:ecdsa_secp384r1_sha384, :rsa_pss_pss_sha384, :rsa_pss_rsae_sha384]
+  @signature_algs [:mldsa87, :ecdsa_secp384r1_sha384, :rsa_pss_pss_sha384, :rsa_pss_rsae_sha384]
 
   @doc "The groups offered for key exchange, preferred first."
   @spec groups() :: [atom()]

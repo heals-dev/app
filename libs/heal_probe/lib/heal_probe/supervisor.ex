@@ -6,10 +6,24 @@ defmodule HealProbe.Supervisor do
 
   @impl true
   def init(opts) do
+    warn_if_vulnerable(HealProtocol.Runtime.check())
+
     children =
       [{HealProbe.Remedies, Keyword.get(opts, :remedies, [])}] ++ collection(opts)
 
     Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  # The probe runs inside someone else's app: it warns, it never stops the app.
+  @doc false
+  def warn_if_vulnerable(:ok), do: :ok
+
+  def warn_if_vulnerable({:vulnerable, version, floor}) do
+    require Logger
+
+    Logger.warning(
+      "heals: this app runs on Erlang/OTP #{version}, which lacks security fixes; upgrade to #{floor} or later"
+    )
   end
 
   # Without a patient the probe is just the allow-list (Phase 0 behaviour).

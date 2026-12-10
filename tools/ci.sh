@@ -16,6 +16,15 @@ for p in "${projects[@]}"; do
       test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt: files need formatting"; exit 1; }
       go vet ./...
       go test -race ./...
+      # Known vulnerabilities in what we ship and test. Binary mode: the source
+      # mode of govulncheck can't load Go 1.27 code yet.
+      bins="$(mktemp -d)"
+      trap 'rm -rf "$bins"' EXIT
+      if [ -n "$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)" ]; then go build -o "$bins/" ./...; fi
+      go test -c -o "$bins/" ./... >/dev/null
+      for b in "$bins"/*; do
+        [ -f "$b" ] && ${GOVULNCHECK:-go run golang.org/x/vuln/cmd/govulncheck@v1.11.0} -mode=binary "$b"
+      done
     )
     continue
   fi

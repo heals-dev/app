@@ -66,7 +66,10 @@ defmodule HealProbe.Queries do
         |> Enum.flat_map(&sample(&1, key))
         |> Enum.sort_by(&elem(&1, 1), :desc)
         |> Enum.take(limit)
-        |> Enum.flat_map(fn {pid, _} -> List.wrap(facts(pid)) end)
+        |> Enum.flat_map(fn {pid, value} ->
+          # Report the value that was ranked, so order and numbers agree.
+          pid |> facts() |> List.wrap() |> Enum.map(&Map.put(&1, Atom.to_string(key), value))
+        end)
 
       {:ok, %{"by" => Atom.to_string(key), "processes" => top}}
     end

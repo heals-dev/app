@@ -2,8 +2,10 @@ package link
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,28 +25,47 @@ import (
 	"google.golang.org/grpc/peer"
 )
 
-// testCA is a throwaway P-384 CA (SHA-384 signatures), as the profile expects.
+// testCA is a throwaway CA with the profile's algorithms: P-384 with SHA-384
+// signatures, or ML-DSA-87 (CNSA 2.0).
 type testCA struct {
 	cert *x509.Certificate
-	key  *ecdsa.PrivateKey
+	key  crypto.Signer
+	alg  string
 	dir  string
 }
 
-func newCA(t *testing.T) *testCA {
+func newKey(t *testing.T, alg string) (crypto.Signer, x509.SignatureAlgorithm) {
 	t.Helper()
-	key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	switch alg {
+	case "mldsa87":
+		key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, x509.MLDSA87
+	default:
+		key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		return key, x509.ECDSAWithSHA384
+	}
+}
+
+func newCA(t *testing.T) *testCA { return newCAWith(t, "p384") }
+
+func newCAWith(t *testing.T, alg string) *testCA {
+	t.Helper()
+	key, sig := newKey(t, alg)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "heals test CA"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-		SignatureAlgorithm: x509.ECDSAWithSHA384,
+		SignatureAlgorithm: sig,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cert, _ := x509.ParseCertificate(der)
-	ca := &testCA{cert: cert, key: key, dir: t.TempDir()}
+	ca := &testCA{cert: cert, key: key, alg: alg, dir: t.TempDir()}
 	ca.write(t, "ca.crt", "CERTIFICATE", der)
 	return ca
 }
@@ -58,16 +79,16 @@ func (ca *testCA) write(t *testing.T, name, kind string, der []byte) string {
 	return path
 }
 
-// leaf issues a P-384 certificate for DNS name host and/or a SPIFFE URI.
+// leaf issues a certificate (the CA's algorithm) for DNS name host and/or a SPIFFE URI.
 func (ca *testCA) leaf(t *testing.T, name, host, uri string) (certFile, keyFile string) {
 	t.Helper()
-	key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	key, sig := newKey(t, ca.alg)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage:           x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		SignatureAlgorithm: x509.ECDSAWithSHA384,
+		SignatureAlgorithm: sig,
 	}
 	if host != "" {
 		tmpl.DNSNames = []string{host}
@@ -76,12 +97,15 @@ func (ca *testCA) leaf(t *testing.T, name, host, uri string) (certFile, keyFile 
 		u, _ := url.Parse(uri)
 		tmpl.URIs = []*url.URL{u}
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.Public(), ca.key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyDER, _ := x509.MarshalECPrivateKey(key)
-	return ca.write(t, name+".crt", "CERTIFICATE", der), ca.write(t, name+".key", "EC PRIVATE KEY", keyDER)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ca.write(t, name+".crt", "CERTIFICATE", der), ca.write(t, name+".key", "PRIVATE KEY", keyDER)
 }
 
 // tlsHealer accepts Hello and reports the negotiated TLS state of each stream.
@@ -142,7 +166,13 @@ func TestProfileIsTLS13WithHybridPQFirst(t *testing.T) {
 }
 
 func TestMutualTLSNegotiatesHybridPostQuantumKeyExchange(t *testing.T) {
-	ca := newCA(t)
+	for _, alg := range []string{"p384", "mldsa87"} {
+		t.Run(alg, func(t *testing.T) { mutualTLS(t, alg) })
+	}
+}
+
+func mutualTLS(t *testing.T, alg string) {
+	ca := newCAWith(t, alg)
 	h, addr := startTLSHealer(t, ca)
 	certFile, keyFile := ca.leaf(t, "probe", "", "spiffe://heals.dev/probe/k8s")
 
@@ -168,6 +198,8 @@ func TestMutualTLSNegotiatesHybridPostQuantumKeyExchange(t *testing.T) {
 		}
 		if len(st.PeerCertificates) == 0 || st.PeerCertificates[0].URIs[0].String() != "spiffe://heals.dev/probe/k8s" {
 			t.Errorf("client identity not presented")
+		} else if alg == "mldsa87" && st.PeerCertificates[0].PublicKeyAlgorithm != x509.MLDSA {
+			t.Errorf("client key: got %v, want ML-DSA", st.PeerCertificates[0].PublicKeyAlgorithm)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("no TLS connection; link stats %+v", l.Stats())

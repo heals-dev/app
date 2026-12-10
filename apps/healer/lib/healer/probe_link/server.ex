@@ -13,7 +13,7 @@ defmodule Healer.ProbeLink.Server do
     final =
       Enum.reduce_while(
         requests,
-        Session.new(stream, Identity.of_stream(stream)),
+        Session.new(stream, Identity.of_stream(stream, tls?())),
         fn message, session ->
           {verdict, replies, session} = Session.handle(message, session)
           Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
@@ -23,4 +23,6 @@ defmodule Healer.ProbeLink.Server do
 
     Session.close(final)
   end
+
+  defp tls?, do: Application.fetch_env!(:healer, :probe_link)[:tls] != nil
 end

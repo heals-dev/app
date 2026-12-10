@@ -10,7 +10,7 @@ defmodule Healer.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       aliases: aliases(),
-      test_coverage: [summary: [threshold: 95], ignore_modules: [Healer.DataCase, Healer.Repo]],
+      test_coverage: [summary: [threshold: 95], ignore_modules: [Healer.DataCase, Healer.TestPKI]],
       description: "The heals healer: ingest, triage and incidents (Phase 1)."
     ]
   end

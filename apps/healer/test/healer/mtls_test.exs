@@ -85,6 +85,14 @@ defmodule Healer.MTLSTest do
     test "a plain stream has no identity" do
       assert :none = Identity.of_stream(nil)
     end
+
+    test "under TLS, a stream without a certificate may report for no one" do
+      no_cert = %{adapter: __MODULE__.NoCert, payload: nil}
+      assert :unknown = Identity.of_stream(no_cert, true)
+      assert :unknown = Identity.of_stream(nil, true)
+      refute Identity.allows?(Identity.of_stream(no_cert, true), "anyone")
+      assert :none = Identity.of_stream(no_cert, false)
+    end
   end
 
   describe "transport rules" do
@@ -219,5 +227,10 @@ defmodule Healer.MTLSTest do
       assert HealProtocol.TLS.groups() == opts[:supported_groups]
       assert [%{cipher: :aes_256_gcm}] = opts[:ciphers]
     end
+  end
+
+  defmodule NoCert do
+    @moduledoc false
+    def get_cert(_payload), do: :undefined
   end
 end

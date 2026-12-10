@@ -15,7 +15,9 @@ var Groups = []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
 
 // Profile returns the TLS settings for probe links: TLS 1.3 only, the hybrid
 // post-quantum group first. Go doesn't let TLS 1.3 cipher suites be
-// configured; the healer only accepts TLS_AES_256_GCM_SHA384.
+// configured; the healer only accepts TLS_AES_256_GCM_SHA384. Certificates
+// may be ML-DSA-87 (CNSA 2.0) or P-384; ML-DSA keys must be seed-only PKCS#8
+// (tools/dev/certs.sh writes them so).
 func Profile() *tls.Config {
 	return &tls.Config{
 		MinVersion:       tls.VersionTLS13,

@@ -6,7 +6,8 @@ defmodule Healer.Ingest.Router do
     * `POST /v1/logs`, `POST /v1/traces`: OTLP/HTTP with JSON encoding (`Healer.Ingest.OTLP`)
     * `GET /healthz`
 
-  Bound to localhost by default. When a token is configured
+  Bound to localhost by default; anywhere else it needs TLS
+  (`Healer.Ingest.Transport`). When a token is configured
   (`HEALS_INGEST_TOKEN`), every ingest request needs
   `Authorization: Bearer <token>`. Bodies are capped at 4 MB.
 
