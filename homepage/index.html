@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>afaik</title>
-<meta name="claude:search" content="Landing page for afaik, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with three switchable versions for platform teams, security leaders and Elixir developers. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
+<meta name="claude:search" content="Landing page for afaik, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with four switchable versions: platform teams, security leaders, Elixir developers, and a mix of all three. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -76,12 +76,18 @@ pre .g{color:var(--green)}
 footer{border-top:1px solid var(--rule);padding-top:22px;padding-bottom:40px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:14px}
 footer a{color:var(--mute)}
 main[hidden]{display:none}
+.duo{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(18px,3vw,36px)}
+.duo .side{border-left:1px solid var(--rule);padding-left:clamp(18px,3vw,36px)}
+.duo h3{font:600 18px/1.25 "Space Grotesk",sans-serif;margin:0 0 12px;letter-spacing:-.01em}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:clamp(20px,4vw,56px);align-items:center;padding-top:clamp(40px,5vw,64px);padding-bottom:clamp(40px,5vw,64px);border-top:1px solid var(--rule)}
+.split h2{font:600 clamp(24px,3vw,30px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0 0 10px}
+.split p{color:var(--mute);margin:0 0 18px;max-width:44ch}
 .switch{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:5px;border-radius:99px;background:var(--btn);color:var(--btnink);box-shadow:0 4px 18px rgb(0 0 0/.18);z-index:10;max-width:calc(100vw - 24px)}
 .switch span{font-size:13px;padding:0 8px 0 10px;opacity:.7;white-space:nowrap}
 .switch a{color:var(--btnink);text-decoration:none;font-size:14px;padding:9px 14px;border-radius:99px;white-space:nowrap}
 .switch a[aria-current=page]{background:var(--bg);color:var(--ink)}
 .switch a:focus-visible{outline:2px solid var(--green)}
-@media(max-width:760px){.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
+@media(max-width:760px){.duo,.split{grid-template-columns:minmax(0,1fr)}.duo .side{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:18px}.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
 @media(prefers-reduced-motion:no-preference){.art{animation:rise .5s ease-out both}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
 </style>
 </head>
@@ -202,6 +208,58 @@ iex&gt; HealProbe.run(:restart_child,
   <section class="wrap close"><p>Built in the open. Issues and pull requests welcome.</p><a class="btn primary" href="https://github.com/interposed/afaik">github.com/interposed/afaik</a></section>
 </main>
 
+<!-- Version 4: mix. Platform's pain, security's proof, Elixir's honesty -->
+<main id="v-mix" data-v="mix" hidden>
+  <section class="wrap hero">
+    <h1>Systems that fix themselves, and prove it.</h1>
+    <p class="sub">afaik applies the fixes you've approved, verifies them, rolls back when they don't hold, and signs a record of every step. Self-hosted, open source, able to run offline.</p>
+    <div class="cta"><a class="btn primary" href="../docs/README.md">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
+    <div class="art" aria-label="Example incident and the signed record it leaves">
+      <div class="head"><span>orders-service · production</span><span>Example incident</span></div>
+      <div class="duo">
+        <div class="log mono">
+          <div><time>02:14:03</time><span>Worker crash-looping; supervisor gave up</span><span class="bad">degraded</span></div>
+          <div><time>02:14:04</time><span>Quarantined poison order (reversible)</span><span class="ok">applied</span></div>
+          <div><time>02:14:05</time><span>Restarted the orders subtree</span><span class="ok">applied</span></div>
+          <div><time>02:14:35</time><span>Healthy for the settle window</span><span class="ok">verified</span></div>
+        </div>
+        <div class="side">
+          <h3>The record it leaves</h3>
+          <dl class="kv">
+            <dt>Decided by</dt><dd>Runbook, level 2. No model, no page.</dd>
+            <dt>Policy</dt><dd>assist · app · reversible</dd>
+            <dt>Rollback</dt><dd>Undo plan stored before apply</dd>
+            <dt>Signature</dt><dd class="mono">ed25519 · chain 4b81…07de</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section class="wrap points">
+    <div><h2>Cheapest fix first</h2><p>Restarts and runbooks before any AI. A fix that worked becomes a runbook, so it gets quieter over time.</p></div>
+    <div><h2>The AI can't act</h2><p>Agents only propose. A deterministic executor runs signed remedies from each system's own allow-list, and can undo them.</p></div>
+    <div><h2>Nothing phones home</h2><p>Self-hosted, air-gap installable, local models, offline licence. Every step lands in a hash-chained log.</p></div>
+  </section>
+  <section class="wrap loop"><div class="steps"><span>Faults</span><b>·</b><span>Exposures</span><b>·</b><span>Drift</span><em class="back">one loop: detect, fix, verify, remember, or roll back</em></div></section>
+  <section class="wrap split">
+    <div>
+      <h2>Starts inside Elixir apps</h2>
+      <p>Supervisors restart processes. afaik handles what a restart can't. The probe is one small dependency, and your app decides what may run. Hosts, Kubernetes and secrets come next.</p>
+      <a class="btn ghost" href="../docs/06-roadmap.md">See the roadmap</a>
+    </div>
+<pre><span class="c"># application.ex</span>
+children = [
+  {HealProbe,
+   remedies: [
+     HealProbe.Remedy.RestartChild,
+     MyApp.Remedy.QuarantineMessage
+   ]},
+  MyApp.Orders.Supervisor
+]</pre>
+  </section>
+  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/interposed/afaik">Open source on GitHub</a></section>
+</main>
+
 <footer class="wrap"><span>afaik · open source, self-hosted</span><span><a href="../docs/README.md">Docs</a> · <a href="https://github.com/interposed/afaik">GitHub</a></span></footer>
 
 <nav class="switch" aria-label="Page version (for review)">
@@ -209,11 +267,12 @@ iex&gt; HealProbe.run(:restart_child,
   <a href="#platform">Platform</a>
   <a href="#security">Security</a>
   <a href="#elixir">Elixir</a>
+  <a href="#mix">Mix</a>
 </nav>
 
 <script>
 {
-  const versions = ["platform", "security", "elixir"];
+  const versions = ["platform", "security", "elixir", "mix"];
   const show = () => {
     const v = versions.includes(location.hash.slice(1)) ? location.hash.slice(1) : "platform";
     for (const m of document.querySelectorAll("main[data-v]")) m.hidden = m.dataset.v !== v;
