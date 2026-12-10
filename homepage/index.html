@@ -75,6 +75,32 @@ pre .g{color:var(--green)}
 .close p{font:600 clamp(24px,3vw,32px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0;max-width:24ch}
 footer{border-top:1px solid var(--rule);padding-top:22px;padding-bottom:40px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:14px}
 footer a{color:var(--mute)}
+.inc .ihead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 24px;flex-wrap:wrap;padding-bottom:18px;margin-bottom:22px;border-bottom:1px solid var(--rule)}
+.inc .ihead h3{font:600 clamp(18px,2vw,21px)/1.2 "Space Grotesk",sans-serif;letter-spacing:-.01em;margin:0 0 4px}
+.inc .ihead p{margin:0;font-size:14px;color:var(--mute)}
+.istat{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:14px;color:var(--mute)}
+.istat .pill.h{background:color-mix(in srgb,var(--green) 12%,transparent);font-weight:500}
+.ibody{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:clamp(20px,3.5vw,44px)}
+.tl{list-style:none;margin:0;padding:0}
+.tl li{position:relative;padding:0 0 20px 32px}
+.tl li::before{content:"";position:absolute;left:7px;top:22px;bottom:2px;width:2px;background:var(--rule)}
+.tl li:last-child{padding-bottom:0}
+.tl li:last-child::before{display:none}
+.tl .dot{position:absolute;left:0;top:3px;width:16px;height:16px;border-radius:50%;border:2px solid var(--mute);background:var(--panel)}
+.tl .dot.bad{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 22%,var(--panel))}
+.tl .dot.ok{border-color:var(--green);background:var(--green)}
+.tl .meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px}
+.tl time{font:500 13px "JetBrains Mono",ui-monospace,monospace;color:var(--mute)}
+.tl .t{font-size:12px;padding:1px 8px;border-radius:99px;background:var(--bg);border:1px solid var(--rule);color:var(--mute);white-space:nowrap}
+.tl .t.bad{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--rule))}
+.tl .t.ok{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,var(--rule))}
+.tl p{margin:0;font-size:15px}
+.tl .end{color:var(--mute);font-size:14px}
+.vit{margin:0;display:flex;flex-direction:column}
+.vit figcaption{font-size:14px;color:var(--mute);margin-bottom:8px}
+.vit .fig{position:relative;flex:1;min-height:220px}
+.vit svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.vit svg text{font:12px Inter,sans-serif;fill:var(--mute);paint-order:stroke;stroke:var(--panel);stroke-width:4px}
 main[hidden]{display:none}
 .duo{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(18px,3vw,36px)}
 .duo .side{border-left:1px solid var(--rule);padding-left:clamp(18px,3vw,36px)}
@@ -87,7 +113,7 @@ main[hidden]{display:none}
 .switch a{color:var(--btnink);text-decoration:none;font-size:14px;padding:9px 14px;border-radius:99px;white-space:nowrap}
 .switch a[aria-current=page]{background:var(--bg);color:var(--ink)}
 .switch a:focus-visible{outline:2px solid var(--green)}
-@media(max-width:760px){.duo,.split{grid-template-columns:minmax(0,1fr)}.duo .side{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:18px}.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
+@media(max-width:760px){.ibody{grid-template-columns:minmax(0,1fr)}.vit .fig{min-height:200px}.duo,.split{grid-template-columns:minmax(0,1fr)}.duo .side{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:18px}.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
 @media(prefers-reduced-motion:no-preference){.art{animation:rise .5s ease-out both}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
 </style>
 </head>
@@ -107,15 +133,23 @@ main[hidden]{display:none}
     <h1>Fewer pages. Every fix on the record.</h1>
     <p class="sub">afaik applies the fixes you've approved, checks they worked, and rolls back when they didn't. Self-hosted and open source.</p>
     <div class="cta"><a class="btn primary" href="../docs/README.md">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
-    <div class="art" aria-label="Example incident, healed without paging anyone">
-      <div class="head"><span>orders-service · production</span><span>Example incident</span></div>
-      <div class="log mono">
-        <div><time>02:14:03</time><span>Orders worker crash-looping; its supervisor gave up</span><span class="bad">degraded</span></div>
-        <div><time>02:14:04</time><span>Matched runbook: poison message at head of queue</span><span>L2</span></div>
-        <div><time>02:14:04</time><span>Quarantined order ord_8812 (reversible)</span><span class="ok">applied</span></div>
-        <div><time>02:14:05</time><span>Restarted the orders subtree</span><span class="ok">applied</span></div>
-        <div><time>02:14:35</time><span>Healthy for the 30 s settle window; snapshot recorded</span><span class="ok">verified</span></div>
-        <div><time>02:14:35</time><span>No one was paged. Summary waiting for the morning review.</span><span></span></div>
+    <div class="art inc" aria-label="Example incident, healed without paging anyone">
+      <div class="ihead">
+        <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
+        <div class="istat"><span class="pill h">Healed in 32 s</span><span>Nobody paged</span></div>
+      </div>
+      <div class="ibody">
+        <ol class="tl">
+          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time><span class="t bad">degraded</span></div><p>Orders worker crash-looping. Its supervisor gave up after 3 restarts.</p></li>
+          <li><span class="dot"></span><div class="meta"><time>02:14:04</time><span class="t">L2 runbook</span><span class="t">no model</span></div><p>Matched: a poison message at the head of the queue.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time><span class="t ok">reversible</span></div><p>Quarantined order ord_8812.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time><span class="t">one subtree</span></div><p>Restarted the orders subtree.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time><span class="t ok">verified</span></div><p>Healthy through the 30 s settle window. Snapshot signed.</p><p class="end">Summary ready for the morning review.</p></li>
+        </ol>
+        <figure class="vit">
+          <figcaption>Orders waiting in the queue</figcaption>
+          <div class="fig"><svg id="qchart" role="img" aria-label="Orders waiting rise to 18 after the supervisor gives up at 02:14:03, fall to zero within two seconds of the fix at 02:14:05, and stay at zero through the settle window."></svg></div>
+        </figure>
       </div>
     </div>
   </section>
@@ -214,15 +248,18 @@ iex&gt; HealProbe.run(:restart_child,
     <h1>Systems that fix themselves, and prove it.</h1>
     <p class="sub">afaik applies the fixes you've approved, verifies them, rolls back when they don't hold, and signs a record of every step. Self-hosted, open source, able to run offline.</p>
     <div class="cta"><a class="btn primary" href="../docs/README.md">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
-    <div class="art" aria-label="Example incident and the signed record it leaves">
-      <div class="head"><span>orders-service · production</span><span>Example incident</span></div>
+    <div class="art inc" aria-label="Example incident and the signed record it leaves">
+      <div class="ihead">
+        <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
+        <div class="istat"><span class="pill h">Healed in 32 s</span><span>Nobody paged</span></div>
+      </div>
       <div class="duo">
-        <div class="log mono">
-          <div><time>02:14:03</time><span>Worker crash-looping; supervisor gave up</span><span class="bad">degraded</span></div>
-          <div><time>02:14:04</time><span>Quarantined poison order (reversible)</span><span class="ok">applied</span></div>
-          <div><time>02:14:05</time><span>Restarted the orders subtree</span><span class="ok">applied</span></div>
-          <div><time>02:14:35</time><span>Healthy for the settle window</span><span class="ok">verified</span></div>
-        </div>
+        <ol class="tl">
+          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time><span class="t bad">degraded</span></div><p>Worker crash-looping; its supervisor gave up.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time><span class="t ok">reversible</span></div><p>Quarantined the poison order.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time><span class="t">one subtree</span></div><p>Restarted the orders subtree.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time><span class="t ok">verified</span></div><p>Healthy through the settle window.</p></li>
+        </ol>
         <div class="side">
           <h3>The record it leaves</h3>
           <dl class="kv">
@@ -285,6 +322,38 @@ children = [
   };
   window.addEventListener("hashchange", show);
   show();
+
+  // Queue depth for the example incident. t = seconds after 02:13:55.
+  const q = [[0,0.6],[3,0.3],[6,0.6],[8,0.4],[8.6,5],[9.3,11],[10,18],[10.6,9],[11.2,2.5],[12,0.3],[18,0.6],[24,0.3],[30,0.6],[36,0.3],[42,0.5],[45,0.4]];
+  const svg = document.getElementById("qchart");
+  const clock = t => { const s = 55 + t, m = 13 + Math.floor(s / 60); return "02:" + m + ":" + String(s % 60).padStart(2, "0"); };
+  const draw = () => {
+    const W = svg.clientWidth, H = svg.clientHeight;
+    if (!W || !H) return;
+    const L = 26, R = 6, T = 22, B = 24, maxY = 20, maxT = 45;
+    const x = t => L + (t / maxT) * (W - L - R), y = v => T + (1 - v / maxY) * (H - T - B);
+    const line = q.map(([t, v], i) => (i ? "L" : "M") + x(t).toFixed(1) + " " + y(v).toFixed(1)).join(" ");
+    const area = line + " L" + x(maxT) + " " + y(0) + " L" + x(0) + " " + y(0) + "Z";
+    const ticks = (W < 420 ? [5, 35] : [5, 20, 35]).map(t =>
+      `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${clock(t)}</text>`).join("");
+    svg.innerHTML =
+      `<rect x="${x(10)}" y="${T}" width="${x(40) - x(10)}" height="${H - T - B}" fill="var(--green)" opacity=".08"/>` +
+      `<text x="${(x(10) + x(40)) / 2}" y="${T - 8}" text-anchor="middle">settle window</text>` +
+      `<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--rule)" stroke-width="1.5"/>` +
+      `<line x1="${x(8)}" x2="${x(8)}" y1="${T}" y2="${y(0)}" stroke="var(--warn)" stroke-dasharray="3 3"/>` +
+      `<path d="${area}" fill="var(--ink)" opacity=".07"/>` +
+      `<path d="${line}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round"/>` +
+      `<circle cx="${x(10)}" cy="${y(18)}" r="4" fill="var(--warn)"/>` +
+      `<text x="${x(10) + 8}" y="${y(18) + 4}">18 waiting</text>` +
+      `<text x="${x(8) - 6}" y="${y(9)}" text-anchor="end">gave up</text>` +
+      `<text x="${x(12) + 8}" y="${y(0) - 16}">fixed</text>` +
+      `<circle cx="${x(12)}" cy="${y(0)}" r="4" fill="var(--green)"/>` +
+      `<text x="${L - 6}" y="${y(0) + 4}" text-anchor="end">0</text>` +
+      `<text x="${L - 6}" y="${y(20) + 4}" text-anchor="end">20</text>` + ticks;
+  };
+  const ro = new ResizeObserver(draw);
+  ro.observe(svg);
+  window.addEventListener("hashchange", draw);
 }
 </script>
 </body>
