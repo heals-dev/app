@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"log/slog"
 	"os"
@@ -55,13 +56,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var tlsCfg *tls.Config
-	if *tlsCert != "" {
-		if tlsCfg, err = link.ClientTLS(*tlsCert, *tlsKey, *tlsCA); err != nil {
-			log.Error("tls", "err", err)
-			os.Exit(1)
-		}
-		tlsCfg.ServerName = *tlsServerName
+	tlsCfg, err := clientTLS(*tlsCert, *tlsKey, *tlsCA, *tlsServerName)
+	if err != nil {
+		log.Error("tls", "err", err)
+		os.Exit(1)
 	}
 
 	links := link.NewManager(ctx, link.Config{Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg})
@@ -75,6 +73,30 @@ func main() {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
+}
+
+// clientTLS builds the mutual TLS settings from the flags: all of cert, key
+// and CA, or none (plaintext, which the healer accepts only on loopback). A
+// partial set is an error, never a silent fall back to plaintext.
+func clientTLS(cert, key, ca, serverName string) (*tls.Config, error) {
+	set := 0
+	for _, f := range []string{cert, key, ca} {
+		if f != "" {
+			set++
+		}
+	}
+	switch {
+	case set == 0 && serverName == "":
+		return nil, nil
+	case set < 3:
+		return nil, errors.New("mutual TLS needs --tls-cert, --tls-key and --tls-ca together")
+	}
+	cfg, err := link.ClientTLS(cert, key, ca)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ServerName = serverName
+	return cfg, nil
 }
 
 func restConfig(path string) (*rest.Config, error) {
@@ -97,7 +119,7 @@ func report(ctx context.Context, links *link.Manager, log *slog.Logger) {
 			return
 		case <-t.C:
 			for p, s := range links.Links() {
-				log.Info("link", "patient", p, "status", s.Status, "sent", s.Sent, "buffered", s.Buffered, "dropped", s.Dropped)
+				log.Info("link", "patient", p, "status", s.Status, "sent", s.Sent, "buffered", s.Buffered, "pending", s.Pending, "dropped", s.Dropped)
 			}
 		}
 	}

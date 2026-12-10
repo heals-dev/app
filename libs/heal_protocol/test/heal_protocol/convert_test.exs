@@ -187,7 +187,7 @@ defmodule HealProtocol.ConvertTest do
   end
 
   test "protocol version compatibility is by major version" do
-    assert HealProtocol.version() == "1.1"
+    assert HealProtocol.version() == "1.2"
     assert HealProtocol.compatible?("1.0")
     assert HealProtocol.compatible?("1.7")
     refute HealProtocol.compatible?("2.0")

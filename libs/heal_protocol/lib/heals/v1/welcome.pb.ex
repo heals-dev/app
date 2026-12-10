@@ -10,4 +10,5 @@ defmodule Heals.V1.Welcome do
   field :server_time, 2, type: Google.Protobuf.Timestamp, json_name: "serverTime"
   field :max_batch_size, 3, type: :uint32, json_name: "maxBatchSize"
   field :heartbeat_seconds, 4, type: :uint32, json_name: "heartbeatSeconds"
+  field :protocol_version, 5, type: :string, json_name: "protocolVersion"
 end

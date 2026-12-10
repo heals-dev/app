@@ -34,6 +34,21 @@ defmodule HealProbe.LinkTest do
 
             {:cont, nil}
 
+          {{:hello, _}, ack_mode} when ack_mode in [:ack, :silent, :retry_once] ->
+            w = %V1.Welcome{
+              session_id: "s-a",
+              max_batch_size: 500,
+              heartbeat_seconds: 1,
+              protocol_version: "1.2"
+            }
+
+            GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
+            {:cont, nil}
+
+          {{:signals, batch}, ack_mode} when ack_mode in [:ack, :retry_once] ->
+            ack(stream, batch, ack_mode)
+            {:cont, nil}
+
           {{:hello, _}, :welcome} ->
             w = %V1.Welcome{session_id: "s-1", max_batch_size: 500, heartbeat_seconds: 1}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
@@ -43,6 +58,13 @@ defmodule HealProbe.LinkTest do
             {:cont, nil}
         end
       end)
+    end
+
+    defp ack(stream, batch, mode) do
+      retry = mode == :retry_once and not :persistent_term.get({__MODULE__, :retried}, false)
+      if retry, do: :persistent_term.put({__MODULE__, :retried}, true)
+      ack = %V1.BatchAck{batch_id: batch.batch_id, accepted: length(batch.signals), retry: retry}
+      GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:batch_ack, ack}})
     end
 
     defp ask_queries(stream) do
@@ -59,7 +81,12 @@ defmodule HealProbe.LinkTest do
 
   setup do
     :persistent_term.put({FakeHealer, :test}, self())
-    on_exit(fn -> :persistent_term.erase({FakeHealer, :mode}) end)
+
+    on_exit(fn ->
+      :persistent_term.erase({FakeHealer, :mode})
+      :persistent_term.erase({FakeHealer, :retried})
+    end)
+
     :ok
   end
 
@@ -71,15 +98,20 @@ defmodule HealProbe.LinkTest do
     )
   end
 
-  defp start_probe do
+  defp start_probe(extra \\ []) do
     start_supervised!(
       {HealProbe,
-       patient: "link-test",
-       healer: "127.0.0.1:#{@port}",
-       remedies: [HealProbe.Remedy.RestartChild],
-       flush_ms: 20}
+       [
+         patient: "link-test",
+         healer: "127.0.0.1:#{@port}",
+         remedies: [HealProbe.Remedy.RestartChild],
+         flush_ms: 20
+       ] ++ extra}
     )
   end
+
+  defp mode(m), do: :persistent_term.put({FakeHealer, :mode}, m)
+  defp pending, do: HealProbe.Link.status().pending
 
   defp signal do
     {:ok, s} = HealCore.Signal.new(patient: "link-test", kind: :crash, source: "w")
@@ -100,9 +132,12 @@ defmodule HealProbe.LinkTest do
     assert HealProbe.Link.status().session_id == "s-1"
 
     HealProbe.Collector.push(signal())
-    assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [w]}}}, 2_000
+    refute HealProbe.Link.status().acks
+    assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [w], batch_id: 0}}}, 2_000
     assert w.type == "heals.signal.crash"
     assert w.patient == "link-test"
+    # A healer that doesn't announce 1.2 gets no batch ids and nothing is kept.
+    assert pending() == 0
 
     assert_receive {:healer_got, {:heartbeat, _}}, 2_500
   end
@@ -184,6 +219,77 @@ defmodule HealProbe.LinkTest do
 
   test "send_batch without a link running reports not connected" do
     assert {:error, :not_connected} = HealProbe.Link.send_batch([], 0)
+  end
+
+  describe "delivery acknowledgements" do
+    test "batches carry ids and are dropped from pending once acknowledged" do
+      mode(:ack)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      HealProbe.Collector.push(signal())
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 1}}}, 2_000
+      HealProbe.Collector.push(signal())
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 2}}}, 2_000
+      wait_until(fn -> pending() == 0 end)
+    end
+
+    test "an unacknowledged batch is sent again, unchanged, after the healer comes back" do
+      mode(:silent)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      HealProbe.Collector.push(signal())
+
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 1, signals: [first]}}},
+                     2_000
+
+      assert pending() == 1
+      assert HealProbe.Collector.stats().buffered == 0
+
+      stop_supervised!(:fake_healer)
+      wait_until(fn -> HealProbe.Link.status().status != :ready end)
+      mode(:ack)
+      start_healer()
+
+      assert_receive {:healer_got, {:hello, _}}, 5_000
+
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 1, signals: [again]}}},
+                     5_000
+
+      assert again.id == first.id
+      wait_until(fn -> pending() == 0 end)
+    end
+
+    test "an ack asking for a retry sends the batch again at the next heartbeat" do
+      mode(:retry_once)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      HealProbe.Collector.push(signal())
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 1}}}, 2_000
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 1}}}, 3_000
+      wait_until(fn -> pending() == 0 end)
+    end
+
+    test "pending batches are bounded; the oldest is given up and reported as dropped" do
+      mode(:silent)
+      start_healer()
+      start_probe(max_pending: 2)
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      for id <- 1..3 do
+        HealProbe.Collector.push(signal())
+        assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: ^id}}}, 2_000
+      end
+
+      assert pending() == 2
+      HealProbe.Collector.push(signal())
+      assert_receive {:healer_got, {:signals, %V1.SignalBatch{batch_id: 4, dropped: 1}}}, 2_000
+    end
   end
 
   defp wait_until(fun, tries \\ 100) do

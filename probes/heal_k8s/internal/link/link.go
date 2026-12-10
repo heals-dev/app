@@ -4,6 +4,14 @@
 // is unreachable; when it is full the oldest are dropped and counted, and the
 // count goes out with the next batch.
 //
+// Delivery: when the healer acknowledges batches (protocol 1.2, announced in
+// Welcome), each batch carries a batch_id and stays pending until its
+// BatchAck. After a reconnect pending batches are sent again, oldest first;
+// an ack with retry sends the batch again at the next heartbeat. The healer
+// ignores signals it already has. Pending batches are bounded (MaxPending):
+// past it the oldest is given up and reported as dropped. They live in
+// memory, so a restart of the operator loses them.
+//
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange); its certificate names the probe
 // (spiffe://heals.dev/probe/k8s). Without it the link is plaintext, which the
@@ -17,6 +25,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +38,7 @@ import (
 )
 
 // ProtocolVersion is the probe protocol version this link speaks.
-const ProtocolVersion = "1.1"
+const ProtocolVersion = "1.2"
 
 // Config for one patient's link.
 type Config struct {
@@ -39,6 +49,7 @@ type Config struct {
 	FlushEvery   time.Duration // default 500ms
 	MinBackoff   time.Duration // default 500ms
 	MaxBackoff   time.Duration // default 30s
+	MaxPending   int           // unacknowledged batches kept; default 64
 	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
 	Log          *slog.Logger
 }
@@ -53,6 +64,12 @@ type Link struct {
 	status    string
 	sessionID string
 	sent      uint64
+
+	// Delivery acknowledgements (see the package doc).
+	acks      bool
+	nextBatch uint64
+	pending   map[uint64]*healsv1.SignalBatch
+	resend    map[uint64]bool
 }
 
 var errRefused = errors.New("refused by healer")
@@ -71,10 +88,13 @@ func New(cfg Config) *Link {
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = 30 * time.Second
 	}
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = 64
+	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected"}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full.
@@ -95,13 +115,14 @@ type Stats struct {
 	Buffered int
 	Dropped  uint64
 	Sent     uint64
+	Pending  int // batches awaiting an ack
 }
 
 // Stats returns a snapshot.
 func (l *Link) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent}
+	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent, Pending: len(l.pending)}
 }
 
 // Run connects and keeps reconnecting until ctx is done.
@@ -166,6 +187,12 @@ func (l *Link) session(ctx context.Context) error {
 		return fmt.Errorf("expected Welcome, got %T", first.GetBody())
 	}
 	l.setStatus("ready", w.GetSessionId())
+	l.mu.Lock()
+	l.acks = acknowledges(w.GetProtocolVersion())
+	l.mu.Unlock()
+	if err := l.resendPending(stream); err != nil {
+		return err
+	}
 
 	maxBatch := int(w.GetMaxBatchSize())
 	if maxBatch <= 0 {
@@ -176,9 +203,13 @@ func (l *Link) session(ctx context.Context) error {
 	recvErr := make(chan error, 1)
 	go func() {
 		for {
-			if _, err := stream.Recv(); err != nil {
+			m, err := stream.Recv()
+			if err != nil {
 				recvErr <- err
 				return
+			}
+			if a := m.GetBatchAck(); a != nil {
+				l.ack(a)
 			}
 		}
 	}()
@@ -200,6 +231,9 @@ func (l *Link) session(ctx context.Context) error {
 			if err := stream.Send(msg); err != nil {
 				return err
 			}
+			if err := l.resendRetries(stream); err != nil {
+				return err
+			}
 		case <-flush.C:
 			if err := l.flush(stream, maxBatch); err != nil {
 				return err
@@ -214,9 +248,13 @@ func (l *Link) flush(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, heals
 		if len(batch) == 0 && dropped == 0 {
 			return nil
 		}
-		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: &healsv1.SignalBatch{Signals: batch, Dropped: dropped}}}
+		sb := &healsv1.SignalBatch{Signals: batch, Dropped: dropped}
+		acks := l.keep(sb)
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: sb}}
 		if err := stream.Send(msg); err != nil {
-			l.putBack(batch, dropped)
+			if !acks {
+				l.putBack(batch, dropped)
+			}
 			return err
 		}
 		l.mu.Lock()
@@ -246,6 +284,102 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 		l.buf = l.buf[over:]
 		l.dropped += uint64(over)
 	}
+}
+
+// acknowledges: a healer that announces a compatible version in Welcome
+// acknowledges batches (1.2+; 1.1 healers leave it empty).
+func acknowledges(version string) bool {
+	major, _, _ := strings.Cut(ProtocolVersion, ".")
+	return version != "" && strings.HasPrefix(version, major+".")
+}
+
+// keep gives the batch an id and holds it until acknowledged, when the
+// healer acknowledges. Past MaxPending the oldest is given up; its signals
+// are reported as dropped in a later batch.
+func (l *Link) keep(b *healsv1.SignalBatch) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.acks {
+		return false
+	}
+	b.BatchId = l.nextBatch
+	l.nextBatch++
+	l.pending[b.BatchId] = b
+	if len(l.pending) > l.cfg.MaxPending {
+		oldest := l.pendingIDs()[0]
+		gone := l.pending[oldest]
+		delete(l.pending, oldest)
+		delete(l.resend, oldest)
+		l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
+		l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", oldest, "signals", len(gone.GetSignals()))
+	}
+	return true
+}
+
+func (l *Link) ack(a *healsv1.BatchAck) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.pending[a.GetBatchId()]; !ok {
+		return
+	}
+	if a.GetRetry() {
+		l.resend[a.GetBatchId()] = true
+		return
+	}
+	delete(l.pending, a.GetBatchId())
+	delete(l.resend, a.GetBatchId())
+}
+
+// pendingIDs, oldest first. Callers hold mu.
+func (l *Link) pendingIDs() []uint64 {
+	ids := make([]uint64, 0, len(l.pending))
+	for id := range l.pending {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// resendPending sends every pending batch again after Welcome. A healer that
+// no longer acknowledges gets them once, without ids.
+func (l *Link) resendPending(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	l.mu.Lock()
+	var batches []*healsv1.SignalBatch
+	for _, id := range l.pendingIDs() {
+		b := l.pending[id]
+		if !l.acks {
+			b = &healsv1.SignalBatch{Signals: b.GetSignals(), Dropped: b.GetDropped()}
+		}
+		batches = append(batches, b)
+	}
+	if !l.acks {
+		l.pending = map[uint64]*healsv1.SignalBatch{}
+	}
+	l.resend = map[uint64]bool{}
+	l.mu.Unlock()
+	return send(stream, batches)
+}
+
+func (l *Link) resendRetries(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	l.mu.Lock()
+	var batches []*healsv1.SignalBatch
+	for _, id := range l.pendingIDs() {
+		if l.resend[id] {
+			batches = append(batches, l.pending[id])
+		}
+	}
+	l.resend = map[uint64]bool{}
+	l.mu.Unlock()
+	return send(stream, batches)
+}
+
+func send(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage], batches []*healsv1.SignalBatch) error {
+	for _, b := range batches {
+		if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: b}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *Link) setStatus(status, session string) {

@@ -8,4 +8,5 @@ defmodule Heals.V1.SignalBatch do
 
   field :signals, 1, repeated: true, type: Heals.V1.Signal
   field :dropped, 2, type: :uint64
+  field :batch_id, 3, type: :uint64, json_name: "batchId"
 end

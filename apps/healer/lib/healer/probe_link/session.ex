@@ -13,6 +13,11 @@ defmodule Healer.ProbeLink.Session do
     * Batches larger than the advertised maximum are cut to the maximum.
     * A signal that fails in triage is counted as rejected; the rest of the
       batch and the session carry on.
+    * A batch with a `batch_id` is acknowledged (`BatchAck`) once every signal
+      in it is stored or rejected for good. Triage stores before it returns,
+      so an ack means the signals are in the database. If a signal failed for
+      a reason that may pass (its incident was unavailable), the ack asks the
+      probe to retry; redelivered signals are ignored by signal id.
 
   With mTLS the probe's certificate decides which patient(s) it may report
   for (`Healer.ProbeLink.Identity`); a Hello naming any other patient is
@@ -56,7 +61,10 @@ defmodule Healer.ProbeLink.Session do
   def handle(%V1.ProbeMessage{body: {:hello, _}}, s),
     do: refuse(s, "duplicate_hello", "Hello was already received")
 
-  def handle(%V1.ProbeMessage{body: {:signals, batch}}, s), do: {:cont, [], signals(batch, s)}
+  def handle(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
+    {s, tally} = signals(batch, s)
+    {:cont, ack(batch.batch_id, tally), s}
+  end
 
   def handle(%V1.ProbeMessage{body: {:heartbeat, _}}, s),
     do:
@@ -117,7 +125,8 @@ defmodule Healer.ProbeLink.Session do
         session_id: id,
         server_time: Convert.timestamp(DateTime.utc_now()),
         max_batch_size: cfg[:max_batch_size],
-        heartbeat_seconds: cfg[:heartbeat_seconds]
+        heartbeat_seconds: cfg[:heartbeat_seconds],
+        protocol_version: HealProtocol.version()
       }
 
       {:cont, [reply({:welcome, welcome})],
@@ -156,22 +165,43 @@ defmodule Healer.ProbeLink.Session do
 
     if dropped > 0, do: Logger.warning("probe #{s.patient}: dropped #{dropped} signals locally")
 
-    Enum.reduce(
-      kept,
-      %{s | rejected: s.rejected + length(cut), reported_dropped: s.reported_dropped + dropped},
-      fn w, acc ->
-        with {:ok, signal} <- Convert.signal_from_wire(w),
-             true <- to_string(signal.patient) == acc.patient || {:error, :foreign_patient},
-             {:ok, _incident} <- safe_ingest(signal) do
-          %{acc | accepted: acc.accepted + 1}
-        else
-          {:error, reason} ->
-            Logger.warning("probe #{acc.patient}: signal rejected: #{inspect(reason)}")
-            %{acc | rejected: acc.rejected + 1}
-        end
+    s = %{s | rejected: s.rejected + length(cut), reported_dropped: s.reported_dropped + dropped}
+    tally = %{accepted: 0, rejected: length(cut), retry: false}
+
+    Enum.reduce(kept, {s, tally}, fn w, {acc, t} ->
+      with {:ok, signal} <- Convert.signal_from_wire(w),
+           true <- to_string(signal.patient) == acc.patient || {:error, :foreign_patient},
+           {:ok, _incident} <- safe_ingest(signal) do
+        {%{acc | accepted: acc.accepted + 1}, %{t | accepted: t.accepted + 1}}
+      else
+        {:error, reason} ->
+          Logger.warning("probe #{acc.patient}: signal rejected: #{inspect(reason)}")
+
+          {%{acc | rejected: acc.rejected + 1},
+           %{t | rejected: t.rejected + 1, retry: t.retry or transient?(reason)}}
       end
-    )
+    end)
   end
+
+  # Failures that may pass: the probe should send the batch again.
+  defp transient?(:incident_unavailable), do: true
+  defp transient?({:triage_failed, _}), do: true
+  defp transient?(_), do: false
+
+  defp ack(0, _tally), do: []
+
+  defp ack(batch_id, t),
+    do: [
+      reply(
+        {:batch_ack,
+         %V1.BatchAck{
+           batch_id: batch_id,
+           accepted: t.accepted,
+           rejected: t.rejected,
+           retry: t.retry
+         }}
+      )
+    ]
 
   # One bad signal (a stuck or failing incident process) must never take down
   # the whole session and lose the rest of the batch.

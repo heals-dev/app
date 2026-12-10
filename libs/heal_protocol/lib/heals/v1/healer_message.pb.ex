@@ -13,4 +13,5 @@ defmodule Heals.V1.HealerMessage do
   field :query, 3, type: Heals.V1.Query, oneof: 0
   field :heartbeat, 4, type: Heals.V1.Heartbeat, oneof: 0
   field :refusal, 5, type: Heals.V1.Refusal, oneof: 0
+  field :batch_ack, 6, type: Heals.V1.BatchAck, json_name: "batchAck", oneof: 0
 end

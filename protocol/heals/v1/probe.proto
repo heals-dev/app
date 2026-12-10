@@ -37,6 +37,7 @@ message HealerMessage {
     Query query = 3;
     Heartbeat heartbeat = 4;
     Refusal refusal = 5;
+    BatchAck batch_ack = 6;
   }
 }
 
@@ -58,6 +59,9 @@ message Welcome {
   google.protobuf.Timestamp server_time = 2;
   uint32 max_batch_size = 3;
   uint32 heartbeat_seconds = 4;
+  // The healer's protocol version (1.2+). A healer that sets it acknowledges
+  // every SignalBatch that carries a batch_id.
+  string protocol_version = 5;
 }
 
 // The healer will not serve this probe, for example an unsupported major version.
@@ -133,6 +137,22 @@ message Signal {
 message SignalBatch {
   repeated Signal signals = 1;
   uint64 dropped = 2;  // signals dropped locally since the last batch (buffer full)
+  // Per-probe sequence number (1.2+); 0 asks for no acknowledgement. A probe
+  // keeps the batch until the healer acknowledges it and resends it, with the
+  // same id and signals, after a reconnect. Redelivered signals are ignored by
+  // signal id, so a resend never counts twice.
+  uint64 batch_id = 3;
+}
+
+// The healer has handled every signal of a batch: stored, or rejected for
+// good (invalid, another patient's). With retry, at least one signal failed
+// for a reason that may pass (its incident was unavailable): the probe keeps
+// the batch and sends it again later.
+message BatchAck {
+  uint64 batch_id = 1;
+  uint32 accepted = 2;
+  uint32 rejected = 3;
+  bool retry = 4;
 }
 
 // ---- Treatments -----------------------------------------------------------

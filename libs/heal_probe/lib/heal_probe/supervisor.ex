@@ -49,8 +49,15 @@ defmodule HealProbe.Supervisor do
 
   defp link(opts, patient) do
     case Keyword.get(opts, :healer) do
-      nil -> []
-      healer -> [{HealProbe.Link, healer: healer, patient: patient, tls: Keyword.get(opts, :tls)}]
+      nil ->
+        []
+
+      healer ->
+        [
+          {HealProbe.Link,
+           [healer: healer, patient: patient, tls: Keyword.get(opts, :tls)] ++
+             Keyword.take(opts, [:max_pending])}
+        ]
     end
   end
 

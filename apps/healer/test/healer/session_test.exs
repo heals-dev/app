@@ -37,11 +37,15 @@ defmodule Healer.ProbeLink.SessionTest do
     s
   end
 
-  defp batch(signals, dropped \\ 0),
+  defp batch(signals, dropped \\ 0, batch_id \\ 0),
     do:
       msg(
         {:signals,
-         %V1.SignalBatch{signals: Enum.map(signals, &Convert.signal_to_wire/1), dropped: dropped}}
+         %V1.SignalBatch{
+           signals: Enum.map(signals, &Convert.signal_to_wire/1),
+           dropped: dropped,
+           batch_id: batch_id
+         }}
       )
 
   test "Hello gets a Welcome and registers the probe", %{patient: p} do
@@ -50,6 +54,7 @@ defmodule Healer.ProbeLink.SessionTest do
     assert w.session_id == s.session_id
     assert w.max_batch_size == 500
     assert w.heartbeat_seconds == 15
+    assert w.protocol_version == HealProtocol.version()
     assert [%{name: "restart_child"}] = s.remedies
 
     assert [{_, %{probe_kind: "beam", remedies: ["restart_child"]}}] =
@@ -154,5 +159,58 @@ defmodule Healer.ProbeLink.SessionTest do
 
     assert s.rejected == 1
     assert s.accepted == 2
+  end
+
+  describe "delivery acknowledgements" do
+    test "a batch with an id is acknowledged once stored; without an id it isn't", %{patient: p} do
+      s = ready(p)
+
+      {:cont, [%{body: {:batch_ack, ack}}], s} =
+        Session.handle(batch([signal(p), signal(p, %{subject: "y"})], 0, 7), s)
+
+      assert %V1.BatchAck{batch_id: 7, accepted: 2, rejected: 0, retry: false} = ack
+      assert length(Incidents.for_patient(p)) == 2
+      assert {:cont, [], _} = Session.handle(batch([signal(p)]), s)
+    end
+
+    test "a redelivered batch is acknowledged again but counted once", %{patient: p} do
+      s = ready(p)
+      signals = [signal(p), signal(p)]
+      {:cont, [%{body: {:batch_ack, _}}], s} = Session.handle(batch(signals, 0, 1), s)
+      {:cont, [%{body: {:batch_ack, again}}], _} = Session.handle(batch(signals, 0, 1), s)
+
+      assert %V1.BatchAck{batch_id: 1, retry: false} = again
+      assert [%{signal_count: 2}] = Incidents.for_patient(p)
+    end
+
+    test "signals rejected for good are acknowledged without a retry", %{patient: p} do
+      s = ready(p)
+      bad = %{Convert.signal_to_wire(signal(p)) | type: "heals.signal.weather"}
+      foreign = Convert.signal_to_wire(signal("someone-else"))
+      body = {:signals, %V1.SignalBatch{signals: [bad, foreign], batch_id: 3}}
+
+      assert {:cont, [%{body: {:batch_ack, %V1.BatchAck{rejected: 2, retry: false}}}], _} =
+               Session.handle(msg(body), s)
+    end
+
+    test "a signal whose incident is unavailable asks the probe to retry", %{patient: p} do
+      triage = Application.fetch_env!(:healer, :triage)
+      Application.put_env(:healer, :triage, Keyword.put(triage, :record_timeout_ms, 50))
+      on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+      s = ready(p)
+      {:cont, _, s} = Session.handle(batch([signal(p)]), s)
+
+      [{pid, _}] =
+        Registry.lookup(Healer.IncidentRegistry, {p, HealCore.Signal.fingerprint(signal(p))})
+
+      :sys.suspend(pid)
+
+      {:cont, [%{body: {:batch_ack, ack}}], _} =
+        Session.handle(batch([signal(p), signal(p, %{subject: "other"})], 0, 9), s)
+
+      :sys.resume(pid)
+      assert %V1.BatchAck{batch_id: 9, accepted: 1, rejected: 1, retry: true} = ack
+    end
   end
 end

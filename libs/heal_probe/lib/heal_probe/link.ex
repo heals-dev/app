@@ -8,6 +8,15 @@ defmodule HealProbe.Link do
   failure it reconnects with exponential backoff and jitter; the collector
   keeps buffering meanwhile.
 
+  **Delivery.** When the healer acknowledges batches (protocol 1.2, it says so
+  in `Welcome`), every batch carries a `batch_id` and stays pending until its
+  `BatchAck`. After a reconnect the pending batches are sent again, in order;
+  an ack with `retry` sends the batch again at the next heartbeat. The healer
+  ignores signals it already has, so a resend never counts twice. Pending
+  batches are bounded (`:max_pending`, default #{64}): past it the oldest is
+  dropped and reported in the next batch's `dropped`. They live in memory, so
+  a restart of the patient loses them.
+
   With `tls: [certfile:, keyfile:, cacertfile:]` the link uses mutual TLS: the
   certificate names this probe's patient, and the CA pins the healer. Without
   it the link is plaintext, which the healer only accepts on loopback.
@@ -23,6 +32,7 @@ defmodule HealProbe.Link do
   @max_queries 4
   @query_timeout 2_000
   @max_backoff 30_000
+  @max_pending 64
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -35,8 +45,13 @@ defmodule HealProbe.Link do
     end
   end
 
-  @doc "`:ready`, `:connecting` or `:disconnected`, and the session id."
-  @spec status() :: %{status: atom(), session_id: String.t() | nil}
+  @doc "`:ready`, `:connecting` or `:disconnected`, the session id, whether the healer acknowledges batches, and batches awaiting an ack."
+  @spec status() :: %{
+          status: atom(),
+          session_id: String.t() | nil,
+          acks: boolean(),
+          pending: non_neg_integer()
+        }
   def status, do: GenServer.call(__MODULE__, :status)
 
   @impl true
@@ -56,7 +71,14 @@ defmodule HealProbe.Link do
        session_id: nil,
        heartbeat_ms: 15_000,
        queries: %{},
-       backoff: @min_backoff
+       backoff: @min_backoff,
+       # Delivery acknowledgements (see moduledoc).
+       acks?: false,
+       next_batch: 1,
+       pending: %{},
+       resend: MapSet.new(),
+       lost: 0,
+       max_pending: Keyword.get(opts, :max_pending, @max_pending)
      }}
   end
 
@@ -64,19 +86,33 @@ defmodule HealProbe.Link do
   def handle_call({:send, signals, dropped}, _from, %{status: :ready} = s) do
     batch = %V1.SignalBatch{
       signals: Enum.map(signals, &Convert.signal_to_wire/1),
-      dropped: dropped
+      dropped: dropped + s.lost
     }
 
-    case transmit(s, {:signals, batch}) do
-      {:ok, s} -> {:reply, :ok, s}
-      {:error, reason, s} -> {:reply, {:error, reason}, s}
+    if s.acks? do
+      # From here the link owns the batch: it is sent again until acknowledged.
+      batch = %{batch | batch_id: s.next_batch}
+      s = %{s | next_batch: s.next_batch + 1, lost: 0} |> keep(batch)
+
+      case transmit(s, {:signals, batch}) do
+        {:ok, s} -> {:reply, :ok, s}
+        {:error, _reason, s} -> {:reply, :ok, s}
+      end
+    else
+      case transmit(%{s | lost: 0}, {:signals, batch}) do
+        {:ok, s} -> {:reply, :ok, s}
+        {:error, reason, s} -> {:reply, {:error, reason}, %{s | lost: s.lost + batch.dropped}}
+      end
     end
   end
 
   def handle_call({:send, _, _}, _from, s), do: {:reply, {:error, :not_connected}, s}
 
   def handle_call(:status, _from, s),
-    do: {:reply, %{status: s.status, session_id: s.session_id}, s}
+    do:
+      {:reply,
+       %{status: s.status, session_id: s.session_id, acks: s.acks?, pending: map_size(s.pending)},
+       s}
 
   @impl true
   def handle_info(:connect, %{status: :disconnected} = s) do
@@ -98,8 +134,29 @@ defmodule HealProbe.Link do
     hb = max(w.heartbeat_seconds, 1) * 1000
     Process.send_after(self(), :heartbeat, hb)
 
-    {:noreply,
-     %{s | status: :ready, session_id: w.session_id, heartbeat_ms: hb, backoff: @min_backoff}}
+    s = %{
+      s
+      | status: :ready,
+        session_id: w.session_id,
+        heartbeat_ms: hb,
+        backoff: @min_backoff,
+        acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
+    }
+
+    {:noreply, resend_pending(s)}
+  end
+
+  def handle_info({:reply, {:batch_ack, ack}}, s) do
+    if ack.retry and Map.has_key?(s.pending, ack.batch_id) do
+      {:noreply, %{s | resend: MapSet.put(s.resend, ack.batch_id)}}
+    else
+      {:noreply,
+       %{
+         s
+         | pending: Map.delete(s.pending, ack.batch_id),
+           resend: MapSet.delete(s.resend, ack.batch_id)
+       }}
+    end
   end
 
   def handle_info({:reply, {:refusal, r}}, s) do
@@ -146,7 +203,7 @@ defmodule HealProbe.Link do
     Process.send_after(self(), :heartbeat, s.heartbeat_ms)
 
     case transmit(s, {:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}}) do
-      {:ok, s} -> {:noreply, s}
+      {:ok, s} -> {:noreply, resend_retries(s)}
       {:error, _reason, s} -> {:noreply, s}
     end
   end
@@ -241,6 +298,57 @@ defmodule HealProbe.Link do
   end
 
   defp answer(s, _id, _result), do: s
+
+  # Bounded: past max_pending the oldest batch is given up and its signals are
+  # reported as dropped in the next batch.
+  defp keep(s, batch) do
+    s = %{s | pending: Map.put(s.pending, batch.batch_id, batch)}
+
+    if map_size(s.pending) > s.max_pending do
+      oldest = s.pending |> Map.keys() |> Enum.min()
+      {gone, pending} = Map.pop(s.pending, oldest)
+
+      Logger.warning(
+        "heal_probe: no ack for batch #{oldest}; #{length(gone.signals)} signals dropped"
+      )
+
+      %{
+        s
+        | pending: pending,
+          resend: MapSet.delete(s.resend, oldest),
+          lost: s.lost + length(gone.signals) + gone.dropped
+      }
+    else
+      s
+    end
+  end
+
+  # After Welcome: everything still pending goes again, oldest first. A healer
+  # that no longer acknowledges gets them once, without ids.
+  defp resend_pending(s) do
+    batches = s.pending |> Map.values() |> Enum.sort_by(& &1.batch_id)
+
+    s =
+      if s.acks?, do: %{s | resend: MapSet.new()}, else: %{s | pending: %{}, resend: MapSet.new()}
+
+    batches = if s.acks?, do: batches, else: Enum.map(batches, &%{&1 | batch_id: 0})
+    send_all(s, batches)
+  end
+
+  defp resend_retries(s) do
+    batches = s.resend |> Enum.sort() |> Enum.flat_map(&List.wrap(s.pending[&1]))
+    send_all(%{s | resend: MapSet.new()}, batches)
+  end
+
+  # Sends in order; stops at the first failure (the link is then reconnecting).
+  defp send_all(s, batches) do
+    Enum.reduce_while(batches, s, fn batch, acc ->
+      case transmit(acc, {:signals, batch}) do
+        {:ok, acc} -> {:cont, acc}
+        {:error, _reason, acc} -> {:halt, acc}
+      end
+    end)
+  end
 
   defp transmit(s, body) do
     {:ok, %{s | stream: GRPC.Stub.send_request(s.stream, %V1.ProbeMessage{body: body})}}

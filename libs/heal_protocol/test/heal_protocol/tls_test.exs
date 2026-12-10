@@ -14,18 +14,26 @@ defmodule HealProtocol.TLSTest do
     :public_key.pkix_test_data(%{server_chain: chain, client_chain: %{chain | peer: spec.()}})
   end
 
+  # The accepted socket is handed to the test process, so it stays open until
+  # the test has read the connection (a Task's sockets close when it ends).
   defp handshake(server_opts, client_opts) do
     {:ok, listen} = :ssl.listen(0, [reuseaddr: true] ++ server_opts)
     {:ok, {_, port}} = :ssl.sockname(listen)
+    test = self()
 
     server =
       Task.async(fn ->
         {:ok, socket} = :ssl.transport_accept(listen, 5_000)
-        :ssl.handshake(socket, 5_000)
+
+        with {:ok, socket} <- :ssl.handshake(socket, 5_000) do
+          :ok = :ssl.controlling_process(socket, test)
+          {:ok, socket}
+        end
       end)
 
     client = :ssl.connect(~c"localhost", port, client_opts, 5_000)
-    Task.await(server)
+    server_side = Task.await(server)
+    on_exit(fn -> with({:ok, s} <- server_side, do: :ssl.close(s)) end)
     :ssl.close(listen)
     client
   end

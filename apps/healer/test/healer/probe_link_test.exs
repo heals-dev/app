@@ -57,4 +57,19 @@ defmodule Healer.ProbeLinkTest do
     assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
              exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])
   end
+
+  test "a real probe's batch is acknowledged only once its signals are stored", %{patient: p} do
+    start_supervised!({HealProbe, patient: p, healer: "127.0.0.1:#{@port}", flush_ms: 20})
+    eventually(fn -> HealProbe.Link.status().status == :ready end)
+    assert HealProbe.Link.status().acks
+
+    {:ok, s} = HealCore.Signal.new(patient: p, kind: :crash, source: "acked")
+    HealProbe.Collector.push(s)
+
+    eventually(fn ->
+      HealProbe.Link.status().pending == 0 and Healer.Incidents.for_patient(p) != []
+    end)
+
+    assert [%{signal_count: 1}] = Healer.Incidents.for_patient(p)
+  end
 end

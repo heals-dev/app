@@ -11,7 +11,7 @@ defmodule HealProtocol do
     * `HealProtocol.Admission`: the ordered checks a probe runs before any remedy.
   """
 
-  @version "1.1"
+  @version "1.2"
 
   @doc "The protocol version this library speaks."
   @spec version() :: String.t()
