@@ -7,7 +7,7 @@ policy, and proves it. It starts with cheap, deterministic fixes and escalates
 to AI agents only when those run out. Agents propose; a deterministic executor
 acts. Built on Elixir/OTP, designed to run air-gapped.
 
-**Status: Phase 1 in progress.** Probes stream signals to the healer, which opens incidents. Kubernetes is next. Design docs live in [heals-dev/docs](https://github.com/heals-dev/docs) and the website in [heals-dev/homepage](https://github.com/heals-dev/homepage); locally they sit next to this repo (`../docs`, `../homepage`).
+**Status: Phase 1 in progress.** The BEAM probe and the Kubernetes probe stream signals to the healer, which opens incidents. Design docs live in [heals-dev/docs](https://github.com/heals-dev/docs) and the website in [heals-dev/homepage](https://github.com/heals-dev/homepage); locally they sit next to this repo (`../docs`, `../homepage`).
 
 ## Repository
 
@@ -19,6 +19,7 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `protocol/` | The language-neutral probe protocol: `.proto` schema, generated Go code, shared conformance vectors. |
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). Its probe streams signals to a local healer in dev. |
 | `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals. |
+| `examples/polyglot-shop` | Services in other languages to break and heal; `checkout` (Go) so far. |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 
 `apps/healer` is the healer: it receives probe streams over gRPC and turns signals into incidents in Postgres. Dependencies only point
@@ -55,6 +56,19 @@ tools/dev/see.sh                                         # terminal 2
 
 The crash loop becomes one crash incident plus a critical "supervisor gave
 up" incident, and the slow dependency becomes one incident of payment timeouts.
+
+On Kubernetes, with a Go service (uses its own `heals` kind cluster and
+kubeconfig, `~/.kube/heals-kind`; your current kubectl context is untouched):
+
+```sh
+tools/dev/kind.sh                 # once: cluster + polyglot-shop checkout service
+tools/dev/healer.sh               # terminal 1
+tools/dev/k8s-probe.sh            # terminal 2: heal-k8s
+tools/dev/k8s-break.sh crash      # terminal 3: or oom; "fix" restores it
+```
+
+A crash loop becomes one crash incident for `deployment/checkout` /
+`container/app` (OOM kills arrive with reason `OOMKilled`), plus a readiness incident.
 
 In Phase 1 a human still applies the fixes. Later phases detect, decide and apply those
 same remedies automatically, inside the guardrails in `heals-dev/docs`: `05-safety-and-guardrails.md`.

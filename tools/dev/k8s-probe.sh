@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Runs heal-k8s against the local heals kind cluster, streaming to the local healer.
+set -euo pipefail
+cd "$(dirname "$0")/../../probes/heal_k8s"
+exec go run ./cmd/heal-k8s --kubeconfig "${HEALS_KUBECONFIG:-$HOME/.kube/heals-kind}" --healer "127.0.0.1:${HEALS_PROBE_LINK_PORT:-7443}" "$@"

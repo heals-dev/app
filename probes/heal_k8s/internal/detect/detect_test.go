@@ -1,0 +1,223 @@
+package detect
+
+import (
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+var now = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+func ptr[T any](v T) *T { return &v }
+
+// pod builds a labelled pod owned by Deployment "checkout" (via its ReplicaSet).
+func pod(statuses ...corev1.ContainerStatus) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "checkout-7f9c-abcde",
+			Namespace: "shop",
+			Labels:    map[string]string{PatientLabel: "checkout", "pod-template-hash": "7f9c"},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: "ReplicaSet", Name: "checkout-7f9c", Controller: ptr(true)},
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: statuses},
+	}
+}
+
+func running(name string, restarts int32) corev1.ContainerStatus {
+	return corev1.ContainerStatus{Name: name, RestartCount: restarts, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+}
+
+func waitingFor(name, reason string, restarts int32) corev1.ContainerStatus {
+	return corev1.ContainerStatus{Name: name, RestartCount: restarts, Image: "shop/checkout:2", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}
+}
+
+func lastTerminated(cs corev1.ContainerStatus, reason string, code int32) corev1.ContainerStatus {
+	cs.LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: reason, ExitCode: code}}
+	return cs
+}
+
+func withReady(p *corev1.Pod, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	return p
+}
+
+func one(t *testing.T, got []Symptom) Symptom {
+	t.Helper()
+	if len(got) != 1 {
+		t.Fatalf("want 1 symptom, got %d: %v", len(got), got)
+	}
+	return got[0]
+}
+
+func TestWorkload(t *testing.T) {
+	p := pod()
+	if got := Workload(p); got != "deployment/checkout" {
+		t.Errorf("deployment pod: got %q", got)
+	}
+
+	p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "db", Controller: ptr(true)}}
+	if got := Workload(p); got != "statefulset/db" {
+		t.Errorf("statefulset pod: got %q", got)
+	}
+
+	p.Labels["pod-template-hash"] = "zzz" // a ReplicaSet without a matching hash: not a Deployment
+	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "standalone", Controller: ptr(true)}}
+	if got := Workload(p); got != "replicaset/standalone" {
+		t.Errorf("bare replicaset: got %q", got)
+	}
+
+	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "not-controller"}}
+	if got := Workload(p); got != "pod/checkout-7f9c-abcde" {
+		t.Errorf("no controller: got %q", got)
+	}
+}
+
+func TestRestartIsACrash(t *testing.T) {
+	old := pod(running("app", 2))
+	cur := pod(lastTerminated(running("app", 3), "Error", 1))
+
+	s := one(t, PodSymptoms(old, cur, now))
+	if s.Kind != "crash" || s.Source != "deployment/checkout" || s.Subject != "container/app" || s.Reason != "Error" {
+		t.Errorf("unexpected symptom: %+v", s)
+	}
+	if s.Patient != "checkout" || s.Namespace != "shop" || s.Severity != "error" || !s.At.Equal(now) {
+		t.Errorf("unexpected symptom fields: %+v", s)
+	}
+	if s.Data["exit_code"] != int32(1) || s.Data["restart_count"] != int32(3) {
+		t.Errorf("unexpected data: %v", s.Data)
+	}
+}
+
+func TestOOMKill(t *testing.T) {
+	s := one(t, PodSymptoms(pod(running("app", 0)), pod(lastTerminated(running("app", 1), "OOMKilled", 137)), now))
+	if s.Reason != "OOMKilled" || s.Data["oom"] != true {
+		t.Errorf("want an OOM crash, got %+v", s)
+	}
+}
+
+func TestRestartWithoutTerminationDetails(t *testing.T) {
+	s := one(t, PodSymptoms(pod(running("app", 0)), pod(running("app", 1)), now))
+	if s.Reason != "Restarted" {
+		t.Errorf("got %+v", s)
+	}
+}
+
+func TestFirstSightingIgnoresPastRestarts(t *testing.T) {
+	// The operator starts and sees a pod that restarted long ago: not a symptom now.
+	if got := PodSymptoms(nil, pod(running("app", 12)), now); len(got) != 0 {
+		t.Errorf("want nothing, got %v", got)
+	}
+}
+
+func TestFirstSightingReportsACurrentCrashLoop(t *testing.T) {
+	s := one(t, PodSymptoms(nil, pod(waitingFor("app", "CrashLoopBackOff", 5)), now))
+	if s.Kind != "crash" || s.Reason != "CrashLoopBackOff" {
+		t.Errorf("got %+v", s)
+	}
+}
+
+func TestStartFailuresAreReportedOnceOnEntry(t *testing.T) {
+	old := pod(running("app", 0))
+	cur := pod(waitingFor("app", "ImagePullBackOff", 0))
+
+	s := one(t, PodSymptoms(old, cur, now))
+	if s.Kind != "vital" || s.Reason != "ImagePullBackOff" || s.Data["image"] != "shop/checkout:2" {
+		t.Errorf("got %+v", s)
+	}
+	// Still failing for the same reason on the next update: not reported again.
+	if got := PodSymptoms(cur, pod(waitingFor("app", "ImagePullBackOff", 0)), now); len(got) != 0 {
+		t.Errorf("want nothing on repeat, got %v", got)
+	}
+	// A new container that can't start is reported on first sight.
+	one(t, PodSymptoms(nil, pod(waitingFor("app", "ErrImagePull", 0)), now))
+}
+
+func TestReadinessLost(t *testing.T) {
+	old := withReady(pod(running("app", 0)), true)
+	cur := withReady(pod(running("app", 0)), false)
+
+	s := one(t, PodSymptoms(old, cur, now))
+	if s.Kind != "vital" || s.Subject != "readiness" || s.Severity != "warning" {
+		t.Errorf("got %+v", s)
+	}
+	// Becoming ready, or staying not ready, is not a symptom.
+	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), true), now); len(got) != 0 {
+		t.Errorf("recovery should be quiet, got %v", got)
+	}
+	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), false), now); len(got) != 0 {
+		t.Errorf("still not ready should be quiet, got %v", got)
+	}
+}
+
+func TestUnlabelledPodsAreIgnored(t *testing.T) {
+	p := pod(waitingFor("app", "CrashLoopBackOff", 9))
+	delete(p.Labels, PatientLabel)
+	if got := PodSymptoms(nil, p, now); got != nil {
+		t.Errorf("want nil, got %v", got)
+	}
+}
+
+func TestEveryReplicaSharesOneSource(t *testing.T) {
+	a, b := pod(running("app", 0)), pod(running("app", 0))
+	b.Name = "checkout-7f9c-zzzzz"
+	sa := one(t, PodSymptoms(a, pod(running("app", 1)), now))
+	nb := pod(running("app", 1))
+	nb.Name = b.Name
+	sb := one(t, PodSymptoms(b, nb, now))
+	if sa.Source != sb.Source || sa.Subject != sb.Subject {
+		t.Errorf("replicas differ: %q/%q vs %q/%q", sa.Source, sa.Subject, sb.Source, sb.Subject)
+	}
+}
+
+func deployment(stuck bool) *appsv1.Deployment {
+	d := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "checkout", Namespace: "shop",
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "4"},
+		},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{PatientLabel: "checkout"}}}},
+	}
+	if stuck {
+		d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Reason: "ProgressDeadlineExceeded"}}
+	}
+	return d
+}
+
+func TestStuckRollout(t *testing.T) {
+	s := one(t, DeploymentSymptoms(deployment(false), deployment(true), now))
+	if s.Kind != "vital" || s.Source != "deployment/checkout" || s.Subject != "rollout" || s.Data["revision"] != "4" {
+		t.Errorf("got %+v", s)
+	}
+	// Reported once, not on every update while stuck.
+	if got := DeploymentSymptoms(deployment(true), deployment(true), now); got != nil {
+		t.Errorf("want nil, got %v", got)
+	}
+	// A healthy rollout, or an unlabelled one, says nothing.
+	if got := DeploymentSymptoms(nil, deployment(false), now); got != nil {
+		t.Errorf("healthy: got %v", got)
+	}
+	d := deployment(true)
+	d.Spec.Template.Labels = nil
+	if got := DeploymentSymptoms(nil, d, now); got != nil {
+		t.Errorf("unlabelled: got %v", got)
+	}
+	// The label may sit on the Deployment itself.
+	d.Labels = map[string]string{PatientLabel: "checkout"}
+	one(t, DeploymentSymptoms(nil, d, now))
+}
+
+func TestSymptomString(t *testing.T) {
+	s := Symptom{Patient: "p", Namespace: "n", Source: "deployment/x", Subject: "container/a", Kind: "crash", Reason: "Error"}
+	if got := s.String(); got != "p n/deployment/x container/a crash Error" {
+		t.Errorf("got %q", got)
+	}
+}
