@@ -5,14 +5,13 @@ package conformance
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"os"
-	"strings"
 	"testing"
 
+	"github.com/interposed/afaik/protocol/fingerprint"
 	afaikv1 "github.com/interposed/afaik/protocol/gen/go/afaik/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -43,15 +42,9 @@ func load(t *testing.T) vectors {
 	return v
 }
 
-// Fingerprint is the protocol's language-neutral rule (docs/14-protocol.md).
-func Fingerprint(patient, kind, source, subject string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{patient, kind, source, subject}, "\x1f")))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
 func TestFingerprints(t *testing.T) {
 	for _, f := range load(t).Fingerprints {
-		if got := Fingerprint(f.Patient, f.Kind, f.Source, f.Subject); got != f.Fingerprint {
+		if got := fingerprint.Of(f.Patient, f.Kind, f.Source, f.Subject); got != f.Fingerprint {
 			t.Errorf("%s/%s: got %s, want %s", f.Patient, f.Source, got, f.Fingerprint)
 		}
 	}
