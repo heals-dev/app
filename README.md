@@ -50,7 +50,7 @@ See it work end to end:
 
 ```sh
 tools/dev/healer.sh                                      # terminal 1
-cd patients/patient_zero && mix run ../../tools/dev/see.exs   # terminal 2
+tools/dev/see.sh                                         # terminal 2
 ```
 
 The crash loop becomes one crash incident plus a critical "supervisor gave

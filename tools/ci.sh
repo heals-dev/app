@@ -2,6 +2,7 @@
 # Runs the same checks as CI for every Mix project in the repo, or for the
 # projects given as arguments: tools/ci.sh libs/heal_core
 set -euo pipefail
+source "$(dirname "$0")/dev/env.sh"
 cd "$(dirname "$0")/.."
 
 projects=("$@")

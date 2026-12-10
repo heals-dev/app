@@ -1,6 +1,6 @@
 # Phase 1 demo: break patient zero and watch the healer open incidents.
 #   terminal 1: tools/dev/healer.sh
-#   terminal 2: cd patients/patient_zero && mix run ../../tools/dev/see.exs
+#   terminal 2: tools/dev/see.sh
 :logger.set_handler_config(:default, :level, :none)
 
 wait = fn f, n ->
@@ -17,4 +17,3 @@ Process.sleep(4_000)
 HealProbe.Collector.flush()
 
 IO.puts("probe sent #{HealProbe.Collector.stats().sent} signals")
-IO.puts("open incidents: docker exec afaik-dev-postgres-1 psql -U afaik -d afaik_dev -c \"select kind, source, severity, signal_count from incidents where status = 'open'\"")

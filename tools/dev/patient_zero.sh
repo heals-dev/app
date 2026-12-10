@@ -9,5 +9,6 @@
 # gives full remote code execution to anyone who has the cookie. Production
 # uses mTLS and a narrow protocol instead (docs/09-security-model.md).
 set -euo pipefail
+source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../../patients/patient_zero"
-exec iex --sname patient_zero --cookie "${AFAIK_DEV_COOKIE:-afaik-dev-only}" -S mix
+iex --sname patient_zero --cookie "${AFAIK_DEV_COOKIE:-afaik-dev-only}" -S mix
