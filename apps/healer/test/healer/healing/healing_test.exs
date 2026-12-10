@@ -39,6 +39,16 @@ defmodule Healer.HealingTest do
     %{patient: p}
   end
 
+  # Tests that act during the settle window need it wide enough to see
+  # "verifying" reliably, even on a busy machine.
+  defp settle(ms) do
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.put(Application.fetch_env!(:healer, :healing), :settle_ms, ms)
+    )
+  end
+
   defp runbook(patient, steps, source \\ "e2e") do
     Application.put_env(:healer, :runbooks, [
       %{name: "test/#{source}", patient: patient, kind: "crash", source: source, steps: steps}
@@ -94,6 +104,7 @@ defmodule Healer.HealingTest do
   end
 
   test "a patient that fails again during the settle window is rolled back", %{patient: p} do
+    settle(2_000)
     runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "bump", params: %{"by" => 2}}])
     connect(p)
     crash(p)
@@ -145,6 +156,7 @@ defmodule Healer.HealingTest do
   end
 
   test "a rollback that fails freezes the patient", %{patient: p} do
+    settle(2_000)
     runbook(p, [%{remedy: "bump", params: %{}}])
     connect(p)
     TestRemedies.fail_undo()

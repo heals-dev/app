@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(pwd)
-cd examples/polyglot-shop/checkout
+# checkout lives in the Go SDK's repository, next to this one.
+cd "${HEALS_SDK_GO:-../sdk-go}"
 PORT="${PORT:-18080}" FAULT=gateway HEALS_HEALER="127.0.0.1:${HEALS_PROBE_LINK_PORT:-7443}" \
-  HEALS_HEALER_KEY="$root/tools/dev/keys/healer.pub.json" exec go run .
+  HEALS_HEALER_KEY="$root/tools/dev/keys/healer.pub.json" exec go run ./examples/checkout

@@ -11,7 +11,10 @@ if ! kind get clusters | grep -qx heals; then
   kind create cluster --name heals --kubeconfig "$KC" --wait 120s
 fi
 
-docker build -q -t heals/checkout:dev -f examples/polyglot-shop/checkout/Dockerfile .
+# checkout lives in the Go SDK's repository, next to this one.
+SDK_GO="${HEALS_SDK_GO:-../sdk-go}"
+[ -d "$SDK_GO" ] || { echo "kind.sh: the checkout example is in heals-dev/sdk-go; clone it next to app (or set HEALS_SDK_GO)" >&2; exit 1; }
+docker build -q -t heals/checkout:dev -f "$SDK_GO/examples/checkout/Dockerfile" "$SDK_GO"
 kind load docker-image heals/checkout:dev --name heals
 kubectl --kubeconfig "$KC" apply -f examples/polyglot-shop/k8s/checkout.yaml
 kubectl --kubeconfig "$KC" -n shop rollout status deployment/checkout --timeout=120s
