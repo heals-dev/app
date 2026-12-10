@@ -74,11 +74,17 @@ defmodule HealCore.Signal do
   A stable fingerprint for correlating signals: the same patient, kind,
   source and subject always give the same fingerprint, whatever the id, time,
   severity or data.
+
+  The rule is language-neutral so every probe and SDK computes the same value
+  (`docs/14-protocol.md`): the first 16 hex characters of the SHA-256 of
+  `patient`, `kind`, `source` and `subject` as strings, joined by the unit
+  separator `0x1F`. Atoms become their string form (`PatientZero.Worker`
+  becomes `"Elixir.PatientZero.Worker"`) and a missing subject is `""`.
   """
   @spec fingerprint(t()) :: String.t()
   def fingerprint(%__MODULE__{} = s) do
-    {s.patient, s.kind, s.source, s.subject}
-    |> :erlang.term_to_binary([:deterministic])
+    [s.patient, s.kind, s.source, s.subject || ""]
+    |> Enum.map_join(<<0x1F>>, &to_string/1)
     |> then(&:crypto.hash(:sha256, &1))
     |> Base.encode16(case: :lower)
     |> binary_part(0, 16)

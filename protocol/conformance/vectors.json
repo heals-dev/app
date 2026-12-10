@@ -1,0 +1,270 @@
+{
+  "about": "AFAIK probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
+  "admission": [
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "ok",
+      "name": "admitted"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQAJLiINk+QbtjgtZGp2vT1luj155lb4WtOPGG2kdvnoTbmaZ5Lrud0yQ8FVXIrQ7poCs4POxMfnNSKmWSWLBZQc=",
+      "expect": "bad_signature",
+      "name": "tampered payload"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIMc29tZW9uZS1lbHNlGkACS4iDZPkG7Y4LWRqdr09Zbo9eeZW+FrTjxhtpHb56E25mmeS67ndMkPBVVyK0O6aArODzsTH5zUiplkliwWUH",
+      "expect": "bad_signature",
+      "name": "unknown key id"
+    },
+    {
+      "context": {
+        "kill_switch": true,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "other",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": false,
+        "within_limits": true
+      },
+      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQAJLiINk+QbtjgtZGp2vT1luj155lb4WtOPGG2kdvnoTbmaZ5Lrud0yQ8FVXIrQ7poCs4POxMfnNSKmWSWLBZQc=",
+      "expect": "bad_signature",
+      "name": "bad signature wins over every other failure"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "payments",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "patient_mismatch",
+      "name": "wrong patient"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "payments",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAVnCqbcttdWn5qVspMPj5f8lNC1LPQ1I/9eROjpeXVm+kXikmGq2pB/5R46WG2irE1UbCRGQNhqX0lR0mOBgPBg==",
+      "expect": "patient_mismatch",
+      "name": "wrong patient wins over expiry"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAVnCqbcttdWn5qVspMPj5f8lNC1LPQ1I/9eROjpeXVm+kXikmGq2pB/5R46WG2irE1UbCRGQNhqX0lR0mOBgPBg==",
+      "expect": "expired",
+      "name": "expired"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgi2qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAsOMqz+lUOJ3mr4Cqs65soiddFdDGFf8JKv0+7a7HhxTLspUdLYM0OfaHqDvZgZhGfB6fdiKClllmV54v0KmIBw==",
+      "expect": "ok",
+      "name": "expired within the 30 s skew is still admitted"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [
+          "32cd21a04443fe11c0ea1d2257067306"
+        ],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "replay",
+      "name": "replayed nonce"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkUKBHRyLTEaCGNoZWNrb3V0IAEqDWRyb3BfZGF0YWJhc2UyAEIGCLuo6tgGSgYI/Kjq2AZSEDLNIaBEQ/4RwOodIlcGcwYSEGNvbmZvcm1hbmNlLXRlc3QaQM3S75R0sZ1TCqU4eGBSiWzbPpt1vQH8KWWxNiuB79YeDDeJP1aY+QSd4baj4fcqwpwNc2Gh60Tn/TC4pmxAHgs=",
+      "expect": "unknown_remedy",
+      "name": "remedy not registered"
+    },
+    {
+      "context": {
+        "kill_switch": true,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "kill_switch",
+      "name": "kill switch on"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": true,
+        "within_limits": false
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "rate_limited",
+      "name": "over local limits"
+    },
+    {
+      "context": {
+        "kill_switch": false,
+        "now": "2026-12-10T12:00:00Z",
+        "patient": "checkout",
+        "registered": [
+          "quarantine_message",
+          "restart_pod"
+        ],
+        "seen_nonces_hex": [],
+        "valid_params": false,
+        "within_limits": true
+      },
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "expect": "invalid_params",
+      "name": "remedy rejects its params"
+    }
+  ],
+  "admission_order": [
+    "bad_signature",
+    "patient_mismatch",
+    "expired",
+    "replay",
+    "unknown_remedy",
+    "kill_switch",
+    "rate_limited",
+    "invalid_params"
+  ],
+  "fingerprints": [
+    {
+      "fingerprint": "6751928d5520a22d",
+      "kind": "crash",
+      "patient": "checkout",
+      "source": "pod/checkout-7f9",
+      "subject": "order-1"
+    },
+    {
+      "fingerprint": "16824bde34f29514",
+      "kind": "crash",
+      "patient": "checkout",
+      "source": "pod/checkout-7f9",
+      "subject": ""
+    },
+    {
+      "fingerprint": "451f54156180bd01",
+      "kind": "supervisor_gave_up",
+      "patient": "patient_zero",
+      "source": "Elixir.PatientZero.Orders.Supervisor",
+      "subject": ""
+    },
+    {
+      "fingerprint": "a47d60687dec2dfe",
+      "kind": "vital",
+      "patient": "payments",
+      "source": "db_pool",
+      "subject": "primary"
+    }
+  ],
+  "key_id": "conformance-test",
+  "public_key_hex": "1996fea76e166439dd5c2688ff7f9b5dcc21faff3f489e38ff6685cc07f00f4e"
+}

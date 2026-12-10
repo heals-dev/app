@@ -297,6 +297,10 @@ probe ↔ Heartbeat         every 15 s; silence makes verdicts unknown</code></p
         </tbody>
       </table></div>
       <p>A compromised healer can only ask for remedies the app registered, at the rate the app allows. Signing keys are separate from TLS keys, so an in-cluster relay can forward streams but can't forge treatments.</p>
+      <h3>Fingerprints</h3>
+      <p>Every language computes the same fingerprint: the first 16 hex characters of SHA-256 over patient, kind, source and subject as strings, joined by the byte <code>0x1F</code>.</p>
+      <h3>What exists today</h3>
+      <p><span class="ok-t">Available now:</span> the schema (<code>protocol/afaik/v1/probe.proto</code>), generated Go and Elixir code, Ed25519 signing, the ordered admission checks, and shared conformance vectors that Elixir and Go both pass. The gRPC transport comes with the healer.</p>
     </section>
 
     <section id="signals-incidents" data-group="Concepts" data-status="now">
@@ -902,6 +906,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
     <section id="changelog" data-group="Project" data-status="now">
       <h2>Changelog</h2>
       <ul>
+        <li><b>10 Dec 2026:</b> probe protocol v1: schema, signing, admission checks, cross-language vectors.</li>
         <li><b>10 Dec 2026:</b> any stack: Kubernetes first, language-neutral protocol, SDKs in Phase 2, polyglot playground.</li>
         <li><b>10 Dec 2026:</b> docs rewritten as the product handbook, with scope per section.</li>
         <li><b>10 Dec 2026:</b> remedies carry a <code>domain</code>.</li>

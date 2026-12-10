@@ -48,8 +48,11 @@ probe ◄►Heartbeat──────────► healer        every 15 s;
   `afaik.signal.drift`, `afaik.signal.security`), `subject`, `time`
 - extensions: `patient`, `severity`, `fingerprint`
 - `data`: a JSON object (`google.protobuf.Struct`)
-- The probe sends a fingerprint; the healer recomputes it with the same rule
-  (patient, kind, source, subject) and uses its own.
+- The probe sends a fingerprint; the healer recomputes it and uses its own.
+- **Fingerprint rule:** the first 16 hex characters of SHA-256 over
+  `patient`, `kind`, `source` and `subject` as strings, joined by the unit
+  separator `0x1F`; a missing subject is the empty string. Elixir atoms use
+  their string form (`"Elixir.PatientZero.Worker"`).
 
 **TreatmentRequest**: a `SignedEnvelope` around a `TreatmentStep`
 - envelope: `payload` (the serialized step), `key_id`, `signature` (Ed25519)
@@ -104,3 +107,13 @@ the app allows.
 - `Hello` carries the version; the healer refuses a major version it doesn't
   speak, with a clear error.
 - One conformance suite in `protocol/` checks every probe and SDK.
+
+## In the repository
+
+| Path | What |
+|---|---|
+| `protocol/afaik/v1/probe.proto` | The schema |
+| `protocol/gen.sh` | Regenerates Go (`protocol/gen/go`) and Elixir (`libs/heal_protocol/lib/afaik`) code |
+| `libs/heal_protocol` | Elixir: conversions, Ed25519 signing, admission checks |
+| `protocol/conformance/vectors.json` | Shared vectors: fingerprints and 13 admission cases, from a public test key |
+| `protocol/conformance/*_test.go` | Go reads the same vectors |

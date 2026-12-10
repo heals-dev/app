@@ -1,0 +1,173 @@
+defmodule HealProtocol.ConvertTest do
+  use ExUnit.Case, async: true
+
+  alias Afaik.V1
+  alias HealCore.Signal
+  alias HealProtocol.{Convert, Envelope, JSON}
+
+  setup do
+    {:ok, s} =
+      Signal.new(%{
+        patient: :patient_zero,
+        kind: :supervisor_gave_up,
+        source: PatientZero.Orders.Supervisor,
+        subject: "orders",
+        severity: :error,
+        at: ~U[2026-12-10 12:00:00.123456Z],
+        data: %{restarts: 3, reason: :shutdown, nested: %{ok: true, list: [1, "a", nil]}}
+      })
+
+    %{signal: s}
+  end
+
+  test "a signal round-trips through the wire, encoded and decoded", %{signal: s} do
+    wire = Convert.signal_to_wire(s)
+    assert wire.type == "afaik.signal.supervisor_gave_up"
+    assert wire.severity == :SEVERITY_ERROR
+    assert wire.fingerprint == Signal.fingerprint(s)
+
+    decoded = wire |> V1.Signal.encode() |> V1.Signal.decode()
+    assert {:ok, back} = Convert.signal_from_wire(decoded)
+
+    assert back.id == s.id
+    assert back.at == s.at
+    assert back.kind == :supervisor_gave_up
+    assert back.patient == "patient_zero"
+    assert back.source == "Elixir.PatientZero.Orders.Supervisor"
+
+    assert back.data == %{
+             "restarts" => 3.0,
+             "reason" => "shutdown",
+             "nested" => %{"ok" => true, "list" => [1.0, "a", nil]}
+           }
+
+    # The language-neutral rule: the healer gets the same fingerprint back.
+    assert Signal.fingerprint(back) == Signal.fingerprint(s)
+  end
+
+  test "a missing subject stays missing", %{signal: s} do
+    {:ok, back} =
+      s |> Map.put(:subject, nil) |> Convert.signal_to_wire() |> Convert.signal_from_wire()
+
+    assert back.subject == nil
+  end
+
+  test "unknown types, severities and missing times are refused, not guessed", %{signal: s} do
+    wire = Convert.signal_to_wire(s)
+
+    assert {:error, {:invalid, :type, "afaik.signal.weather"}} =
+             Convert.signal_from_wire(%{wire | type: "afaik.signal.weather"})
+
+    assert {:error, {:invalid, :severity, :SEVERITY_UNSPECIFIED}} =
+             Convert.signal_from_wire(%{wire | severity: :SEVERITY_UNSPECIFIED})
+
+    assert {:error, {:invalid, :time, nil}} = Convert.signal_from_wire(%{wire | time: nil})
+    assert {:error, {:invalid, :patient, ""}} = Convert.signal_from_wire(%{wire | patient: ""})
+  end
+
+  test "a remedy descriptor round-trips, and its name stays a string" do
+    {:ok, d} = HealCore.Remedy.descriptor(HealProbe.Remedy.RestartChild)
+    wire = Convert.descriptor_to_wire(d, ~s({"type":"object"}))
+    decoded = wire |> V1.RemedyDescriptor.encode() |> V1.RemedyDescriptor.decode()
+
+    assert {:ok, back} = Convert.descriptor_from_wire(decoded)
+    assert back.name == "restart_child"
+    assert Map.drop(back, [:name, :params_schema]) == Map.drop(d, [:name])
+    assert back.params_schema == ~s({"type":"object"})
+  end
+
+  test "bad descriptors are refused with the field named" do
+    {:ok, d} = HealCore.Remedy.descriptor(HealProbe.Remedy.RestartChild)
+    wire = Convert.descriptor_to_wire(d)
+
+    assert {:error, {:invalid, :domain, :DOMAIN_UNSPECIFIED}} =
+             Convert.descriptor_from_wire(%{wire | domain: :DOMAIN_UNSPECIFIED})
+
+    assert {:error, {:invalid, :level, 7}} = Convert.descriptor_from_wire(%{wire | level: 7})
+    assert {:error, {:invalid, :name, ""}} = Convert.descriptor_from_wire(%{wire | name: ""})
+
+    assert {:error, {:invalid, :description, ""}} =
+             Convert.descriptor_from_wire(%{wire | description: ""})
+
+    assert {:error, {:invalid, :reversibility, _}} =
+             Convert.descriptor_from_wire(%{wire | reversibility: :REVERSIBILITY_UNSPECIFIED})
+
+    assert {:error, {:invalid, :blast_radius, _}} =
+             Convert.descriptor_from_wire(%{wire | blast_radius: :BLAST_RADIUS_UNSPECIFIED})
+  end
+
+  test "JSON structs carry every JSON type" do
+    term = %{"s" => "x", "n" => 1.5, "b" => false, "z" => nil, "l" => [true, %{"k" => "v"}]}
+    assert term |> JSON.to_struct() |> JSON.from_struct() == term
+    assert JSON.from_struct(nil) == %{}
+
+    assert JSON.from_struct(%Google.Protobuf.Struct{
+             fields: %{"x" => %Google.Protobuf.Value{kind: nil}}
+           }) == %{"x" => nil}
+  end
+
+  test "envelopes verify only with the pinned key, and only untampered" do
+    keys = Envelope.generate_keypair()
+    other = Envelope.generate_keypair()
+    step = %V1.TreatmentStep{treatment_id: "t", patient: "p", remedy: "r", nonce: "n"}
+    env = Envelope.sign(step, "k1", keys.private)
+
+    assert {:ok, ^step} = Envelope.verify(env, %{"k1" => keys.public})
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k1" => other.public})
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k2" => keys.public})
+
+    assert {:error, :bad_signature} =
+             Envelope.verify(%{env | signature: "short"}, %{"k1" => keys.public})
+
+    assert {:error, :bad_signature} =
+             Envelope.verify(%{env | payload: env.payload <> "x"}, %{"k1" => keys.public})
+
+    assert {:error, :bad_signature} = Envelope.verify(:not_an_envelope, %{})
+  end
+
+  test "a validly signed payload that isn't a step is still a bad signature" do
+    keys = Envelope.generate_keypair()
+    junk = <<255, 255, 255>>
+
+    env = %V1.SignedEnvelope{
+      payload: junk,
+      key_id: "k",
+      signature: :crypto.sign(:eddsa, :none, junk, [keys.private, :ed25519])
+    }
+
+    assert {:error, :bad_signature} = Envelope.verify(env, %{"k" => keys.public})
+  end
+
+  test "protocol version compatibility is by major version" do
+    assert HealProtocol.version() == "1.0"
+    assert HealProtocol.compatible?("1.0")
+    assert HealProtocol.compatible?("1.7")
+    refute HealProtocol.compatible?("2.0")
+    refute HealProtocol.compatible?("")
+  end
+
+  test "rejection reasons map to wire enums" do
+    assert HealProtocol.Admission.to_wire(:bad_signature) == :REJECT_REASON_BAD_SIGNATURE
+    assert HealProtocol.Admission.to_wire(:invalid_params) == :REJECT_REASON_INVALID_PARAMS
+  end
+
+  test "a step whose expiry is missing is never admitted" do
+    keys = Envelope.generate_keypair()
+
+    env =
+      Envelope.sign(%V1.TreatmentStep{patient: "p", remedy: "r", nonce: "n"}, "k", keys.private)
+
+    ctx = %{
+      keys: %{"k" => keys.public},
+      patient: "p",
+      now: DateTime.utc_now(),
+      seen_nonce?: fn _ -> false end,
+      registered?: fn _ -> true end,
+      kill_switch?: false,
+      within_limits?: fn _ -> true end,
+      validate: fn _ -> :ok end
+    }
+
+    assert {:reject, :expired} = HealProtocol.Admission.admit(env, ctx)
+  end
+end

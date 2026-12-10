@@ -7,7 +7,7 @@ policy, and proves it. It starts with cheap, deterministic fixes and escalates
 to AI agents only when those run out. Agents propose; a deterministic executor
 acts. Built on Elixir/OTP, designed to run air-gapped.
 
-**Status: Phase 0 (skeleton).** Design docs are in [`docs/`](docs/README.md).
+**Status: Phase 1 in progress (protocol done).** Design docs are in [`docs/`](docs/README.md).
 
 ## Repository
 
@@ -15,6 +15,8 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 |------|------------|
 | `libs/heal_core` | Shared types: signals, the remedy behaviour, treatments, verdicts. No runtime deps. |
 | `libs/heal_probe` | The thin probe a patient embeds. Phase 0: the remedy allow-list and local remedy runs. |
+| `libs/heal_protocol` | The probe protocol for Elixir: generated messages, conversions, Ed25519 signing, admission checks. |
+| `protocol/` | The language-neutral probe protocol: `.proto` schema, generated Go code, shared conformance vectors. |
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 | `docs/` | Vision, architecture, security model, ADRs, and the project atlas. |

@@ -60,9 +60,26 @@ defmodule HealCore.SignalEdgeTest do
     refute Signal.fingerprint(base) == Signal.fingerprint(other_kind)
   end
 
-  test "an atom name and the same name as a string are different patients" do
+  test "an atom and its string form give the same fingerprint, so every language agrees" do
     {:ok, atom} = Signal.new(@valid)
     {:ok, string} = Signal.new(Map.put(@valid, :patient, "patient_zero"))
-    refute Signal.fingerprint(atom) == Signal.fingerprint(string)
+    assert Signal.fingerprint(atom) == Signal.fingerprint(string)
+  end
+
+  test "the fingerprint follows the documented, language-neutral rule" do
+    {:ok, s} =
+      Signal.new(%{
+        patient: "checkout",
+        kind: :crash,
+        source: "pod/checkout-7f9",
+        subject: "order-1"
+      })
+
+    expected =
+      :crypto.hash(:sha256, "checkout\x1Fcrash\x1Fpod/checkout-7f9\x1Forder-1")
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 16)
+
+    assert Signal.fingerprint(s) == expected
   end
 end

@@ -1,0 +1,25 @@
+defmodule HealProtocol do
+  @moduledoc """
+  The AFAIK probe protocol, v1, for Elixir (`docs/14-protocol.md`).
+
+    * `Afaik.V1.*`: messages generated from `protocol/afaik/v1/probe.proto`.
+      Don't edit them; run `protocol/gen.sh`.
+    * `HealProtocol.Convert`: between `HealCore` types and wire messages.
+    * `HealProtocol.Envelope`: Ed25519 signing and verification of treatment steps.
+    * `HealProtocol.Admission`: the ordered checks a probe runs before any remedy.
+  """
+
+  @version "1.0"
+
+  @doc "The protocol version this library speaks."
+  @spec version() :: String.t()
+  def version, do: @version
+
+  @doc "Whether a peer's `protocol_version` is compatible (same major version)."
+  @spec compatible?(String.t()) :: boolean()
+  def compatible?(peer) when is_binary(peer) do
+    [major | _] = String.split(peer, ".", parts: 2)
+    [ours | _] = String.split(@version, ".", parts: 2)
+    major != "" and major == ours
+  end
+end

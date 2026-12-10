@@ -19,7 +19,7 @@ healer: the crash loop heals with `quarantine_message` + `restart_child`.
 
 ## Phase 1 — See, on any stack
 
-- Probe protocol v1 in `protocol/` (protobuf), per `14-protocol.md`
+- ✅ Probe protocol v1 in `protocol/` (protobuf), per `14-protocol.md`: schema, Go and Elixir code, signing, admission checks, cross-language vectors
 - `apps/healer`: protocol endpoint, ingest, triage, one process per incident, incidents stored
 - BEAM probe collector: crashes, supervisors giving up, telemetry → signals
 - `probes/heal_k8s` (Go): watches pods, events and rollouts → signals

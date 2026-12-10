@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [libs/heal_core, libs/heal_probe, patients/patient_zero]
+        project: [libs/heal_core, libs/heal_probe, libs/heal_protocol, patients/patient_zero]
     env:
       MIX_ENV: test
     steps:
@@ -41,3 +41,15 @@ jobs:
           key: mix-${{ matrix.project }}-${{ hashFiles('.tool-versions', format('{0}/mix.lock', matrix.project)) }}
 
       - run: tools/ci.sh ${{ matrix.project }}
+
+  protocol-go:
+    name: protocol (Go)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: protocol/go.mod
+      - run: tools/ci.sh protocol

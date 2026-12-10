@@ -5,13 +5,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 projects=("$@")
-[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe patients/patient_zero)
+[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe libs/heal_protocol patients/patient_zero protocol)
 
 for p in "${projects[@]}"; do
   echo "==> $p"
+  if [ -f "$p/go.mod" ]; then
+    (
+      cd "$p"
+      test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt: files need formatting"; exit 1; }
+      go vet ./...
+      go test ./...
+    )
+    continue
+  fi
   (
     cd "$p"
     mix deps.get --check-locked
+    mix hex.audit
     mix format --check-formatted
     mix compile --warnings-as-errors --force
     mix credo --strict
