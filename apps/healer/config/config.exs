@@ -91,6 +91,16 @@ config :healer, :runbooks, [
     reason: "checkout is crash-looping: return the deployment to its previous revision.",
     steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
   }
+  # A flag remedy (heal-k8s set_flag, flagd ConfigMap labelled for the patient):
+  # turn a new code path off when it starts failing. Kept as an example.
+  # %{
+  #   name: "checkout/new_flow_failing",
+  #   patient: "checkout",
+  #   kind: "crash",
+  #   source: "deployment/checkout",
+  #   steps: [%{remedy: "set_flag",
+  #             params: %{"configmap" => "checkout-flags", "flag" => "new-checkout", "variant" => "off"}}]
+  # }
 ]
 
 if config_env() == :test do

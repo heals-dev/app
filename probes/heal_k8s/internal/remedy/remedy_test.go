@@ -66,7 +66,7 @@ func TestCatalogueAndDescriptors(t *testing.T) {
 			t.Errorf("%s: incomplete descriptor", d.GetName())
 		}
 	}
-	if strings.Join(names, ",") != "restart_rollout,rollback_rollout,scale" {
+	if strings.Join(names, ",") != "restart_rollout,rollback_rollout,scale,set_flag" {
 		t.Fatalf("catalogue: %v", names)
 	}
 }
