@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>afaik</title>
+<meta name="claude:search" content="Landing page for afaik, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with three switchable versions for platform teams, security leaders and Elixir developers. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE calm product page for careful buyers; few words, no hype
+   IDEA the product's own artefacts are the picture: an incident log, a signed evidence record, a code session
+   PICTURE one large artefact card per version, full width under the headline
+   COLOUR white ground, ink, one signal green for actions and "healed", mist panels; same at night
+   TYPE Space Grotesk 600 headlines + Inter text + JetBrains Mono for records and code
+   LAYOUT bar, headline + one sentence + two actions, artefact card full width, three points in a row, loop strip, closing line; phone stacks */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0f0c);--ink:light-dark(#0b0b10,#e8efe9);--mute:light-dark(#555b63,#9aa79f);--rule:light-dark(#e3e8e5,#1f2a24);--panel:light-dark(#f6f8f7,#111813);--green:light-dark(#00804a,#3fd18f);--btn:light-dark(#0b0b10,#e8efe9);--btnink:light-dark(#ffffff,#0a0f0c);--warn:light-dark(#b4441f,#ff8a6a)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+.wrap{max-width:1120px;margin:0 auto;padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+header.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:22px;padding-bottom:22px}
+.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;display:flex;align-items:center;gap:8px}
+.mark i{width:10px;height:10px;border-radius:50%;background:var(--green);display:inline-block}
+nav.links{display:flex;gap:4px;flex-wrap:wrap}
+nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px 10px;border-radius:6px}
+nav.links a:hover,nav.links a:focus-visible{color:var(--ink);background:var(--panel);outline:none}
+.hero{padding-top:clamp(32px,7vw,88px);padding-bottom:clamp(28px,4vw,44px)}
+h1{font:600 clamp(36px,5.6vw,60px)/1.04 "Space Grotesk",Inter,sans-serif;letter-spacing:-.03em;margin:0;max-width:16ch;text-wrap:balance}
+.sub{font-size:clamp(17px,1.6vw,19px);color:var(--mute);max-width:52ch;margin:20px 0 28px}
+.cta{display:flex;flex-wrap:wrap;gap:10px}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border-radius:8px;font-weight:500;text-decoration:none;border:1px solid var(--btn)}
+.btn.primary{background:var(--btn);color:var(--btnink)}
+.btn:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+.btn.ghost:hover{background:var(--panel)}
+.art{margin-top:clamp(36px,5vw,56px);background:var(--panel);border:1px solid var(--rule);border-radius:14px;padding:clamp(18px,3vw,32px)}
+.art .head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:14px;color:var(--mute);margin-bottom:14px}
+.note{font-size:13px;color:var(--mute);margin-top:12px}
+.mono{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:14px}
+.log{display:grid;gap:0}
+.log div{display:grid;grid-template-columns:6.5em minmax(0,1fr) auto;gap:16px;padding:11px 0;border-top:1px solid var(--rule);align-items:baseline}
+.log div:first-child{border-top:0}
+.log time{color:var(--mute);white-space:nowrap}
+.log .ok{color:var(--green);white-space:nowrap}
+.log .bad{color:var(--warn);white-space:nowrap}
+.rec{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(16px,3vw,40px)}
+.rec h3{font:600 20px/1.2 "Space Grotesk",sans-serif;margin:0 0 6px;letter-spacing:-.01em}
+.rec ol{list-style:none;margin:0;padding:0;counter-reset:s}
+.rec li{counter-increment:s;display:grid;grid-template-columns:1.6em minmax(0,1fr) auto;gap:10px;padding:10px 0;border-top:1px solid var(--rule)}
+.rec li::before{content:counter(s);color:var(--mute)}
+.rec li span:last-child{color:var(--green)}
+.kv{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:6px 14px;font-size:15px}
+.kv dt{color:var(--mute)}
+.kv dd{margin:0;overflow-wrap:anywhere}
+.pill{display:inline-block;font-size:13px;padding:2px 10px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+.pill.v{color:var(--warn)}
+.pill.h{color:var(--green)}
+.code{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
+pre{margin:0;background:var(--bg);border:1px solid var(--rule);border-radius:10px;padding:16px 18px;overflow-x:auto;font:13.5px/1.6 "JetBrains Mono",ui-monospace,Menlo,monospace}
+pre .c{color:var(--mute)}
+pre .g{color:var(--green)}
+.points{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,40px);padding-top:clamp(48px,6vw,80px);padding-bottom:clamp(40px,5vw,64px)}
+.points h2{font:600 19px/1.25 "Space Grotesk",sans-serif;margin:0 0 8px;letter-spacing:-.01em}
+.points p{margin:0;color:var(--mute)}
+.loop{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);padding-top:28px;padding-bottom:28px}
+.steps{display:flex;flex-wrap:wrap;gap:8px 0;align-items:center;font:500 16px "Space Grotesk",sans-serif}
+.steps span{white-space:nowrap}
+.steps b{font-weight:400;color:var(--mute);padding:0 12px}
+.steps .back{color:var(--mute);font:400 14px Inter,sans-serif;margin-left:4px}
+.close{padding-top:clamp(48px,6vw,80px);padding-bottom:clamp(48px,6vw,80px);display:flex;justify-content:space-between;align-items:center;gap:24px;flex-wrap:wrap}
+.close p{font:600 clamp(24px,3vw,32px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0;max-width:24ch}
+footer{border-top:1px solid var(--rule);padding-top:22px;padding-bottom:40px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:14px}
+footer a{color:var(--mute)}
+main[hidden]{display:none}
+.switch{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:5px;border-radius:99px;background:var(--btn);color:var(--btnink);box-shadow:0 4px 18px rgb(0 0 0/.18);z-index:10;max-width:calc(100vw - 24px)}
+.switch span{font-size:13px;padding:0 8px 0 10px;opacity:.7;white-space:nowrap}
+.switch a{color:var(--btnink);text-decoration:none;font-size:14px;padding:9px 14px;border-radius:99px;white-space:nowrap}
+.switch a[aria-current=page]{background:var(--bg);color:var(--ink)}
+.switch a:focus-visible{outline:2px solid var(--green)}
+@media(max-width:760px){.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
+@media(prefers-reduced-motion:no-preference){.art{animation:rise .5s ease-out both}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
+</style>
+</head>
+<body>
+<header class="wrap bar">
+  <a class="mark" href="#platform" aria-label="afaik home"><i aria-hidden="true"></i>afaik</a>
+  <nav class="links" aria-label="Main">
+    <a href="../docs/README.md">Docs</a>
+    <a class="hide-s" href="../docs/09-security-model.md">Security</a>
+    <a href="https://github.com/interposed/afaik">GitHub</a>
+  </nav>
+</header>
+
+<!-- Version 1: head of platform / SRE at a regulated, self-hosted company -->
+<main id="v-platform" data-v="platform">
+  <section class="wrap hero">
+    <h1>Fewer pages. Every fix on the record.</h1>
+    <p class="sub">afaik applies the fixes you've approved, checks they worked, and rolls back when they didn't. Self-hosted and open source.</p>
+    <div class="cta"><a class="btn primary" href="../docs/README.md">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
+    <div class="art" aria-label="Example incident, healed without paging anyone">
+      <div class="head"><span>orders-service · production</span><span>Example incident</span></div>
+      <div class="log mono">
+        <div><time>02:14:03</time><span>Orders worker crash-looping; its supervisor gave up</span><span class="bad">degraded</span></div>
+        <div><time>02:14:04</time><span>Matched runbook: poison message at head of queue</span><span>L2</span></div>
+        <div><time>02:14:04</time><span>Quarantined order ord_8812 (reversible)</span><span class="ok">applied</span></div>
+        <div><time>02:14:05</time><span>Restarted the orders subtree</span><span class="ok">applied</span></div>
+        <div><time>02:14:35</time><span>Healthy for the 30 s settle window; snapshot recorded</span><span class="ok">verified</span></div>
+        <div><time>02:14:35</time><span>No one was paged. Summary waiting for the morning review.</span><span></span></div>
+      </div>
+    </div>
+  </section>
+  <section class="wrap points">
+    <div><h2>Cheapest fix first</h2><p>Restarts and runbooks run before any AI. Agents only look at new problems, and only to propose.</p></div>
+    <div><h2>Everything can be undone</h2><p>The undo plan is written before a fix runs. A failed check rolls back to the last known good state.</p></div>
+    <div><h2>It gets quieter</h2><p>A fix that worked becomes a runbook. The next time, it heals in seconds, without a model.</p></div>
+  </section>
+  <section class="wrap loop"><div class="steps"><span>Detect</span><b>→</b><span>Diagnose</span><b>→</b><span>Approve</span><b>→</b><span>Fix</span><b>→</b><span>Verify</span><b>→</b><span>Remember</span><em class="back">or roll back</em></div></section>
+  <section class="wrap close"><p>Runs on your infrastructure. Built on Erlang/OTP.</p><a class="btn primary" href="../docs/02-architecture.md">See the architecture</a></section>
+</main>
+
+<!-- Version 2: CISO / head of security engineering; regulated, sovereign or air-gapped -->
+<main id="v-security" data-v="security" hidden>
+  <section class="wrap hero">
+    <h1>Remediation you can audit. Even offline.</h1>
+    <p class="sub">afaik contains and fixes security drift inside policies you sign, and keeps a signed record of every step.</p>
+    <div class="cta"><a class="btn primary" href="../docs/09-security-model.md">Read the security model</a><a class="btn ghost" href="https://github.com/interposed/afaik">View the source</a></div>
+    <div class="art" aria-label="Example evidence record for a leaked credential">
+      <div class="head"><span>Evidence record</span><span>Example</span></div>
+      <div class="rec">
+        <div>
+          <h3>Credential found in application logs</h3>
+          <dl class="kv">
+            <dt>Verdict</dt><dd><span class="pill v">violated</span> → <span class="pill h">healthy</span></dd>
+            <dt>Invariant</dt><dd>No secrets in logs, crash dumps or environment dumps</dd>
+            <dt>Domain</dt><dd>ops</dd>
+            <dt>Approved by</dt><dd>2 of 2 required reviewers</dd>
+            <dt>Signature</dt><dd class="mono">ed25519 · chain 9f3a…c21e</dd>
+          </dl>
+        </div>
+        <ol class="mono">
+          <li><span>Evidence captured before any change</span><span>done</span></li>
+          <li><span>Old credential revoked (forward-only)</span><span>done</span></li>
+          <li><span>New credential issued and deployed</span><span>done</span></li>
+          <li><span>Log lines scrubbed</span><span>done</span></li>
+          <li><span>Contract held for 10 minutes</span><span>verified</span></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+  <section class="wrap points">
+    <div><h2>Nothing phones home</h2><p>Self-hosted, installable air-gapped, local models, an offline licence file. No telemetry.</p></div>
+    <div><h2>The AI can't act</h2><p>Agents propose. A deterministic executor runs only signed remedies from each system's own allow-list.</p></div>
+    <div><h2>Evidence by default</h2><p>Every signal, decision, approval and change goes into a hash-chained log, mapped to your controls.</p></div>
+  </section>
+  <section class="wrap loop"><div class="steps"><span>Faults</span><b>·</b><span>Exposures</span><b>·</b><span>Drift</span><em class="back">one loop, one record, one policy language</em></div></section>
+  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/interposed/afaik">Open source on GitHub</a></section>
+</main>
+
+<!-- Version 3: Elixir / BEAM teams; the open-source adoption wedge -->
+<main id="v-elixir" data-v="elixir" hidden>
+  <section class="wrap hero">
+    <h1>Let it crash. Then let it heal.</h1>
+    <p class="sub">Supervisors restart processes. afaik handles what a restart can't: the poison message, the slow dependency, the subtree that gave up.</p>
+    <div class="cta"><a class="btn primary" href="https://github.com/interposed/afaik">Get started on GitHub</a><a class="btn ghost" href="../docs/02-architecture.md">How it works</a></div>
+    <div class="art" aria-label="Adding the probe to an application, and healing a crash loop in IEx">
+      <div class="head"><span>Your app, and an IEx session</span><span>Real API, today</span></div>
+      <div class="code">
+<pre><span class="c"># application.ex</span>
+children = [
+  {HealProbe,
+   remedies: [
+     HealProbe.Remedy.RestartChild,
+     MyApp.Remedy.QuarantineMessage
+   ]},
+  MyApp.OrderQueue,
+  MyApp.Orders.Supervisor
+]</pre>
+<pre>iex&gt; MyApp.status()
+%{orders_running: false, queue_depth: 11}
+
+iex&gt; HealProbe.run(:quarantine_message)
+<span class="g">{:ok, {:quarantine_message, %{id: "poison_17"}}}</span>
+
+iex&gt; HealProbe.run(:restart_child,
+...&gt;   %{supervisor: MyApp.Supervisor,
+...&gt;     child: MyApp.Orders.Supervisor})
+<span class="g">{:ok, {:restart_child, nil}}</span></pre>
+      </div>
+      <p class="note">Today you run the remedies by hand. Next, the healer detects the problem and runs them for you, inside your policy.</p>
+    </div>
+  </section>
+  <section class="wrap points">
+    <div><h2>A thin probe</h2><p>One small dependency, no model, and no network surface. Your app decides what may run.</p></div>
+    <div><h2>Typed remedies</h2><p>One behaviour: validate, apply, rollback. Tested like any other module, no LLM required.</p></div>
+    <div><h2>A doctor on another node</h2><p>The healer runs on its own node, so a crashing app doesn't take its doctor down with it.</p></div>
+  </section>
+  <section class="wrap loop"><div class="steps"><span>Phase 0: probe and playground</span><b>→</b><span>Phase 1: the probe starts to see</span><b>→</b><span>Phase 2: runbooks</span><b>→</b><span>Phase 3: agents</span></div></section>
+  <section class="wrap close"><p>Built in the open. Issues and pull requests welcome.</p><a class="btn primary" href="https://github.com/interposed/afaik">github.com/interposed/afaik</a></section>
+</main>
+
+<footer class="wrap"><span>afaik · open source, self-hosted</span><span><a href="../docs/README.md">Docs</a> · <a href="https://github.com/interposed/afaik">GitHub</a></span></footer>
+
+<nav class="switch" aria-label="Page version (for review)">
+  <span>Version</span>
+  <a href="#platform">Platform</a>
+  <a href="#security">Security</a>
+  <a href="#elixir">Elixir</a>
+</nav>
+
+<script>
+{
+  const versions = ["platform", "security", "elixir"];
+  const show = () => {
+    const v = versions.includes(location.hash.slice(1)) ? location.hash.slice(1) : "platform";
+    for (const m of document.querySelectorAll("main[data-v]")) m.hidden = m.dataset.v !== v;
+    for (const a of document.querySelectorAll(".switch a")) {
+      if (a.getAttribute("href") === "#" + v) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    document.querySelector(".mark").setAttribute("href", "#" + v);
+    window.scrollTo(0, 0);
+  };
+  window.addEventListener("hashchange", show);
+  show();
+}
+</script>
+</body>
+</html>
