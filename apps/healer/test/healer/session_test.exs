@@ -1,12 +1,12 @@
 defmodule Healer.ProbeLink.SessionTest do
   use Healer.DataCase, async: false
 
-  alias Afaik.V1
   alias HealCore.Remedy
   alias Healer.Incidents
   alias Healer.ProbeLink.Session
   alias HealProbe.Remedy.RestartChild
   alias HealProtocol.Convert
+  alias Heals.V1
 
   @moduletag :capture_log
 
@@ -106,7 +106,7 @@ defmodule Healer.ProbeLink.SessionTest do
 
   test "malformed signals are rejected, not guessed", %{patient: p} do
     s = ready(p)
-    bad = %{Convert.signal_to_wire(signal(p)) | type: "afaik.signal.weather"}
+    bad = %{Convert.signal_to_wire(signal(p)) | type: "heals.signal.weather"}
     {:cont, [], s} = Session.handle(msg({:signals, %V1.SignalBatch{signals: [bad]}}), s)
 
     assert s.rejected == 1

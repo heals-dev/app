@@ -1,4 +1,4 @@
-module github.com/interposed/afaik/protocol
+module github.com/heals-dev/app/protocol
 
 go 1.26.0
 

@@ -30,7 +30,7 @@ security buyer, that evidence trail is worth as much as the fix.
 
 It maps cleanly onto the architecture and makes the security angle obvious:
 
-| Immune system | afaik |
+| Immune system | heals |
 |---------------|-----------|
 | Skin, barriers | Hardened defaults, least-privilege probe |
 | Innate immunity (fast, fixed) | L0 OTP restarts, L1 reflexes |

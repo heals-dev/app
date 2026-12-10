@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>afaik atlas</title>
+<title>heals atlas</title>
 <meta name="claude:search" content="A living architecture atlas for an open source, self-hosted self-healing platform built on Elixir/OTP with AI agents. One long page with diagrams of the healing loop, system topology, known-good evaluation, rollback state machine and repo layout, plus tables for policies, evals, security, licensing, roadmap and decision records. Reads like an engineering design dossier or system handbook.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -97,7 +97,7 @@ ul.tight li{margin:4px 0}
 </head>
 <body>
 <header class="band top">
-  <span class="brand">afaik atlas</span>
+  <span class="brand">heals atlas</span>
   <span class="meta">Draft · living document · last updated 10 Dec 2026 · source of truth: <code>docs/</code> in the repo</span>
 </header>
 <nav class="scroll" aria-label="Sections">
@@ -417,7 +417,7 @@ end</pre></div></div>
   </div>
   <figcaption>No umbrella: each project builds, tests and releases on its own. CI enforces the dependency direction. Later, probes split by where they run and packs by target; app, infra and ops are tags on remedies and policies, not folders (ADR-0007).</figcaption>
   </figure>
-<div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>afaik/
+<div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>heals/
 ├── docs/            design docs, ADRs, this atlas (docs/atlas/index.html)
 ├── libs/heal_core/  shared signals, remedy behaviour, treatment schema
 ├── libs/heal_probe/ thin library embedded in patients
@@ -469,7 +469,7 @@ end</pre></div></div>
     <li><b>10 Dec 2026:</b> ADR-0008: any stack, Kubernetes first, protocol v1 draft, SDKs in Phase 2</li>
     <li><b>10 Dec 2026:</b> ADR-0007: probes and packs by target; domain tag on every remedy</li>
     <li><b>10 Dec 2026:</b> Phase 0 built: heal_core, heal_probe, patient_zero, CI</li>
-    <li><b>10 Dec 2026:</b> named afaik; repo on GitHub</li>
+    <li><b>10 Dec 2026:</b> named heals; repo on GitHub</li>
     <li><b>10 Dec 2026:</b> atlas created; rollback and evals added</li>
     <li><b>10 Dec 2026:</b> known-good contracts and policies; heal vs harden</li>
     <li><b>10 Dec 2026:</b> positioning, licensing, security model; local-first LLMs; mTLS instead of dist Erlang</li>
@@ -477,7 +477,7 @@ end</pre></div></div>
   </ul></div>
 </div></section>
 
-<footer class="band foot"><div class="wrap">Generated from <code>docs/</code> in the afaik repo. Edit the markdown first, then update this page.</div></footer>
+<footer class="band foot"><div class="wrap">Generated from <code>docs/</code> in the heals repo. Edit the markdown first, then update this page.</div></footer>
 
 <script>
 {

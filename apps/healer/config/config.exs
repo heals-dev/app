@@ -4,11 +4,11 @@ config :healer, ecto_repos: [Healer.Repo]
 
 # DEV/TEST credentials match tools/dev/compose.yml. Production reads DATABASE_URL (runtime.exs).
 config :healer, Healer.Repo,
-  username: "afaik",
-  password: "afaik-dev-only",
+  username: "heals",
+  password: "heals-dev-only",
   hostname: "localhost",
   port: 5433,
-  database: "afaik_#{config_env()}",
+  database: "heals_#{config_env()}",
   pool_size: 10
 
 config :healer, :probe_link,

@@ -2,8 +2,8 @@ defmodule Healer.ProbeLinkTest do
   @moduledoc "End to end over real gRPC: a client stream into the healer's endpoint."
   use Healer.DataCase, async: false
 
-  alias Afaik.V1
   alias HealProtocol.Convert
+  alias Heals.V1
 
   @moduletag :capture_log
   @port 17_443

@@ -1,5 +1,5 @@
 {
-  "about": "AFAIK probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
+  "about": "heals probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
   "admission": [
     {
       "context": {
@@ -14,7 +14,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "ok",
       "name": "admitted"
     },
@@ -31,7 +31,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQAJLiINk+QbtjgtZGp2vT1luj155lb4WtOPGG2kdvnoTbmaZ5Lrud0yQ8FVXIrQ7poCs4POxMfnNSKmWSWLBZQc=",
+      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQEanpnCQD8HmfWprD7Wwh9DVXX4uCmXlkdVp9wg0+wAGrcckqpFYyKHyoTQclR+IjDMH0mE0k8NPBQxPYXjaxAo=",
       "expect": "bad_signature",
       "name": "tampered payload"
     },
@@ -48,7 +48,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIMc29tZW9uZS1lbHNlGkACS4iDZPkG7Y4LWRqdr09Zbo9eeZW+FrTjxhtpHb56E25mmeS67ndMkPBVVyK0O6aArODzsTH5zUiplkliwWUH",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIMc29tZW9uZS1lbHNlGkBGp6ZwkA/B5n1qaw+1sIfQ1V1+Lgpl5ZHVafcINPsABq3HJKqRWMih8qE0HJUfiIwzB9JhNJPDTwUMT2F42sQK",
       "expect": "bad_signature",
       "name": "unknown key id"
     },
@@ -65,7 +65,7 @@
         "valid_params": false,
         "within_limits": true
       },
-      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQAJLiINk+QbtjgtZGp2vT1luj155lb4WtOPGG2kdvnoTbmaZ5Lrud0yQ8FVXIrQ7poCs4POxMfnNSKmWSWLBZQc=",
+      "envelope_b64": "CksKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBgASEGNvbmZvcm1hbmNlLXRlc3QaQEanpnCQD8HmfWprD7Wwh9DVXX4uCmXlkdVp9wg0+wAGrcckqpFYyKHyoTQclR+IjDMH0mE0k8NPBQxPYXjaxAo=",
       "expect": "bad_signature",
       "name": "bad signature wins over every other failure"
     },
@@ -82,7 +82,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "patient_mismatch",
       "name": "wrong patient"
     },
@@ -99,7 +99,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAVnCqbcttdWn5qVspMPj5f8lNC1LPQ1I/9eROjpeXVm+kXikmGq2pB/5R46WG2irE1UbCRGQNhqX0lR0mOBgPBg==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpA7FoVIWCYb2Rucy041J4L5bcEHQYD7PNvhQGk58LPqgD38AVbLVcQHO1GKZmpDt9y6HC0QK/ro5cbiZ9m/kOADw==",
       "expect": "patient_mismatch",
       "name": "wrong patient wins over expiry"
     },
@@ -116,7 +116,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAVnCqbcttdWn5qVspMPj5f8lNC1LPQ1I/9eROjpeXVm+kXikmGq2pB/5R46WG2irE1UbCRGQNhqX0lR0mOBgPBg==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgjIp+rYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpA7FoVIWCYb2Rucy041J4L5bcEHQYD7PNvhQGk58LPqgD38AVbLVcQHO1GKZmpDt9y6HC0QK/ro5cbiZ9m/kOADw==",
       "expect": "expired",
       "name": "expired"
     },
@@ -133,7 +133,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgi2qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAsOMqz+lUOJ3mr4Cqs65soiddFdDGFf8JKv0+7a7HhxTLspUdLYM0OfaHqDvZgZhGfB6fdiKClllmV54v0KmIBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgi2qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpA81V2fgwGTgZA/9Jwv0RvB6v8HPJ6dLJWowDRDh7KjSRhEmx4kgxymTe5H1qc0GKOcO/HTNEN6RmsKb4PRON9Dg==",
       "expect": "ok",
       "name": "expired within the 30 s skew is still admitted"
     },
@@ -152,7 +152,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "replay",
       "name": "replayed nonce"
     },
@@ -169,7 +169,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkUKBHRyLTEaCGNoZWNrb3V0IAEqDWRyb3BfZGF0YWJhc2UyAEIGCLuo6tgGSgYI/Kjq2AZSEDLNIaBEQ/4RwOodIlcGcwYSEGNvbmZvcm1hbmNlLXRlc3QaQM3S75R0sZ1TCqU4eGBSiWzbPpt1vQH8KWWxNiuB79YeDDeJP1aY+QSd4baj4fcqwpwNc2Gh60Tn/TC4pmxAHgs=",
+      "envelope_b64": "CkUKBHRyLTEaCGNoZWNrb3V0IAEqDWRyb3BfZGF0YWJhc2UyAEIGCLuo6tgGSgYI/Kjq2AZSEDLNIaBEQ/4RwOodIlcGcwYSEGNvbmZvcm1hbmNlLXRlc3QaQIzBG9MhstdwfOD9n8QWhIgeupWD7AXVQi93H78B5RqCj2AuD6eAnv9R6/f9Mf9cQqicyXx8HW0lqG5pxciYXAg=",
       "expect": "unknown_remedy",
       "name": "remedy not registered"
     },
@@ -186,7 +186,7 @@
         "valid_params": true,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "kill_switch",
       "name": "kill switch on"
     },
@@ -203,7 +203,7 @@
         "valid_params": true,
         "within_limits": false
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "rate_limited",
       "name": "over local limits"
     },
@@ -220,7 +220,7 @@
         "valid_params": false,
         "within_limits": true
       },
-      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpAAkuIg2T5Bu2OC1kana9PWW6PXnmVvha048YbaR2+ehNuZpnkuu53TJDwVVcitDumgKzg87Ex+c1IqZZJYsFlBw==",
+      "envelope_b64": "CkoKBHRyLTEaCGNoZWNrb3V0IAEqEnF1YXJhbnRpbmVfbWVzc2FnZTIAQgYIu6jq2AZKBgj8qOrYBlIQMs0hoERD/hHA6h0iVwZzBhIQY29uZm9ybWFuY2UtdGVzdBpARqemcJAPweZ9amsPtbCH0NVdfi4KZeWR1Wn3CDT7AAatxySqkVjIofKhNByVH4iMMwfSYTSTw08FDE9heNrECg==",
       "expect": "invalid_params",
       "name": "remedy rejects its params"
     }
@@ -266,5 +266,5 @@
     }
   ],
   "key_id": "conformance-test",
-  "public_key_hex": "1996fea76e166439dd5c2688ff7f9b5dcc21faff3f489e38ff6685cc07f00f4e"
+  "public_key_hex": "860a5d2abfd84f0c6285e07c4a1a57ceb3209fe9c4eb52d3aa345c8bc75791b9"
 }

@@ -9,7 +9,7 @@ defmodule HealProbe.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       test_coverage: [summary: [threshold: 95]],
-      description: "The thin afaik probe embedded in a patient application."
+      description: "The thin heals probe embedded in a patient application."
     ]
   end
 

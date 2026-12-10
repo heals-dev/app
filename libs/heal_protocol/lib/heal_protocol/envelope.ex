@@ -2,13 +2,13 @@ defmodule HealProtocol.Envelope do
   @moduledoc """
   Ed25519 signing and verification of treatment steps.
 
-  The healer signs the serialized `Afaik.V1.TreatmentStep`; the probe verifies
+  The healer signs the serialized `Heals.V1.TreatmentStep`; the probe verifies
   the signature against keys it pinned at deploy time, identified by `key_id`.
   Signing keys are separate from TLS keys, so a relay that forwards streams
   can't forge treatments.
   """
 
-  alias Afaik.V1.{SignedEnvelope, TreatmentStep}
+  alias Heals.V1.{SignedEnvelope, TreatmentStep}
 
   @type keypair :: %{public: binary(), private: binary()}
 

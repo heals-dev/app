@@ -6,7 +6,7 @@ source "$(dirname "$0")/dev/env.sh"
 cd "$(dirname "$0")/.."
 
 projects=("$@")
-[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe libs/heal_protocol apps/healer patients/patient_zero protocol)
+[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe libs/heal_protocol apps/healer patients/patient_zero protocol probes/heal_k8s)
 
 for p in "${projects[@]}"; do
   echo "==> $p"

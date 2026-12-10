@@ -10,7 +10,7 @@ defmodule PatientZero.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       test_coverage: [summary: [threshold: 95]],
-      description: "afaik's playground patient: a small app with switches to inject faults."
+      description: "The heals playground patient: a small app with switches to inject faults."
     ]
   end
 

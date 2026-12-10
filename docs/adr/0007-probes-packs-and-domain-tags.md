@@ -5,7 +5,7 @@
 
 ## Context
 
-afaik heals across three domains: applications, infrastructure and operations
+heals works across three domains: applications, infrastructure and operations
 (secrets, access, pipelines). Security runs through all three (AppSec, InfraSec,
 OpSec). An obvious structure is one package per domain. But:
 

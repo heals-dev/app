@@ -11,7 +11,7 @@ defmodule Healer.MixProject do
       deps: deps(),
       aliases: aliases(),
       test_coverage: [summary: [threshold: 95], ignore_modules: [Healer.DataCase, Healer.Repo]],
-      description: "The AFAIK healer: ingest, triage and incidents (Phase 1)."
+      description: "The heals healer: ingest, triage and incidents (Phase 1)."
     ]
   end
 

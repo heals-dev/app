@@ -1,15 +1,15 @@
 defmodule HealProtocol.Convert do
   @moduledoc """
-  Converts between `HealCore` types and `Afaik.V1` wire messages.
+  Converts between `HealCore` types and `Heals.V1` wire messages.
 
-  Signals become CloudEvents-shaped `Afaik.V1.Signal`s with
-  `type: "afaik.signal.<kind>"`. Coming back, the patient, source and subject
+  Signals become CloudEvents-shaped `Heals.V1.Signal`s with
+  `type: "heals.signal.<kind>"`. Coming back, the patient, source and subject
   are strings, and the fingerprint is recomputed rather than trusted.
   """
 
-  alias Afaik.V1
   alias HealCore.Signal
   alias HealProtocol.JSON
+  alias Heals.V1
 
   @severities %{
     debug: :SEVERITY_DEBUG,
@@ -39,17 +39,17 @@ defmodule HealProtocol.Convert do
   }
   @blast_radii_back Map.new(@blast_radii, fn {k, v} -> {v, k} end)
 
-  @kinds_back Map.new(Signal.kinds(), fn k -> {"afaik.signal." <> Atom.to_string(k), k} end)
+  @kinds_back Map.new(Signal.kinds(), fn k -> {"heals.signal." <> Atom.to_string(k), k} end)
 
   # ---- Signals --------------------------------------------------------------
 
-  @doc "A `HealCore.Signal` as a wire `Afaik.V1.Signal`, with its fingerprint."
+  @doc "A `HealCore.Signal` as a wire `Heals.V1.Signal`, with its fingerprint."
   @spec signal_to_wire(Signal.t()) :: V1.Signal.t()
   def signal_to_wire(%Signal{} = s) do
     %V1.Signal{
       id: s.id,
       source: to_string(s.source),
-      type: "afaik.signal." <> Atom.to_string(s.kind),
+      type: "heals.signal." <> Atom.to_string(s.kind),
       subject: if(s.subject, do: to_string(s.subject), else: ""),
       time: timestamp(s.at),
       data: JSON.to_struct(s.data),

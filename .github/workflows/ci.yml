@@ -27,13 +27,13 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: afaik
-          POSTGRES_PASSWORD: afaik-dev-only
-          POSTGRES_DB: afaik_test
+          POSTGRES_USER: heals
+          POSTGRES_PASSWORD: heals-dev-only
+          POSTGRES_DB: heals_test
         ports:
           - 5433:5432
         options: >-
-          --health-cmd "pg_isready -U afaik"
+          --health-cmd "pg_isready -U heals"
           --health-interval 2s
           --health-retries 20
     steps:

@@ -1,7 +1,7 @@
 # 14 — The probe protocol (v1 draft)
 
 One protocol between the healer and every probe or SDK, whatever its
-language. Defined in protobuf under `protocol/afaik/v1/`, carried over gRPC with
+language. Defined in protobuf under `protocol/heals/v1/`, carried over gRPC with
 mTLS. Decision: [ADR-0008](adr/0008-any-stack-kubernetes-first.md).
 
 ## Shape
@@ -42,10 +42,10 @@ probe ◄►Heartbeat──────────► healer        every 15 s;
 - `params_schema`: JSON Schema for the params, so the healer can validate a
   plan before sending it
 
-**Signal**: CloudEvents 1.0 attributes plus AFAIK extensions
-- `id`, `source`, `type` (`afaik.signal.crash`, `afaik.signal.supervisor_gave_up`,
-  `afaik.signal.telemetry`, `afaik.signal.log`, `afaik.signal.vital`,
-  `afaik.signal.drift`, `afaik.signal.security`), `subject`, `time`
+**Signal**: CloudEvents 1.0 attributes plus heals extensions
+- `id`, `source`, `type` (`heals.signal.crash`, `heals.signal.supervisor_gave_up`,
+  `heals.signal.telemetry`, `heals.signal.log`, `heals.signal.vital`,
+  `heals.signal.drift`, `heals.signal.security`), `subject`, `time`
 - extensions: `patient`, `severity`, `fingerprint`
 - `data`: a JSON object (`google.protobuf.Struct`)
 - The probe sends a fingerprint; the healer recomputes it and uses its own.
@@ -86,7 +86,7 @@ the app allows.
 ## Identity and transport
 
 - mTLS both ways. The probe's client certificate names its patient
-  (SPIFFE-style, for example `spiffe://afaik/patient/checkout`).
+  (SPIFFE-style, for example `spiffe://heals/patient/checkout`).
 - Treatment signing keys are separate from TLS keys, so an in-cluster
   **relay** can forward streams without being able to forge treatments.
 - Local BEAM development may use distributed Erlang, carrying the same message structs.
@@ -111,7 +111,7 @@ the app allows.
 
 ## Versioning
 
-- Package `afaik.v1`. Within v1, changes only add fields; receivers ignore
+- Package `heals.v1`. Within v1, changes only add fields; receivers ignore
   unknown fields.
 - `Hello` carries the version; the healer refuses a major version it doesn't
   speak, with a clear error.
@@ -121,8 +121,8 @@ the app allows.
 
 | Path | What |
 |---|---|
-| `protocol/afaik/v1/probe.proto` | The schema |
-| `protocol/gen.sh` | Regenerates Go (`protocol/gen/go`) and Elixir (`libs/heal_protocol/lib/afaik`) code |
+| `protocol/heals/v1/probe.proto` | The schema |
+| `protocol/gen.sh` | Regenerates Go (`protocol/gen/go`) and Elixir (`libs/heal_protocol/lib/heals`) code |
 | `libs/heal_protocol` | Elixir: conversions, Ed25519 signing, admission checks |
 | `protocol/conformance/vectors.json` | Shared vectors: fingerprints and 13 admission cases, from a public test key |
 | `protocol/conformance/*_test.go` | Go reads the same vectors |

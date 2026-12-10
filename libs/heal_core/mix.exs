@@ -9,7 +9,7 @@ defmodule HealCore.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       test_coverage: [summary: [threshold: 95]],
-      description: "Shared types for afaik: signals, remedies, treatments and verdicts."
+      description: "Shared types for heals: signals, remedies, treatments and verdicts."
     ]
   end
 

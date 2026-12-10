@@ -11,8 +11,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/interposed/afaik/protocol/fingerprint"
-	afaikv1 "github.com/interposed/afaik/protocol/gen/go/afaik/v1"
+	"github.com/heals-dev/app/protocol/fingerprint"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -61,13 +61,13 @@ func TestSignatures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.Name, err)
 		}
-		var env afaikv1.SignedEnvelope
+		var env healsv1.SignedEnvelope
 		if err := proto.Unmarshal(raw, &env); err != nil {
 			t.Fatalf("%s: %v", c.Name, err)
 		}
 		valid := env.GetKeyId() == v.KeyID && ed25519.Verify(ed25519.PublicKey(pub), env.GetPayload(), env.GetSignature())
 		if valid {
-			var step afaikv1.TreatmentStep
+			var step healsv1.TreatmentStep
 			if err := proto.Unmarshal(env.GetPayload(), &step); err != nil {
 				valid = false
 			}

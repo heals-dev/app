@@ -14,8 +14,8 @@ defmodule HealProbe.Link do
 
   require Logger
 
-  alias Afaik.V1
   alias HealProtocol.Convert
+  alias Heals.V1
 
   @min_backoff 500
   @max_backoff 30_000

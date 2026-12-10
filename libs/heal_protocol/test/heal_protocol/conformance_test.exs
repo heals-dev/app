@@ -2,8 +2,8 @@ defmodule HealProtocol.ConformanceTest do
   @moduledoc "Runs the shared protocol vectors that every language must pass."
   use ExUnit.Case, async: true
 
-  alias Afaik.V1.{SignedEnvelope, TreatmentStep}
   alias HealProtocol.Admission
+  alias Heals.V1.{SignedEnvelope, TreatmentStep}
 
   @vectors "../../protocol/conformance/vectors.json" |> File.read!() |> Jason.decode!()
 

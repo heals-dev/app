@@ -1,6 +1,6 @@
 defmodule PatientZero do
   @moduledoc """
-  afaik's playground patient. See `PatientZero.Faults` for the fault switches.
+  The heals playground patient. See `PatientZero.Faults` for the fault switches.
   """
 
   @doc "A quick look at the patient's vital signs, for IEx and tests."

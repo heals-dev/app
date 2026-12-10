@@ -1,7 +1,7 @@
-// heal-k8s watches Kubernetes workloads labelled afaik.dev/patient=<name> and
-// streams their symptoms to the AFAIK healer.
+// heal-k8s watches Kubernetes workloads labelled heals.dev/patient=<name> and
+// streams their symptoms to the heals healer.
 //
-//	heal-k8s --healer 127.0.0.1:7443 --kubeconfig ~/.kube/afaik-kind
+//	heal-k8s --healer 127.0.0.1:7443 --kubeconfig ~/.kube/heals-kind
 package main
 
 import (
@@ -13,9 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/interposed/afaik/probes/heal_k8s/internal/detect"
-	"github.com/interposed/afaik/probes/heal_k8s/internal/link"
-	"github.com/interposed/afaik/probes/heal_k8s/internal/watch"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/link"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"

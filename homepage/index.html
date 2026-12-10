@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AFAIK</title>
-<meta name="claude:search" content="Landing page for AFAIK, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with four switchable versions: platform teams, security leaders, Elixir developers, and a mix of all three. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
+<title>heals</title>
+<meta name="claude:search" content="Landing page for heals, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with four switchable versions: platform teams, security leaders, Elixir developers, and a mix of all three. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -24,7 +24,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-
 a{color:inherit}
 .wrap{padding-left:24px;padding-right:24px}
 header.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:22px;padding-bottom:22px}
-.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:.02em;text-decoration:none;display:flex;align-items:center;gap:10px}
+.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;display:flex;align-items:center;gap:10px}
 
 nav.links{display:flex;gap:4px;flex-wrap:wrap}
 nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px 10px;border-radius:6px}
@@ -117,11 +117,11 @@ main[hidden]{display:none}
 </head>
 <body>
 <header class="wrap bar">
-  <a class="mark" href="#mix" aria-label="AFAIK home">AFAIK</a>
+  <a class="mark" href="#mix" aria-label="heals home">heals</a>
   <nav class="links" aria-label="Main">
     <a href="docs.html">Docs</a>
     <a class="hide-s" href="docs.html#safety">Security</a>
-    <a href="https://github.com/interposed/afaik">GitHub</a>
+    <a href="https://github.com/heals-dev">GitHub</a>
   </nav>
 </header>
 
@@ -129,8 +129,8 @@ main[hidden]{display:none}
 <main id="v-platform" data-v="platform" hidden>
   <section class="wrap hero">
     <h1>Every fix verified, and on the record.</h1>
-    <p class="sub">AFAIK applies the fixes you've approved to services in any language, checks they worked, and rolls back when they didn't. Self-hosted and open source.</p>
-    <div class="cta"><a class="btn primary" href="docs.html">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
+    <p class="sub">heals applies the fixes you've approved to services in any language, checks they worked, and rolls back when they didn't. Self-hosted and open source.</p>
+    <div class="cta"><a class="btn primary" href="docs.html">Read the docs</a><a class="btn ghost" href="https://github.com/heals-dev">View on GitHub</a></div>
     <div class="art inc" aria-label="Example incident, healed without paging anyone">
       <div class="ihead">
         <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
@@ -164,8 +164,8 @@ main[hidden]{display:none}
 <main id="v-security" data-v="security" hidden>
   <section class="wrap hero">
     <h1>Remediation you can audit. Even offline.</h1>
-    <p class="sub">AFAIK contains and fixes security drift inside policies you sign, and keeps a signed record of every step.</p>
-    <div class="cta"><a class="btn primary" href="docs.html#safety">Read the security model</a><a class="btn ghost" href="https://github.com/interposed/afaik">View the source</a></div>
+    <p class="sub">heals contains and fixes security drift inside policies you sign, and keeps a signed record of every step.</p>
+    <div class="cta"><a class="btn primary" href="docs.html#safety">Read the security model</a><a class="btn ghost" href="https://github.com/heals-dev">View the source</a></div>
     <div class="art" aria-label="Example evidence record for a leaked credential">
       <div class="head"><span>Evidence record</span><span>Example</span></div>
       <div class="rec">
@@ -195,15 +195,15 @@ main[hidden]{display:none}
     <div><h2>Evidence by default</h2><p>Every signal, decision, approval and change goes into a hash-chained log, mapped to your controls.</p></div>
   </section>
   <section class="wrap loop"><div class="steps"><span>Faults</span><b>·</b><span>Exposures</span><b>·</b><span>Drift</span><em class="back">one loop, one record, one policy language</em></div></section>
-  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/interposed/afaik">Open source on GitHub</a></section>
+  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/heals-dev">Open source on GitHub</a></section>
 </main>
 
 <!-- Version 3: Elixir / BEAM teams; the open-source adoption wedge -->
 <main id="v-elixir" data-v="elixir" hidden>
   <section class="wrap hero">
     <h1>Let it crash. Then let it heal.</h1>
-    <p class="sub">Supervisors restart processes. AFAIK handles what a restart can't: the poison message, the slow dependency, the subtree that gave up.</p>
-    <div class="cta"><a class="btn primary" href="https://github.com/interposed/afaik">Get started on GitHub</a><a class="btn ghost" href="docs.html#concepts">How it works</a></div>
+    <p class="sub">Supervisors restart processes. heals handles what a restart can't: the poison message, the slow dependency, the subtree that gave up.</p>
+    <div class="cta"><a class="btn primary" href="https://github.com/heals-dev">Get started on GitHub</a><a class="btn ghost" href="docs.html#concepts">How it works</a></div>
     <div class="art" aria-label="Adding the probe to an application, and healing a crash loop in IEx">
       <div class="head"><span>Your app, and an IEx session</span><span>Real API, today</span></div>
       <div class="code">
@@ -237,15 +237,15 @@ iex&gt; HealProbe.run(:restart_child,
     <div><h2>A doctor on another node</h2><p>The healer runs on its own node, so a crashing app doesn't take its doctor down with it.</p></div>
   </section>
   <section class="wrap loop"><div class="steps"><span>Phase 0: probe and playground</span><b>→</b><span>Phase 1: the probe starts to see</span><b>→</b><span>Phase 2: runbooks</span><b>→</b><span>Phase 3: agents</span></div></section>
-  <section class="wrap close"><p>Built in the open. Issues and pull requests welcome.</p><a class="btn primary" href="https://github.com/interposed/afaik">github.com/interposed/afaik</a></section>
+  <section class="wrap close"><p>Built in the open. Issues and pull requests welcome.</p><a class="btn primary" href="https://github.com/heals-dev">github.com/heals-dev</a></section>
 </main>
 
 <!-- Version 4: mix. Platform's pain, security's proof, Elixir's honesty -->
 <main id="v-mix" data-v="mix">
   <section class="wrap hero">
     <h1>Systems that fix themselves, and prove it.</h1>
-    <p class="sub">Self-healing for any stack, built on the BEAM. AFAIK applies the fixes you've approved, verifies them, rolls back when they don't hold, and signs a record of every step. Self-hosted, open source, able to run offline.</p>
-    <div class="cta"><a class="btn primary" href="docs.html">Read the docs</a><a class="btn ghost" href="https://github.com/interposed/afaik">View on GitHub</a></div>
+    <p class="sub">Self-healing for any stack, built on the BEAM. heals applies the fixes you've approved, verifies them, rolls back when they don't hold, and signs a record of every step. Self-hosted, open source, able to run offline.</p>
+    <div class="cta"><a class="btn primary" href="docs.html">Read the docs</a><a class="btn ghost" href="https://github.com/heals-dev">View on GitHub</a></div>
     <div class="art inc" aria-label="Example incident and the signed record it leaves">
       <div class="ihead">
         <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
@@ -279,25 +279,25 @@ iex&gt; HealProbe.run(:restart_child,
   <section class="wrap split">
     <div>
       <h2>Any language. Deepest on the BEAM.</h2>
-      <p>AFAIK sees and fixes services on Kubernetes whatever they're written in. Small SDKs for Go and Python add your own health checks and fixes; Elixir apps get the deepest view of all.</p>
+      <p>heals sees and fixes services on Kubernetes whatever they're written in. Small SDKs for Go and Python add your own health checks and fixes; Elixir apps get the deepest view of all.</p>
       <a class="btn ghost" href="docs.html#any-stack">How it works with your stack</a>
     </div>
 <pre><span class="c">// checkout, in Go</span>
-probe := afaik.New(afaik.Config{Patient: "checkout"})
+probe := heals.New(heals.Config{Patient: "checkout"})
 
-probe.Remedy(afaik.Remedy{
+probe.Remedy(heals.Remedy{
   Name: "quarantine_message",
-  Reversibility: afaik.Reversible,
+  Reversibility: heals.Reversible,
   Apply:    orders.QuarantineHead,
   Rollback: orders.Restore,
 })
 
 probe.Start(ctx)</pre>
   </section>
-  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/interposed/afaik">Open source on GitHub</a></section>
+  <section class="wrap close"><p>Read every line of the thing that holds the keys.</p><a class="btn primary" href="https://github.com/heals-dev">Open source on GitHub</a></section>
 </main>
 
-<footer class="wrap"><span>AFAIK · open source, self-hosted</span><span><a href="docs.html">Docs</a> · <a href="https://github.com/interposed/afaik">GitHub</a></span></footer>
+<footer class="wrap"><span>heals · open source, self-hosted</span><span><a href="docs.html">Docs</a> · <a href="https://github.com/heals-dev">GitHub</a></span></footer>
 
 <nav class="switch" aria-label="Page version (for review)">
   <span>Version</span>

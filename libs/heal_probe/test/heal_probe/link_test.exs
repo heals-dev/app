@@ -2,14 +2,14 @@ defmodule HealProbe.LinkTest do
   @moduledoc "The probe against a fake healer over real gRPC."
   use ExUnit.Case, async: false
 
-  alias Afaik.V1
+  alias Heals.V1
 
   @moduletag :capture_log
   @port 17_444
 
   defmodule FakeHealer do
     @moduledoc false
-    use GRPC.Server, service: Afaik.V1.ProbeLink.Service
+    use GRPC.Server, service: Heals.V1.ProbeLink.Service
 
     def connect(requests, stream) do
       test = :persistent_term.get({__MODULE__, :test})
@@ -82,7 +82,7 @@ defmodule HealProbe.LinkTest do
 
     HealProbe.Collector.push(signal())
     assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [w]}}}, 2_000
-    assert w.type == "afaik.signal.crash"
+    assert w.type == "heals.signal.crash"
     assert w.patient == "link-test"
 
     assert_receive {:healer_got, {:heartbeat, _}}, 2_500

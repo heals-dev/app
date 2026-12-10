@@ -1,9 +1,9 @@
 defmodule Healer.ProbeLink.Server do
   @moduledoc """
-  The gRPC `afaik.v1.ProbeLink` endpoint. Each `Connect` stream is one probe
+  The gRPC `heals.v1.ProbeLink` endpoint. Each `Connect` stream is one probe
   session, driven by `Healer.ProbeLink.Session`.
   """
-  use GRPC.Server, service: Afaik.V1.ProbeLink.Service
+  use GRPC.Server, service: Heals.V1.ProbeLink.Service
 
   alias Healer.ProbeLink.Session
 

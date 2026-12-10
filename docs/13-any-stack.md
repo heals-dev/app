@@ -1,10 +1,10 @@
 # 13 — Healing any stack
 
-AFAIK's healer is written in Elixir. The systems it heals can be written in
-anything. Customers run AFAIK as a container or Helm chart next to their own
+The heals healer is written in Elixir. The systems it heals can be written in
+anything. Customers run heals as a container or Helm chart next to their own
 services; they never write Elixir. Decision: [ADR-0008](adr/0008-any-stack-kubernetes-first.md).
 
-## Where AFAIK plugs in
+## Where heals plugs in
 
 | Where it plugs in | Signals it sees | Fixes it can apply | When |
 |---|---|---|---|
@@ -18,7 +18,7 @@ services; they never write Elixir. Decision: [ADR-0008](adr/0008-any-stack-kuber
 
 ## What changes for non-BEAM apps
 
-- **Depth.** Without an SDK, AFAIK can't read process state inside a Java or Go
+- **Depth.** Without an SDK, heals can't read process state inside a Java or Go
   app. Diagnosis uses metrics, logs, traces and cluster state.
 - **Granularity.** Fixes are coarser: restart a pod rather than one supervision
   subtree. SDK remedies close part of that gap.
@@ -50,18 +50,18 @@ An SDK is small on purpose. It lets an app:
 Sketch (Go):
 
 ```go
-probe := afaik.New(afaik.Config{Patient: "checkout", Healer: "afaik-relay:7443"})
+probe := heals.New(heals.Config{Patient: "checkout", Healer: "heals-relay:7443"})
 
-probe.Vital("db_pool", func(ctx context.Context) afaik.Health {
-    return afaik.Healthy()
+probe.Vital("db_pool", func(ctx context.Context) heals.Health {
+    return heals.Healthy()
 })
 
-probe.Remedy(afaik.Remedy{
-    Name: "quarantine_message", Domain: afaik.App, Level: 2,
-    Reversibility: afaik.Reversible, BlastRadius: afaik.Process,
+probe.Remedy(heals.Remedy{
+    Name: "quarantine_message", Domain: heals.App, Level: 2,
+    Reversibility: heals.Reversible, BlastRadius: heals.Process,
     Description: "Move the head of the orders queue to the dead-letter queue.",
-    Apply:    func(ctx context.Context, p afaik.Params) (afaik.Undo, error) { return orders.QuarantineHead(ctx) },
-    Rollback: func(ctx context.Context, u afaik.Undo) error { return orders.Restore(ctx, u) },
+    Apply:    func(ctx context.Context, p heals.Params) (heals.Undo, error) { return orders.QuarantineHead(ctx) },
+    Rollback: func(ctx context.Context, u heals.Undo) error { return orders.Restore(ctx, u) },
 })
 
 probe.Start(ctx)

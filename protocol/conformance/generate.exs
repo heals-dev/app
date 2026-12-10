@@ -5,10 +5,10 @@
 # The key below is derived from a public, fixed seed. It is for test vectors
 # only and must never sign a real treatment.
 
-alias Afaik.V1.TreatmentStep
+alias Heals.V1.TreatmentStep
 alias HealProtocol.{Convert, Envelope}
 
-seed = :crypto.hash(:sha256, "afaik conformance test key - never use for real treatments")
+seed = :crypto.hash(:sha256, "heals conformance test key - never use for real treatments")
 keys = Envelope.keypair_from_seed(seed)
 key_id = "conformance-test"
 now = ~U[2026-12-10 12:00:00Z]
@@ -36,7 +36,7 @@ step = fn overrides ->
 end
 
 sign = fn s -> Envelope.sign(s, key_id, keys.private) end
-b64 = fn env -> env |> Afaik.V1.SignedEnvelope.encode() |> Base.encode64() end
+b64 = fn env -> env |> Heals.V1.SignedEnvelope.encode() |> Base.encode64() end
 
 base_ctx = %{
   "patient" => "checkout",
@@ -84,7 +84,7 @@ fingerprints =
 
 vectors = %{
   "about" =>
-    "AFAIK probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
+    "heals probe protocol v1 conformance vectors. The key is derived from a public seed: test use only.",
   "key_id" => key_id,
   "public_key_hex" => hex.(keys.public),
   "fingerprints" => fingerprints,

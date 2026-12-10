@@ -6,7 +6,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/interposed/afaik/probes/heal_k8s/internal/detect"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

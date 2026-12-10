@@ -1,4 +1,4 @@
-// Package fingerprint computes AFAIK signal fingerprints with the protocol's
+// Package fingerprint computes heals signal fingerprints with the protocol's
 // language-neutral rule (docs/14-protocol.md): the first 16 hex characters of
 // SHA-256 over patient, kind, source and subject, joined by the unit
 // separator 0x1F. An empty subject is "".

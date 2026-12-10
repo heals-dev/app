@@ -1,9 +1,9 @@
-module github.com/interposed/afaik/probes/heal_k8s
+module github.com/heals-dev/app/probes/heal_k8s
 
 go 1.26.0
 
 require (
-	github.com/interposed/afaik/protocol v0.0.0
+	github.com/heals-dev/app/protocol v0.0.0
 	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 	k8s.io/api v0.37.4
@@ -59,4 +59,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/interposed/afaik/protocol => ../../protocol
+replace github.com/heals-dev/app/protocol => ../../protocol

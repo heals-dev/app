@@ -22,8 +22,8 @@ defmodule HealProtocol.Admission do
   can't be replayed.
   """
 
-  alias Afaik.V1.{SignedEnvelope, TreatmentStep}
   alias HealProtocol.{Convert, Envelope}
+  alias Heals.V1.{SignedEnvelope, TreatmentStep}
 
   @skew_seconds 30
 

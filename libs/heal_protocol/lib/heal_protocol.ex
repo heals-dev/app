@@ -1,8 +1,8 @@
 defmodule HealProtocol do
   @moduledoc """
-  The AFAIK probe protocol, v1, for Elixir (`docs/14-protocol.md`).
+  The heals probe protocol, v1, for Elixir (`docs/14-protocol.md`).
 
-    * `Afaik.V1.*`: messages generated from `protocol/afaik/v1/probe.proto`.
+    * `Heals.V1.*`: messages generated from `protocol/heals/v1/probe.proto`.
       Don't edit them; run `protocol/gen.sh`.
     * `HealProtocol.Convert`: between `HealCore` types and wire messages.
     * `HealProtocol.Envelope`: Ed25519 signing and verification of treatment steps.

@@ -8,9 +8,9 @@ defmodule HealProtocol.MixProject do
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      test_coverage: [summary: [threshold: 95], ignore_modules: [~r/^Afaik\.V1\./]],
+      test_coverage: [summary: [threshold: 95], ignore_modules: [~r/^Heals\.V1\./]],
       description:
-        "AFAIK probe protocol v1 for Elixir: generated messages, conversions, signing and admission checks."
+        "heals probe protocol v1 for Elixir: generated messages, conversions, signing and admission checks."
     ]
   end
 

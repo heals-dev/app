@@ -14,7 +14,7 @@ import (
 
 // PatientLabel opts a workload in: only objects with this label are watched,
 // and its value is the patient name.
-const PatientLabel = "afaik.dev/patient"
+const PatientLabel = "heals.dev/patient"
 
 // Symptom is one thing that went wrong, before it becomes a protocol signal.
 type Symptom struct {

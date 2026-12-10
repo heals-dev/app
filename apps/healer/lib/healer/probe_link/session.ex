@@ -20,8 +20,8 @@ defmodule Healer.ProbeLink.Session do
 
   require Logger
 
-  alias Afaik.V1
   alias HealProtocol.Convert
+  alias Heals.V1
 
   defstruct state: :awaiting_hello,
             session_id: nil,

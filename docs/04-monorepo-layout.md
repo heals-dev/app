@@ -12,7 +12,7 @@ exactly the shared fate we are designing against. Ponchos keep each project
 independently buildable and releasable.
 
 ```
-afaik/
+heals/
 ├── docs/                      ← you are here
 │   └── adr/
 ├── libs/

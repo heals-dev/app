@@ -1,4 +1,4 @@
-// Package link streams one patient's signals to the healer over the AFAIK
+// Package link streams one patient's signals to the healer over the heals
 // probe protocol (docs/14-protocol.md): dial out, Hello, wait for Welcome,
 // then batches and heartbeats. A bounded buffer holds signals while the healer
 // is unreachable; when it is full the oldest are dropped and counted, and the
@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	afaikv1 "github.com/interposed/afaik/protocol/gen/go/afaik/v1"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -43,7 +43,7 @@ type Link struct {
 	cfg Config
 
 	mu        sync.Mutex
-	buf       []*afaikv1.Signal
+	buf       []*healsv1.Signal
 	dropped   uint64
 	status    string
 	sessionID string
@@ -73,7 +73,7 @@ func New(cfg Config) *Link {
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full.
-func (l *Link) Enqueue(s *afaikv1.Signal) {
+func (l *Link) Enqueue(s *healsv1.Signal) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buf = append(l.buf, s)
@@ -134,13 +134,13 @@ func (l *Link) session(ctx context.Context) error {
 
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := afaikv1.NewProbeLinkClient(conn).Connect(sctx)
+	stream, err := healsv1.NewProbeLinkClient(conn).Connect(sctx)
 	if err != nil {
 		return err
 	}
 
-	hello := &afaikv1.Hello{Patient: l.cfg.Patient, ProbeKind: "k8s", ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion}
-	if err := stream.Send(&afaikv1.ProbeMessage{Body: &afaikv1.ProbeMessage_Hello{Hello: hello}}); err != nil {
+	hello := &healsv1.Hello{Patient: l.cfg.Patient, ProbeKind: "k8s", ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion}
+	if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Hello{Hello: hello}}); err != nil {
 		return err
 	}
 
@@ -187,7 +187,7 @@ func (l *Link) session(ctx context.Context) error {
 		case err := <-recvErr:
 			return err
 		case <-beat.C:
-			msg := &afaikv1.ProbeMessage{Body: &afaikv1.ProbeMessage_Heartbeat{Heartbeat: &afaikv1.Heartbeat{At: timestamppb.Now()}}}
+			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
 			if err := stream.Send(msg); err != nil {
 				return err
 			}
@@ -199,13 +199,13 @@ func (l *Link) session(ctx context.Context) error {
 	}
 }
 
-func (l *Link) flush(stream grpc.BidiStreamingClient[afaikv1.ProbeMessage, afaikv1.HealerMessage], maxBatch int) error {
+func (l *Link) flush(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage], maxBatch int) error {
 	for {
 		batch, dropped := l.take(maxBatch)
 		if len(batch) == 0 && dropped == 0 {
 			return nil
 		}
-		msg := &afaikv1.ProbeMessage{Body: &afaikv1.ProbeMessage_Signals{Signals: &afaikv1.SignalBatch{Signals: batch, Dropped: dropped}}}
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: &healsv1.SignalBatch{Signals: batch, Dropped: dropped}}}
 		if err := stream.Send(msg); err != nil {
 			l.putBack(batch, dropped)
 			return err
@@ -216,11 +216,11 @@ func (l *Link) flush(stream grpc.BidiStreamingClient[afaikv1.ProbeMessage, afaik
 	}
 }
 
-func (l *Link) take(n int) ([]*afaikv1.Signal, uint64) {
+func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n = min(n, len(l.buf))
-	batch := append([]*afaikv1.Signal(nil), l.buf[:n]...)
+	batch := append([]*healsv1.Signal(nil), l.buf[:n]...)
 	l.buf = l.buf[n:]
 	dropped := l.dropped
 	l.dropped = 0
@@ -228,7 +228,7 @@ func (l *Link) take(n int) ([]*afaikv1.Signal, uint64) {
 }
 
 // putBack returns an unsent batch to the front of the buffer.
-func (l *Link) putBack(batch []*afaikv1.Signal, dropped uint64) {
+func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buf = append(batch, l.buf...)

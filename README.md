@@ -1,7 +1,7 @@
-# afaik
+# heals
 
 An open source, self-hosted **immune system for software and infrastructure**.
-afaik notices when a system drifts from a known-good, secure state (faults,
+heals notices when a system drifts from a known-good, secure state (faults,
 security exposures, config or infra drift), works out why, fixes it within
 policy, and proves it. It starts with cheap, deterministic fixes and escalates
 to AI agents only when those run out. Agents propose; a deterministic executor

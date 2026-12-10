@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/interposed/afaik/probes/heal_k8s/internal/detect"
-	"github.com/interposed/afaik/probes/heal_k8s/internal/signal"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/signal"
 )
 
 // Manager keeps one link per patient, started on the patient's first symptom.

@@ -1,9 +1,9 @@
 defmodule HealProtocol.ConvertTest do
   use ExUnit.Case, async: true
 
-  alias Afaik.V1
   alias HealCore.Signal
   alias HealProtocol.{Convert, Envelope, JSON}
+  alias Heals.V1
 
   defmodule Restart do
     @moduledoc false
@@ -40,7 +40,7 @@ defmodule HealProtocol.ConvertTest do
 
   test "a signal round-trips through the wire, encoded and decoded", %{signal: s} do
     wire = Convert.signal_to_wire(s)
-    assert wire.type == "afaik.signal.supervisor_gave_up"
+    assert wire.type == "heals.signal.supervisor_gave_up"
     assert wire.severity == :SEVERITY_ERROR
     assert wire.fingerprint == Signal.fingerprint(s)
 
@@ -73,8 +73,8 @@ defmodule HealProtocol.ConvertTest do
   test "unknown types, severities and missing times are refused, not guessed", %{signal: s} do
     wire = Convert.signal_to_wire(s)
 
-    assert {:error, {:invalid, :type, "afaik.signal.weather"}} =
-             Convert.signal_from_wire(%{wire | type: "afaik.signal.weather"})
+    assert {:error, {:invalid, :type, "heals.signal.weather"}} =
+             Convert.signal_from_wire(%{wire | type: "heals.signal.weather"})
 
     assert {:error, {:invalid, :severity, :SEVERITY_UNSPECIFIED}} =
              Convert.signal_from_wire(%{wire | severity: :SEVERITY_UNSPECIFIED})

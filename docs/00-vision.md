@@ -46,7 +46,7 @@ just gives up after `max_restarts`). That gap is where this project lives.
 
 - Replacing Kubernetes, Nomad, SIEMs or scanners. We *use* them as symptom
   sources and remedy targets through adapters.
-- Requiring customers to use Elixir. AFAIK heals any stack; Kubernetes is the
+- Requiring customers to use Elixir. heals works with any stack; Kubernetes is the
   first non-BEAM target and SDKs come early ([13-any-stack.md](13-any-stack.md), ADR-0008).
 - Being a SaaS. Self-hosted and air-gap capable first, always.
 - Fully autonomous code changes in production. Code patches stay behind human

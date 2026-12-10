@@ -4,5 +4,5 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../../patients/patient_zero"
 mix run ../../tools/dev/see.exs
-docker exec afaik-dev-postgres-1 psql -U afaik -d afaik_dev -c \
+docker exec heals-dev-postgres-1 psql -U heals -d heals_dev -c \
   "select kind, source, severity, signal_count from incidents where status = 'open' order by first_seen_at"

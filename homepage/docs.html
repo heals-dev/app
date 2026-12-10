@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AFAIK docs</title>
-<meta name="claude:search" content="Documentation for AFAIK, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure. A flat, full-width docs page with a searchable, grouped sidebar covering how it works, the healing ladder, known-good state and verdicts, policies, rollback, agents, evals and calibration, the security model, air-gapped deployment, and API reference. A developer handbook or reference manual.">
+<title>heals docs</title>
+<meta name="claude:search" content="Documentation for heals, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure. A flat, full-width docs page with a searchable, grouped sidebar covering how it works, the healing ladder, known-good state and verdicts, policies, rollback, agents, evals and calibration, the security model, air-gapped deployment, and API reference. A developer handbook or reference manual.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-/* VOICE the product handbook: plain, exact, scannable; describes AFAIK as designed, says what runs today
+/* VOICE the product handbook: plain, exact, scannable; describes heals as designed, says what runs today
    IDEA a reference manual that grows a section at a time; the sidebar is built from the page's own headings
    PICTURE the healing ladder drawn as rows, the probe API as code, everything else as calm text
    COLOUR same as the homepage: white, ink, one green, flat grey fills, no borders
@@ -23,7 +23,7 @@ html{scroll-padding-top:84px}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
 a{color:var(--green)}
 header.bar{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 24px}
-.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:.02em;text-decoration:none;color:var(--ink);display:flex;align-items:center;gap:10px}
+.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;color:var(--ink);display:flex;align-items:center;gap:10px}
 .mark span{font:500 16px Inter,sans-serif;color:var(--mute);letter-spacing:0}
 nav.links{display:flex;gap:4px;flex-wrap:wrap}
 nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px;border-radius:6px}
@@ -89,11 +89,11 @@ td code{white-space:nowrap}
 </head>
 <body>
 <header class="bar">
-  <a class="mark" href="index.html" aria-label="AFAIK home">AFAIK <span>docs</span></a>
+  <a class="mark" href="index.html" aria-label="heals home">heals <span>docs</span></a>
   <nav class="links" aria-label="Main">
     <button class="menu" type="button" aria-expanded="false" aria-controls="side">Contents</button>
     <a class="hide-s" href="index.html">Home</a>
-    <a href="https://github.com/interposed/afaik">GitHub</a>
+    <a href="https://github.com/heals-dev">GitHub</a>
   </nav>
 </header>
 
@@ -122,11 +122,11 @@ td code{white-space:nowrap}
     -->
 
     <section id="overview" data-group="Introduction" data-status="now">
-      <h1>AFAIK documentation</h1>
-      <p class="lead">AFAIK keeps software and infrastructure in a known-good, secure state. It notices drift, works out why, fixes it within policy, verifies the fix, rolls back when it doesn't hold, and keeps a signed record of every step. Agents propose; a deterministic executor acts.</p>
-      <div class="note ok"><p><b>Where we are.</b> These docs describe AFAIK as designed. Each section says whether it is available now, planned or still being explored. Today the shared types, the probe's remedy allow-list and the patient zero playground run, and a human plays the healer. See <a href="#roadmap">Roadmap</a>.</p></div>
+      <h1>heals documentation</h1>
+      <p class="lead">heals keeps software and infrastructure in a known-good, secure state. It notices drift, works out why, fixes it within policy, verifies the fix, rolls back when it doesn't hold, and keeps a signed record of every step. Agents propose; a deterministic executor acts.</p>
+      <div class="note ok"><p><b>Where we are.</b> These docs describe heals as designed. Each section says whether it is available now, planned or still being explored. Today the shared types, the probe's remedy allow-list and the patient zero playground run, and a human plays the healer. See <a href="#roadmap">Roadmap</a>.</p></div>
       <p class="muted">Last updated 10 December 2026.</p>
-      <h3>What AFAIK heals</h3>
+      <h3>What heals fixes</h3>
       <div class="scroll"><table>
         <thead><tr><th>Drift</th><th>Examples</th><th>Healing looks like</th></tr></thead>
         <tbody>
@@ -138,7 +138,7 @@ td code{white-space:nowrap}
     </section>
 
     <section id="how-it-works" data-group="Introduction" data-status="planned">
-      <h2>How AFAIK works</h2>
+      <h2>How heals works</h2>
       <p>Every problem goes through the same loop, whatever its domain:</p>
       <ol>
         <li><b>Detect.</b> Probes report signals: crashes, supervisors giving up, telemetry, failed vitals, drift, security events.</li>
@@ -150,7 +150,7 @@ td code{white-space:nowrap}
         <li><b>Remember.</b> A verified heal records a signed known-good snapshot, and a successful diagnosis can become a runbook.</li>
       </ol>
       <h3>The healing ladder</h3>
-      <p>The cheapest, most predictable fix comes first. AFAIK climbs only when the rung below fails or doesn't apply.</p>
+      <p>The cheapest, most predictable fix comes first. heals climbs only when the rung below fails or doesn't apply.</p>
       <div class="ladder">
         <div><b>L0</b><strong>OTP restart</strong><span>A supervisor restarts a crashed process. Microseconds.</span></div>
         <div><b>L1</b><strong>Reflex</strong><span>A fixed rule, such as opening a circuit breaker when errors pass 20%. Milliseconds.</span></div>
@@ -164,18 +164,18 @@ td code{white-space:nowrap}
         <tbody>
           <tr><td>Direction</td><td>Back to the baseline</td><td>Moves the baseline forward</td></tr>
           <tr><td>Examples</td><td>Restart, roll back, reconcile drift, rotate a leaked secret</td><td>Upgrade a vulnerable dependency, tighten IAM, fix the bug behind a crash loop</td></tr>
-          <tr><td>Who decides</td><td>AFAIK, within policy</td><td>A human approves a pull request or a signed baseline update</td></tr>
+          <tr><td>Who decides</td><td>heals, within policy</td><td>A human approves a pull request or a signed baseline update</td></tr>
           <tr><td>Meanwhile</td><td>Verified within minutes</td><td>A reversible mitigation that expires: a flag off, a block, an isolation</td></tr>
         </tbody>
       </table></div>
-      <p>AFAIK may restore the baseline on its own. It may only propose changes to the baseline.</p>
+      <p>heals may restore the baseline on its own. It may only propose changes to the baseline.</p>
     </section>
 
     <section id="getting-started" data-group="Introduction" data-status="now">
       <h2>Getting started</h2>
       <p>You need <a href="https://mise.jdx.dev">mise</a>. Erlang/OTP and Elixir versions are pinned in <code>.tool-versions</code> at the repository root.</p>
-      <div class="code"><pre><code>git clone https://github.com/interposed/afaik.git
-cd afaik
+      <div class="code"><pre><code>git clone https://github.com/heals-dev/app.git
+cd heals
 mise install                 <span class="c"># Erlang/OTP 28.5, Elixir 1.20.5</span>
 mise exec -- tools/ci.sh     <span class="c"># format, compile, credo, tests and coverage for every project</span>
 tools/dev/patient_zero.sh    <span class="c"># patient zero in IEx, with background traffic</span></code></pre></div>
@@ -197,7 +197,7 @@ PatientZero.status()
 <span class="c"># %{orders_running: true, queue_depth: 0, dead_letters: 1, faults: []}</span></code></pre></div>
       <h3>Add the probe to your app</h3>
       <div class="code"><pre><code><span class="c"># mix.exs</span>
-{:heal_probe, path: "../afaik/libs/heal_probe"}
+{:heal_probe, path: "../heals/libs/heal_probe"}
 
 <span class="c"># application.ex</span>
 children = [
@@ -224,7 +224,7 @@ tools/dev/see.sh                                             <span class="c"># t
 
     <section id="architecture" data-group="Concepts" data-status="planned">
       <h2>Architecture</h2>
-      <p>AFAIK has two halves on separate nodes, so a patient that runs out of memory can't take its healer with it.</p>
+      <p>heals has two halves on separate nodes, so a patient that runs out of memory can't take its healer with it.</p>
       <ul>
         <li><b>Probes</b> live inside or beside each patient. They report signals, expose a read-only introspection API, and run only the remedies the patient registered. No model, no dynamic code.</li>
         <li><b>The healer</b> runs everything else: ingest, the contract evaluator, triage, one process per incident, runbooks and agents, the policy gate, the executor, and the evidence store.</li>
@@ -245,12 +245,12 @@ tools/dev/see.sh                                             <span class="c"># t
 
     <section id="any-stack" data-group="Concepts" data-status="planned">
       <h2>Any stack</h2>
-      <p>The healer is written in Elixir; the systems it heals can be written in anything. You run AFAIK as a container or Helm chart next to your services, and never write Elixir.</p>
+      <p>The healer is written in Elixir; the systems it heals can be written in anything. You run heals as a container or Helm chart next to your services, and never write Elixir.</p>
       <div class="scroll"><table>
         <thead><tr><th>Where it plugs in</th><th>Signals it sees</th><th>Fixes it can apply</th><th>When</th></tr></thead>
         <tbody>
           <tr><td>Kubernetes (an operator in the cluster)</td><td>Crash loops, out-of-memory kills, failing probes, events, rollout status</td><td>Roll back a deployment, restart or scale, isolate a pod with a NetworkPolicy, revert a ConfigMap</td><td>Phase 1 to see, Phase 2 to act</td></tr>
-          <tr><td>OpenTelemetry and Prometheus</td><td>Error rates, latency, traces, logs, alerts forwarded from Alertmanager</td><td>None directly; this is how AFAIK sees any app, whatever the language</td><td>Phase 1</td></tr>
+          <tr><td>OpenTelemetry and Prometheus</td><td>Error rates, latency, traces, logs, alerts forwarded from Alertmanager</td><td>None directly; this is how heals sees any app, whatever the language</td><td>Phase 1</td></tr>
           <tr><td>Feature flags (OpenFeature)</td><td>Flag changes right before a problem</td><td>Turn a flag off, with no SDK needed</td><td>Phase 2</td></tr>
           <tr><td>SDKs (Go, Python, Rust, then TypeScript, Java)</td><td>App-specific health checks</td><td>App-specific fixes, such as quarantining a message, under the same remedy contract</td><td>Go, Python and Rust in Phase 2; TypeScript and Java right after, in Phase 3</td></tr>
           <tr><td>Deploy and infra tools (Argo CD, CI, Vault, cloud APIs)</td><td>Recent deploys, drift, leaked or expiring credentials</td><td>Roll back a release, freeze a pipeline, rotate a secret</td><td>Later</td></tr>
@@ -259,19 +259,19 @@ tools/dev/see.sh                                             <span class="c"># t
         </tbody>
       </table></div>
       <h3>Without an SDK</h3>
-      <p>AFAIK can't read process state inside a Java or Go app, so diagnosis uses metrics, logs, traces and cluster state, and fixes are coarser: a pod rather than one supervision subtree. Policies, the gate, rollback, verification and evidence work the same for every stack.</p>
+      <p>heals can't read process state inside a Java or Go app, so diagnosis uses metrics, logs, traces and cluster state, and fixes are coarser: a pod rather than one supervision subtree. Policies, the gate, rollback, verification and evidence work the same for every stack.</p>
       <h3>SDKs</h3>
       <p>An SDK lets an app register health checks and its own remedies, with the same contract as every other remedy. It dials out to the healer, so the app opens no inbound port, and it verifies every treatment before running anything.</p>
-      <div class="code"><pre><code>probe := afaik.New(afaik.Config{Patient: "checkout", Healer: "afaik-relay:7443"})
+      <div class="code"><pre><code>probe := heals.New(heals.Config{Patient: "checkout", Healer: "heals-relay:7443"})
 
-probe.Vital("db_pool", func(ctx context.Context) afaik.Health { return afaik.Healthy() })
+probe.Vital("db_pool", func(ctx context.Context) heals.Health { return heals.Healthy() })
 
-probe.Remedy(afaik.Remedy{
-    Name: "quarantine_message", Domain: afaik.App, Level: 2,
-    Reversibility: afaik.Reversible, BlastRadius: afaik.Process,
+probe.Remedy(heals.Remedy{
+    Name: "quarantine_message", Domain: heals.App, Level: 2,
+    Reversibility: heals.Reversible, BlastRadius: heals.Process,
     Description: "Move the head of the orders queue to the dead-letter queue.",
-    Apply:    func(ctx context.Context, p afaik.Params) (afaik.Undo, error) { return orders.QuarantineHead(ctx) },
-    Rollback: func(ctx context.Context, u afaik.Undo) error { return orders.Restore(ctx, u) },
+    Apply:    func(ctx context.Context, p heals.Params) (heals.Undo, error) { return orders.QuarantineHead(ctx) },
+    Rollback: func(ctx context.Context, u heals.Undo) error { return orders.Restore(ctx, u) },
 })
 
 probe.Start(ctx)</code></pre></div>
@@ -316,7 +316,7 @@ probe ↔ Heartbeat         every 15 s; silence makes verdicts unknown</code></p
       <h3>Fingerprints</h3>
       <p>Every language computes the same fingerprint: the first 16 hex characters of SHA-256 over patient, kind, source and subject as strings, joined by the byte <code>0x1F</code>.</p>
       <h3>What exists today</h3>
-      <p><span class="ok-t">Available now:</span> the schema (<code>protocol/afaik/v1/probe.proto</code>), generated Go and Elixir code, Ed25519 signing, the ordered admission checks, and shared conformance vectors that Elixir and Go both pass. The gRPC transport comes with the healer.</p>
+      <p><span class="ok-t">Available now:</span> the schema (<code>protocol/heals/v1/probe.proto</code>), generated Go and Elixir code, Ed25519 signing, the ordered admission checks, and shared conformance vectors that Elixir and Go both pass. The gRPC transport comes with the healer.</p>
     </section>
 
     <section id="signals-incidents" data-group="Concepts" data-status="now">
@@ -356,7 +356,7 @@ probe ↔ Heartbeat         every 15 s; silence makes verdicts unknown</code></p
 
   invariant :no_supervisor_gave_up, within: "10m"
   invariant :no_secrets_in_logs
-  invariant {:rego, "afaik.invariants.images"}
+  invariant {:rego, "heals.invariants.images"}
 
   settle_window "30s"
 end</code></pre></div>
@@ -372,14 +372,14 @@ end</code></pre></div>
         </tbody>
       </table></div>
       <h3>Known-good snapshots</h3>
-      <p>Each time a patient passes its contract for the whole settle window, AFAIK records a signed snapshot: release digests and signatures, SBOM digest, config hash, reconciled infra state, the policy bundle version, and the vitals over the window. The latest one is the <b>last known good</b>: the concrete target of every rollback, and a signed answer to "was this compliant on date X".</p>
+      <p>Each time a patient passes its contract for the whole settle window, heals records a signed snapshot: release digests and signatures, SBOM digest, config hash, reconciled infra state, the policy bundle version, and the vitals over the window. The latest one is the <b>last known good</b>: the concrete target of every rollback, and a signed answer to "was this compliant on date X".</p>
       <h3>Bootstrapping a baseline</h3>
-      <p>A new patient starts in <code>observe</code> mode. AFAIK drafts a contract from what it sees, and a human reviews and signs it as baseline v1. After that only signed updates change it, normally from the deploy pipeline.</p>
+      <p>A new patient starts in <code>observe</code> mode. heals drafts a contract from what it sees, and a human reviews and signs it as baseline v1. After that only signed updates change it, normally from the deploy pipeline.</p>
     </section>
 
     <section id="policies" data-group="Concepts" data-status="planned">
       <h2>Policies</h2>
-      <p>Two kinds, kept apart: <b>state policies</b> say what good looks like and feed the verdict; <b>action policies</b> say what AFAIK may do about it and feed the gate.</p>
+      <p>Two kinds, kept apart: <b>state policies</b> say what good looks like and feed the verdict; <b>action policies</b> say what heals may do about it and feed the gate.</p>
       <h3>State policies</h3>
       <div class="scroll"><table>
         <thead><tr><th>Drift</th><th>Examples</th></tr></thead>
@@ -390,7 +390,7 @@ end</code></pre></div>
         </tbody>
       </table></div>
       <p>Write simple rules in Elixir. Bring security and infra rules in Rego, so existing OPA, Gatekeeper and Conftest policies work unchanged:</p>
-      <div class="code"><pre><code>package afaik.invariants.images
+      <div class="code"><pre><code>package heals.invariants.images
 
 deny contains msg if {
   some c in input.containers
@@ -419,7 +419,7 @@ end</code></pre></div>
       <h3>Policy hygiene</h3>
       <ul>
         <li>Policies are code: in git, reviewed, versioned, and signed as bundles.</li>
-        <li>AFAIK and its agents can never change a policy. They can only propose one.</li>
+        <li>heals and its agents can never change a policy. They can only propose one.</li>
         <li>Exceptions are dated, owned, justified, and expire.</li>
         <li>Every policy carries control mappings (CIS, NIST 800-53, ISO 27001), so verdicts double as compliance evidence.</li>
       </ul>
@@ -462,7 +462,7 @@ end</code></pre></div>
           <tr><td>Process state</td><td>Restart from a clean init; never restore arbitrary state</td></tr>
           <tr><td>Infra</td><td>Re-apply the snapshot's IaC revision, with the plan diff recorded first</td></tr>
           <tr><td>Secrets</td><td>Forward only: rotate again, or keep the old key for a grace period</td></tr>
-          <tr><td>Database schema</td><td>Not rolled back by AFAIK. Expand/contract migrations keep the previous release compatible.</td></tr>
+          <tr><td>Database schema</td><td>Not rolled back by heals. Expand/contract migrations keep the previous release compatible.</td></tr>
         </tbody>
       </table></div>
       <h3>Guardrails</h3>
@@ -540,7 +540,7 @@ end</code></pre></div>
         </tbody>
       </table></div>
       <h3>Calibration</h3>
-      <p>Every diagnosis states a confidence. Over many scenarios, a calibrated agent that says 80% is right about 80% of the time. AFAIK tracks this per model, because a confident wrong answer is the most dangerous kind: the gate can require approval below a confidence threshold only if that number means something.</p>
+      <p>Every diagnosis states a confidence. Over many scenarios, a calibrated agent that says 80% is right about 80% of the time. heals tracks this per model, because a confident wrong answer is the most dangerous kind: the gate can require approval below a confidence threshold only if that number means something.</p>
       <h3>Methods</h3>
       <ul>
         <li><b>Scenario suite</b> in CI: inject faults into playground patients, score the outcome.</li>
@@ -570,7 +570,7 @@ end</code></pre></div>
 
     <section id="security-model" data-group="Security" data-status="planned">
       <h2>Security model</h2>
-      <p>AFAIK can change production, so it is the most privileged system it watches. It is built to be defended first.</p>
+      <p>heals can change production, so it is the most privileged system it watches. It is built to be defended first.</p>
       <ul>
         <li><b>The AI never holds the scalpel.</b> Agents produce plans; a deterministic executor validates and applies them.</li>
         <li><b>Closed catalogue.</b> Only remedies a patient registered can run there.</li>
@@ -579,7 +579,7 @@ end</code></pre></div>
         <li><b>Verify, then keep.</b> Failed checks roll back automatically.</li>
         <li><b>Everything recorded.</b> Every signal, prompt, tool call, decision, approval and remedy.</li>
       </ul>
-      <h3>Threats to AFAIK itself</h3>
+      <h3>Threats to heals itself</h3>
       <div class="scroll"><table>
         <thead><tr><th>Threat</th><th>Mitigation</th></tr></thead>
         <tbody>
@@ -648,25 +648,25 @@ end</code></pre></div>
     </section>
 
     <section id="our-supply-chain" data-group="Security" data-status="planned">
-      <h2>How AFAIK ships</h2>
+      <h2>How heals ships</h2>
       <ul>
         <li>Minimal dependencies, especially in probes.</li>
         <li>Reproducible builds where possible, a CycloneDX SBOM per release, signed artifacts with an offline verification path, and build provenance.</li>
         <li>CI actions pinned to full commit SHAs with read-only permissions; two-person releases; signed release tags.</li>
         <li>A published security policy and coordinated disclosure.</li>
-        <li>AFAIK heals its own deployment.</li>
+        <li>heals keeps its own deployment healthy too.</li>
       </ul>
     </section>
 
     <section id="deployment" data-group="Operations" data-status="planned">
       <h2>Self-hosted and air-gapped</h2>
-      <p>AFAIK runs entirely on your infrastructure, including networks with no internet access.</p>
+      <p>heals runs entirely on your infrastructure, including networks with no internet access.</p>
       <div class="code"><pre><code><span class="c"># on a connected machine</span>
-afaik bundle verify afaik-1.0.0-offline.tar      <span class="c"># checksums, signatures, SBOM</span>
+heals bundle verify heals-1.0.0-offline.tar      <span class="c"># checksums, signatures, SBOM</span>
 
 <span class="c"># inside the air gap</span>
-afaik install --bundle afaik-1.0.0-offline.tar --licence licence.afaik
-afaik models import ./weights --manifest models.lock</code></pre></div>
+heals install --bundle heals-1.0.0-offline.tar --licence licence.heals
+heals models import ./weights --manifest models.lock</code></pre></div>
       <ul>
         <li><b>Licence:</b> an offline, signed file. No activation server.</li>
         <li><b>Bundle:</b> images, releases, checksums, SBOM and signatures in one file.</li>
@@ -694,7 +694,7 @@ afaik models import ./weights --manifest models.lock</code></pre></div>
         <li>Maximum model spend per incident and per day.</li>
         <li>Maximum concurrent incidents per patient.</li>
         <li>One switch drops every patient to <code>observe</code>.</li>
-        <li>If AFAIK's own heals fail several times in a row, it stops acting and calls a human.</li>
+        <li>If its own fixes fail several times in a row, heals stops acting and calls a human.</li>
         <li>The same remedy repeated on the same fingerprint counts as a failure, not a success.</li>
       </ul>
     </section>
@@ -905,7 +905,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
 
     <section id="decisions" data-group="Project" data-status="now">
       <h2>Decisions</h2>
-      <p>Architecture decisions are recorded in <a href="https://github.com/interposed/afaik/tree/main/docs/adr">docs/adr</a>. All are currently proposed.</p>
+      <p>Architecture decisions are recorded in <a href="https://github.com/heals-dev/docs/tree/main/adr">docs/adr</a>. All are currently proposed.</p>
       <ol>
         <li>Elixir/OTP as the runtime; healer on its own node</li>
         <li>Jido as the agent backbone, Legion trial for diagnosis</li>
@@ -950,7 +950,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
     </section>
   </main>
 </div>
-<footer class="foot">AFAIK · open source, self-hosted · <a href="index.html">Home</a> · <a href="https://github.com/interposed/afaik">GitHub</a></footer>
+<footer class="foot">heals · open source, self-hosted · <a href="index.html">Home</a> · <a href="https://github.com/heals-dev">GitHub</a></footer>
 
 <script>
 {

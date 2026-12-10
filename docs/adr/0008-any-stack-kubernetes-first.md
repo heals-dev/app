@@ -5,15 +5,15 @@
 
 ## Context
 
-Elixir is not a mainstream language, and most teams that would buy AFAIK run
+Elixir is not a mainstream language, and most teams that would buy heals run
 services in Go, Python, Java, TypeScript and others. The healer's language is an
 implementation detail for them: they deploy it as a container or Helm chart,
-like RabbitMQ (Erlang) or Kafka (JVM). What matters is whether AFAIK can see and
+like RabbitMQ (Erlang) or Kafka (JVM). What matters is whether heals can see and
 fix *their* services. Details: [13-any-stack.md](../13-any-stack.md).
 
 ## Decision
 
-1. **AFAIK heals any stack.** The healer, policies and evals stay in Elixir and
+1. **heals works with any stack.** The healer, policies and evals stay in Elixir and
    Rego. Patients can be written in anything.
 2. **Kubernetes is the first non-BEAM target**, built in Phase 1 (see) and
    Phase 2 (act), not "later". The BEAM probe stays as the deepest integration.
@@ -44,7 +44,7 @@ fix *their* services. Details: [13-any-stack.md](../13-any-stack.md).
   subtree). SDKs close part of that gap.
 - More languages to maintain. The conformance suite and a small SDK surface
   keep that manageable.
-- Kubernetes auto-remediation has competitors. AFAIK's difference stays the
+- Kubernetes auto-remediation has competitors. What sets heals apart stays the
   same: verified heals, real rollback, the policy gate, signed evidence,
   air-gapped installs.
 - Supersedes the "non-BEAM later" non-goal in `00-vision.md` and reorders

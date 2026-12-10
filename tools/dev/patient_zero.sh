@@ -11,4 +11,4 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../../patients/patient_zero"
-iex --sname patient_zero --cookie "${AFAIK_DEV_COOKIE:-afaik-dev-only}" -S mix
+iex --sname patient_zero --cookie "${HEALS_DEV_COOKIE:-heals-dev-only}" -S mix

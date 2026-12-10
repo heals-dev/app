@@ -6,23 +6,23 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"github.com/interposed/afaik/probes/heal_k8s/internal/detect"
-	"github.com/interposed/afaik/protocol/fingerprint"
-	afaikv1 "github.com/interposed/afaik/protocol/gen/go/afaik/v1"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
+	"github.com/heals-dev/app/protocol/fingerprint"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-var severities = map[string]afaikv1.Severity{
-	"debug":    afaikv1.Severity_SEVERITY_DEBUG,
-	"info":     afaikv1.Severity_SEVERITY_INFO,
-	"warning":  afaikv1.Severity_SEVERITY_WARNING,
-	"error":    afaikv1.Severity_SEVERITY_ERROR,
-	"critical": afaikv1.Severity_SEVERITY_CRITICAL,
+var severities = map[string]healsv1.Severity{
+	"debug":    healsv1.Severity_SEVERITY_DEBUG,
+	"info":     healsv1.Severity_SEVERITY_INFO,
+	"warning":  healsv1.Severity_SEVERITY_WARNING,
+	"error":    healsv1.Severity_SEVERITY_ERROR,
+	"critical": healsv1.Severity_SEVERITY_CRITICAL,
 }
 
 // ToWire converts a symptom. The namespace and reason travel in data.
-func ToWire(s detect.Symptom) (*afaikv1.Signal, error) {
+func ToWire(s detect.Symptom) (*healsv1.Signal, error) {
 	sev, ok := severities[s.Severity]
 	if !ok {
 		return nil, fmt.Errorf("unknown severity %q", s.Severity)
@@ -37,10 +37,10 @@ func ToWire(s detect.Symptom) (*afaikv1.Signal, error) {
 		return nil, fmt.Errorf("signal data: %w", err)
 	}
 
-	return &afaikv1.Signal{
+	return &healsv1.Signal{
 		Id:          newID(),
 		Source:      s.Source,
-		Type:        "afaik.signal." + s.Kind,
+		Type:        "heals.signal." + s.Kind,
 		Subject:     s.Subject,
 		Time:        timestamppb.New(s.At),
 		Data:        data,
