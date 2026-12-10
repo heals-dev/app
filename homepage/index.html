@@ -22,7 +22,7 @@
 html{scroll-padding-top:24px}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
 a{color:inherit}
-.wrap{max-width:1120px;margin:0 auto;padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{padding-left:24px;padding-right:24px}
 header.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:22px;padding-bottom:22px}
 .mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;display:flex;align-items:center;gap:8px}
 .mark i{width:10px;height:10px;border-radius:50%;background:var(--green);display:inline-block}
@@ -30,70 +30,66 @@ nav.links{display:flex;gap:4px;flex-wrap:wrap}
 nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px 10px;border-radius:6px}
 nav.links a:hover,nav.links a:focus-visible{color:var(--ink);background:var(--panel);outline:none}
 .hero{padding-top:clamp(32px,7vw,88px);padding-bottom:clamp(28px,4vw,44px)}
-h1{font:600 clamp(36px,5.6vw,60px)/1.04 "Space Grotesk",Inter,sans-serif;letter-spacing:-.03em;margin:0;max-width:16ch;text-wrap:balance}
-.sub{font-size:clamp(17px,1.6vw,19px);color:var(--mute);max-width:52ch;margin:20px 0 28px}
+h1{font:600 clamp(36px,5.6vw,60px)/1.04 "Space Grotesk",Inter,sans-serif;letter-spacing:-.03em;margin:0}
+.sub{font-size:clamp(17px,1.6vw,19px);color:var(--mute);margin:20px 0 28px}
 .cta{display:flex;flex-wrap:wrap;gap:10px}
-.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border-radius:8px;font-weight:500;text-decoration:none;border:1px solid var(--btn)}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border-radius:8px;font-weight:500;text-decoration:none}
 .btn.primary{background:var(--btn);color:var(--btnink)}
 .btn:focus-visible{outline:3px solid var(--green);outline-offset:2px}
-.btn.ghost:hover{background:var(--panel)}
-.art{margin-top:clamp(36px,5vw,56px);background:var(--panel);border:1px solid var(--rule);border-radius:14px;padding:clamp(18px,3vw,32px)}
+.btn.ghost{background:var(--panel)}
+.btn.ghost:hover{background:color-mix(in srgb,var(--ink) 8%,var(--panel))}
+.art{margin-top:clamp(36px,5vw,56px);background:var(--panel);border-radius:14px;padding:clamp(18px,3vw,32px)}
 .art .head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:14px;color:var(--mute);margin-bottom:14px}
 .note{font-size:13px;color:var(--mute);margin-top:12px}
 .mono{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:14px}
 .log{display:grid;gap:0}
-.log div{display:grid;grid-template-columns:6.5em minmax(0,1fr) auto;gap:16px;padding:11px 0;border-top:1px solid var(--rule);align-items:baseline}
-.log div:first-child{border-top:0}
+.log div{display:grid;grid-template-columns:6.5em minmax(0,1fr) auto;gap:16px;padding:8px 0;align-items:baseline}
 .log time{color:var(--mute);white-space:nowrap}
 .log .ok{color:var(--green);white-space:nowrap}
 .log .bad{color:var(--warn);white-space:nowrap}
 .rec{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(16px,3vw,40px)}
 .rec h3{font:600 20px/1.2 "Space Grotesk",sans-serif;margin:0 0 6px;letter-spacing:-.01em}
 .rec ol{list-style:none;margin:0;padding:0;counter-reset:s}
-.rec li{counter-increment:s;display:grid;grid-template-columns:1.6em minmax(0,1fr) auto;gap:10px;padding:10px 0;border-top:1px solid var(--rule)}
+.rec li{counter-increment:s;display:grid;grid-template-columns:1.6em minmax(0,1fr) auto;gap:10px;padding:7px 0}
 .rec li::before{content:counter(s);color:var(--mute)}
 .rec li span:last-child{color:var(--green)}
 .kv{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:6px 14px;font-size:15px}
 .kv dt{color:var(--mute)}
 .kv dd{margin:0;overflow-wrap:anywhere}
-.pill{display:inline-block;font-size:13px;padding:2px 10px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
-.pill.v{color:var(--warn)}
-.pill.h{color:var(--green)}
+.bad-t{color:var(--warn);font-weight:500}
+.ok-t{color:var(--green);font-weight:500}
 .code{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
-pre{margin:0;background:var(--bg);border:1px solid var(--rule);border-radius:10px;padding:16px 18px;overflow-x:auto;font:13.5px/1.6 "JetBrains Mono",ui-monospace,Menlo,monospace}
+pre{margin:0;background:var(--bg);border-radius:10px;padding:16px 18px;overflow-x:auto;font:13.5px/1.6 "JetBrains Mono",ui-monospace,Menlo,monospace}
 pre .c{color:var(--mute)}
 pre .g{color:var(--green)}
 .points{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,40px);padding-top:clamp(48px,6vw,80px);padding-bottom:clamp(40px,5vw,64px)}
 .points h2{font:600 19px/1.25 "Space Grotesk",sans-serif;margin:0 0 8px;letter-spacing:-.01em}
 .points p{margin:0;color:var(--mute)}
-.loop{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);padding-top:28px;padding-bottom:28px}
+.loop{padding-top:8px;padding-bottom:8px}
 .steps{display:flex;flex-wrap:wrap;gap:8px 0;align-items:center;font:500 16px "Space Grotesk",sans-serif}
 .steps span{white-space:nowrap}
 .steps b{font-weight:400;color:var(--mute);padding:0 12px}
 .steps .back{color:var(--mute);font:400 14px Inter,sans-serif;margin-left:4px}
 .close{padding-top:clamp(48px,6vw,80px);padding-bottom:clamp(48px,6vw,80px);display:flex;justify-content:space-between;align-items:center;gap:24px;flex-wrap:wrap}
-.close p{font:600 clamp(24px,3vw,32px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0;max-width:24ch}
-footer{border-top:1px solid var(--rule);padding-top:22px;padding-bottom:40px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:14px}
+.close p{font:600 clamp(24px,3vw,32px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0}
+footer{padding-top:22px;padding-bottom:40px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:14px}
 footer a{color:var(--mute)}
-.inc .ihead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 24px;flex-wrap:wrap;padding-bottom:18px;margin-bottom:22px;border-bottom:1px solid var(--rule)}
+.inc .ihead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 24px;flex-wrap:wrap;margin-bottom:26px}
 .inc .ihead h3{font:600 clamp(18px,2vw,21px)/1.2 "Space Grotesk",sans-serif;letter-spacing:-.01em;margin:0 0 4px}
 .inc .ihead p{margin:0;font-size:14px;color:var(--mute)}
 .istat{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:14px;color:var(--mute)}
-.istat .pill.h{background:color-mix(in srgb,var(--green) 12%,transparent);font-weight:500}
-.ibody{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:clamp(20px,3.5vw,44px)}
+.istat .ok-t{font-size:15px}
+.ibody{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:clamp(20px,3.5vw,44px)}
 .tl{list-style:none;margin:0;padding:0}
 .tl li{position:relative;padding:0 0 20px 32px}
 .tl li::before{content:"";position:absolute;left:7px;top:22px;bottom:2px;width:2px;background:var(--rule)}
 .tl li:last-child{padding-bottom:0}
 .tl li:last-child::before{display:none}
-.tl .dot{position:absolute;left:0;top:3px;width:16px;height:16px;border-radius:50%;border:2px solid var(--mute);background:var(--panel)}
-.tl .dot.bad{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 22%,var(--panel))}
-.tl .dot.ok{border-color:var(--green);background:var(--green)}
+.tl .dot{position:absolute;left:0;top:3px;width:16px;height:16px;border-radius:50%;background:var(--mute)}
+.tl .dot.bad{background:var(--warn)}
+.tl .dot.ok{background:var(--green)}
 .tl .meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px}
 .tl time{font:500 13px "JetBrains Mono",ui-monospace,monospace;color:var(--mute)}
-.tl .t{font-size:12px;padding:1px 8px;border-radius:99px;background:var(--bg);border:1px solid var(--rule);color:var(--mute);white-space:nowrap}
-.tl .t.bad{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--rule))}
-.tl .t.ok{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,var(--rule))}
 .tl p{margin:0;font-size:15px}
 .tl .end{color:var(--mute);font-size:14px}
 .vit{margin:0;display:flex;flex-direction:column}
@@ -103,17 +99,18 @@ footer a{color:var(--mute)}
 .vit svg text{font:12px Inter,sans-serif;fill:var(--mute);paint-order:stroke;stroke:var(--panel);stroke-width:4px}
 main[hidden]{display:none}
 .duo{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(18px,3vw,36px)}
-.duo .side{border-left:1px solid var(--rule);padding-left:clamp(18px,3vw,36px)}
+.duo .side{padding-left:clamp(18px,3vw,36px)}
 .duo h3{font:600 18px/1.25 "Space Grotesk",sans-serif;margin:0 0 12px;letter-spacing:-.01em}
-.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:clamp(20px,4vw,56px);align-items:center;padding-top:clamp(40px,5vw,64px);padding-bottom:clamp(40px,5vw,64px);border-top:1px solid var(--rule)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:clamp(20px,4vw,56px);align-items:center;padding-top:clamp(40px,5vw,64px);padding-bottom:clamp(40px,5vw,64px)}
 .split h2{font:600 clamp(24px,3vw,30px)/1.15 "Space Grotesk",sans-serif;letter-spacing:-.02em;margin:0 0 10px}
-.split p{color:var(--mute);margin:0 0 18px;max-width:44ch}
-.switch{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:5px;border-radius:99px;background:var(--btn);color:var(--btnink);box-shadow:0 4px 18px rgb(0 0 0/.18);z-index:10;max-width:calc(100vw - 24px)}
+.split p{color:var(--mute);margin:0 0 18px}
+.switch{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:5px;border-radius:99px;background:var(--btn);color:var(--btnink);z-index:10;max-width:calc(100vw - 24px)}
 .switch span{font-size:13px;padding:0 8px 0 10px;opacity:.7;white-space:nowrap}
 .switch a{color:var(--btnink);text-decoration:none;font-size:14px;padding:9px 14px;border-radius:99px;white-space:nowrap}
 .switch a[aria-current=page]{background:var(--bg);color:var(--ink)}
 .switch a:focus-visible{outline:2px solid var(--green)}
-@media(max-width:760px){.ibody{grid-template-columns:minmax(0,1fr)}.vit .fig{min-height:200px}.duo,.split{grid-template-columns:minmax(0,1fr)}.duo .side{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:18px}.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
+@media(max-width:600px){.wrap{padding-left:16px;padding-right:16px}}
+@media(max-width:760px){.ibody{grid-template-columns:minmax(0,1fr)}.vit .fig{min-height:200px}.duo,.split{grid-template-columns:minmax(0,1fr)}.duo .side{padding-left:0;padding-top:18px}.rec,.code{grid-template-columns:minmax(0,1fr)}.points{grid-template-columns:minmax(0,1fr)}.log div{grid-template-columns:minmax(0,1fr) auto}.log time{grid-column:1/-1;margin-bottom:-6px}.switch span{display:none}nav.links a.hide-s{display:none}}
 @media(prefers-reduced-motion:no-preference){.art{animation:rise .5s ease-out both}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
 </style>
 </head>
@@ -136,15 +133,15 @@ main[hidden]{display:none}
     <div class="art inc" aria-label="Example incident, healed without paging anyone">
       <div class="ihead">
         <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
-        <div class="istat"><span class="pill h">Healed in 32 s</span><span>Nobody paged</span></div>
+        <div class="istat"><span class="ok-t">Healed in 32 s</span><span>Nobody paged</span></div>
       </div>
       <div class="ibody">
         <ol class="tl">
-          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time><span class="t bad">degraded</span></div><p>Orders worker crash-looping. Its supervisor gave up after 3 restarts.</p></li>
-          <li><span class="dot"></span><div class="meta"><time>02:14:04</time><span class="t">L2 runbook</span><span class="t">no model</span></div><p>Matched: a poison message at the head of the queue.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time><span class="t ok">reversible</span></div><p>Quarantined order ord_8812.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time><span class="t">one subtree</span></div><p>Restarted the orders subtree.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time><span class="t ok">verified</span></div><p>Healthy through the 30 s settle window. Snapshot signed.</p><p class="end">Summary ready for the morning review.</p></li>
+          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time></div><p>Orders worker crash-looping. Its supervisor gave up after 3 restarts. <span class="bad-t">Degraded.</span></p></li>
+          <li><span class="dot"></span><div class="meta"><time>02:14:04</time></div><p>Matched a level 2 runbook: poison message at the head of the queue. No model needed.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time></div><p>Quarantined order ord_8812. Reversible.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time></div><p>Restarted the orders subtree.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time></div><p>Healthy through the 30 s settle window. <span class="ok-t">Verified.</span> Snapshot signed.</p><p class="end">Summary ready for the morning review.</p></li>
         </ol>
         <figure class="vit">
           <figcaption>Orders waiting in the queue</figcaption>
@@ -174,7 +171,7 @@ main[hidden]{display:none}
         <div>
           <h3>Credential found in application logs</h3>
           <dl class="kv">
-            <dt>Verdict</dt><dd><span class="pill v">violated</span> → <span class="pill h">healthy</span></dd>
+            <dt>Verdict</dt><dd><span class="bad-t">violated</span> → <span class="ok-t">healthy</span></dd>
             <dt>Invariant</dt><dd>No secrets in logs, crash dumps or environment dumps</dd>
             <dt>Domain</dt><dd>ops</dd>
             <dt>Approved by</dt><dd>2 of 2 required reviewers</dd>
@@ -251,14 +248,14 @@ iex&gt; HealProbe.run(:restart_child,
     <div class="art inc" aria-label="Example incident and the signed record it leaves">
       <div class="ihead">
         <div><h3>Crash loop in orders-service</h3><p>production · example incident</p></div>
-        <div class="istat"><span class="pill h">Healed in 32 s</span><span>Nobody paged</span></div>
+        <div class="istat"><span class="ok-t">Healed in 32 s</span><span>Nobody paged</span></div>
       </div>
       <div class="duo">
         <ol class="tl">
-          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time><span class="t bad">degraded</span></div><p>Worker crash-looping; its supervisor gave up.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time><span class="t ok">reversible</span></div><p>Quarantined the poison order.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time><span class="t">one subtree</span></div><p>Restarted the orders subtree.</p></li>
-          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time><span class="t ok">verified</span></div><p>Healthy through the settle window.</p></li>
+          <li><span class="dot bad"></span><div class="meta"><time>02:14:03</time></div><p>Worker crash-looping; its supervisor gave up. <span class="bad-t">Degraded.</span></p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:04</time></div><p>Quarantined the poison order. Reversible.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:05</time></div><p>Restarted the orders subtree.</p></li>
+          <li><span class="dot ok"></span><div class="meta"><time>02:14:35</time></div><p>Healthy through the settle window. <span class="ok-t">Verified.</span></p></li>
         </ol>
         <div class="side">
           <h3>The record it leaves</h3>
