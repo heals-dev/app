@@ -7,7 +7,8 @@ config :healer, Healer.Repo,
   username: "heals",
   password: "heals-dev-only",
   hostname: "localhost",
-  port: 5433,
+  # HEALS_DB_PORT: for running the tests inside a container (tools/ci-container.sh).
+  port: String.to_integer(System.get_env("HEALS_DB_PORT", "5433")),
   database: "heals_#{config_env()}",
   pool_size: 10
 

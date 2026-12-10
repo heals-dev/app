@@ -20,8 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         project: [libs/heal_core, libs/heal_probe, libs/heal_protocol, apps/healer, patients/patient_zero]
-    env:
-      MIX_ENV: test
     # Used by apps/healer; matches tools/dev/compose.yml (test-only credentials).
     services:
       postgres:
@@ -42,19 +40,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
-        with:
-          version-file: .tool-versions
-          version-type: strict
-
+      # Elixir runs in a pinned image (OTP 28.5.0.10 + OpenSSL 3.5): the
+      # runner's OpenSSL 3.0 has no ML-KEM or ML-DSA. It shares the runner's
+      # network so Postgres stays on localhost (the healer refuses plaintext
+      # to any other host).
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ matrix.project }}/deps
             ${{ matrix.project }}/_build
-          key: mix-${{ matrix.project }}-${{ hashFiles('.tool-versions', format('{0}/mix.lock', matrix.project)) }}
+            .ci
+          key: mix-${{ matrix.project }}-${{ hashFiles('tools/ci-container.sh', format('{0}/mix.lock', matrix.project)) }}
 
-      - run: tools/ci.sh ${{ matrix.project }}
+      - run: tools/ci-container.sh ${{ matrix.project }}
 
   go:
     name: ${{ matrix.module }} (Go)

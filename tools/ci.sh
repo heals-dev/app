@@ -32,6 +32,7 @@ for p in "${projects[@]}"; do
     cd "$p"
     mix deps.get --check-locked
     mix hex.audit
+    mix deps.audit
     mix format --check-formatted
     mix compile --warnings-as-errors --force
     mix credo --strict

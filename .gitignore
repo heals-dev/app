@@ -11,3 +11,4 @@ erl_crash.dump
 # OS / editors
 .DS_Store
 tools/dev/certs/
+.ci/

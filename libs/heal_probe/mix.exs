@@ -26,7 +26,8 @@ defmodule HealProbe.MixProject do
       {:heal_protocol, path: "../heal_protocol"},
       {:mint, "~> 1.9"},
       {:grpc_server, "~> 1.1", only: :test},
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
   end
 end
