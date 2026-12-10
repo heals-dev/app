@@ -34,6 +34,8 @@ defmodule Healer.MixProject do
       {:ecto_sql, "~> 3.12"},
       {:postgrex, "~> 0.19"},
       {:jason, "~> 1.4"},
+      {:bandit, "~> 1.6"},
+      {:plug, "~> 1.16"},
       {:telemetry, "~> 1.3"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]

@@ -70,5 +70,19 @@ tools/dev/k8s-break.sh crash      # terminal 3: or oom; "fix" restores it
 A crash loop becomes one crash incident for `deployment/checkout` /
 `container/app` (OOM kills arrive with reason `OOMKilled`), plus a readiness incident.
 
+From tools you already run (healer HTTP ingest on `127.0.0.1:7480`):
+
+```sh
+tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
+```
+
+- **Alertmanager:** add a webhook receiver pointing at
+  `http://<healer>:7480/ingest/alertmanager`; label alerts with
+  `heals_patient: <name>` (optional `heals_subject`, `heals_kind`).
+- **OpenTelemetry:** export to `http://<healer>:7480` with
+  `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`. Error logs and error spans become
+  signals; the patient is the `heals.patient` resource attribute or `service.name`.
+- Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>`.
+
 In Phase 1 a human still applies the fixes. Later phases detect, decide and apply those
 same remedies automatically, inside the guardrails in `heals-dev/docs`: `05-safety-and-guardrails.md`.

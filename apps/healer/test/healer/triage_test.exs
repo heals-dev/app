@@ -206,4 +206,11 @@ defmodule Healer.TriageTest do
     assert Healer.Application.close_stale_on_start() >= 1
     assert Incidents.get(stale).status == "closed"
   end
+
+  test "whole-second timestamps are stored (sources don't all send microseconds)", %{patient: p} do
+    {:ok, id} = Triage.ingest(signal(p, %{at: ~U[2026-12-10 12:00:00Z]}))
+    assert Incidents.get(id).first_seen_at == ~U[2026-12-10 12:00:00.000000Z]
+    {:ok, ^id} = Triage.ingest(signal(p, %{at: ~U[2026-12-10 12:00:05Z]}))
+    assert Incidents.get(id).last_seen_at == ~U[2026-12-10 12:00:05.000000Z]
+  end
 end

@@ -101,8 +101,8 @@ defmodule Healer.Incident.Case do
           severity: Atom.to_string(s.severity),
           status: "open",
           signal_count: 0,
-          first_seen_at: s.at,
-          last_seen_at: s.at
+          first_seen_at: usec(s.at),
+          last_seen_at: usec(s.at)
         }
         |> Repo.insert()
         |> case do
@@ -123,7 +123,7 @@ defmodule Healer.Incident.Case do
       subject: s.subject && to_string(s.subject),
       severity: Atom.to_string(s.severity),
       data: s.data,
-      occurred_at: s.at,
+      occurred_at: usec(s.at),
       received_at: DateTime.utc_now()
     }
 
@@ -139,7 +139,7 @@ defmodule Healer.Incident.Case do
         incident
         |> Ecto.Changeset.change(
           signal_count: incident.signal_count + 1,
-          last_seen_at: later(incident.last_seen_at, s.at),
+          last_seen_at: later(incident.last_seen_at, usec(s.at)),
           severity: higher(incident.severity, Atom.to_string(s.severity))
         )
         |> Repo.update()
@@ -149,6 +149,10 @@ defmodule Healer.Incident.Case do
         end
     end
   end
+
+  # Sources send times at any precision (Alertmanager: whole seconds); the
+  # database stores microseconds.
+  defp usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
 
   defp later(a, b), do: if(DateTime.compare(b, a) == :gt, do: b, else: a)
 

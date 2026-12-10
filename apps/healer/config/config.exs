@@ -17,6 +17,14 @@ config :healer, :probe_link,
   port: 7443,
   start: config_env() != :test
 
+config :healer, :http_ingest,
+  # Alertmanager webhook and OTLP/HTTP JSON. Localhost only by default;
+  # set HEALS_INGEST_TOKEN to require a bearer token.
+  ip: {127, 0, 0, 1},
+  port: 7480,
+  token: nil,
+  start: config_env() != :test
+
 config :healer, :triage,
   # An incident with no new signals for this long is closed.
   quiet_after_ms: 5 * 60 * 1000,

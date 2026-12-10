@@ -8,7 +8,8 @@ defmodule Healer.Application do
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
       ├── Task                        closes incidents that went quiet while the healer was down
-      └── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
+      ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
+      └── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
   """
   use Application
 
@@ -22,7 +23,7 @@ defmodule Healer.Application do
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
-      ] ++ probe_link()
+      ] ++ probe_link() ++ http_ingest()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Healer.Supervisor)
   end
@@ -33,6 +34,16 @@ defmodule Healer.Application do
       Healer.Incidents.close_stale()
     else
       0
+    end
+  end
+
+  defp http_ingest do
+    cfg = Application.fetch_env!(:healer, :http_ingest)
+
+    if cfg[:start] do
+      [{Bandit, plug: Healer.Ingest.Router, ip: cfg[:ip], port: cfg[:port]}]
+    else
+      []
     end
   end
 
