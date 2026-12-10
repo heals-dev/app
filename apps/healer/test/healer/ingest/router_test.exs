@@ -72,14 +72,14 @@ defmodule Healer.Ingest.RouterTest do
     assert Incidents.for_patient(p) |> Enum.map(& &1.kind) |> Enum.sort() == ["log", "telemetry"]
   end
 
-  test "OTLP protobuf is refused with a hint" do
+  test "OTLP with another content type is refused with a hint" do
     conn =
-      conn(:post, "/v1/logs", <<10, 0>>)
-      |> put_req_header("content-type", "application/x-protobuf")
+      conn(:post, "/v1/logs", "x")
+      |> put_req_header("content-type", "text/plain")
       |> Router.call([])
 
     assert conn.status == 415
-    assert conn.resp_body =~ "http/json"
+    assert conn.resp_body =~ "application/x-protobuf"
   end
 
   test "with a token configured, ingest needs it; health checks don't", %{patient: p} do

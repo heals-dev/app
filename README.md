@@ -79,9 +79,10 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
 - **Alertmanager:** add a webhook receiver pointing at
   `http://<healer>:7480/ingest/alertmanager`; label alerts with
   `heals_patient: <name>` (optional `heals_subject`, `heals_kind`).
-- **OpenTelemetry:** export to `http://<healer>:7480` with
-  `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`. Error logs and error spans become
-  signals; the patient is the `heals.patient` resource attribute or `service.name`.
+- **OpenTelemetry:** export OTLP/HTTP to `http://<healer>:7480`, protobuf
+  (the default) or JSON, gzip allowed (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`;
+  OTLP/gRPC isn't served). Error logs and error spans become signals; the
+  patient is the `heals.patient` resource attribute or `service.name`.
 - Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>`.
 
 Mutual TLS between probes and the healer (TLS 1.3, hybrid post-quantum key

@@ -3,7 +3,9 @@ defmodule Healer.Ingest.Router do
   HTTP ingest for tools apps already run:
 
     * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`)
-    * `POST /v1/logs`, `POST /v1/traces`: OTLP/HTTP with JSON encoding (`Healer.Ingest.OTLP`)
+    * `POST /v1/logs`, `POST /v1/traces`: OTLP/HTTP, protobuf (`application/x-protobuf`,
+      the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
+      optionally gzip-compressed (`Healer.Ingest.Body`)
     * `GET /healthz`
 
   Bound to localhost by default; anywhere else it needs TLS
@@ -11,24 +13,26 @@ defmodule Healer.Ingest.Router do
   (`HEALS_INGEST_TOKEN`), every ingest request needs
   `Authorization: Bearer <token>`. Bodies are capped at 4 MB.
 
-  Responses report what happened: `{"accepted": n, "rejected": n, "skipped": n}`.
+  JSON responses report what happened: `{"accepted": n, "rejected": n,
+  "skipped": n}`. OTLP protobuf requests get the OTLP export response, with
+  `partial_success` when something could not be stored.
   """
   use Plug.Router
   use Plug.ErrorHandler
 
-  alias Healer.Ingest.{Alertmanager, OTLP}
+  alias Healer.Ingest.{Alertmanager, Body, OTLP, OTLPProto}
 
-  @otlp_hint "send OTLP as JSON: set OTEL_EXPORTER_OTLP_PROTOCOL=http/json"
+  @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
+  @parsers Plug.Parsers.init(
+             parsers: [:json],
+             pass: ["*/*"],
+             json_decoder: Jason,
+             length: 4_000_000
+           )
 
   plug :match
   plug :authorize
-
-  plug Plug.Parsers,
-    parsers: [:json],
-    pass: ["*/*"],
-    json_decoder: Jason,
-    length: 4_000_000
-
+  plug :parse
   plug :dispatch
 
   get "/healthz" do
@@ -41,11 +45,11 @@ defmodule Healer.Ingest.Router do
   end
 
   post "/v1/logs" do
-    with :ok <- json_only(conn, @otlp_hint), do: respond(conn, OTLP.logs(conn.body_params))
+    otlp(conn, :logs)
   end
 
   post "/v1/traces" do
-    with :ok <- json_only(conn, @otlp_hint), do: respond(conn, OTLP.traces(conn.body_params))
+    otlp(conn, :traces)
   end
 
   match _ do
@@ -55,6 +59,11 @@ defmodule Healer.Ingest.Router do
   # Malformed or oversized bodies: answer with the parser's status, no details.
   @impl Plug.ErrorHandler
   def handle_errors(conn, _error), do: send_resp(conn, conn.status, "bad request")
+
+  # OTLP reads its own body (protobuf or JSON, maybe gzip); the rest is JSON.
+  @doc false
+  def parse(%{path_info: ["v1" | _]} = conn, _opts), do: conn
+  def parse(conn, _opts), do: Plug.Parsers.call(conn, @parsers)
 
   @doc false
   def authorize(%{request_path: "/healthz"} = conn, _opts), do: conn
@@ -80,7 +89,56 @@ defmodule Healer.Ingest.Router do
     end
   end
 
-  # OTLP's default encoding is protobuf; Phase 1 reads JSON only.
+  defp otlp(conn, kind) do
+    with {:ok, encoding} <- otlp_encoding(conn),
+         {:ok, body, conn} <- Body.read(conn),
+         {:ok, export} <- otlp_decode(encoding, kind, body) do
+      {signals, skipped} = apply(OTLP, kind, [export])
+      {accepted, rejected} = Healer.Ingest.record(signals)
+
+      case encoding do
+        :protobuf ->
+          conn
+          |> put_resp_content_type("application/x-protobuf", nil)
+          |> send_resp(200, OTLPProto.response(kind, rejected))
+
+        :json ->
+          json(conn, %{accepted: accepted, rejected: rejected, skipped: skipped})
+      end
+    else
+      {:error, status, message, conn} -> send_resp(conn, status, message)
+      {:error, status, message} -> send_resp(conn, status, message)
+    end
+  end
+
+  defp otlp_encoding(conn) do
+    case get_req_header(conn, "content-type") do
+      ["application/x-protobuf" <> _] -> {:ok, :protobuf}
+      ["application/json" <> _] -> {:ok, :json}
+      _ -> {:error, 415, @otlp_hint}
+    end
+  end
+
+  defp otlp_decode(:protobuf, kind, body) do
+    case OTLPProto.decode(kind, body) do
+      {:ok, export} -> {:ok, export}
+      :error -> {:error, 400, "not an OTLP export request"}
+    end
+  end
+
+  defp otlp_decode(:json, _kind, body) do
+    case Jason.decode(body) do
+      {:ok, export} when is_map(export) -> {:ok, export}
+      _ -> {:error, 400, "invalid JSON"}
+    end
+  end
+
+  defp json(conn, map) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, Jason.encode!(map))
+  end
+
   defp json_only(conn, hint) do
     case get_req_header(conn, "content-type") do
       ["application/json" <> _] ->

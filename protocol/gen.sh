@@ -18,4 +18,16 @@ protoc -I . \
   --elixir_out=plugins=grpc,one_file_per_module=true:../libs/heal_protocol/lib \
   heals/v1/probe.proto
 
-echo "generated: protocol/gen/go and libs/heal_protocol/lib"
+# OTLP messages for the healer's OTLP/HTTP protobuf ingest (vendored, see
+# third_party/opentelemetry-proto/README.md). Messages only: no gRPC services.
+rm -rf ../apps/healer/lib/otlp && mkdir -p ../apps/healer/lib/otlp
+(cd third_party/opentelemetry-proto && protoc -I . \
+  --elixir_out=one_file_per_module=true:../../../apps/healer/lib/otlp \
+  opentelemetry/proto/common/v1/common.proto \
+  opentelemetry/proto/resource/v1/resource.proto \
+  opentelemetry/proto/logs/v1/logs.proto \
+  opentelemetry/proto/trace/v1/trace.proto \
+  opentelemetry/proto/collector/logs/v1/logs_service.proto \
+  opentelemetry/proto/collector/trace/v1/trace_service.proto)
+
+echo "generated: protocol/gen/go, libs/heal_protocol/lib and apps/healer/lib/otlp"
