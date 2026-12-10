@@ -12,3 +12,4 @@ Format: short context → decision → consequences. Status is one of
 | [0005](0005-local-first-llm.md) | Local-first, provider-pluggable LLMs | Proposed |
 | [0006](0006-policy-engine.md) | Health Contracts: native rules + OPA/Rego | Proposed |
 | [0007](0007-probes-packs-and-domain-tags.md) | Probes and packs by target; app, infra, ops as tags | Proposed |
+| [0008](0008-any-stack-kubernetes-first.md) | Heal any stack; Kubernetes first, SDKs early | Proposed |

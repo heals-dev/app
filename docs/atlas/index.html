@@ -106,7 +106,7 @@ ul.tight li{margin:4px 0}
 
 <div class="band"><div class="wrap lead">
   <div>
-    <h1>An immune system for software: restore a known-good, secure state, and prove it</h1>
+    <h1>Self-healing for any stack, built on the BEAM: restore a known-good, secure state, and prove it</h1>
   </div>
   <div>
     <p>Open source, self-hosted, able to run air-gapped. Built on Elixir/OTP, with AI agents in the loop that can propose but never act. It heals faults, security exposures and config or infra drift through one loop, and every action leaves signed evidence.</p>
@@ -116,9 +116,9 @@ ul.tight li{margin:4px 0}
   <div class="facts">
     <div><b>5</b><span>ladder levels, L0 to L4</span></div>
     <div><b>3</b><span>drift classes in one loop</span></div>
-    <div><b>7</b><span>decision records, all proposed</span></div>
+    <div><b>8</b><span>decision records, all proposed</span></div>
     <div><b>0</b><span>LLM actions without the gate</span></div>
-    <div><b>Phase 1</b><span>next: the probe starts to see</span></div>
+    <div><b>Phase 1</b><span>next: see, on any stack</span></div>
   </div>
 </div></div>
 
@@ -465,6 +465,7 @@ end</pre></div></div>
   </ul></div>
   <div id="changelog"><h2>Changelog</h2>
   <ul class="tight">
+    <li><b>10 Dec 2026:</b> ADR-0008: any stack, Kubernetes first, protocol v1 draft, SDKs in Phase 2</li>
     <li><b>10 Dec 2026:</b> ADR-0007: probes and packs by target; domain tag on every remedy</li>
     <li><b>10 Dec 2026:</b> Phase 0 built: heal_core, heal_probe, patient_zero, CI</li>
     <li><b>10 Dec 2026:</b> named afaik; repo on GitHub</li>
@@ -490,9 +491,9 @@ v+=`<path class="l" d="M830 256 H876" marker-end="url(#a3)"/><rect class="n" x="
 document.getElementById("vd").innerHTML=v;
 const sm=[["planned",""],["intent logged","undo plan first"],["applying",""],["applied",""],["verifying","settle window"]];
 document.getElementById("sm").innerHTML=sm.map(([t,s],i)=>{const x=20+i*150;return `<rect class="n" x="${x}" y="40" width="130" height="50" rx="8"/><text class="h" x="${x+14}" y="${s?62:70}">${t}</text>${s?`<text class="s" x="${x+14}" y="80">${s}</text>`:""}<path class="l" d="M${x+130} 65 H${x+146}" marker-end="url(#a4)"/>`}).join("")+`<rect class="ok" x="770" y="40" width="170" height="50" rx="8"/><text class="h" x="784" y="62">kept</text><text class="s" x="784" y="80">new LKG snapshot</text>`;
-const road=[["Phase 0","Skeleton","heal_core, heal_probe allow-list, patient_zero with 3 faults, CI pinned by SHA; crash loop heals by hand","built"],["Phase 1","See","Probe collector, ingest, triage, incidents in Postgres, read-only introspection","next"],["Phase 2","Reflexes and runbooks","Remedy catalogue v1, executor, verification, rollback, policy gate, Health Contracts",""],["Phase 3","Agents diagnose","Jido incident cases, Diagnostician and Planner, local-first models, eval suite, Legion spike",""],["Phase 4","Learning","Scribe, promote to runbook, similar-incident lookup; second occurrence heals at L2",""],["Phase 5","Console","LiveView incidents, timelines, approvals, cost dashboards",""],["Phase 6","Surgeon","Sandboxed patches with regression tests, PRs, staged hot-load",""],["Later","Beyond the BEAM","Linux host, Kubernetes, IaC, Vault and cert adapters; OTel ingest; cross-service correlation",""]];
+const road=[["Phase 0","Skeleton","heal_core, heal_probe allow-list, patient_zero with 3 faults, CI pinned by SHA; crash loop heals by hand","built"],["Phase 1","See, on any stack","Probe protocol v1, healer ingest and triage, BEAM collector, Kubernetes operator (Go), OpenTelemetry and Alertmanager ingest","next"],["Phase 2","Act","Health contracts, executor, rollback, policy gate; Kubernetes and flag remedies; Go and Python SDKs; polyglot playground",""],["Phase 3","Agents diagnose","Diagnostician and Planner, local-first models, eval suite, Legion spike; TypeScript SDK",""],["Phase 4","Learning","Scribe, promote to runbook, similar-incident lookup",""],["Phase 5","Console","Incidents, timelines, approvals, cluster views, cost and eval dashboards",""],["Phase 6","Surgeon","Sandboxed patches with regression tests, PRs, staged hot-load",""],["Later","Wider","Java SDK, host agent, deploy-tool, IaC, secrets and supply-chain packs",""]];
 document.getElementById("road").innerHTML=road.map(([p,n,d,s])=>`<div class="row"><b style="font-size:17px">${p}</b><div>${n}</div><div class="x">${d}</div><div class="x">${s?`<span class="tag g">${s}</span>`:""}</div></div>`).join("");
-const adr=[["0001","Elixir/OTP as the runtime; healer on its own node"],["0002","Jido as the agent backbone, Legion spike for diagnosis"],["0003","Separate Mix projects (poncho), no umbrella"],["0004","Apache-2.0 probes, AGPL-3.0 + commercial healer"],["0005","Local-first, provider-pluggable LLMs"],["0006","Health Contracts: deterministic, native rules + OPA/Rego"],["0007","Probes and packs by target; app, infra and ops as tags"]];
+const adr=[["0001","Elixir/OTP as the runtime; healer on its own node"],["0002","Jido as the agent backbone, Legion spike for diagnosis"],["0003","Separate Mix projects (poncho), no umbrella"],["0004","Apache-2.0 probes, AGPL-3.0 + commercial healer"],["0005","Local-first, provider-pluggable LLMs"],["0006","Health Contracts: deterministic, native rules + OPA/Rego"],["0007","Probes and packs by target; app, infra and ops as tags"],["0008","Heal any stack: Kubernetes first, language-neutral protocol, SDKs early"]];
 document.getElementById("adr").innerHTML=adr.map(([n,d])=>`<tr><td data-l="ADR">${n}</td><td data-l="Decision">${d}</td><td data-l="Status"><span class="tag">proposed</span></td></tr>`).join("");
 for(const b of document.querySelectorAll(".copy"))b.addEventListener("click",async()=>{const t=b.nextElementSibling.textContent;try{await navigator.clipboard.writeText(t);b.textContent="Copied"}catch(e){b.textContent="Select and copy"}setTimeout(()=>b.textContent="Copy",1600)});
 }

@@ -60,6 +60,8 @@ Teams that **cannot or will not send telemetry to a SaaS**:
 
 ## Tagline candidates
 
+- **"Self-healing for any stack, built on the BEAM."** (lead, ADR-0008)
+
 - "An immune system for your infrastructure."
 - "Self-healing for systems that can't phone home."
 - "Detect, contain, heal, prove. Offline."

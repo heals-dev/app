@@ -19,6 +19,8 @@ and the BEAM (Elixir/OTP) as the runtime.
 | [10-known-good-and-policies.md](10-known-good-and-policies.md) | Heal vs harden, what "known-good" is, state and action policies, the evaluation engine |
 | [11-rollback.md](11-rollback.md) | Rollback: intent log, granularities, state machine, what can be undone |
 | [12-evals.md](12-evals.md) | Measuring heals and agent response quality: metrics, methods, gates |
+| [13-any-stack.md](13-any-stack.md) | Healing apps in any language: Kubernetes, OpenTelemetry, flags, SDKs, polyglot playground |
+| [14-protocol.md](14-protocol.md) | The language-neutral probe protocol (v1 draft) |
 | [adr/](adr/) | Architecture Decision Records |
 | [atlas/index.html](atlas/index.html) | **Project atlas**: the visual one-page overview, published as an artifact (afaik atlas, slug `93f16646-7cd3-4423-919e-a0febb032966`). Update it when docs change. |
 

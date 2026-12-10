@@ -20,12 +20,16 @@ afaik/
 ├── probes/                    by WHERE they run (ADR-0007)
 │   ├── heal_probe/            inside a BEAM app (today: libs/heal_probe)
 │   ├── heal_host/             Linux host agent            (later)
-│   └── heal_k8s/              Kubernetes operator          (later)
+│   └── heal_k8s/              Kubernetes operator, in Go   (Phase 1)
 ├── packs/                     by WHAT they know: detectors, remedies, policies, runbooks, evals
 │   ├── pack_beam/             crash loops, mailboxes, restarts, hot code (later)
 │   ├── pack_k8s/              pod policy, rollout undo, quarantine        (later)
 │   ├── pack_supply_chain/     SBOM, signatures, advisories                (later)
 │   └── pack_secrets/          Vault rotation and revocation               (later)
+├── protocol/                probe protocol v1: protobuf, conformance suite (ADR-0008)
+├── sdks/                    go/, python/, typescript/, java/ (ADR-0008)
+├── examples/
+│   └── polyglot-shop/         Go, Python and TypeScript services on kind, with faults
 ├── apps/
 │   ├── healer/                the healer node, domain-agnostic
 │   └── healer_web/            optional Phoenix LiveView console

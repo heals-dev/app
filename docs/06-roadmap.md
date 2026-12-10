@@ -17,54 +17,48 @@ dependency, mailbox leak, `quarantine_message`), `tools/ci.sh`, GitHub CI with
 actions pinned by SHA, toolchain pinned in `.tool-versions`. A human plays the
 healer: the crash loop heals with `quarantine_message` + `restart_child`.
 
-## Phase 1 — See (Monitor)
+## Phase 1 — See, on any stack
 
-- `heal_probe` collector: `:logger` handler, telemetry, supervisor give-up events
-- Healer ingest + triage → incidents in Postgres
-- Read-only introspection API on the probe
+- Probe protocol v1 in `protocol/` (protobuf), per `14-protocol.md`
+- `apps/healer`: protocol endpoint, ingest, triage, one process per incident, incidents stored
+- BEAM probe collector: crashes, supervisors giving up, telemetry → signals
+- `probes/heal_k8s` (Go): watches pods, events and rollouts → signals
+- OpenTelemetry and Alertmanager ingest
+- Read-only introspection on the BEAM probe
 
-**Demo:** inject a fault, an incident appears with a sensible fingerprint.
+**Demo:** a crash loop in patient zero, and a CrashLoopBackOff in a Go service on
+kind, each show up as one incident with the right fingerprint.
 
-## Phase 2 — Reflexes and runbooks (L1/L2, no LLM)
+## Phase 2 — Act: reflexes, runbooks, rollback
 
-- Remedy catalogue v1: restart subtree, circuit breaker, pause queue, toggle flag
-- Executor + verification window + rollback
-- Policy gate with autonomy modes and budgets
+- Health contracts and verdicts; executor with intent log; verification; rollback; policy gate
+- Kubernetes remedies: roll back a rollout, restart, scale, isolate with a NetworkPolicy, revert a ConfigMap
+- OpenFeature flag remedy
+- **SDKs v0: Go and Python** (vitals and remedies, dial-out, signature checks), with the conformance suite
+- `examples/polyglot-shop` on kind: checkout (Go), payments (Python), notifications (TypeScript), plus patient zero
 
-**Demo:** slow-dependency fault is healed by a runbook with no LLM in the loop.
+**Demo:** a bad deploy of checkout is rolled back and verified with no human;
+a poison message in payments is quarantined through the Python SDK.
 
 ## Phase 3 — Agents diagnose (L3)
 
-- Jido-based incident case + Diagnostician + Planner
-- `jido_ai` wired to Claude; cost tracking per incident
-- Evals: scenario runner that scores diagnosis accuracy and heal success
-- Spike: Legion Diagnostician vs Jido Diagnostician
-
-**Demo:** crash-loop fault with no matching runbook gets diagnosed and healed
-(e.g. poison message quarantined), with a readable explanation.
+- Jido incident cases, Diagnostician and Planner, local-first models, cost tracking
+- Eval suite over every polyglot-shop and patient-zero fault; Legion spike
+- **TypeScript SDK**
 
 ## Phase 4 — Learning down the ladder
 
-- Scribe agent writes post-incident summaries
-- "Promote to runbook" from a successful L3 treatment
-- Similar-incident lookup feeds the Diagnostician
-
-**Demo:** the second time the same fault happens, it heals at L2 without an LLM.
+- Scribe, promote to runbook, similar-incident lookup
 
 ## Phase 5 — Console
 
-- LiveView: incident feed, timelines, approvals, supervision tree view, cost dashboard
+- Incidents, timelines, approvals, supervision and cluster views, cost and eval dashboards
 
 ## Phase 6 — Surgeon (L4)
 
-- Sandbox checkout + test runner
-- Patch + regression test → PR
-- Staged hot-load with approval
+- Sandboxed patches with regression tests as pull requests; staged hot-load on the BEAM
 
 ## Later
 
-- Pack format (manifest, signature, versioning) before the second target (ADR-0007)
-
-- Non-BEAM patients via OpenTelemetry ingestion + HTTP remedy adapter
-- Multi-patient correlation (cascading failures across services)
-- Infra adapters (Kubernetes rollouts, Fly machines)
+- Java SDK; Linux host agent; deploy-tool, IaC, secrets and supply-chain packs; cross-service correlation
+- Pack format (manifest, signature, versioning) before the first pack ships (ADR-0007)

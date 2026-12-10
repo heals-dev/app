@@ -213,17 +213,90 @@ children = [
         <li><b>Probes</b> live inside or beside each patient. They report signals, expose a read-only introspection API, and run only the remedies the patient registered. No model, no dynamic code.</li>
         <li><b>The healer</b> runs everything else: ingest, the contract evaluator, triage, one process per incident, runbooks and agents, the policy gate, the executor, and the evidence store.</li>
       </ul>
-      <p>Probes and healer talk over mTLS with a narrow, versioned protocol: signals out, signed treatments in. The healer never gets a shell on a patient.</p>
+      <p>Probes and healer talk over mTLS with a narrow, versioned protocol: signals out, signed treatments in. The healer never gets a shell on a patient. See <a href="#protocol">The probe protocol</a>.</p>
       <h3>Probes by target</h3>
       <div class="scroll"><table>
         <thead><tr><th>Probe</th><th>Runs</th><th>State</th></tr></thead>
         <tbody>
           <tr><td><code>heal_probe</code></td><td>Inside a BEAM application</td><td><span class="ok-t">Available now</span> (allow-list only)</td></tr>
           <tr><td><code>heal_host</code></td><td>As a Linux host agent</td><td>Planned</td></tr>
-          <tr><td><code>heal_k8s</code></td><td>As a Kubernetes operator</td><td>Planned</td></tr>
-          <tr><td>OpenTelemetry ingest</td><td>For any service that emits OTel</td><td>Exploring</td></tr>
+          <tr><td><code>heal_k8s</code></td><td>As a Kubernetes operator, in Go</td><td>Planned, the first non-BEAM target</td></tr>
+          <tr><td>OpenTelemetry ingest</td><td>For any service that emits OTel</td><td>Planned</td></tr>
+          <tr><td>SDKs</td><td>Inside Go, Python, TypeScript and Java apps</td><td>Planned</td></tr>
         </tbody>
       </table></div>
+    </section>
+
+    <section id="any-stack" data-group="Concepts" data-status="planned">
+      <h2>Any stack</h2>
+      <p>The healer is written in Elixir; the systems it heals can be written in anything. You run AFAIK as a container or Helm chart next to your services, and never write Elixir.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Where it plugs in</th><th>Signals it sees</th><th>Fixes it can apply</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td>Kubernetes (an operator in the cluster)</td><td>Crash loops, out-of-memory kills, failing probes, events, rollout status</td><td>Roll back a deployment, restart or scale, isolate a pod with a NetworkPolicy, revert a ConfigMap</td><td>Phase 1 to see, Phase 2 to act</td></tr>
+          <tr><td>OpenTelemetry and Prometheus</td><td>Error rates, latency, traces, logs, alerts forwarded from Alertmanager</td><td>None directly; this is how AFAIK sees any app, whatever the language</td><td>Phase 1</td></tr>
+          <tr><td>Feature flags (OpenFeature)</td><td>Flag changes right before a problem</td><td>Turn a flag off, with no SDK needed</td><td>Phase 2</td></tr>
+          <tr><td>SDKs (Go, Python, then TypeScript, Java)</td><td>App-specific health checks</td><td>App-specific fixes, such as quarantining a message, under the same remedy contract</td><td>Go and Python in Phase 2, TypeScript in Phase 3</td></tr>
+          <tr><td>Deploy and infra tools (Argo CD, CI, Vault, cloud APIs)</td><td>Recent deploys, drift, leaked or expiring credentials</td><td>Roll back a release, freeze a pipeline, rotate a secret</td><td>Later</td></tr>
+          <tr><td>Linux host agent</td><td>systemd, Docker, journald</td><td>Restart a service, downgrade a package, change firewall rules</td><td>Later</td></tr>
+          <tr><td>BEAM probe (Elixir and Erlang)</td><td>All of the above, plus process state, mailboxes, supervisors</td><td>Restart one subtree, hot-load the previous module version</td><td><span class="ok-t">Available now</span> (allow-list)</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Without an SDK</h3>
+      <p>AFAIK can't read process state inside a Java or Go app, so diagnosis uses metrics, logs, traces and cluster state, and fixes are coarser: a pod rather than one supervision subtree. Policies, the gate, rollback, verification and evidence work the same for every stack.</p>
+      <h3>SDKs</h3>
+      <p>An SDK lets an app register health checks and its own remedies, with the same contract as every other remedy. It dials out to the healer, so the app opens no inbound port, and it verifies every treatment before running anything.</p>
+      <div class="code"><pre><code>probe := afaik.New(afaik.Config{Patient: "checkout", Healer: "afaik-relay:7443"})
+
+probe.Vital("db_pool", func(ctx context.Context) afaik.Health { return afaik.Healthy() })
+
+probe.Remedy(afaik.Remedy{
+    Name: "quarantine_message", Domain: afaik.App, Level: 2,
+    Reversibility: afaik.Reversible, BlastRadius: afaik.Process,
+    Description: "Move the head of the orders queue to the dead-letter queue.",
+    Apply:    func(ctx context.Context, p afaik.Params) (afaik.Undo, error) { return orders.QuarantineHead(ctx) },
+    Rollback: func(ctx context.Context, u afaik.Undo) error { return orders.Restore(ctx, u) },
+})
+
+probe.Start(ctx)</code></pre></div>
+      <h3>Polyglot playground</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Service</th><th>Language</th><th>Faults</th><th>Expected heal</th></tr></thead>
+        <tbody>
+          <tr><td><code>checkout</code></td><td>Go, with SDK</td><td>A bad deploy that panics on one input; a slow database</td><td>Roll back the rollout; open a circuit</td></tr>
+          <tr><td><code>payments</code></td><td>Python, with SDK</td><td>A poison message; a slow provider</td><td>Quarantine the message; turn the provider flag off</td></tr>
+          <tr><td><code>notifications</code></td><td>TypeScript</td><td>A memory leak and out-of-memory kills</td><td>Restart, then scale</td></tr>
+          <tr><td><code>patient_zero</code></td><td>Elixir, BEAM probe</td><td>Crash loop, slow dependency, mailbox leak</td><td>Quarantine and restart; circuit; shed load</td></tr>
+        </tbody>
+      </table></div>
+      <p>Everything runs on a local kind cluster, and every fault is also an eval scenario.</p>
+    </section>
+
+    <section id="protocol" data-group="Concepts" data-status="planned">
+      <h2>The probe protocol</h2>
+      <p>One language-neutral protocol between the healer and every probe and SDK: protobuf over gRPC with mTLS. The probe dials out and opens one stream.</p>
+      <div class="code"><pre><code>probe → Hello             identity, protocol version, remedies, vitals
+probe ← Welcome           session, batch size, heartbeat interval
+probe → SignalBatch       symptoms, CloudEvents-shaped
+probe ← Query             a read-only question, if the probe offers it
+probe ← TreatmentRequest  signed: apply or roll back one registered remedy
+probe → TreatmentResult   applied, rolled back, rejected or failed
+probe ↔ Heartbeat         every 15 s; silence makes verdicts unknown</code></pre></div>
+      <h3>Before a probe runs anything</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Check</th><th>Rejected as</th></tr></thead>
+        <tbody>
+          <tr><td>Signature valid, from a pinned healer key</td><td><code>BAD_SIGNATURE</code></td></tr>
+          <tr><td>The treatment is for this patient</td><td><code>PATIENT_MISMATCH</code></td></tr>
+          <tr><td>Not expired</td><td><code>EXPIRED</code></td></tr>
+          <tr><td>Nonce not seen before</td><td><code>REPLAY</code></td></tr>
+          <tr><td>Remedy registered locally</td><td><code>UNKNOWN_REMEDY</code></td></tr>
+          <tr><td>Local kill switch off</td><td><code>KILL_SWITCH</code></td></tr>
+          <tr><td>Local rate and blast-radius limits</td><td><code>RATE_LIMITED</code></td></tr>
+          <tr><td>The remedy's own validation</td><td><code>INVALID_PARAMS</code></td></tr>
+        </tbody>
+      </table></div>
+      <p>A compromised healer can only ask for remedies the app registered, at the rate the app allows. Signing keys are separate from TLS keys, so an in-cluster relay can forward streams but can't forge treatments.</p>
     </section>
 
     <section id="signals-incidents" data-group="Concepts" data-status="now">
@@ -765,7 +838,11 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
           <tr><td><code>libs/heal_probe</code></td><td>The BEAM probe</td></tr>
           <tr><td><code>patients/patient_zero</code></td><td>The playground patient</td></tr>
           <tr><td><code>apps/healer</code></td><td>The healer (Phase 1)</td></tr>
-          <tr><td><code>probes/</code>, <code>packs/</code></td><td>Other targets, when the second one arrives</td></tr>
+          <tr><td><code>protocol/</code></td><td>The probe protocol: protobuf and the conformance suite</td></tr>
+          <tr><td><code>probes/heal_k8s</code></td><td>The Kubernetes operator, in Go</td></tr>
+          <tr><td><code>sdks/</code></td><td>Go, Python, TypeScript and Java SDKs</td></tr>
+          <tr><td><code>examples/polyglot-shop</code></td><td>Services in several languages to break and heal</td></tr>
+          <tr><td><code>packs/</code></td><td>Signed bundles of detectors, remedies and policies per target</td></tr>
           <tr><td><code>evals/</code></td><td>Scenario runner and scoring</td></tr>
           <tr><td><code>docs/</code>, <code>homepage/</code></td><td>Design documents and decisions; this site</td></tr>
         </tbody>
@@ -784,13 +861,13 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
         <thead><tr><th>Phase</th><th>Goal</th><th>State</th></tr></thead>
         <tbody>
           <tr><td>0</td><td>Skeleton: shared types, probe allow-list, patient zero, CI</td><td><span class="ok-t">Built</span></td></tr>
-          <tr><td>1</td><td>See: probe collector, ingest, triage, incidents</td><td>Next</td></tr>
-          <tr><td>2</td><td>Reflexes and runbooks: health contracts, executor, verification, rollback, policy gate</td><td></td></tr>
-          <tr><td>3</td><td>Agents diagnose: Diagnostician and Planner, local-first models, eval suite</td><td></td></tr>
+          <tr><td>1</td><td>See, on any stack: probe protocol, healer ingest and triage, BEAM collector, Kubernetes operator, OpenTelemetry and Alertmanager ingest</td><td>Next</td></tr>
+          <tr><td>2</td><td>Act: health contracts, executor, rollback, policy gate; Kubernetes and flag remedies; Go and Python SDKs; the polyglot playground</td><td></td></tr>
+          <tr><td>3</td><td>Agents diagnose: Diagnostician and Planner, local-first models, eval suite; TypeScript SDK</td><td></td></tr>
           <tr><td>4</td><td>Learning: promote heals to runbooks, similar incidents</td><td></td></tr>
           <tr><td>5</td><td>Console</td><td></td></tr>
           <tr><td>6</td><td>Surgeon: tested patches as pull requests</td><td></td></tr>
-          <tr><td>Later</td><td>Host and Kubernetes probes, IaC, secrets and supply-chain packs, OpenTelemetry ingest</td><td></td></tr>
+          <tr><td>Later</td><td>Java SDK, host agent, deploy-tool, IaC, secrets and supply-chain packs</td><td></td></tr>
         </tbody>
       </table></div>
     </section>
@@ -806,6 +883,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
         <li>Local-first, swappable models</li>
         <li>Health contracts: deterministic, native rules plus OPA/Rego</li>
         <li>Probes and packs by target; app, infra and ops as tags</li>
+        <li>Heal any stack: Kubernetes first, language-neutral protocol, SDKs early</li>
       </ol>
     </section>
 
@@ -824,6 +902,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
     <section id="changelog" data-group="Project" data-status="now">
       <h2>Changelog</h2>
       <ul>
+        <li><b>10 Dec 2026:</b> any stack: Kubernetes first, language-neutral protocol, SDKs in Phase 2, polyglot playground.</li>
         <li><b>10 Dec 2026:</b> docs rewritten as the product handbook, with scope per section.</li>
         <li><b>10 Dec 2026:</b> remedies carry a <code>domain</code>.</li>
         <li><b>10 Dec 2026:</b> Phase 0: <code>heal_core</code>, <code>heal_probe</code>, <code>patient_zero</code>, CI.</li>
@@ -831,6 +910,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
       <h3>Scope changes</h3>
       <p class="muted">Sections moved in or out of scope are listed here.</p>
       <ul>
+        <li><b>10 Dec 2026:</b> Kubernetes moved from later to Phase 1; SDKs from later to Phase 2.</li>
         <li><b>10 Dec 2026:</b> licensing is marked exploring until the first public release.</li>
       </ul>
     </section>

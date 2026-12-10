@@ -39,7 +39,7 @@ flowchart LR
 - Connection: distributed Erlang **in dev only** (simple, native). In production,
   mTLS with a narrow, versioned protocol, because a shared Erlang cookie means
   full remote code execution. See [09-security-model.md](09-security-model.md).
-  The same protocol serves non-BEAM probes (Linux host, Kubernetes, etc.).
+  The same protocol serves every probe and SDK: [14-protocol.md](14-protocol.md).
 
 A "local mode" can run both in one node for dev and tests.
 
