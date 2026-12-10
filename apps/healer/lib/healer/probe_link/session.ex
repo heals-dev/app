@@ -1,0 +1,151 @@
+defmodule Healer.ProbeLink.Session do
+  @moduledoc """
+  The healer's side of one probe connection (`docs/14-protocol.md`), as a pure
+  state machine: `handle/2` takes a `ProbeMessage` and returns the replies to
+  send and whether to keep the stream open. `Healer.ProbeLink.Server` drives it.
+
+  Rules:
+
+    * The first message must be a `Hello`, with a compatible protocol version
+      and valid remedy descriptors. Otherwise the healer refuses and closes.
+    * A probe reports only for its own patient. A signal naming another
+      patient is dropped and counted; it never reaches triage.
+    * Batches larger than the advertised maximum are cut to the maximum.
+
+  Phase 1 runs without transport authentication (localhost only). With mTLS,
+  the patient will come from the probe's certificate, not from `Hello`.
+  """
+
+  require Logger
+
+  alias Afaik.V1
+  alias HealProtocol.Convert
+
+  defstruct state: :awaiting_hello,
+            session_id: nil,
+            patient: nil,
+            probe_kind: nil,
+            remedies: [],
+            accepted: 0,
+            rejected: 0,
+            reported_dropped: 0
+
+  @type t :: %__MODULE__{}
+  @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
+
+  @spec new() :: t()
+  def new, do: %__MODULE__{}
+
+  @spec handle(V1.ProbeMessage.t(), t()) :: result()
+  def handle(%V1.ProbeMessage{body: {:hello, hello}}, %{state: :awaiting_hello} = s),
+    do: hello(hello, s)
+
+  def handle(%V1.ProbeMessage{}, %{state: :awaiting_hello} = s),
+    do: refuse(s, "expected_hello", "the first message must be Hello")
+
+  def handle(%V1.ProbeMessage{body: {:hello, _}}, s),
+    do: refuse(s, "duplicate_hello", "Hello was already received")
+
+  def handle(%V1.ProbeMessage{body: {:signals, batch}}, s), do: {:cont, [], signals(batch, s)}
+
+  def handle(%V1.ProbeMessage{body: {:heartbeat, _}}, s),
+    do:
+      {:cont, [reply({:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}})], s}
+
+  # Treatment and query results arrive with Phase 2; accepted and ignored for now.
+  def handle(%V1.ProbeMessage{}, s), do: {:cont, [], s}
+
+  @doc "Ends the session: unregisters the probe."
+  @spec close(t()) :: :ok
+  def close(%{patient: nil}), do: :ok
+  def close(%{patient: patient}), do: Registry.unregister(Healer.SessionRegistry, patient)
+
+  defp hello(h, s) do
+    with :ok <-
+           check(
+             HealProtocol.compatible?(h.protocol_version),
+             "unsupported_protocol_version",
+             "healer speaks #{HealProtocol.version()}, probe sent #{inspect(h.protocol_version)}"
+           ),
+         :ok <- check(h.patient != "", "missing_patient", "Hello must name the patient"),
+         {:ok, remedies} <- remedies(h.remedies) do
+      cfg = Application.fetch_env!(:healer, :triage)
+      id = Ecto.UUID.generate()
+
+      {:ok, _} =
+        Registry.register(Healer.SessionRegistry, h.patient, %{
+          session_id: id,
+          probe_kind: h.probe_kind,
+          probe_version: h.probe_version,
+          remedies: Enum.map(remedies, & &1.name),
+          connected_at: DateTime.utc_now()
+        })
+
+      welcome = %V1.Welcome{
+        session_id: id,
+        server_time: Convert.timestamp(DateTime.utc_now()),
+        max_batch_size: cfg[:max_batch_size],
+        heartbeat_seconds: cfg[:heartbeat_seconds]
+      }
+
+      {:cont, [reply({:welcome, welcome})],
+       %{
+         s
+         | state: :ready,
+           session_id: id,
+           patient: h.patient,
+           probe_kind: h.probe_kind,
+           remedies: remedies
+       }}
+    else
+      {:refuse, reason, detail} -> refuse(s, reason, detail)
+    end
+  end
+
+  defp remedies(wire) do
+    Enum.reduce_while(wire, {:ok, []}, fn d, {:ok, acc} ->
+      case Convert.descriptor_from_wire(d) do
+        {:ok, desc} -> {:cont, {:ok, [desc | acc]}}
+        {:error, reason} -> {:halt, {:refuse, "invalid_remedy", inspect(reason)}}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      other -> other
+    end
+  end
+
+  defp signals(%V1.SignalBatch{signals: wire, dropped: dropped}, s) do
+    max = Application.fetch_env!(:healer, :triage)[:max_batch_size]
+    {kept, cut} = Enum.split(wire, max)
+
+    if cut != [],
+      do: Logger.warning("probe #{s.patient}: batch over #{max} signals, #{length(cut)} ignored")
+
+    if dropped > 0, do: Logger.warning("probe #{s.patient}: dropped #{dropped} signals locally")
+
+    Enum.reduce(
+      kept,
+      %{s | rejected: s.rejected + length(cut), reported_dropped: s.reported_dropped + dropped},
+      fn w, acc ->
+        with {:ok, signal} <- Convert.signal_from_wire(w),
+             true <- to_string(signal.patient) == acc.patient || {:error, :foreign_patient},
+             {:ok, _incident} <- Healer.Triage.ingest(signal) do
+          %{acc | accepted: acc.accepted + 1}
+        else
+          {:error, reason} ->
+            Logger.warning("probe #{acc.patient}: signal rejected: #{inspect(reason)}")
+            %{acc | rejected: acc.rejected + 1}
+        end
+      end
+    )
+  end
+
+  defp check(true, _reason, _detail), do: :ok
+  defp check(false, reason, detail), do: {:refuse, reason, detail}
+
+  defp refuse(s, reason, detail),
+    do: {:halt, [reply({:refusal, %V1.Refusal{reason: reason, detail: detail}})], s}
+
+  defp reply(body), do: %V1.HealerMessage{body: body}
+end

@@ -22,9 +22,9 @@ fix *their* services. Details: [13-any-stack.md](../13-any-stack.md).
    over gRPC with mTLS. Every probe and SDK speaks it.
 4. **Probes are written in their ecosystem's language.** The Kubernetes
    operator (`heal_k8s`) is written in Go.
-5. **Small SDKs come early, in Phase 2:** Go and Python first, TypeScript in
-   Phase 3, Java later. An SDK lets an app register health checks and
-   app-specific remedies with the same contract as `HealCore.Remedy`
+5. **Small SDKs come early:** Go and Python in Phase 2; TypeScript and Java
+   right after, in Phase 3, once the Go and Python SDKs have settled the API.
+   An SDK lets an app register health checks and app-specific remedies with the same contract as `HealCore.Remedy`
    (describe, validate, apply, rollback).
    - SDKs **dial out** to the healer (or an in-cluster relay); apps open no
      inbound port. Treatments arrive on that stream, signed, and the SDK

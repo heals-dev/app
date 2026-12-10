@@ -1,0 +1,30 @@
+import Config
+
+config :healer, ecto_repos: [Healer.Repo]
+
+# DEV/TEST credentials match tools/dev/compose.yml. Production reads DATABASE_URL (runtime.exs).
+config :healer, Healer.Repo,
+  username: "afaik",
+  password: "afaik-dev-only",
+  hostname: "localhost",
+  port: 5433,
+  database: "afaik_#{config_env()}",
+  pool_size: 10
+
+config :healer, :probe_link,
+  # Phase 1: plaintext and bound to localhost only. mTLS arrives with probe identities.
+  ip: {127, 0, 0, 1},
+  port: 7443,
+  start: config_env() != :test
+
+config :healer, :triage,
+  # An incident with no new signals for this long is closed.
+  quiet_after_ms: 5 * 60 * 1000,
+  max_batch_size: 500,
+  record_timeout_ms: 5_000,
+  heartbeat_seconds: 15
+
+if config_env() == :test do
+  config :healer, Healer.Repo, pool: Ecto.Adapters.SQL.Sandbox
+  config :logger, level: :warning
+end

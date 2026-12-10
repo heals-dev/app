@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 projects=("$@")
-[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe libs/heal_protocol patients/patient_zero protocol)
+[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe libs/heal_protocol apps/healer patients/patient_zero protocol)
 
 for p in "${projects[@]}"; do
   echo "==> $p"

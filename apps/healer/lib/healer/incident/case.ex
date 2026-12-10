@@ -1,0 +1,163 @@
+defmodule Healer.Incident.Case do
+  @moduledoc """
+  One process per open incident. It is the only writer for its incident, so
+  updates to one incident never race.
+
+  On start it resumes the open incident from the database, or creates it, so
+  a crash or a healer restart loses nothing. It closes itself after
+  `quiet_after_ms` without new signals.
+
+  Emits telemetry: `[:healer, :incident, :opened | :updated | :closed]`
+  with `%{signal_count: n}` and `%{incident: incident}`.
+
+  Phase 1 only sees; diagnosis and treatment arrive in Phase 2.
+  """
+  use GenServer, restart: :transient
+
+  import Ecto.Query
+
+  alias HealCore.Signal
+  alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Repo
+
+  @doc false
+  def start_link({key, _signal} = arg) do
+    GenServer.start_link(__MODULE__, arg, name: {:via, Registry, {Healer.IncidentRegistry, key}})
+  end
+
+  @doc "Records a signal. Duplicates (same patient and signal id) are ignored."
+  @spec record(pid(), Signal.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}
+  def record(pid, %Signal{} = signal) do
+    timeout = Application.fetch_env!(:healer, :triage)[:record_timeout_ms]
+    GenServer.call(pid, {:record, signal}, timeout)
+  end
+
+  @impl true
+  def init({{patient, fingerprint}, first_signal}) do
+    quiet = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
+
+    case resume_or_open(patient, fingerprint, first_signal) do
+      {:ok, incident, opened?} ->
+        if opened?, do: emit(:opened, incident)
+        {:ok, %{incident: incident, quiet_after: quiet, timer: nil}}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_call({:record, signal}, _from, state) do
+    case store(state.incident, signal) do
+      {:ok, :new, incident} ->
+        emit(:updated, incident)
+        {:reply, {:ok, incident.id}, rearm(%{state | incident: incident})}
+
+      {:ok, :duplicate, incident} ->
+        {:reply, {:ok, incident.id}, rearm(state)}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:quiet, ref}, %{timer: ref} = state) do
+    {:ok, closed} =
+      state.incident
+      |> Ecto.Changeset.change(status: "closed", closed_at: DateTime.utc_now())
+      |> Repo.update()
+
+    emit(:closed, closed)
+    {:stop, :normal, %{state | incident: closed}}
+  end
+
+  # A timer that was replaced by a newer one.
+  def handle_info({:quiet, _stale}, state), do: {:noreply, state}
+
+  defp rearm(state) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    ref = make_ref()
+    Process.send_after(self(), {:quiet, ref}, state.quiet_after)
+    %{state | timer: ref}
+  end
+
+  defp resume_or_open(patient, fingerprint, s) do
+    open =
+      from i in Incident,
+        where: i.patient == ^patient and i.fingerprint == ^fingerprint and i.status == "open"
+
+    case Repo.one(open) do
+      %Incident{} = incident ->
+        {:ok, incident, false}
+
+      nil ->
+        %Incident{
+          patient: patient,
+          fingerprint: fingerprint,
+          kind: Atom.to_string(s.kind),
+          source: to_string(s.source),
+          subject: s.subject && to_string(s.subject),
+          severity: Atom.to_string(s.severity),
+          status: "open",
+          signal_count: 0,
+          first_seen_at: s.at,
+          last_seen_at: s.at
+        }
+        |> Repo.insert()
+        |> case do
+          {:ok, incident} -> {:ok, incident, true}
+          {:error, changeset} -> {:error, changeset}
+        end
+    end
+  end
+
+  defp store(incident, s) do
+    row = %{
+      id: Ecto.UUID.generate(),
+      incident_id: incident.id,
+      signal_id: s.id,
+      patient: to_string(s.patient),
+      kind: Atom.to_string(s.kind),
+      source: to_string(s.source),
+      subject: s.subject && to_string(s.subject),
+      severity: Atom.to_string(s.severity),
+      data: s.data,
+      occurred_at: s.at,
+      received_at: DateTime.utc_now()
+    }
+
+    # insert_all reports how many rows went in: 0 means this signal was a redelivery.
+    case Repo.insert_all(SignalEvent, [row],
+           on_conflict: :nothing,
+           conflict_target: [:patient, :signal_id]
+         ) do
+      {0, _} ->
+        {:ok, :duplicate, incident}
+
+      {1, _} ->
+        incident
+        |> Ecto.Changeset.change(
+          signal_count: incident.signal_count + 1,
+          last_seen_at: later(incident.last_seen_at, s.at),
+          severity: higher(incident.severity, Atom.to_string(s.severity))
+        )
+        |> Repo.update()
+        |> case do
+          {:ok, updated} -> {:ok, :new, updated}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
+  defp later(a, b), do: if(DateTime.compare(b, a) == :gt, do: b, else: a)
+
+  @ranks Signal.severities() |> Enum.map(&Atom.to_string/1) |> Enum.with_index() |> Map.new()
+  defp higher(a, b), do: if(@ranks[b] > @ranks[a], do: b, else: a)
+
+  defp emit(event, incident) do
+    :telemetry.execute([:healer, :incident, event], %{signal_count: incident.signal_count}, %{
+      incident: incident
+    })
+  end
+end

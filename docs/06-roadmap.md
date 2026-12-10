@@ -19,6 +19,7 @@ healer: the crash loop heals with `quarantine_message` + `restart_child`.
 
 ## Phase 1 — See, on any stack
 
+- ✅ `apps/healer`: gRPC ProbeLink endpoint, sessions, triage by fingerprint, one process per incident, Postgres
 - ✅ Probe protocol v1 in `protocol/` (protobuf), per `14-protocol.md`: schema, Go and Elixir code, signing, admission checks, cross-language vectors
 - `apps/healer`: protocol endpoint, ingest, triage, one process per incident, incidents stored
 - BEAM probe collector: crashes, supervisors giving up, telemetry → signals
@@ -44,7 +45,7 @@ a poison message in payments is quarantined through the Python SDK.
 
 - Jido incident cases, Diagnostician and Planner, local-first models, cost tracking
 - Eval suite over every polyglot-shop and patient-zero fault; Legion spike
-- **TypeScript SDK**
+- **TypeScript and Java SDKs**, right after Go and Python settle the API
 
 ## Phase 4 — Learning down the ladder
 
@@ -60,5 +61,5 @@ a poison message in payments is quarantined through the Python SDK.
 
 ## Later
 
-- Java SDK; Linux host agent; deploy-tool, IaC, secrets and supply-chain packs; cross-service correlation
+- Linux host agent; deploy-tool, IaC, secrets and supply-chain packs; cross-service correlation
 - Pack format (manifest, signature, versioning) before the first pack ships (ADR-0007)

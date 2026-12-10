@@ -1,0 +1,138 @@
+defmodule Healer.ProbeLink.SessionTest do
+  use Healer.DataCase, async: false
+
+  alias Afaik.V1
+  alias HealCore.Remedy
+  alias Healer.Incidents
+  alias Healer.ProbeLink.Session
+  alias HealProbe.Remedy.RestartChild
+  alias HealProtocol.Convert
+
+  @moduletag :capture_log
+
+  defp msg(body), do: %V1.ProbeMessage{body: body}
+
+  defp hello(patient, overrides \\ %{}) do
+    {:ok, d} = Remedy.descriptor(RestartChild)
+
+    msg(
+      {:hello,
+       struct!(
+         %V1.Hello{
+           patient: patient,
+           probe_kind: "beam",
+           probe_version: "0.1.0",
+           protocol_version: "1.0",
+           remedies: [Convert.descriptor_to_wire(d)]
+         },
+         overrides
+       )}
+    )
+  end
+
+  defp ready(patient) do
+    {:cont, [%V1.HealerMessage{body: {:welcome, _}}], s} =
+      Session.handle(hello(patient), Session.new())
+
+    s
+  end
+
+  defp batch(signals, dropped \\ 0),
+    do:
+      msg(
+        {:signals,
+         %V1.SignalBatch{signals: Enum.map(signals, &Convert.signal_to_wire/1), dropped: dropped}}
+      )
+
+  test "Hello gets a Welcome and registers the probe", %{patient: p} do
+    {:cont, [%V1.HealerMessage{body: {:welcome, w}}], s} = Session.handle(hello(p), Session.new())
+
+    assert w.session_id == s.session_id
+    assert w.max_batch_size == 500
+    assert w.heartbeat_seconds == 15
+    assert [%{name: "restart_child"}] = s.remedies
+
+    assert [{_, %{probe_kind: "beam", remedies: ["restart_child"]}}] =
+             Registry.lookup(Healer.SessionRegistry, p)
+
+    assert :ok = Session.close(s)
+    assert Registry.lookup(Healer.SessionRegistry, p) == []
+  end
+
+  test "anything before Hello is refused and closes the stream" do
+    assert {:halt, [%V1.HealerMessage{body: {:refusal, %{reason: "expected_hello"}}}], _} =
+             Session.handle(msg({:heartbeat, %V1.Heartbeat{}}), Session.new())
+
+    assert :ok = Session.close(Session.new())
+  end
+
+  test "an incompatible protocol version is refused", %{patient: p} do
+    assert {:halt,
+            [%V1.HealerMessage{body: {:refusal, %{reason: "unsupported_protocol_version"}}}], _} =
+             Session.handle(hello(p, %{protocol_version: "2.0"}), Session.new())
+  end
+
+  test "a Hello without a patient, or with a bad remedy, is refused", %{patient: p} do
+    assert {:halt, [%{body: {:refusal, %{reason: "missing_patient"}}}], _} =
+             Session.handle(hello(""), Session.new())
+
+    bad = %V1.RemedyDescriptor{name: "x", level: 9}
+
+    assert {:halt, [%{body: {:refusal, %{reason: "invalid_remedy"}}}], _} =
+             Session.handle(hello(p, %{remedies: [bad]}), Session.new())
+  end
+
+  test "a second Hello is refused", %{patient: p} do
+    assert {:halt, [%{body: {:refusal, %{reason: "duplicate_hello"}}}], _} =
+             Session.handle(hello(p), ready(p))
+  end
+
+  test "signals become incidents", %{patient: p} do
+    s = ready(p)
+    {:cont, [], s} = Session.handle(batch([signal(p), signal(p), signal(p, %{subject: "y"})]), s)
+
+    assert s.accepted == 3
+    assert length(Incidents.for_patient(p)) == 2
+  end
+
+  test "a probe can't report for another patient", %{patient: p} do
+    s = ready(p)
+    {:cont, [], s} = Session.handle(batch([signal("someone-else"), signal(p)]), s)
+
+    assert s.accepted == 1
+    assert s.rejected == 1
+    assert Incidents.for_patient("someone-else") == []
+  end
+
+  test "malformed signals are rejected, not guessed", %{patient: p} do
+    s = ready(p)
+    bad = %{Convert.signal_to_wire(signal(p)) | type: "afaik.signal.weather"}
+    {:cont, [], s} = Session.handle(msg({:signals, %V1.SignalBatch{signals: [bad]}}), s)
+
+    assert s.rejected == 1
+    assert Incidents.for_patient(p) == []
+  end
+
+  test "oversized batches are cut to the maximum, and local drops are counted", %{patient: p} do
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :max_batch_size, 2))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    s = ready(p)
+    signals = for i <- 1..5, do: signal(p, %{subject: "s#{i}"})
+    {:cont, [], s} = Session.handle(batch(signals, 7), s)
+
+    assert s.accepted == 2
+    assert s.rejected == 3
+    assert s.reported_dropped == 7
+  end
+
+  test "a heartbeat is answered; results are accepted and ignored until Phase 2", %{patient: p} do
+    s = ready(p)
+
+    assert {:cont, [%{body: {:heartbeat, %V1.Heartbeat{at: %{}}}}], ^s} =
+             Session.handle(msg({:heartbeat, %V1.Heartbeat{}}), s)
+
+    assert {:cont, [], ^s} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
+  end
+end

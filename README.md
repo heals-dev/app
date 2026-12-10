@@ -7,7 +7,7 @@ policy, and proves it. It starts with cheap, deterministic fixes and escalates
 to AI agents only when those run out. Agents propose; a deterministic executor
 acts. Built on Elixir/OTP, designed to run air-gapped.
 
-**Status: Phase 1 in progress (protocol done).** Design docs are in [`docs/`](docs/README.md).
+**Status: Phase 1 in progress: protocol and healer ingest done.** Design docs are in [`docs/`](docs/README.md).
 
 ## Repository
 
@@ -21,7 +21,7 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 | `docs/` | Vision, architecture, security model, ADRs, and the project atlas. |
 
-The healer itself (`apps/healer`) arrives in Phase 1. Dependencies only point
+`apps/healer` is the healer: it receives probe streams over gRPC and turns signals into incidents in Postgres. Dependencies only point
 one way: patients → `heal_probe` → `heal_core`; the healer never ships inside a patient.
 
 ## Getting started
@@ -30,6 +30,7 @@ Erlang and Elixir versions are pinned in `.tool-versions`. With [mise](https://m
 
 ```sh
 mise install
+docker compose -f tools/dev/compose.yml up -d   # Postgres for the healer
 tools/ci.sh                  # format, compile, credo and tests for every project
 tools/dev/patient_zero.sh    # patient_zero in IEx, with background traffic
 ```

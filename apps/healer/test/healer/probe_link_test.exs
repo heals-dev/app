@@ -1,0 +1,60 @@
+defmodule Healer.ProbeLinkTest do
+  @moduledoc "End to end over real gRPC: a client stream into the healer's endpoint."
+  use Healer.DataCase, async: false
+
+  alias Afaik.V1
+  alias HealProtocol.Convert
+
+  @moduletag :capture_log
+  @port 17_443
+
+  setup do
+    start_supervised!(
+      {GRPC.Server.Supervisor,
+       servers: [Healer.ProbeLink.Server],
+       port: @port,
+       start_server: true,
+       adapter_opts: [ip: {127, 0, 0, 1}]}
+    )
+
+    {:ok, channel} = GRPC.Stub.connect("127.0.0.1:#{@port}", adapter: GRPC.Client.Adapters.Mint)
+    on_exit(fn -> GRPC.Stub.disconnect(channel) end)
+    %{channel: channel}
+  end
+
+  defp exchange(channel, messages) do
+    stream = V1.ProbeLink.Stub.connect(channel)
+    {last, rest} = List.pop_at(messages, -1)
+    stream = Enum.reduce(rest, stream, &GRPC.Stub.send_request(&2, %V1.ProbeMessage{body: &1}))
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: last}, end_stream: true)
+    {:ok, replies} = GRPC.Stub.recv(stream, timeout: 5_000)
+    Enum.map(replies, fn {:ok, %V1.HealerMessage{body: body}} -> body end)
+  end
+
+  test "a probe says hello, sends signals, and an incident appears", %{
+    channel: channel,
+    patient: p
+  } do
+    signals = [signal(p), signal(p), signal(p, %{kind: :supervisor_gave_up, severity: :critical})]
+
+    replies =
+      exchange(channel, [
+        {:hello, %V1.Hello{patient: p, probe_kind: "beam", protocol_version: "1.0"}},
+        {:signals, %V1.SignalBatch{signals: Enum.map(signals, &Convert.signal_to_wire/1)}},
+        {:heartbeat, %V1.Heartbeat{}}
+      ])
+
+    assert [{:welcome, %V1.Welcome{session_id: id}}, {:heartbeat, _}] = replies
+    assert byte_size(id) == 36
+
+    eventually(fn -> length(Healer.Incidents.for_patient(p)) == 2 end)
+    by_kind = Healer.Incidents.for_patient(p) |> Map.new(&{&1.kind, &1})
+    assert %{signal_count: 2, severity: "error"} = by_kind["crash"]
+    assert %{signal_count: 1, severity: "critical"} = by_kind["supervisor_gave_up"]
+  end
+
+  test "a stream that doesn't start with Hello is refused", %{channel: channel} do
+    assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
+             exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])
+  end
+end

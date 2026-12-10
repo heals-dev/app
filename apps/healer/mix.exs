@@ -1,0 +1,49 @@
+defmodule Healer.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :healer,
+      version: "0.1.0",
+      elixir: "~> 1.18",
+      start_permanent: Mix.env() == :prod,
+      elixirc_paths: elixirc_paths(Mix.env()),
+      deps: deps(),
+      aliases: aliases(),
+      test_coverage: [summary: [threshold: 95], ignore_modules: [Healer.DataCase, Healer.Repo]],
+      description: "The AFAIK healer: ingest, triage and incidents (Phase 1)."
+    ]
+  end
+
+  def application do
+    [extra_applications: [:logger, :crypto], mod: {Healer.Application, []}]
+  end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
+
+  # The healer never ships inside a patient (ADR-0003); patients never depend on it.
+  defp deps do
+    [
+      {:heal_core, path: "../../libs/heal_core"},
+      {:heal_protocol, path: "../../libs/heal_protocol"},
+      {:heal_probe, path: "../../libs/heal_probe", only: :test},
+      {:grpc_server, "~> 1.1"},
+      {:grpc, "~> 1.1"},
+      {:mint, "~> 1.9"},
+      {:ecto_sql, "~> 3.12"},
+      {:postgrex, "~> 0.19"},
+      {:jason, "~> 1.4"},
+      {:telemetry, "~> 1.3"},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+    ]
+  end
+
+  defp aliases do
+    [
+      setup: ["deps.get", "ecto.setup"],
+      "ecto.setup": ["ecto.create", "ecto.migrate"],
+      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]
+    ]
+  end
+end
