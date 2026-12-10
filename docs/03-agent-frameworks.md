@@ -19,7 +19,7 @@ The two Elixir options considered, plus "roll our own on OTP".
   - `jido_ai` — LLM integration, reasoning strategies, conversations
 - Needs Elixir 1.17+ / OTP 26+. 2.x is the current line.
 
-**Fit for self-heal: very good.**
+**Fit for afaik: very good.**
 
 - *Actions* ≈ our remedies and agent tools: schema-validated, composable, testable
   without an LLM.
@@ -39,7 +39,7 @@ The two Elixir options considered, plus "roll our own on OTP".
   `AgentTool` lets agents delegate to other agents.
 - Young (0.x), README warns of breaking changes.
 
-**Fit for self-heal: interesting for one job — diagnosis.**
+**Fit for afaik: interesting for one job — diagnosis.**
 
 Investigating a sick BEAM is exactly the "fetch, filter, decide" loop Legion is
 built for: "list the top 20 processes by mailbox size, group by initial call,

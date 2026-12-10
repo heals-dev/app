@@ -1,6 +1,6 @@
-# self-heal — design docs
+# afaik — design docs
 
-Working name: **self-heal**. A platform for building applications that detect,
+**afaik** is a platform for building applications that detect,
 diagnose and repair their own faults, with AI agents as part of the healing loop
 and the BEAM (Elixir/OTP) as the runtime.
 
@@ -20,7 +20,7 @@ and the BEAM (Elixir/OTP) as the runtime.
 | [11-rollback.md](11-rollback.md) | Rollback: intent log, granularities, state machine, what can be undone |
 | [12-evals.md](12-evals.md) | Measuring heals and agent response quality: metrics, methods, gates |
 | [adr/](adr/) | Architecture Decision Records |
-| [atlas/index.html](atlas/index.html) | **Project atlas**: the visual one-page overview, published as an artifact (slug `93f16646-7cd3-4423-919e-a0febb032966`). Update it when docs change. |
+| [atlas/index.html](atlas/index.html) | **Project atlas**: the visual one-page overview, published as an artifact (afaik atlas, slug `93f16646-7cd3-4423-919e-a0febb032966`). Update it when docs change. |
 
 Status: **draft / brainstorming**. Everything here is open to change; decisions
 become final only when they land as an ADR with status `Accepted`.

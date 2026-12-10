@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>self-heal atlas</title>
+<title>afaik atlas</title>
 <meta name="claude:search" content="A living architecture atlas for an open source, self-hosted self-healing platform built on Elixir/OTP with AI agents. One long page with diagrams of the healing loop, system topology, known-good evaluation, rollback state machine and repo layout, plus tables for policies, evals, security, licensing, roadmap and decision records. Reads like an engineering design dossier or system handbook.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -97,7 +97,7 @@ ul.tight li{margin:4px 0}
 </head>
 <body>
 <header class="band top">
-  <span class="brand">self-heal atlas</span>
+  <span class="brand">afaik atlas</span>
   <span class="meta">Draft · living document · last updated 10 Dec 2026 · source of truth: <code>docs/</code> in the repo</span>
 </header>
 <nav class="scroll" aria-label="Sections">
@@ -417,7 +417,7 @@ end</pre></div></div>
   </div>
   <figcaption>No umbrella: each project builds, tests and releases on its own. CI enforces the dependency direction.</figcaption>
   </figure>
-<div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>self-heal/
+<div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>afaik/
 ├── docs/            design docs, ADRs, this atlas (docs/atlas/index.html)
 ├── libs/heal_core/  shared signals, remedy behaviour, treatment schema
 ├── libs/heal_probe/ thin library embedded in patients
@@ -455,7 +455,6 @@ end</pre></div></div>
 <section id="questions" class="band"><div class="wrap two">
   <div><h2>Open questions</h2>
   <ul class="tight">
-    <li>Product name: "self-heal" is generic and hard to search for</li>
     <li>First showcase: BEAM depth plus AppSec, or straight to Kubernetes and infra</li>
     <li>Rego in-process via WebAssembly, or OPA as a separate process (spike)</li>
     <li>Licensing: AGPL + commercial vs all-Apache open core, before the first outside contribution</li>
@@ -465,6 +464,7 @@ end</pre></div></div>
   </ul></div>
   <div id="changelog"><h2>Changelog</h2>
   <ul class="tight">
+    <li><b>10 Dec 2026:</b> named afaik; repo on GitHub</li>
     <li><b>10 Dec 2026:</b> atlas created; rollback and evals added</li>
     <li><b>10 Dec 2026:</b> known-good contracts and policies; heal vs harden</li>
     <li><b>10 Dec 2026:</b> positioning, licensing, security model; local-first LLMs; mTLS instead of dist Erlang</li>
@@ -472,7 +472,7 @@ end</pre></div></div>
   </ul></div>
 </div></section>
 
-<footer class="band foot"><div class="wrap">Generated from <code>docs/</code> in the self-heal repo. Edit the markdown first, then update this page.</div></footer>
+<footer class="band foot"><div class="wrap">Generated from <code>docs/</code> in the afaik repo. Edit the markdown first, then update this page.</div></footer>
 
 <script>
 {
