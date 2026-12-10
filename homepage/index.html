@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>afaik</title>
 <meta name="claude:search" content="Landing page for afaik, an open source, self-hosted system that detects, fixes and verifies problems in software and infrastructure, with four switchable versions: platform teams, security leaders, Elixir developers, and a mix of all three. Calm white page with one green accent, an example incident timeline, a signed evidence record and code samples. A product homepage or marketing site.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' role='img' aria-label='afaik'%3E  %3Cpolygon points='98.00,50.00 88.83,78.21 64.83,95.65 35.17,95.65 11.17,78.21 2.00,50.00 11.17,21.79 35.17,4.35 64.83,4.35 88.83,21.79' fill='%23000'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -24,8 +25,8 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-
 a{color:inherit}
 .wrap{padding-left:24px;padding-right:24px}
 header.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:22px;padding-bottom:22px}
-.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;display:flex;align-items:center;gap:8px}
-.mark i{width:10px;height:10px;border-radius:50%;background:var(--green);display:inline-block}
+.mark{font:600 22px/1 "Space Grotesk",sans-serif;letter-spacing:-.03em;text-decoration:none;display:flex;align-items:center;gap:10px}
+.mark svg{width:22px;height:22px;display:block;fill:var(--ink)}
 nav.links{display:flex;gap:4px;flex-wrap:wrap}
 nav.links a{text-decoration:none;font-size:15px;color:var(--mute);padding:10px 10px;border-radius:6px}
 nav.links a:hover,nav.links a:focus-visible{color:var(--ink);background:var(--panel);outline:none}
@@ -116,7 +117,7 @@ main[hidden]{display:none}
 </head>
 <body>
 <header class="wrap bar">
-  <a class="mark" href="#platform" aria-label="afaik home"><i aria-hidden="true"></i>afaik</a>
+  <a class="mark" href="#platform" aria-label="afaik home"><svg viewBox="0 0 100 100" aria-hidden="true"><polygon points="98.00,50.00 88.83,78.21 64.83,95.65 35.17,95.65 11.17,78.21 2.00,50.00 11.17,21.79 35.17,4.35 64.83,4.35 88.83,21.79"/></svg>afaik</a>
   <nav class="links" aria-label="Main">
     <a href="../docs/README.md">Docs</a>
     <a class="hide-s" href="../docs/09-security-model.md">Security</a>
