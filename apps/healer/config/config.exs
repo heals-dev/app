@@ -22,6 +22,7 @@ config :healer, :triage,
   quiet_after_ms: 5 * 60 * 1000,
   max_batch_size: 500,
   record_timeout_ms: 5_000,
+  close_stale_on_start: config_env() != :test,
   heartbeat_seconds: 15
 
 if config_env() == :test do

@@ -7,6 +7,7 @@ defmodule Healer.Application do
       ├── Healer.SessionRegistry      connected probes, by patient (duplicate keys: replicas)
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
+      ├── Task                        closes incidents that went quiet while the healer was down
       └── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
   """
   use Application
@@ -18,10 +19,21 @@ defmodule Healer.Application do
         Healer.Repo,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
-        {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one}
+        {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
+        # Closes incidents that went quiet while the healer was down; runs once.
+        {Task, &__MODULE__.close_stale_on_start/0}
       ] ++ probe_link()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Healer.Supervisor)
+  end
+
+  @doc false
+  def close_stale_on_start do
+    if Application.fetch_env!(:healer, :triage)[:close_stale_on_start] do
+      Healer.Incidents.close_stale()
+    else
+      0
+    end
   end
 
   defp probe_link do

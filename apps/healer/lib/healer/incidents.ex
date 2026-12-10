@@ -18,6 +18,28 @@ defmodule Healer.Incidents do
     Repo.all(from i in Incident, where: i.patient == ^patient, order_by: [desc: i.first_seen_at])
   end
 
+  @doc """
+  Closes open incidents with no signal for longer than the quiet period.
+
+  Each open incident's process closes it after a quiet period, but only while
+  the process runs. Incidents that went quiet while the healer was down would
+  otherwise stay open forever, so the healer runs this on startup.
+  Returns the number closed.
+  """
+  @spec close_stale(DateTime.t()) :: non_neg_integer()
+  def close_stale(now \\ DateTime.utc_now()) do
+    quiet_ms = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
+    cutoff = DateTime.add(now, -quiet_ms, :millisecond)
+
+    {count, _} =
+      Repo.update_all(
+        from(i in Incident, where: i.status == "open" and i.last_seen_at < ^cutoff),
+        set: [status: "closed", closed_at: now, updated_at: now]
+      )
+
+    count
+  end
+
   @spec get(Ecto.UUID.t()) :: Incident.t() | nil
   def get(id), do: Repo.get(Incident, id)
 

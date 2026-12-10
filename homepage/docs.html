@@ -322,7 +322,7 @@ probe ↔ Heartbeat         every 15 s; silence makes verdicts unknown</code></p
     <section id="signals-incidents" data-group="Concepts" data-status="now">
       <h2>Signals and incidents</h2>
       <p>A <b>signal</b> is one symptom. Its <b>fingerprint</b> identifies the kind of problem, not the single occurrence: two crashes of the same worker share a fingerprint whatever their time, severity or data. Triage correlates signals with the same fingerprint into one <b>incident</b>, deduplicates them and sets a severity.</p>
-      <p>Each open incident is its own supervised process with a state machine: open, diagnosing, planning, awaiting approval, treating, verifying, then resolved or escalated. If it crashes, it resumes from its persisted state.</p>
+      <p>Each open incident is its own supervised process with a state machine: open, diagnosing, planning, awaiting approval, treating, verifying, then resolved or escalated. If it crashes, it resumes from its persisted state. An incident closes after 5 quiet minutes; when the healer starts, it also closes incidents that went quiet while it was down.</p>
       <h3>Sources of signals</h3>
       <ul>
         <li>Crash reports and supervisors that gave up</li>

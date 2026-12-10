@@ -184,4 +184,26 @@ defmodule Healer.TriageTest do
     assert {:timeout, _} = catch_exit(Triage.ingest(signal(p)))
     :sys.resume(pid)
   end
+
+  test "on startup, incidents that went quiet while the healer was down are closed", %{patient: p} do
+    {:ok, stale} = Triage.ingest(signal(p, %{at: ~U[2026-12-10 10:00:00.000000Z]}))
+    {:ok, fresh} = Triage.ingest(signal(p, %{subject: "recent", at: DateTime.utc_now()}))
+
+    assert Incidents.close_stale(~U[2026-12-10 12:00:00.000000Z]) >= 1
+    assert %{status: "closed", closed_at: ~U[2026-12-10 12:00:00.000000Z]} = Incidents.get(stale)
+    assert %{status: "open"} = Incidents.get(fresh)
+  end
+
+  test "the startup sweep runs only when enabled", %{patient: p} do
+    {:ok, stale} = Triage.ingest(signal(p, %{at: ~U[2020-01-01 00:00:00.000000Z]}))
+    assert Healer.Application.close_stale_on_start() == 0
+    assert Incidents.get(stale).status == "open"
+
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :close_stale_on_start, true))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    assert Healer.Application.close_stale_on_start() >= 1
+    assert Incidents.get(stale).status == "closed"
+  end
 end
