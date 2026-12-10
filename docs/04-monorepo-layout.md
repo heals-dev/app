@@ -16,19 +16,28 @@ afaik/
 ├── docs/                      ← you are here
 │   └── adr/
 ├── libs/
-│   ├── heal_probe/            thin library embedded in patients (no LLM, few deps)
-│   └── heal_core/             shared types: signals, remedy behaviour, treatment schema
+│   └── heal_core/             shared types, domain-agnostic
+├── probes/                    by WHERE they run (ADR-0007)
+│   ├── heal_probe/            inside a BEAM app (today: libs/heal_probe)
+│   ├── heal_host/             Linux host agent            (later)
+│   └── heal_k8s/              Kubernetes operator          (later)
+├── packs/                     by WHAT they know: detectors, remedies, policies, runbooks, evals
+│   ├── pack_beam/             crash loops, mailboxes, restarts, hot code (later)
+│   ├── pack_k8s/              pod policy, rollout undo, quarantine        (later)
+│   ├── pack_supply_chain/     SBOM, signatures, advisories                (later)
+│   └── pack_secrets/          Vault rotation and revocation               (later)
 ├── apps/
-│   ├── healer/                the healer node: triage, incidents, agents, policy, executor
-│   └── healer_web/            optional Phoenix LiveView console (could live inside healer at first)
+│   ├── healer/                the healer node, domain-agnostic
+│   └── healer_web/            optional Phoenix LiveView console
 ├── patients/
-│   ├── patient_zero/          playground app with fault-injection switches
-│   └── ...                    more sample patients later (Phoenix app, Broadway pipeline…)
+│   └── patient_zero/          playground app with fault-injection switches
 ├── evals/                     scenario runner: inject fault → expect heal → score agents
-├── tools/                     scripts, dev cluster setup, docker-compose (Postgres)
-├── mix.exs?                   optional root alias project for `mix test.all`, formatting, CI
-└── README.md
+└── tools/                     ci.sh, dev scripts
 ```
+
+App, infra and ops are **tags** (`domain:` on every remedy, later on
+policies), not folders. `probes/` and `packs/` appear when the second target
+arrives; until then `heal_probe` stays under `libs/`.
 
 Dependency direction (must stay one-way):
 

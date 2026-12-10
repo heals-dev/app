@@ -5,6 +5,7 @@ defmodule HealCore.RemedyDescriptorTest do
 
   @good %{
     name: :noop,
+    domain: :app,
     level: 1,
     reversibility: :reversible,
     blast_radius: :process,
@@ -41,10 +42,21 @@ defmodule HealCore.RemedyDescriptorTest do
     end
   end
 
+  test "accepts each domain, and the set is app, infra and ops" do
+    assert Remedy.domains() == [:app, :infra, :ops]
+
+    for domain <- Remedy.domains() do
+      mod = remedy_with(%{@good | domain: domain})
+      assert {:ok, %{domain: ^domain}} = Remedy.descriptor(mod)
+    end
+  end
+
   test "names the field that is wrong" do
     cases = [
       {:name, nil},
       {:name, "noop"},
+      {:domain, nil},
+      {:domain, :security},
       {:level, -1},
       {:level, 5},
       {:level, 1.0},

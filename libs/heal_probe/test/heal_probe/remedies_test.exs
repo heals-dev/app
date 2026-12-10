@@ -8,6 +8,7 @@ defmodule HealProbe.RemediesTest do
     def describe,
       do: %{
         name: :bump,
+        domain: :app,
         level: 1,
         reversibility: :reversible,
         blast_radius: :process,

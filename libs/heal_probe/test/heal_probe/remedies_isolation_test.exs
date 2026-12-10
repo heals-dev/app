@@ -13,6 +13,7 @@ defmodule HealProbe.RemediesIsolationTest do
     def desc(name),
       do: %{
         name: name,
+        domain: :ops,
         level: 1,
         reversibility: :reversible,
         blast_radius: :process,

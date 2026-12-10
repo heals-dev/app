@@ -116,7 +116,7 @@ ul.tight li{margin:4px 0}
   <div class="facts">
     <div><b>5</b><span>ladder levels, L0 to L4</span></div>
     <div><b>3</b><span>drift classes in one loop</span></div>
-    <div><b>6</b><span>decision records, all proposed</span></div>
+    <div><b>7</b><span>decision records, all proposed</span></div>
     <div><b>0</b><span>LLM actions without the gate</span></div>
     <div><b>Phase 1</b><span>next: the probe starts to see</span></div>
   </div>
@@ -223,7 +223,7 @@ ul.tight li{margin:4px 0}
     <div><h3>Remedy behaviour (in the probe)</h3>
 <div class="code"><button class="copy" type="button">Copy</button><pre>defmodule HealProbe.Remedy do
   @callback describe() :: %{
-    name: atom, level: 0..4,
+    name: atom, domain: :app | :infra | :ops, level: 0..4,
     reversibility: :reversible | :compensatable | :forward_only,
     blast_radius: atom}
   @callback validate(map) :: {:ok, map} | {:error, term}
@@ -415,7 +415,7 @@ end</pre></div></div>
     <text class="s" x="600" y="190">arrow = depends on</text>
   </svg>
   </div>
-  <figcaption>No umbrella: each project builds, tests and releases on its own. CI enforces the dependency direction.</figcaption>
+  <figcaption>No umbrella: each project builds, tests and releases on its own. CI enforces the dependency direction. Later, probes split by where they run and packs by target; app, infra and ops are tags on remedies and policies, not folders (ADR-0007).</figcaption>
   </figure>
 <div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>afaik/
 ├── docs/            design docs, ADRs, this atlas (docs/atlas/index.html)
@@ -465,6 +465,7 @@ end</pre></div></div>
   </ul></div>
   <div id="changelog"><h2>Changelog</h2>
   <ul class="tight">
+    <li><b>10 Dec 2026:</b> ADR-0007: probes and packs by target; domain tag on every remedy</li>
     <li><b>10 Dec 2026:</b> Phase 0 built: heal_core, heal_probe, patient_zero, CI</li>
     <li><b>10 Dec 2026:</b> named afaik; repo on GitHub</li>
     <li><b>10 Dec 2026:</b> atlas created; rollback and evals added</li>
@@ -491,7 +492,7 @@ const sm=[["planned",""],["intent logged","undo plan first"],["applying",""],["a
 document.getElementById("sm").innerHTML=sm.map(([t,s],i)=>{const x=20+i*150;return `<rect class="n" x="${x}" y="40" width="130" height="50" rx="8"/><text class="h" x="${x+14}" y="${s?62:70}">${t}</text>${s?`<text class="s" x="${x+14}" y="80">${s}</text>`:""}<path class="l" d="M${x+130} 65 H${x+146}" marker-end="url(#a4)"/>`}).join("")+`<rect class="ok" x="770" y="40" width="170" height="50" rx="8"/><text class="h" x="784" y="62">kept</text><text class="s" x="784" y="80">new LKG snapshot</text>`;
 const road=[["Phase 0","Skeleton","heal_core, heal_probe allow-list, patient_zero with 3 faults, CI pinned by SHA; crash loop heals by hand","built"],["Phase 1","See","Probe collector, ingest, triage, incidents in Postgres, read-only introspection","next"],["Phase 2","Reflexes and runbooks","Remedy catalogue v1, executor, verification, rollback, policy gate, Health Contracts",""],["Phase 3","Agents diagnose","Jido incident cases, Diagnostician and Planner, local-first models, eval suite, Legion spike",""],["Phase 4","Learning","Scribe, promote to runbook, similar-incident lookup; second occurrence heals at L2",""],["Phase 5","Console","LiveView incidents, timelines, approvals, cost dashboards",""],["Phase 6","Surgeon","Sandboxed patches with regression tests, PRs, staged hot-load",""],["Later","Beyond the BEAM","Linux host, Kubernetes, IaC, Vault and cert adapters; OTel ingest; cross-service correlation",""]];
 document.getElementById("road").innerHTML=road.map(([p,n,d,s])=>`<div class="row"><b style="font-size:17px">${p}</b><div>${n}</div><div class="x">${d}</div><div class="x">${s?`<span class="tag g">${s}</span>`:""}</div></div>`).join("");
-const adr=[["0001","Elixir/OTP as the runtime; healer on its own node"],["0002","Jido as the agent backbone, Legion spike for diagnosis"],["0003","Separate Mix projects (poncho), no umbrella"],["0004","Apache-2.0 probes, AGPL-3.0 + commercial healer"],["0005","Local-first, provider-pluggable LLMs"],["0006","Health Contracts: deterministic, native rules + OPA/Rego"]];
+const adr=[["0001","Elixir/OTP as the runtime; healer on its own node"],["0002","Jido as the agent backbone, Legion spike for diagnosis"],["0003","Separate Mix projects (poncho), no umbrella"],["0004","Apache-2.0 probes, AGPL-3.0 + commercial healer"],["0005","Local-first, provider-pluggable LLMs"],["0006","Health Contracts: deterministic, native rules + OPA/Rego"],["0007","Probes and packs by target; app, infra and ops as tags"]];
 document.getElementById("adr").innerHTML=adr.map(([n,d])=>`<tr><td data-l="ADR">${n}</td><td data-l="Decision">${d}</td><td data-l="Status"><span class="tag">proposed</span></td></tr>`).join("");
 for(const b of document.querySelectorAll(".copy"))b.addEventListener("click",async()=>{const t=b.nextElementSibling.textContent;try{await navigator.clipboard.writeText(t);b.textContent="Copied"}catch(e){b.textContent="Select and copy"}setTimeout(()=>b.textContent="Copy",1600)});
 }

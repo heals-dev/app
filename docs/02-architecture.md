@@ -133,7 +133,9 @@ Remedies are modules implementing a behaviour, e.g.:
 
 ```elixir
 defmodule HealProbe.Remedy do
-  @callback describe() :: %{name: atom, level: 0..4, reversible?: boolean, blast_radius: atom}
+  @callback describe() :: %{name: atom, domain: :app | :infra | :ops, level: 0..4,
+                            reversibility: :reversible | :compensatable | :forward_only,
+                            blast_radius: atom, description: String.t()}
   @callback validate(params :: map) :: {:ok, map} | {:error, term}
   @callback apply(params :: map) :: {:ok, undo :: term} | {:error, term}
   @callback rollback(undo :: term) :: :ok | {:error, term}

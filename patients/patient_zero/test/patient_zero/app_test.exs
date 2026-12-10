@@ -61,8 +61,8 @@ defmodule PatientZero.AppTest do
       assert {:error, :empty} = HealProbe.run(:quarantine_message)
     end
 
-    test "is a reversible, level 2 remedy with a process-sized blast radius" do
-      assert {:ok, %{level: 2, reversibility: :reversible, blast_radius: :process}} =
+    test "is a reversible, level 2 app remedy with a process-sized blast radius" do
+      assert {:ok, %{domain: :app, level: 2, reversibility: :reversible, blast_radius: :process}} =
                HealCore.Remedy.descriptor(QuarantineMessage)
     end
   end

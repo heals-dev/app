@@ -8,6 +8,7 @@ defmodule HealCore.RemedyTest do
     def describe,
       do: %{
         name: :noop,
+        domain: :app,
         level: 1,
         reversibility: :reversible,
         blast_radius: :process,

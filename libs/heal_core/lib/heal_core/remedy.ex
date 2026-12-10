@@ -18,6 +18,7 @@ defmodule HealCore.Remedy do
       remedy returns `{:error, :forward_only}`.
   """
 
+  @domains [:app, :infra, :ops]
   @reversibilities [:reversible, :compensatable, :forward_only]
   @blast_radii [:process, :subtree, :application, :node, :external]
 
@@ -30,8 +31,19 @@ defmodule HealCore.Remedy do
   @type reversibility :: :reversible | :compensatable | :forward_only
   @type blast_radius :: :process | :subtree | :application | :node | :external
 
+  @typedoc """
+  Which part of the estate the remedy acts on (ADR-0007). A tag for policy
+  scoping, reports and the console, not a package boundary.
+
+    * `:app`: inside an application (processes, queues, flags, code).
+    * `:infra`: hosts, clusters, networks, IaC-managed resources.
+    * `:ops`: operational controls such as secrets, credentials, access and pipelines.
+  """
+  @type domain :: :app | :infra | :ops
+
   @type descriptor :: %{
           required(:name) => atom(),
+          required(:domain) => domain(),
           required(:level) => 0..4,
           required(:reversibility) => reversibility(),
           required(:blast_radius) => blast_radius(),
@@ -42,6 +54,10 @@ defmodule HealCore.Remedy do
   @callback validate(params :: map()) :: {:ok, map()} | {:error, term()}
   @callback apply(params :: map()) :: {:ok, undo :: term()} | {:error, term()}
   @callback rollback(undo :: term()) :: :ok | {:error, term()}
+
+  @doc "The domains a remedy can belong to."
+  @spec domains() :: [domain()]
+  def domains, do: @domains
 
   @doc """
   Loads `module`, checks that it implements this behaviour and that its
@@ -67,29 +83,23 @@ defmodule HealCore.Remedy do
     if missing == [], do: :ok, else: {:error, {:missing_callbacks, module, missing}}
   end
 
+  @descriptor_fields [:name, :domain, :level, :reversibility, :blast_radius, :description]
+
   defp check_descriptor(%{} = d, module) do
-    cond do
-      not (is_atom(d[:name]) and not is_nil(d[:name])) ->
-        bad(module, :name, d[:name])
-
-      d[:level] not in 0..4 ->
-        bad(module, :level, d[:level])
-
-      d[:reversibility] not in @reversibilities ->
-        bad(module, :reversibility, d[:reversibility])
-
-      d[:blast_radius] not in @blast_radii ->
-        bad(module, :blast_radius, d[:blast_radius])
-
-      not (is_binary(d[:description]) and d[:description] != "") ->
-        bad(module, :description, d[:description])
-
-      true ->
-        {:ok, Map.take(d, [:name, :level, :reversibility, :blast_radius, :description])}
+    case Enum.find(@descriptor_fields, &(not valid?(&1, d[&1]))) do
+      nil -> {:ok, Map.take(d, @descriptor_fields)}
+      field -> bad(module, field, d[field])
     end
   end
 
   defp check_descriptor(other, module), do: bad(module, :descriptor, other)
+
+  defp valid?(:name, v), do: is_atom(v) and not is_nil(v)
+  defp valid?(:domain, v), do: v in @domains
+  defp valid?(:level, v), do: v in 0..4
+  defp valid?(:reversibility, v), do: v in @reversibilities
+  defp valid?(:blast_radius, v), do: v in @blast_radii
+  defp valid?(:description, v), do: is_binary(v) and v != ""
 
   defp bad(module, field, value), do: {:error, {:invalid_descriptor, module, field, value}}
 end

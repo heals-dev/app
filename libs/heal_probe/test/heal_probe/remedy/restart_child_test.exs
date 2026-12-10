@@ -116,8 +116,8 @@ defmodule HealProbe.Remedy.RestartChildTest do
              RestartChild.validate(%{supervisor: Sup, child: :worker, extra: :ignored})
   end
 
-  test "describes itself as a forward-only, subtree-wide, level 1 remedy" do
-    assert {:ok, %{level: 1, reversibility: :forward_only, blast_radius: :subtree}} =
+  test "describes itself as a forward-only, subtree-wide, level 1 app remedy" do
+    assert {:ok, %{domain: :app, level: 1, reversibility: :forward_only, blast_radius: :subtree}} =
              HealCore.Remedy.descriptor(RestartChild)
   end
 

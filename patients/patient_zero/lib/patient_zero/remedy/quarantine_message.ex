@@ -11,6 +11,7 @@ defmodule PatientZero.Remedy.QuarantineMessage do
   def describe do
     %{
       name: :quarantine_message,
+      domain: :app,
       level: 2,
       reversibility: :reversible,
       blast_radius: :process,

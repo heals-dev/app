@@ -63,6 +63,8 @@ healer: the crash loop heals with `quarantine_message` + `restart_child`.
 
 ## Later
 
+- Pack format (manifest, signature, versioning) before the second target (ADR-0007)
+
 - Non-BEAM patients via OpenTelemetry ingestion + HTTP remedy adapter
 - Multi-patient correlation (cascading failures across services)
 - Infra adapters (Kubernetes rollouts, Fly machines)

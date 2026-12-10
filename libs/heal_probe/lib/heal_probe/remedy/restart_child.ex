@@ -17,6 +17,7 @@ defmodule HealProbe.Remedy.RestartChild do
   def describe do
     %{
       name: :restart_child,
+      domain: :app,
       level: 1,
       reversibility: :forward_only,
       blast_radius: :subtree,
