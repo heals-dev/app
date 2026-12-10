@@ -27,7 +27,7 @@ defmodule Healer.HealingTest do
     Application.put_env(
       :healer,
       :healing,
-      Keyword.merge(healing, enabled: true, settle_ms: 400, step_timeout_ms: 3_000)
+      Keyword.merge(healing, enabled: true, settle_ms: 400, grace_ms: 0, step_timeout_ms: 3_000)
     )
 
     on_exit(fn ->

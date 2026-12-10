@@ -1,0 +1,191 @@
+package treat
+
+import (
+	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
+	"github.com/heals-dev/app/protocol/admission"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// counter is a reversible test remedy; fail makes Apply fail, stuck makes
+// Rollback fail, slow makes Apply wait for its deadline.
+type counter struct {
+	n                 int
+	fail, stuck, slow bool
+}
+
+func (c *counter) Describe() *healsv1.RemedyDescriptor {
+	return &healsv1.RemedyDescriptor{Name: "count", Level: 2}
+}
+func (c *counter) Validate(_ context.Context, patient string, p map[string]any) (remedy.Target, error) {
+	if p["bad"] == true {
+		return remedy.Target{}, errors.New("bad params")
+	}
+	return remedy.Target{Name: patient}, nil
+}
+func (c *counter) Apply(ctx context.Context, _ remedy.Target) (remedy.Undo, error) {
+	if c.slow {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if c.fail {
+		return nil, errors.New("apply failed")
+	}
+	c.n++
+	return 1, nil
+}
+func (c *counter) Rollback(context.Context, remedy.Undo) error {
+	if c.stuck {
+		return errors.New("stuck")
+	}
+	c.n--
+	return nil
+}
+
+type fixture struct {
+	e   *Executor
+	c   *counter
+	key *mldsa.PrivateKey
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &counter{}
+	e := New(Config{
+		Keys:         map[string]admission.Key{"healer-1": {Algorithm: admission.MLDSA87, Public: key.PublicKey().Bytes()}},
+		Remedies:     map[string]remedy.Remedy{"count": c},
+		MaxPerMinute: 4,
+		RunTimeout:   100 * time.Millisecond,
+		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	return &fixture{e: e, c: c, key: key}
+}
+
+func (f *fixture) step(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.SignedEnvelope {
+	t.Helper()
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	params, _ := structpb.NewStruct(map[string]any{})
+	s := &healsv1.TreatmentStep{
+		TreatmentId: "t1", Patient: "checkout", Action: healsv1.Action_ACTION_APPLY, Remedy: "count",
+		Params: params, IssuedAt: timestamppb.Now(), ExpiresAt: timestamppb.New(time.Now().Add(time.Minute)), Nonce: nonce,
+	}
+	if mod != nil {
+		mod(s)
+	}
+	payload, _ := proto.Marshal(s)
+	sig, err := f.key.Sign(nil, payload, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &healsv1.SignedEnvelope{Payload: payload, KeyId: "healer-1", Signature: sig, Algorithm: admission.MLDSA87}
+}
+
+func (f *fixture) send(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.TreatmentResult {
+	return f.e.Handle(context.Background(), "checkout", f.step(t, mod))
+}
+
+func TestApplyThenUndoOnce(t *testing.T) {
+	f := setup(t)
+	r := f.send(t, nil)
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || len(r.GetUndoRef()) != 32 || f.c.n != 1 {
+		t.Fatalf("apply: %v, count %d", r, f.c.n)
+	}
+	undo := func(s *healsv1.TreatmentStep) {
+		s.Action, s.UndoRef, s.StepIndex = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000
+	}
+	if got := f.send(t, undo); got.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK || f.c.n != 0 {
+		t.Fatalf("undo: %v, count %d", got, f.c.n)
+	}
+	if got := f.send(t, undo); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
+		t.Fatalf("second undo: %v", got)
+	}
+}
+
+func TestRefusalsAndNothingRuns(t *testing.T) {
+	f := setup(t)
+	other, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	forged := f.step(t, nil)
+	forged.Signature, _ = other.Sign(nil, forged.GetPayload(), nil)
+
+	cases := map[healsv1.RejectReason]*healsv1.TreatmentResult{
+		healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE:    f.e.Handle(context.Background(), "checkout", forged),
+		healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH: f.e.Handle(context.Background(), "payments", f.step(t, nil)),
+		healsv1.RejectReason_REJECT_REASON_EXPIRED:          f.send(t, func(s *healsv1.TreatmentStep) { s.ExpiresAt = timestamppb.New(time.Now().Add(-time.Hour)) }),
+		healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY:   f.send(t, func(s *healsv1.TreatmentStep) { s.Remedy = "delete_namespace" }),
+		healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS: f.send(t, func(s *healsv1.TreatmentStep) {
+			s.Params, _ = structpb.NewStruct(map[string]any{"bad": true})
+		}),
+	}
+	for want, got := range cases {
+		if got.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED || got.GetRejectReason() != want {
+			t.Errorf("want %v, got %v", want, got)
+		}
+	}
+
+	replayed := f.step(t, nil)
+	f.e.Handle(context.Background(), "checkout", replayed)
+	if got := f.e.Handle(context.Background(), "checkout", replayed); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Errorf("replay: %v", got)
+	}
+	f.e.SetKillSwitch(true)
+	if got := f.send(t, nil); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Errorf("kill switch: %v", got)
+	}
+	f.e.SetKillSwitch(false)
+	if f.c.n != 1 {
+		t.Fatalf("only the first replayed step should have run; count %d", f.c.n)
+	}
+}
+
+func TestRateLimitPerPatient(t *testing.T) {
+	f := setup(t)
+	for range 4 {
+		f.send(t, nil)
+	}
+	if got := f.send(t, nil); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("want rate_limited, got %v", got)
+	}
+}
+
+func TestFailuresAreReportedNotHidden(t *testing.T) {
+	f := setup(t)
+	f.c.fail = true
+	if got := f.send(t, nil); got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || got.GetDetail() != "apply failed" {
+		t.Fatalf("apply failure: %v", got)
+	}
+	f.c.fail, f.c.slow = false, true
+	if got := f.send(t, nil); got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || got.GetDetail() != "context deadline exceeded" {
+		t.Fatalf("deadline: %v", got)
+	}
+	f.c.slow = false
+	r := f.send(t, nil)
+	f.c.stuck = true
+	got := f.send(t, func(s *healsv1.TreatmentStep) { s.Action, s.UndoRef = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef() })
+	if got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || got.GetDetail() != "stuck" {
+		t.Fatalf("undo failure: %v", got)
+	}
+}
+
+func TestWithoutKeysNothingRuns(t *testing.T) {
+	f := setup(t)
+	f.e.cfg.Keys = nil
+	if got := f.send(t, nil); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE || f.c.n != 0 {
+		t.Fatalf("got %v", got)
+	}
+}

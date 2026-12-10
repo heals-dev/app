@@ -1,0 +1,167 @@
+package remedy
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func image(img string) corev1.PodTemplateSpec {
+	return corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "checkout"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: img}}},
+	}
+}
+
+// cluster: deployment checkout (patient checkout) at revision 2 running v2,
+// with its revision-1 ReplicaSet running v1; and payments, another patient.
+func cluster() *fake.Clientset {
+	replicas := int32(2)
+	d := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "checkout", Namespace: "shop", UID: types.UID("d-1"),
+			Labels:      map[string]string{PatientLabel: "checkout"},
+			Annotations: map[string]string{revisionAnnotation: "2"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas, Template: image("checkout:v2")},
+	}
+	owner := []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
+	rs := func(name, rev, img string) *appsv1.ReplicaSet {
+		t := image(img)
+		t.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = name
+		return &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Annotations: map[string]string{revisionAnnotation: rev}},
+			Spec:       appsv1.ReplicaSetSpec{Template: t},
+		}
+	}
+	other := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments", Namespace: "shop", Labels: map[string]string{PatientLabel: "payments"}},
+		Spec:       appsv1.DeploymentSpec{Template: image("payments:v1")},
+	}
+	return fake.NewClientset(d, rs("checkout-a", "1", "checkout:v1"), rs("checkout-b", "2", "checkout:v2"), other)
+}
+
+func get(t *testing.T, cs *fake.Clientset, name string) *appsv1.Deployment {
+	t.Helper()
+	d, err := cs.AppsV1().Deployments("shop").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestCatalogueAndDescriptors(t *testing.T) {
+	c := Catalogue(fake.NewClientset())
+	var names []string
+	for _, d := range Descriptors(c) {
+		names = append(names, d.GetName())
+		if d.GetLevel() == 0 || d.GetDescription() == "" {
+			t.Errorf("%s: incomplete descriptor", d.GetName())
+		}
+	}
+	if strings.Join(names, ",") != "restart_rollout,rollback_rollout,scale" {
+		t.Fatalf("catalogue: %v", names)
+	}
+}
+
+func TestRollbackRolloutAndItsUndo(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	r := Catalogue(cs)["rollback_rollout"]
+
+	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo, err := r.Apply(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := get(t, cs, "checkout")
+	if img := d.Spec.Template.Spec.Containers[0].Image; img != "checkout:v1" {
+		t.Fatalf("after rollback image is %s, want checkout:v1", img)
+	}
+	if _, has := d.Spec.Template.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; has {
+		t.Error("the ReplicaSet hash label must not be copied into the deployment")
+	}
+	if err := r.Rollback(ctx, undo); err != nil {
+		t.Fatal(err)
+	}
+	if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img != "checkout:v2" {
+		t.Fatalf("after undo image is %s, want checkout:v2", img)
+	}
+}
+
+func TestTargetsMustBelongToThePatient(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	for _, r := range Catalogue(cs) {
+		params := map[string]any{"workload": "deployment/payments", "replicas": float64(1)}
+		if _, err := r.Validate(ctx, "checkout", params); err == nil {
+			t.Errorf("%s: a treatment for checkout reached payments", r.Describe().GetName())
+		}
+	}
+	for _, w := range []any{"pod/checkout", "deployment/", nil, "deployment/missing"} {
+		if _, err := Catalogue(cs)["restart_rollout"].Validate(ctx, "checkout", map[string]any{"workload": w}); err == nil {
+			t.Errorf("workload %v: want an error", w)
+		}
+	}
+}
+
+func TestRollbackNeedsAPreviousRevision(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	_ = cs.AppsV1().ReplicaSets("shop").Delete(ctx, "checkout-a", metav1.DeleteOptions{})
+	if _, err := Catalogue(cs)["rollback_rollout"].Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil {
+		t.Fatal("want an error without a previous revision")
+	}
+}
+
+func TestScaleBoundsAndUndo(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	s := Catalogue(cs)["scale"]
+	for _, bad := range []any{float64(-1), float64(51), 2.5, "3", nil} {
+		if _, err := s.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "replicas": bad}); err == nil {
+			t.Errorf("replicas %v: want an error", bad)
+		}
+	}
+	target, err := s.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "replicas": float64(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo, err := s.Apply(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := *get(t, cs, "checkout").Spec.Replicas; n != 5 {
+		t.Fatalf("replicas %d, want 5", n)
+	}
+	if err := s.Rollback(ctx, undo); err != nil {
+		t.Fatal(err)
+	}
+	if n := *get(t, cs, "checkout").Spec.Replicas; n != 2 {
+		t.Fatalf("after undo replicas %d, want 2", n)
+	}
+}
+
+func TestRestartIsForwardOnly(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	r := Catalogue(cs)["restart_rollout"]
+	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "namespace": "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Apply(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if get(t, cs, "checkout").Spec.Template.Annotations["heals.dev/restartedAt"] == "" {
+		t.Fatal("restart annotation not set")
+	}
+	if err := r.Rollback(ctx, nil); !errors.Is(err, ErrForwardOnly) {
+		t.Fatalf("rollback: %v", err)
+	}
+}

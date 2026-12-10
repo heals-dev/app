@@ -57,3 +57,19 @@ func TestClientTLSLoadsTheProfile(t *testing.T) {
 		t.Fatalf("unexpected config: server %q min %x certs %d", cfg.ServerName, cfg.MinVersion, len(cfg.Certificates))
 	}
 }
+
+func TestPinnedKeys(t *testing.T) {
+	if keys, err := pinnedKeys(""); err != nil || len(keys) != 0 {
+		t.Fatalf("no keys: %v %v", keys, err)
+	}
+	if _, err := pinnedKeys("/nonexistent.pub.json"); err == nil {
+		t.Fatal("want an error for a missing key file")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "h.pub.json")
+	_ = os.WriteFile(p, []byte(`{"key_id":"healer-1","algorithm":"ml-dsa-87","public":"AAEC"}`), 0o600)
+	keys, err := pinnedKeys(p)
+	if err != nil || keys["healer-1"].Algorithm != "ml-dsa-87" {
+		t.Fatalf("keys %v err %v", keys, err)
+	}
+}

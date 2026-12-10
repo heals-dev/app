@@ -51,6 +51,9 @@ config :healer, :healing,
   # Health verdict window, settle window after a treatment, per-step deadline.
   window_ms: 60_000,
   settle_ms: 30_000,
+  # Failures in the first grace_ms after the last step don't count: a rollout
+  # takes a moment, and the old pods can still report one more crash.
+  grace_ms: 10_000,
   step_timeout_ms: 15_000,
   # The same incident is not re-proposed within this time.
   cooldown_ms: 60_000,
@@ -79,6 +82,14 @@ config :healer, :runbooks, [
         params: %{"supervisor" => "Elixir.PatientZero.Supervisor", "child" => "{{source}}"}
       }
     ]
+  },
+  %{
+    name: "checkout/crash_loop_after_deploy",
+    patient: "checkout",
+    kind: "crash",
+    source: "deployment/checkout",
+    reason: "checkout is crash-looping: return the deployment to its previous revision.",
+    steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
   }
 ]
 

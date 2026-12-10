@@ -10,9 +10,10 @@ defmodule Healer.Healing.Executor do
      of the patient that offers the remedy.
   3. Wait for the probe's `TreatmentResult`. Applied: record the undo ref and
      go on. Rejected, failed or no answer in time: roll back.
-  4. After the last step, wait the settle window, then take the verdict over
-     signals received since: `:healthy` keeps the treatment; anything else
-     rolls it back.
+  4. After the last step, wait a short grace (the change taking effect, e.g. a
+     rollout replacing pods) and then the settle window, and take the verdict
+     over failures after the grace: `:healthy` keeps the treatment; anything
+     else rolls it back.
 
   Rolling back undoes the applied steps that can be undone, newest first.
   Forward-only steps (a restart) can't be undone and are noted. If an undo
@@ -58,13 +59,16 @@ defmodule Healer.Healing.Executor do
   end
 
   def handle_info(:next, s) do
-    log(s, "verifying", %{settle_ms: cfg(:settle_ms)})
-    Process.send_after(self(), :verify, cfg(:settle_ms))
+    grace = cfg(:grace_ms) || 0
+    log(s, "verifying", %{grace_ms: grace, settle_ms: cfg(:settle_ms)})
+    Process.send_after(self(), :verify, grace + cfg(:settle_ms))
     {:noreply, %{s | t: Healing.set_state!(s.t, "verifying"), applied_at: DateTime.utc_now()}}
   end
 
   def handle_info(:verify, s) do
-    case Health.verdict(s.t.patient, since: s.applied_at) do
+    since = DateTime.add(s.applied_at, cfg(:grace_ms) || 0, :millisecond)
+
+    case Health.verdict(s.t.patient, since: since) do
       :healthy ->
         log(s, "kept", %{verdict: "healthy"})
         {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept")}}

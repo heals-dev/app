@@ -12,12 +12,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/link"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/treat"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/watch"
+	"github.com/heals-dev/app/protocol/admission"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -34,6 +38,8 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "client certificate key")
 	tlsCA := flag.String("tls-ca", "", "CA certificate that signed the healer's certificate")
 	tlsServerName := flag.String("tls-server-name", "", "name in the healer's certificate, when --healer is an IP address")
+	healerKeys := flag.String("healer-key", "", "comma-separated public key files of the healer to pin; without them no treatment runs")
+	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -62,7 +68,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	links := link.NewManager(ctx, link.Config{Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg})
+	keys, err := pinnedKeys(*healerKeys)
+	if err != nil {
+		log.Error("healer keys", "err", err)
+		os.Exit(1)
+	}
+	catalogue := remedy.Catalogue(cs)
+	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
+
+	links := link.NewManager(ctx, link.Config{
+		Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg,
+		Remedies: remedy.Descriptors(catalogue), Treat: exec.Handle,
+	})
 	go report(ctx, links, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer)
@@ -73,6 +90,15 @@ func main() {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
+}
+
+// pinnedKeys reads the healer's public key files. None is allowed: the
+// operator then only watches, and refuses every treatment.
+func pinnedKeys(list string) (map[string]admission.Key, error) {
+	if list == "" {
+		return map[string]admission.Key{}, nil
+	}
+	return admission.ReadPinned(strings.Split(list, ",")...)
 }
 
 // clientTLS builds the mutual TLS settings from the flags: all of cert, key

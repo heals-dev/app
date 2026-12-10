@@ -52,6 +52,12 @@ type Config struct {
 	MaxPending   int           // unacknowledged batches kept; default 64
 	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
 	Log          *slog.Logger
+
+	// Remedies are announced in Hello; Treat admits and runs a signed step
+	// for this link's patient (package treat). Without Treat, every
+	// treatment is answered as refused.
+	Remedies []*healsv1.RemedyDescriptor
+	Treat    func(ctx context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
 }
 
 // Link is one patient's connection to the healer.
@@ -169,7 +175,7 @@ func (l *Link) session(ctx context.Context) error {
 		return err
 	}
 
-	hello := &healsv1.Hello{Patient: l.cfg.Patient, ProbeKind: "k8s", ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion}
+	hello := &healsv1.Hello{Patient: l.cfg.Patient, ProbeKind: "k8s", ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion, Remedies: l.cfg.Remedies}
 	if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Hello{Hello: hello}}); err != nil {
 		return err
 	}
@@ -201,6 +207,9 @@ func (l *Link) session(ctx context.Context) error {
 	hb := time.Duration(max(w.GetHeartbeatSeconds(), 1)) * time.Second
 
 	recvErr := make(chan error, 1)
+	// Treatment results go out through the main loop: a gRPC stream must not
+	// be written from two goroutines.
+	results := make(chan *healsv1.TreatmentResult, 8)
 	go func() {
 		for {
 			m, err := stream.Recv()
@@ -210,6 +219,9 @@ func (l *Link) session(ctx context.Context) error {
 			}
 			if a := m.GetBatchAck(); a != nil {
 				l.ack(a)
+			}
+			if req := m.GetTreatment(); req != nil {
+				go func() { results <- l.treat(sctx, req.GetEnvelope()) }()
 			}
 		}
 	}()
@@ -226,6 +238,11 @@ func (l *Link) session(ctx context.Context) error {
 			return ctx.Err()
 		case err := <-recvErr:
 			return err
+		case res := <-results:
+			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: res}}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
 		case <-beat.C:
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
 			if err := stream.Send(msg); err != nil {
@@ -284,6 +301,13 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 		l.buf = l.buf[over:]
 		l.dropped += uint64(over)
 	}
+}
+
+func (l *Link) treat(ctx context.Context, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+	if l.cfg.Treat != nil {
+		return l.cfg.Treat(ctx, l.cfg.Patient, env)
+	}
+	return &healsv1.TreatmentResult{Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY}
 }
 
 // acknowledges: a healer that announces a compatible version in Welcome

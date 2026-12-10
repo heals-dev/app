@@ -1,6 +1,7 @@
 // Cross-language check of the shared vectors: Go must compute the same
-// fingerprints and accept exactly the signatures that Elixir produced.
-// The full admission order is checked by each SDK's own conformance runner.
+// fingerprints, accept exactly the signatures that Elixir produced, and reach
+// the same admission decision as HealProtocol.Admission for every case
+// (protocol/admission).
 package conformance
 
 import (
@@ -12,8 +13,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/heals-dev/app/protocol/admission"
 
 	"github.com/heals-dev/app/protocol/fingerprint"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
@@ -34,6 +40,16 @@ type vectors struct {
 		EnvelopeB64    string `json:"envelope_b64"`
 		Expect         string `json:"expect"`
 		SignatureValid bool   `json:"signature_valid"`
+		Context        struct {
+			AllowedAlgorithms []string `json:"allowed_algorithms"`
+			KillSwitch        bool     `json:"kill_switch"`
+			Now               string   `json:"now"`
+			Patient           string   `json:"patient"`
+			Registered        []string `json:"registered"`
+			SeenNoncesHex     []string `json:"seen_nonces_hex"`
+			ValidParams       bool     `json:"valid_params"`
+			WithinLimits      bool     `json:"within_limits"`
+		} `json:"context"`
 	} `json:"admission"`
 }
 
@@ -120,6 +136,51 @@ func TestSignatures(t *testing.T) {
 	for _, alg := range []string{"ml-dsa-87", "ecdsa-p384-sha384", "ed25519"} {
 		if !seen[alg] {
 			t.Errorf("no valid %s signature was verified", alg)
+		}
+	}
+}
+
+func TestAdmissionOrder(t *testing.T) {
+	v := load(t)
+	keys := map[string]admission.Key{}
+	for _, k := range v.Keys {
+		pub, _ := hex.DecodeString(k.PublicKeyHex)
+		keys[k.KeyID] = admission.Key{Algorithm: k.Algorithm, Public: pub}
+	}
+	for _, c := range v.Admission {
+		raw, _ := base64.StdEncoding.DecodeString(c.EnvelopeB64)
+		var env healsv1.SignedEnvelope
+		if err := proto.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		now, err := time.Parse(time.RFC3339, c.Context.Now)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		cx := c.Context
+		ctx := admission.Context{
+			Keys:              keys,
+			AllowedAlgorithms: cx.AllowedAlgorithms,
+			Patient:           cx.Patient,
+			Now:               now,
+			SeenNonce:         func(n []byte) bool { return slices.Contains(cx.SeenNoncesHex, hex.EncodeToString(n)) },
+			Registered:        func(r string) bool { return slices.Contains(cx.Registered, r) },
+			KillSwitch:        cx.KillSwitch,
+			WithinLimits:      func(*healsv1.TreatmentStep) bool { return cx.WithinLimits },
+			Validate: func(*healsv1.TreatmentStep) error {
+				if cx.ValidParams {
+					return nil
+				}
+				return errors.New("invalid")
+			},
+		}
+		_, reason := admission.Admit(&env, ctx)
+		got := string(reason)
+		if got == "" {
+			got = "ok"
+		}
+		if got != c.Expect {
+			t.Errorf("%s: got %s, want %s", c.Name, got, c.Expect)
 		}
 	}
 }

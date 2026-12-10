@@ -13,7 +13,7 @@ defmodule Healer.Healing.EdgesTest do
     Application.put_env(
       :healer,
       :healing,
-      Keyword.merge(healing, step_timeout_ms: 300, settle_ms: 100)
+      Keyword.merge(healing, step_timeout_ms: 300, settle_ms: 100, grace_ms: 0)
     )
 
     on_exit(fn -> Application.put_env(:healer, :healing, healing) end)
