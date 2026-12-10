@@ -222,7 +222,7 @@ children = [
           <tr><td><code>heal_host</code></td><td>As a Linux host agent</td><td>Planned</td></tr>
           <tr><td><code>heal_k8s</code></td><td>As a Kubernetes operator, in Go</td><td>Planned, the first non-BEAM target</td></tr>
           <tr><td>OpenTelemetry ingest</td><td>For any service that emits OTel</td><td>Planned</td></tr>
-          <tr><td>SDKs</td><td>Inside Go, Python, TypeScript and Java apps</td><td>Planned</td></tr>
+          <tr><td>SDKs</td><td>Inside Go, Python, TypeScript, Java and Rust apps</td><td>Planned</td></tr>
         </tbody>
       </table></div>
     </section>
@@ -236,7 +236,7 @@ children = [
           <tr><td>Kubernetes (an operator in the cluster)</td><td>Crash loops, out-of-memory kills, failing probes, events, rollout status</td><td>Roll back a deployment, restart or scale, isolate a pod with a NetworkPolicy, revert a ConfigMap</td><td>Phase 1 to see, Phase 2 to act</td></tr>
           <tr><td>OpenTelemetry and Prometheus</td><td>Error rates, latency, traces, logs, alerts forwarded from Alertmanager</td><td>None directly; this is how AFAIK sees any app, whatever the language</td><td>Phase 1</td></tr>
           <tr><td>Feature flags (OpenFeature)</td><td>Flag changes right before a problem</td><td>Turn a flag off, with no SDK needed</td><td>Phase 2</td></tr>
-          <tr><td>SDKs (Go, Python, then TypeScript, Java)</td><td>App-specific health checks</td><td>App-specific fixes, such as quarantining a message, under the same remedy contract</td><td>Go and Python in Phase 2; TypeScript and Java right after, in Phase 3</td></tr>
+          <tr><td>SDKs (Go, Python, then TypeScript, Java, Rust)</td><td>App-specific health checks</td><td>App-specific fixes, such as quarantining a message, under the same remedy contract</td><td>Go and Python in Phase 2; TypeScript, Java and Rust right after, in Phase 3</td></tr>
           <tr><td>Deploy and infra tools (Argo CD, CI, Vault, cloud APIs)</td><td>Recent deploys, drift, leaked or expiring credentials</td><td>Roll back a release, freeze a pipeline, rotate a secret</td><td>Later</td></tr>
           <tr><td>Linux host agent</td><td>systemd, Docker, journald</td><td>Restart a service, downgrade a package, change firewall rules</td><td>Later</td></tr>
           <tr><td>BEAM probe (Elixir and Erlang)</td><td>All of the above, plus process state, mailboxes, supervisors</td><td>Restart one subtree, hot-load the previous module version</td><td><span class="ok-t">Available now</span> (allow-list)</td></tr>
@@ -844,7 +844,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
           <tr><td><code>apps/healer</code></td><td>The healer (Phase 1)</td></tr>
           <tr><td><code>protocol/</code></td><td>The probe protocol: protobuf and the conformance suite</td></tr>
           <tr><td><code>probes/heal_k8s</code></td><td>The Kubernetes operator, in Go</td></tr>
-          <tr><td><code>sdks/</code></td><td>Go, Python, TypeScript and Java SDKs</td></tr>
+          <tr><td><code>sdks/</code></td><td>Go, Python, TypeScript, Java and Rust SDKs</td></tr>
           <tr><td><code>examples/polyglot-shop</code></td><td>Services in several languages to break and heal</td></tr>
           <tr><td><code>packs/</code></td><td>Signed bundles of detectors, remedies and policies per target</td></tr>
           <tr><td><code>evals/</code></td><td>Scenario runner and scoring</td></tr>
@@ -867,7 +867,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
           <tr><td>0</td><td>Skeleton: shared types, probe allow-list, patient zero, CI</td><td><span class="ok-t">Built</span></td></tr>
           <tr><td>1</td><td>See, on any stack: probe protocol, healer ingest and triage, BEAM collector, Kubernetes operator, OpenTelemetry and Alertmanager ingest</td><td>Next</td></tr>
           <tr><td>2</td><td>Act: health contracts, executor, rollback, policy gate; Kubernetes and flag remedies; Go and Python SDKs; the polyglot playground</td><td></td></tr>
-          <tr><td>3</td><td>Agents diagnose: Diagnostician and Planner, local-first models, eval suite; TypeScript and Java SDKs</td><td></td></tr>
+          <tr><td>3</td><td>Agents diagnose: Diagnostician and Planner, local-first models, eval suite; TypeScript, Java and Rust SDKs</td><td></td></tr>
           <tr><td>4</td><td>Learning: promote heals to runbooks, similar incidents</td><td></td></tr>
           <tr><td>5</td><td>Console</td><td></td></tr>
           <tr><td>6</td><td>Surgeon: tested patches as pull requests</td><td></td></tr>
@@ -906,7 +906,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
     <section id="changelog" data-group="Project" data-status="now">
       <h2>Changelog</h2>
       <ul>
-        <li><b>10 Dec 2026:</b> the healer receives probe streams and turns signals into incidents. TypeScript and Java SDKs moved up to Phase 3.</li>
+        <li><b>10 Dec 2026:</b> the healer receives probe streams and turns signals into incidents. TypeScript, Java and Rust SDKs in Phase 3.</li>
         <li><b>10 Dec 2026:</b> probe protocol v1: schema, signing, admission checks, cross-language vectors.</li>
         <li><b>10 Dec 2026:</b> any stack: Kubernetes first, language-neutral protocol, SDKs in Phase 2, polyglot playground.</li>
         <li><b>10 Dec 2026:</b> docs rewritten as the product handbook, with scope per section.</li>

@@ -27,7 +27,7 @@ afaik/
 │   ├── pack_supply_chain/     SBOM, signatures, advisories                (later)
 │   └── pack_secrets/          Vault rotation and revocation               (later)
 ├── protocol/                probe protocol v1: protobuf, conformance suite (ADR-0008)
-├── sdks/                    go/, python/, typescript/, java/ (ADR-0008)
+├── sdks/                    go/, python/, typescript/, java/, rust/ (ADR-0008)
 ├── examples/
 │   └── polyglot-shop/         Go, Python and TypeScript services on kind, with faults
 ├── apps/

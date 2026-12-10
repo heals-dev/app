@@ -45,7 +45,7 @@ a poison message in payments is quarantined through the Python SDK.
 
 - Jido incident cases, Diagnostician and Planner, local-first models, cost tracking
 - Eval suite over every polyglot-shop and patient-zero fault; Legion spike
-- **TypeScript and Java SDKs**, right after Go and Python settle the API
+- **TypeScript, Java and Rust SDKs**, right after Go and Python settle the API
 
 ## Phase 4 — Learning down the ladder
 
