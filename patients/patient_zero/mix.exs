@@ -7,7 +7,9 @@ defmodule PatientZero.MixProject do
       version: "0.1.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
+      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
+      test_coverage: [summary: [threshold: 95]],
       description: "afaik's playground patient: a small app with switches to inject faults."
     ]
   end
@@ -15,6 +17,9 @@ defmodule PatientZero.MixProject do
   def application do
     [extra_applications: [:logger], mod: {PatientZero.Application, []}]
   end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   # Patients depend on the probe, never on the healer (ADR-0003).
   defp deps do

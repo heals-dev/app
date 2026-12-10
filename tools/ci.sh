@@ -15,6 +15,6 @@ for p in "${projects[@]}"; do
     mix format --check-formatted
     mix compile --warnings-as-errors --force
     mix credo --strict
-    mix test --warnings-as-errors
+    mix test --warnings-as-errors --cover
   )
 done

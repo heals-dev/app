@@ -8,6 +8,7 @@ defmodule HealProbe.MixProject do
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      test_coverage: [summary: [threshold: 95]],
       description: "The thin afaik probe embedded in a patient application."
     ]
   end

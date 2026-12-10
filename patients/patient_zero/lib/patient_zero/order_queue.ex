@@ -11,38 +11,41 @@ defmodule PatientZero.OrderQueue do
 
   @type order :: %{id: String.t(), amount: non_neg_integer(), poison: boolean()}
 
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  @doc "Starts the queue. `:name` defaults to `#{inspect(__MODULE__)}` (tests start their own)."
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, :ok, name: Keyword.get(opts, :name, __MODULE__))
+  end
 
-  @spec push(order()) :: :ok
-  def push(order), do: GenServer.call(__MODULE__, {:push, order})
+  @spec push(GenServer.server(), order()) :: :ok
+  def push(server \\ __MODULE__, order), do: GenServer.call(server, {:push, order})
 
-  @spec peek() :: {:ok, order()} | :empty
-  def peek, do: GenServer.call(__MODULE__, :peek)
+  @spec peek(GenServer.server()) :: {:ok, order()} | :empty
+  def peek(server \\ __MODULE__), do: GenServer.call(server, :peek)
 
   @doc "Removes the head if it is still the order with `id`."
-  @spec ack(String.t()) :: :ok | {:error, :not_head}
-  def ack(id), do: GenServer.call(__MODULE__, {:ack, id})
+  @spec ack(GenServer.server(), String.t()) :: :ok | {:error, :not_head}
+  def ack(server \\ __MODULE__, id), do: GenServer.call(server, {:ack, id})
 
   @doc "Moves the head to the dead-letter list."
-  @spec quarantine_head() :: {:ok, order()} | {:error, :empty}
-  def quarantine_head, do: GenServer.call(__MODULE__, :quarantine_head)
+  @spec quarantine_head(GenServer.server()) :: {:ok, order()} | {:error, :empty}
+  def quarantine_head(server \\ __MODULE__), do: GenServer.call(server, :quarantine_head)
 
   @doc "Takes `order` out of the dead-letter list and puts it back at the head."
-  @spec restore(order()) :: :ok | {:error, :not_quarantined}
-  def restore(order), do: GenServer.call(__MODULE__, {:restore, order})
+  @spec restore(GenServer.server(), order()) :: :ok | {:error, :not_quarantined}
+  def restore(server \\ __MODULE__, order), do: GenServer.call(server, {:restore, order})
 
   @doc "Drops every poison order (the manual cure for the crash-loop fault)."
-  @spec remove_poison() :: non_neg_integer()
-  def remove_poison, do: GenServer.call(__MODULE__, :remove_poison)
+  @spec remove_poison(GenServer.server()) :: non_neg_integer()
+  def remove_poison(server \\ __MODULE__), do: GenServer.call(server, :remove_poison)
 
-  @spec depth() :: non_neg_integer()
-  def depth, do: GenServer.call(__MODULE__, :depth)
+  @spec depth(GenServer.server()) :: non_neg_integer()
+  def depth(server \\ __MODULE__), do: GenServer.call(server, :depth)
 
-  @spec dead_letters() :: [order()]
-  def dead_letters, do: GenServer.call(__MODULE__, :dead_letters)
+  @spec dead_letters(GenServer.server()) :: [order()]
+  def dead_letters(server \\ __MODULE__), do: GenServer.call(server, :dead_letters)
 
-  @spec poisoned?() :: boolean()
-  def poisoned?, do: GenServer.call(__MODULE__, :poisoned?)
+  @spec poisoned?(GenServer.server()) :: boolean()
+  def poisoned?(server \\ __MODULE__), do: GenServer.call(server, :poisoned?)
 
   @impl true
   def init(:ok), do: {:ok, %{queue: :queue.new(), dead: []}}

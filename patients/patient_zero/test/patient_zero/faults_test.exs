@@ -5,6 +5,8 @@ defmodule PatientZero.FaultsTest do
 
   alias PatientZero.{EventSink, Faults, OrderQueue, Payments}
 
+  import PatientZero.Eventually
+
   @moduletag :capture_log
 
   setup do
@@ -92,23 +94,4 @@ defmodule PatientZero.FaultsTest do
   end
 
   defp order(id), do: %{id: id, amount: 10, poison: false}
-
-  defp eventually(fun, timeout \\ 3_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_eventually(fun, deadline)
-  end
-
-  defp do_eventually(fun, deadline) do
-    cond do
-      fun.() ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("condition not met in time")
-
-      true ->
-        Process.sleep(20)
-        do_eventually(fun, deadline)
-    end
-  end
 end

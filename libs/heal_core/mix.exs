@@ -8,6 +8,7 @@ defmodule HealCore.MixProject do
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      test_coverage: [summary: [threshold: 95]],
       description: "Shared types for afaik: signals, remedies, treatments and verdicts."
     ]
   end
