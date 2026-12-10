@@ -12,7 +12,12 @@ defmodule PatientZero.Eventually do
     cond do
       fun.() -> :ok
       System.monotonic_time(:millisecond) > deadline -> flunk("condition not met in time")
-      true -> Process.sleep(20) && poll(fun, deadline)
+      true -> sleep_then(20, fn -> poll(fun, deadline) end)
     end
+  end
+
+  defp sleep_then(ms, fun) do
+    Process.sleep(ms)
+    fun.()
   end
 end

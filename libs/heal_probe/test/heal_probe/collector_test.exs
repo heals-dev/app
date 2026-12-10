@@ -1,0 +1,244 @@
+defmodule HealProbe.CollectorTest do
+  use ExUnit.Case, async: false
+
+  alias HealProbe.{Collector, Signals, TelemetryRules}
+
+  @moduletag :capture_log
+
+  defp signal(i) do
+    {:ok, s} = HealCore.Signal.new(patient: "p", kind: :crash, source: "w", subject: "s#{i}")
+    s
+  end
+
+  defp start(sink, opts \\ []) do
+    start_supervised!(
+      {Collector,
+       Keyword.merge([sink: sink, flush_ms: 60_000, batch_size: 3, max_buffer: 5], opts)}
+    )
+  end
+
+  test "delivers in batches, oldest first" do
+    test = self()
+
+    start(fn s, d ->
+      send(test, {:batch, Enum.map(s, & &1.subject), d})
+      :ok
+    end)
+
+    for i <- 1..4, do: Collector.push(signal(i))
+    assert_receive {:batch, ["s1", "s2", "s3"], 0}
+
+    :ok = Collector.flush()
+    assert_receive {:batch, ["s4"], 0}
+    assert %{buffered: 0, sent: 4, dropped: 0} = Collector.stats()
+  end
+
+  test "a full buffer drops the oldest and reports the count with the next delivery" do
+    test = self()
+    {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+
+    start(fn s, d ->
+      Agent.get(agent, & &1)
+      |> tap(fn r -> if r == :ok, do: send(test, {:batch, Enum.map(s, & &1.subject), d}) end)
+    end)
+
+    for i <- 1..8, do: Collector.push(signal(i))
+    assert %{buffered: 5, dropped: 3, sent: 0, failed: failed} = Collector.stats()
+    assert failed > 0
+
+    Agent.update(agent, fn _ -> :ok end)
+    :ok = Collector.flush()
+    assert_receive {:batch, ["s4", "s5", "s6"], 3}
+    assert_receive {:batch, ["s7", "s8"], 0}
+    assert %{buffered: 0, dropped: 0, sent: 5} = Collector.stats()
+  end
+
+  test "flushes on its timer" do
+    test = self()
+
+    start(
+      fn s, d ->
+        send(test, {:batch, length(s), d})
+        :ok
+      end,
+      flush_ms: 20,
+      batch_size: 100
+    )
+
+    Collector.push(signal(1))
+    assert_receive {:batch, 1, 0}, 500
+  end
+
+  test "pushing without a running collector is a no-op" do
+    assert :ok = Collector.push(signal(1))
+  end
+
+  describe "log event mapping" do
+    test "ignores everything that isn't a supervisor report" do
+      assert :ignore = Signals.from_log_event(%{msg: {:string, "hello"}, meta: %{}}, "p")
+
+      assert :ignore =
+               Signals.from_log_event(
+                 %{msg: {:report, %{label: {:gen_server, :terminate}}}, meta: %{}},
+                 "p"
+               )
+
+      assert :ignore = Signals.from_log_event(%{msg: {:report, :weird}, meta: %{}}, "p")
+    end
+
+    test "a supervisor shutting down for another reason is not a give-up" do
+      event = %{
+        msg:
+          {:report,
+           %{label: {:supervisor, :shutdown}, report: [supervisor: {:local, S}, reason: :normal]}},
+        meta: %{}
+      }
+
+      assert :ignore = Signals.from_log_event(event, "p")
+    end
+
+    test "a temporary child killed or shut down on purpose is not a crash; a real error is" do
+      report = fn reason, restart ->
+        %{
+          msg:
+            {:report,
+             %{
+               label: {:supervisor, :child_terminated},
+               report: [
+                 supervisor: {:local, Tasks},
+                 reason: reason,
+                 offender: [id: :undefined, restart_type: restart]
+               ]
+             }},
+          meta: %{}
+        }
+      end
+
+      assert :ignore = Signals.from_log_event(report.(:killed, :temporary), "p")
+      assert :ignore = Signals.from_log_event(report.(:shutdown, :temporary), "p")
+      assert :ignore = Signals.from_log_event(report.({:shutdown, :timeout}, :temporary), "p")
+
+      assert {:ok, %{source: "unnamed"}} =
+               Signals.from_log_event(report.(%RuntimeError{message: "x"}, :temporary), "p")
+
+      assert {:ok, _} = Signals.from_log_event(report.(:killed, :permanent), "p")
+    end
+
+    test "malformed reports are ignored, not crashed on" do
+      for label <- [{:supervisor, :child_terminated}, {:supervisor, :shutdown}] do
+        assert :ignore =
+                 Signals.from_log_event(
+                   %{msg: {:report, %{label: label, report: :nope}}, meta: %{}},
+                   "p"
+                 )
+      end
+    end
+
+    test "unnamed and odd names stay stable; reasons are short" do
+      report = [
+        supervisor: self(),
+        reason: {:badarg, [{M, :f, 1, []}]},
+        offender: [id: {:worker, 7}, pid: self()]
+      ]
+
+      event = %{
+        msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+        meta: %{time: 1_765_000_000_000_000}
+      }
+
+      assert {:ok, s} = Signals.from_log_event(event, "p")
+      assert s.subject == "unnamed"
+      assert s.source == "{:worker, 7}"
+      assert s.data.reason == "badarg"
+      assert s.at == DateTime.from_unix!(1_765_000_000_000_000, :microsecond)
+
+      long = [supervisor: {:global, :g}, reason: String.duplicate("x", 500), offender: [id: nil]]
+
+      {:ok, s} =
+        Signals.from_log_event(
+          %{msg: {:report, %{label: {:supervisor, :child_terminated}, report: long}}, meta: %{}},
+          "p"
+        )
+
+      assert String.length(s.data.reason) <= 200
+      assert s.data.reason =~ "..."
+      assert s.source == "unnamed"
+      assert s.subject == "g"
+
+      via = [supervisor: {:via, Registry, "named"}, reason: :killed, offender: [id: "child"]]
+
+      {:ok, s} =
+        Signals.from_log_event(
+          %{msg: {:report, %{label: {:supervisor, :child_terminated}, report: via}}, meta: %{}},
+          "p"
+        )
+
+      assert {s.subject, s.source, s.data.reason} == {"named", "child", "killed"}
+
+      bare = [supervisor: {:local, S}, reason: %RuntimeError{message: "m"}, offender: [id: :c]]
+
+      {:ok, s} =
+        Signals.from_log_event(
+          %{msg: {:report, %{label: {:supervisor, :child_terminated}, report: bare}}, meta: %{}},
+          "p"
+        )
+
+      assert s.data.reason == "RuntimeError: m"
+    end
+  end
+
+  describe "telemetry rules" do
+    test "only matching events become signals, with scalar data only" do
+      test = self()
+
+      start(
+        fn s, _ ->
+          send(test, {:batch, s})
+          :ok
+        end,
+        batch_size: 1
+      )
+
+      rule = %{
+        event: [:shop, :charge],
+        when: fn _m, meta -> meta.result == :timeout end,
+        severity: :error
+      }
+
+      ids = TelemetryRules.attach([rule], "p")
+      on_exit(fn -> TelemetryRules.detach(ids) end)
+
+      :telemetry.execute([:shop, :charge], %{duration: 1200}, %{result: :ok})
+
+      :telemetry.execute([:shop, :charge], %{duration: 1500}, %{
+        1 => :x,
+        result: :timeout,
+        region: "eu-1",
+        card: %{number: "4111"},
+        note: String.duplicate("x", 200)
+      })
+
+      assert_receive {:batch, [s]}
+      assert s.kind == :telemetry
+      assert s.source == "shop.charge"
+      assert s.severity == :error
+      assert s.data == %{"duration" => 1500, "result" => "timeout", "region" => "eu-1"}
+      refute_receive {:batch, _}, 50
+    end
+  end
+
+  test "with a patient but no healer, signals are collected and discarded" do
+    start_supervised!({HealProbe, patient: "local-only", flush_ms: 10})
+    {:ok, s} = HealCore.Signal.new(patient: "local-only", kind: :crash, source: "w")
+    Collector.push(s)
+    :ok = Collector.flush()
+    assert %{sent: 1, buffered: 0} = Collector.stats()
+    refute Process.whereis(HealProbe.Link)
+  end
+
+  test "installing the log handler twice is harmless" do
+    assert {:ok, r1} = HealProbe.LoggerHandler.install("p")
+    assert {:ok, _} = HealProbe.LoggerHandler.install("p")
+    assert :ok = HealProbe.LoggerHandler.uninstall(r1)
+  end
+end

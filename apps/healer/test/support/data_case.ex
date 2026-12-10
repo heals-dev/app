@@ -54,7 +54,7 @@ defmodule Healer.DataCase do
         Assertions.flunk("condition not met in time")
 
       true ->
-        Process.sleep(10) && poll(fun, deadline)
+        sleep_then(10, fn -> poll(fun, deadline) end)
     end
   end
 
@@ -62,5 +62,10 @@ defmodule Healer.DataCase do
     for {_, pid, _, _} <- DynamicSupervisor.which_children(Healer.IncidentSupervisor) do
       DynamicSupervisor.terminate_child(Healer.IncidentSupervisor, pid)
     end
+  end
+
+  defp sleep_then(ms, fun) do
+    Process.sleep(ms)
+    fun.()
   end
 end

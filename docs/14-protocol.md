@@ -100,6 +100,15 @@ the app allows.
   its verdict becomes `unknown` and nothing is applied.
 - Reconnects use exponential backoff with jitter.
 
+## Known limits (v1 draft)
+
+- **Signals are delivered at most once.** A batch sent just as a stream dies
+  is not resent. Planned fix: the healer acknowledges batches and the probe
+  keeps them until acknowledged.
+- **No transport authentication yet.** Phase 1 links are plaintext to a
+  local healer, and the patient comes from `Hello`. With mTLS it comes from
+  the probe's certificate.
+
 ## Versioning
 
 - Package `afaik.v1`. Within v1, changes only add fields; receivers ignore

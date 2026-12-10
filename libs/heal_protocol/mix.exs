@@ -21,7 +21,6 @@ defmodule HealProtocol.MixProject do
   defp deps do
     [
       {:heal_core, path: "../heal_core"},
-      {:heal_probe, path: "../heal_probe", only: :test},
       {:protobuf, "~> 0.15"},
       {:grpc, "~> 1.1"},
       {:jason, "~> 1.4"},

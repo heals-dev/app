@@ -135,4 +135,24 @@ defmodule Healer.ProbeLink.SessionTest do
 
     assert {:cont, [], ^s} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
   end
+
+  test "a signal that fails in triage is rejected without ending the session", %{patient: p} do
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :record_timeout_ms, 50))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    s = ready(p)
+    {:cont, [], s} = Session.handle(batch([signal(p)]), s)
+
+    [{pid, _}] =
+      Registry.lookup(Healer.IncidentRegistry, {p, HealCore.Signal.fingerprint(signal(p))})
+
+    :sys.suspend(pid)
+
+    {:cont, [], s} = Session.handle(batch([signal(p), signal(p, %{subject: "other"})]), s)
+    :sys.resume(pid)
+
+    assert s.rejected == 1
+    assert s.accepted == 2
+  end
 end

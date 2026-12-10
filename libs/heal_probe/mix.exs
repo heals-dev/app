@@ -23,6 +23,9 @@ defmodule HealProbe.MixProject do
   defp deps do
     [
       {:heal_core, path: "../heal_core"},
+      {:heal_protocol, path: "../heal_protocol"},
+      {:mint, "~> 1.9"},
+      {:grpc_server, "~> 1.1", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

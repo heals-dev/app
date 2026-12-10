@@ -3,7 +3,7 @@ defmodule PatientZero.Application do
   The patient's supervision tree:
 
       PatientZero.Supervisor
-      ├── HealProbe                 allow-list: restart_child, quarantine_message
+      ├── HealProbe                 allow-list + signals to the healer (dev)
       ├── PatientZero.TaskSupervisor
       ├── PatientZero.OrderQueue    durable queue, outlives the workers
       ├── PatientZero.Orders.Supervisor (transient)
@@ -22,7 +22,16 @@ defmodule PatientZero.Application do
     children =
       [
         {HealProbe,
-         remedies: [HealProbe.Remedy.RestartChild, PatientZero.Remedy.QuarantineMessage]},
+         patient: "patient_zero",
+         healer: Application.get_env(:patient_zero, :healer),
+         remedies: [HealProbe.Remedy.RestartChild, PatientZero.Remedy.QuarantineMessage],
+         telemetry: [
+           %{
+             event: [:patient_zero, :payment, :charge],
+             when: &PatientZero.Symptoms.payment_timed_out?/2,
+             severity: :warning
+           }
+         ]},
         {Task.Supervisor, name: PatientZero.TaskSupervisor},
         PatientZero.OrderQueue,
         PatientZero.Orders.Supervisor,

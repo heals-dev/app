@@ -11,6 +11,8 @@ defmodule Healer.ProbeLink.Session do
     * A probe reports only for its own patient. A signal naming another
       patient is dropped and counted; it never reaches triage.
     * Batches larger than the advertised maximum are cut to the maximum.
+    * A signal that fails in triage is counted as rejected; the rest of the
+      batch and the session carry on.
 
   Phase 1 runs without transport authentication (localhost only). With mTLS,
   the patient will come from the probe's certificate, not from `Hello`.
@@ -130,7 +132,7 @@ defmodule Healer.ProbeLink.Session do
       fn w, acc ->
         with {:ok, signal} <- Convert.signal_from_wire(w),
              true <- to_string(signal.patient) == acc.patient || {:error, :foreign_patient},
-             {:ok, _incident} <- Healer.Triage.ingest(signal) do
+             {:ok, _incident} <- safe_ingest(signal) do
           %{acc | accepted: acc.accepted + 1}
         else
           {:error, reason} ->
@@ -139,6 +141,14 @@ defmodule Healer.ProbeLink.Session do
         end
       end
     )
+  end
+
+  # One bad signal (a stuck or failing incident process) must never take down
+  # the whole session and lose the rest of the batch.
+  defp safe_ingest(signal) do
+    Healer.Triage.ingest(signal)
+  catch
+    :exit, reason -> {:error, {:triage_failed, reason}}
   end
 
   defp check(true, _reason, _detail), do: :ok

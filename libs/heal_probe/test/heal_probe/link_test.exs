@@ -1,0 +1,146 @@
+defmodule HealProbe.LinkTest do
+  @moduledoc "The probe against a fake healer over real gRPC."
+  use ExUnit.Case, async: false
+
+  alias Afaik.V1
+
+  @moduletag :capture_log
+  @port 17_444
+
+  defmodule FakeHealer do
+    @moduledoc false
+    use GRPC.Server, service: Afaik.V1.ProbeLink.Service
+
+    def connect(requests, stream) do
+      test = :persistent_term.get({__MODULE__, :test})
+      mode = :persistent_term.get({__MODULE__, :mode}, :welcome)
+
+      Enum.reduce_while(requests, nil, fn %V1.ProbeMessage{body: body}, _ ->
+        send(test, {:healer_got, body})
+
+        case {body, mode} do
+          {{:hello, _}, :refuse} ->
+            GRPC.Server.send_reply(stream, %V1.HealerMessage{
+              body: {:refusal, %V1.Refusal{reason: "nope", detail: "test"}}
+            })
+
+            {:halt, nil}
+
+          {{:hello, _}, :welcome} ->
+            w = %V1.Welcome{session_id: "s-1", max_batch_size: 500, heartbeat_seconds: 1}
+            GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
+            {:cont, nil}
+
+          _ ->
+            {:cont, nil}
+        end
+      end)
+    end
+  end
+
+  setup do
+    :persistent_term.put({FakeHealer, :test}, self())
+    on_exit(fn -> :persistent_term.erase({FakeHealer, :mode}) end)
+    :ok
+  end
+
+  defp start_healer do
+    start_supervised!(
+      {GRPC.Server.Supervisor,
+       servers: [FakeHealer], port: @port, start_server: true, adapter_opts: [ip: {127, 0, 0, 1}]},
+      id: :fake_healer
+    )
+  end
+
+  defp start_probe do
+    start_supervised!(
+      {HealProbe,
+       patient: "link-test",
+       healer: "127.0.0.1:#{@port}",
+       remedies: [HealProbe.Remedy.RestartChild],
+       flush_ms: 20}
+    )
+  end
+
+  defp signal do
+    {:ok, s} = HealCore.Signal.new(patient: "link-test", kind: :crash, source: "w")
+    s
+  end
+
+  test "says hello with its remedies, gets welcomed, streams signals and heartbeats" do
+    start_healer()
+    start_probe()
+
+    assert_receive {:healer_got, {:hello, hello}}, 2_000
+    assert hello.patient == "link-test"
+    assert hello.probe_kind == "beam"
+    assert hello.protocol_version == "1.0"
+    assert [%V1.RemedyDescriptor{name: "restart_child", domain: :DOMAIN_APP}] = hello.remedies
+
+    wait_until(fn -> HealProbe.Link.status().status == :ready end)
+    assert HealProbe.Link.status().session_id == "s-1"
+
+    HealProbe.Collector.push(signal())
+    assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [w]}}}, 2_000
+    assert w.type == "afaik.signal.crash"
+    assert w.patient == "link-test"
+
+    assert_receive {:healer_got, {:heartbeat, _}}, 2_500
+  end
+
+  test "buffers while the healer is down, then delivers once it's up" do
+    start_probe()
+    HealProbe.Collector.push(signal())
+    Process.sleep(100)
+    assert {:error, :not_connected} = HealProbe.Link.send_batch([], 0)
+    assert HealProbe.Collector.stats().buffered == 1
+
+    start_healer()
+    assert_receive {:healer_got, {:hello, _}}, 5_000
+    assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [_]}}}, 5_000
+  end
+
+  test "a refusal disconnects and backs off instead of hammering the healer" do
+    :persistent_term.put({FakeHealer, :mode}, :refuse)
+    start_healer()
+    start_probe()
+
+    assert_receive {:healer_got, {:hello, _}}, 2_000
+    wait_until(fn -> HealProbe.Link.status().status == :disconnected end)
+    refute_receive {:healer_got, {:hello, _}}, 1_000
+  end
+
+  test "if the healer goes away mid-session, the probe reconnects and delivers what it buffered" do
+    start_healer()
+    start_probe()
+    wait_until(fn -> HealProbe.Link.status().status == :ready end)
+    assert_receive {:healer_got, {:hello, _}}
+
+    stop_supervised!(:fake_healer)
+    wait_until(fn -> HealProbe.Link.status().status != :ready end)
+
+    HealProbe.Collector.push(signal())
+    assert HealProbe.Link.send_batch([], 0) == {:error, :not_connected}
+
+    start_healer()
+    assert_receive {:healer_got, {:hello, _}}, 5_000
+    assert_receive {:healer_got, {:signals, %V1.SignalBatch{signals: [_]}}}, 5_000
+  end
+
+  test "send_batch without a link running reports not connected" do
+    assert {:error, :not_connected} = HealProbe.Link.send_batch([], 0)
+  end
+
+  defp wait_until(fun, tries \\ 100) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not met")
+      true -> retry_after(20, fn -> wait_until(fun, tries - 1) end)
+    end
+  end
+
+  defp retry_after(ms, fun) do
+    Process.sleep(ms)
+    fun.()
+  end
+end

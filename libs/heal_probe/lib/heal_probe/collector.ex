@@ -1,0 +1,99 @@
+defmodule HealProbe.Collector do
+  @moduledoc """
+  Buffers signals and hands them to a sink in batches.
+
+  The buffer is bounded. When it's full the oldest signal is dropped and
+  counted, and the count goes out with the next batch that is delivered
+  (`SignalBatch.dropped`). A batch the sink can't take stays in the buffer.
+
+  Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
+  `:max_buffer` (1000), `:batch_size` (100), `:flush_ms` (500).
+  """
+  use GenServer
+
+  alias HealCore.Signal
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "Queues a signal. A no-op when the probe isn't running."
+  @spec push(Signal.t()) :: :ok
+  def push(%Signal{} = signal) do
+    case Process.whereis(__MODULE__) do
+      nil -> :ok
+      pid -> GenServer.cast(pid, {:push, signal})
+    end
+  end
+
+  @doc "Tries to deliver everything buffered now."
+  @spec flush() :: :ok
+  def flush, do: GenServer.call(__MODULE__, :flush)
+
+  @doc "Counters: buffered, sent, dropped (pending report) and failed deliveries."
+  @spec stats() :: map()
+  def stats, do: GenServer.call(__MODULE__, :stats)
+
+  @impl true
+  def init(opts) do
+    state = %{
+      sink: Keyword.fetch!(opts, :sink),
+      max: Keyword.get(opts, :max_buffer, 1000),
+      batch: Keyword.get(opts, :batch_size, 100),
+      every: Keyword.get(opts, :flush_ms, 500),
+      queue: :queue.new(),
+      size: 0,
+      dropped: 0,
+      sent: 0,
+      failed: 0
+    }
+
+    schedule(state.every)
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:push, signal}, s) do
+    s = %{s | queue: :queue.in(signal, s.queue), size: s.size + 1}
+
+    s =
+      if s.size > s.max do
+        %{s | queue: :queue.drop(s.queue), size: s.size - 1, dropped: s.dropped + 1}
+      else
+        s
+      end
+
+    {:noreply, if(s.size >= s.batch, do: deliver(s), else: s)}
+  end
+
+  @impl true
+  def handle_call(:flush, _from, s), do: {:reply, :ok, drain(s)}
+
+  def handle_call(:stats, _from, s),
+    do: {:reply, %{buffered: s.size, sent: s.sent, dropped: s.dropped, failed: s.failed}, s}
+
+  @impl true
+  def handle_info(:flush, s) do
+    schedule(s.every)
+    {:noreply, drain(s)}
+  end
+
+  # Delivers batch after batch until the buffer is empty or the sink refuses.
+  defp drain(%{size: 0} = s), do: s
+
+  defp drain(s) do
+    before = s.size
+    s = deliver(s)
+    if s.size < before, do: drain(s), else: s
+  end
+
+  defp deliver(s) do
+    n = min(s.batch, s.size)
+    {front, rest} = :queue.split(n, s.queue)
+
+    case s.sink.(:queue.to_list(front), s.dropped) do
+      :ok -> %{s | queue: rest, size: s.size - n, sent: s.sent + n, dropped: 0}
+      {:error, _} -> %{s | failed: s.failed + 1}
+    end
+  end
+
+  defp schedule(ms), do: Process.send_after(self(), :flush, ms)
+end

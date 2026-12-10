@@ -5,6 +5,24 @@ defmodule HealProtocol.ConvertTest do
   alias HealCore.Signal
   alias HealProtocol.{Convert, Envelope, JSON}
 
+  defmodule Restart do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :restart_child,
+        domain: :app,
+        level: 1,
+        reversibility: :forward_only,
+        blast_radius: :subtree,
+        description: "Restart one child."
+      }
+
+    def validate(p), do: {:ok, p}
+    def apply(_), do: {:ok, nil}
+    def rollback(_), do: {:error, :forward_only}
+  end
+
   setup do
     {:ok, s} =
       Signal.new(%{
@@ -66,7 +84,7 @@ defmodule HealProtocol.ConvertTest do
   end
 
   test "a remedy descriptor round-trips, and its name stays a string" do
-    {:ok, d} = HealCore.Remedy.descriptor(HealProbe.Remedy.RestartChild)
+    {:ok, d} = HealCore.Remedy.descriptor(Restart)
     wire = Convert.descriptor_to_wire(d, ~s({"type":"object"}))
     decoded = wire |> V1.RemedyDescriptor.encode() |> V1.RemedyDescriptor.decode()
 
@@ -77,7 +95,7 @@ defmodule HealProtocol.ConvertTest do
   end
 
   test "bad descriptors are refused with the field named" do
-    {:ok, d} = HealCore.Remedy.descriptor(HealProbe.Remedy.RestartChild)
+    {:ok, d} = HealCore.Remedy.descriptor(Restart)
     wire = Convert.descriptor_to_wire(d)
 
     assert {:error, {:invalid, :domain, :DOMAIN_UNSPECIFIED}} =

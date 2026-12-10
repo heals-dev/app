@@ -21,6 +21,13 @@ defmodule PatientZero.AppTest do
       assert Enum.map(HealProbe.remedies(), & &1.name) == [:quarantine_message, :restart_child]
     end
 
+    test "the probe collects signals but has no healer in tests" do
+      assert Process.whereis(HealProbe.Collector)
+      refute Process.whereis(HealProbe.Link)
+      assert PatientZero.Symptoms.payment_timed_out?(%{}, %{result: :timeout})
+      refute PatientZero.Symptoms.payment_timed_out?(%{}, %{result: :ok})
+    end
+
     test "starts healthy, with traffic off in tests" do
       assert %{orders_running: true, faults: [], queue_depth: 0} = PatientZero.status()
       assert Process.whereis(PatientZero.Traffic) == nil

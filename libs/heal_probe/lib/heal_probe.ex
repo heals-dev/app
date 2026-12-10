@@ -9,13 +9,20 @@ defmodule HealProbe do
         # ...
       ]
 
-  ## Phase 0 scope
+  ## Options
 
-  The probe holds the patient's **remedy allow-list** and can run those
-  remedies locally. It has no network surface yet: the collector (signals
-  out) and the transport to the healer (signed treatments in, over mTLS)
-  arrive in later phases. See `docs/02-architecture.md` and
-  `docs/09-security-model.md`.
+    * `:remedies`: the remedy modules this patient allows.
+    * `:patient`: the patient's name. With it, the probe collects signals:
+      crashes and supervisors giving up (from OTP reports), plus any
+      `:telemetry` rules (`HealProbe.TelemetryRules`).
+    * `:healer`: `"host:port"` of the healer. With it, signals stream there
+      (`HealProbe.Link`). Without it they are collected and discarded.
+    * `:telemetry`: telemetry rules, see `HealProbe.TelemetryRules`.
+    * `:max_buffer`, `:batch_size`, `:flush_ms`: collector tuning.
+
+  The probe dials out; the app opens no port. Phase 1 links are plaintext to
+  a local healer; mTLS and signed treatments come next. Treatments are not
+  accepted from the healer yet: remedies only run through `run/2`.
 
   The probe must stay safe to ship in production: no LLM, no dynamic code,
   and nothing runs here that the patient did not register.

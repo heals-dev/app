@@ -206,6 +206,22 @@ children = [
 ]</code></pre></div>
     </section>
 
+    <section id="see-it" data-group="Introduction" data-status="now">
+      <h2>See it work</h2>
+      <p>Run the healer, then break patient zero and watch incidents open on their own:</p>
+      <div class="code"><pre><code>tools/dev/healer.sh                                          <span class="c"># terminal 1: Postgres + healer</span>
+cd patients/patient_zero && mix run ../../tools/dev/see.exs   <span class="c"># terminal 2</span></code></pre></div>
+      <div class="scroll"><table>
+        <thead><tr><th>Incident</th><th>Signals</th><th>From</th></tr></thead>
+        <tbody>
+          <tr><td>crash, <code>PatientZero.Orders.Worker</code></td><td>4, error</td><td>the poison order crashing the worker</td></tr>
+          <tr><td>supervisor_gave_up, <code>PatientZero.Orders.Supervisor</code></td><td>1, critical</td><td>OTP giving up</td></tr>
+          <tr><td>telemetry, <code>patient_zero.payment.charge</code></td><td>39, warning</td><td>payments timing out</td></tr>
+        </tbody>
+      </table></div>
+      <p>One real run. Repeats of the same problem share a fingerprint, so they become one incident.</p>
+    </section>
+
     <section id="architecture" data-group="Concepts" data-status="planned">
       <h2>Architecture</h2>
       <p>AFAIK has two halves on separate nodes, so a patient that runs out of memory can't take its healer with it.</p>
@@ -218,7 +234,7 @@ children = [
       <div class="scroll"><table>
         <thead><tr><th>Probe</th><th>Runs</th><th>State</th></tr></thead>
         <tbody>
-          <tr><td><code>heal_probe</code></td><td>Inside a BEAM application</td><td><span class="ok-t">Available now</span> (allow-list only)</td></tr>
+          <tr><td><code>heal_probe</code></td><td>Inside a BEAM application</td><td><span class="ok-t">Available now</span>: allow-list, crash and give-up signals, telemetry rules, streaming to the healer</td></tr>
           <tr><td><code>heal_host</code></td><td>As a Linux host agent</td><td>Planned</td></tr>
           <tr><td><code>heal_k8s</code></td><td>As a Kubernetes operator, in Go</td><td>Planned, the first non-BEAM target</td></tr>
           <tr><td>OpenTelemetry ingest</td><td>For any service that emits OTel</td><td>Planned</td></tr>
@@ -694,6 +710,17 @@ afaik models import ./weights --manifest models.lock</code></pre></div>
         </tbody>
       </table></div>
       <p>Remedies run in the caller's process, never in the allow-list server: one that raises crashes its caller, and a slow one doesn't block others.</p>
+      <h3>Options</h3>
+      <div class="code"><pre><code>{HealProbe,
+ patient: "checkout",                    <span class="c"># collect signals for this patient</span>
+ healer: "127.0.0.1:7443",               <span class="c"># stream them here (omit to collect only)</span>
+ remedies: [HealProbe.Remedy.RestartChild, MyApp.Remedy.QuarantineMessage],
+ telemetry: [
+   %{event: [:my_app, :payment, :charge],
+     when: &MyApp.Symptoms.payment_timed_out?/2,
+     severity: :warning}
+ ]}</code></pre></div>
+      <p>Crashes and supervisors giving up are collected from OTP's own reports. The probe turns those reports on for itself and keeps your console exactly as it was. Only a short reason leaves the app: process state and messages never do. A temporary child stopped on purpose, such as a task a caller gave up on, isn't counted as a crash.</p>
       <h3>Startup errors</h3>
       <div class="scroll"><table>
         <thead><tr><th>Error</th><th>Cause</th></tr></thead>
@@ -906,6 +933,7 @@ mise exec -- tools/ci.sh libs/heal_probe  <span class="c"># one project</span></
     <section id="changelog" data-group="Project" data-status="now">
       <h2>Changelog</h2>
       <ul>
+        <li><b>10 Dec 2026:</b> the BEAM probe streams crashes, supervisor give-ups and telemetry symptoms to the healer; the first end-to-end run works.</li>
         <li><b>10 Dec 2026:</b> the healer receives probe streams and turns signals into incidents. Go, Python and Rust SDKs in Phase 2; TypeScript and Java in Phase 3.</li>
         <li><b>10 Dec 2026:</b> probe protocol v1: schema, signing, admission checks, cross-language vectors.</li>
         <li><b>10 Dec 2026:</b> any stack: Kubernetes first, language-neutral protocol, SDKs in Phase 2, polyglot playground.</li>

@@ -22,7 +22,7 @@ healer: the crash loop heals with `quarantine_message` + `restart_child`.
 - ✅ `apps/healer`: gRPC ProbeLink endpoint, sessions, triage by fingerprint, one process per incident, Postgres
 - ✅ Probe protocol v1 in `protocol/` (protobuf), per `14-protocol.md`: schema, Go and Elixir code, signing, admission checks, cross-language vectors
 - `apps/healer`: protocol endpoint, ingest, triage, one process per incident, incidents stored
-- BEAM probe collector: crashes, supervisors giving up, telemetry → signals
+- ✅ BEAM probe collector: crashes, supervisors giving up, telemetry rules → signals, streamed to the healer
 - `probes/heal_k8s` (Go): watches pods, events and rollouts → signals
 - OpenTelemetry and Alertmanager ingest
 - Read-only introspection on the BEAM probe
