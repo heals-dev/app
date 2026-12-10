@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>self-heal atlas</title>
+<meta name="claude:search" content="A living architecture atlas for an open source, self-hosted self-healing platform built on Elixir/OTP with AI agents. One long page with diagrams of the healing loop, system topology, known-good evaluation, rollback state machine and repo layout, plus tables for policies, evals, security, licensing, roadmap and decision records. Reads like an engineering design dossier or system handbook.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an engineering design dossier, dense and calm
+   IDEA a system handbook: one loop drawn large, then each organ of it on its own plate
+   PICTURE the healing loop as a route of stations on a green field, memory and rollback as return paths
+   COLOUR white ground, ink, signal green band, mist panels, coral only for rollback/violation
+   TYPE Space Grotesk 500/600 display + Inter text
+   LAYOUT title and key facts across the top, loop full width beneath; sections below as text beside diagram or full-width plates; phone stacks and diagrams scroll sideways */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#07130d);--ink:light-dark(#0b0b10,#e6f2ec);--mute:light-dark(#4a4f57,#9fb5aa);--rule:light-dark(#d9e3de,#1d3a2c);--mist:light-dark(#eafaf2,#0c2117);--band:light-dark(#00a862,#0b5c3b);--acc:light-dark(#00804a,#3fd18f);--coral:light-dark(#c8372d,#ff7a6e);--node:light-dark(#ffffff,#0c2117)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+h1{font-size:clamp(32px,4.6vw,50px);font-weight:600;text-wrap:balance;max-width:20ch}
+h2{font-size:clamp(24px,2.6vw,32px);font-weight:600;text-wrap:balance;max-width:34ch;margin-bottom:14px}
+h3{font-size:18px;font-weight:600;margin:22px 0 8px}
+p{margin:0 0 12px;max-width:70ch}
+a{color:var(--acc)}
+.top{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:baseline;justify-content:space-between;padding-top:20px;padding-bottom:0}
+.brand{font:600 18px "Space Grotesk",sans-serif}
+.meta{color:var(--mute);font-size:14px}
+nav.scroll{display:flex;gap:6px;overflow-x:auto;padding:10px max(5vw,16px);border-bottom:1px solid var(--rule);background:var(--bg);z-index:5}
+nav.scroll a{flex:none;color:var(--ink);text-decoration:none;font-size:14px;padding:8px 10px;border-radius:6px}
+nav.scroll a:hover,nav.scroll a:focus-visible{background:var(--mist);outline:2px solid var(--acc)}
+@media(min-width:900px){nav.scroll{position:sticky;top:0}}
+.lead{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:28px;align-items:end}
+.lead p{font-size:17px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:0;border-top:2px solid var(--ink)}
+.facts div{padding:10px 12px 6px 0;border-bottom:1px solid var(--rule)}
+.facts b{display:block;font:600 clamp(24px,3vw,32px)/1.1 "Space Grotesk",sans-serif}
+.facts span{font-size:14px;color:var(--mute)}
+.green{background:var(--band)}
+.green figcaption{color:var(--ink)}
+figure{margin:0}
+figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:80ch}
+.dw{overflow-x:auto}
+.d{display:block;width:100%;height:auto;min-width:780px;color:var(--ink)}
+.d text{font:500 13px Inter,sans-serif;fill:currentColor}
+.d .h{font:600 14px "Space Grotesk",Inter,sans-serif}
+.d .s{fill:var(--mute);font-size:12px}
+.d .n{fill:var(--node);stroke:currentColor;stroke-width:1.5}
+.d .ok{fill:var(--mist);stroke:var(--acc);stroke-width:2}
+.d .bad{fill:var(--node);stroke:var(--coral);stroke-width:2}
+.d .zone{fill:var(--mist);stroke:none}
+.d .l{stroke:currentColor;stroke-width:1.6;fill:none}
+.d .lc{stroke:var(--coral);stroke-width:1.8;fill:none}
+.d .dash{stroke-dasharray:6 5}
+.d .mk{fill:currentColor}
+.d .mkc{fill:var(--coral)}
+.d .tc{fill:var(--coral)}
+.green .d .s{fill:var(--ink)}
+section{border-top:1px solid var(--rule)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.card{background:var(--mist);border-radius:8px;padding:16px 18px}
+.card h3{margin-top:0}
+.card ul{margin:0;padding-left:18px}
+.tag{display:inline-block;font-size:13px;padding:1px 8px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+.tag.g{color:var(--acc)}
+.tag.c{color:var(--coral)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:6px 0 14px}
+th{text-align:left;font-weight:600;border-bottom:2px solid var(--ink);padding:8px 10px 6px 0;vertical-align:bottom}
+td{border-bottom:1px solid var(--rule);padding:8px 10px 8px 0;vertical-align:top}
+td:first-child{font-weight:500}
+.lad{display:grid;gap:0;border-top:2px solid var(--ink)}
+.row{display:grid;grid-template-columns:4.5em minmax(0,1.1fr) minmax(0,2fr) minmax(0,1fr);gap:14px;padding:12px 0;border-bottom:1px solid var(--rule);align-items:center}
+.row b{font:600 22px "Space Grotesk",sans-serif}
+.bar{height:10px;background:var(--mist);border-radius:5px;position:relative}
+.bar i{position:absolute;inset:0 auto 0 0;background:var(--band);border-radius:5px}
+.row small{display:block;color:var(--mute);font-size:13px;margin-top:4px}
+pre{background:var(--mist);border-radius:8px;padding:14px 16px;font:13.5px/1.5 ui-monospace,Menlo,monospace;overflow-x:auto;margin:0}
+.code{position:relative;margin:8px 0 14px}
+.copy{position:absolute;top:6px;right:6px;font:500 13px Inter,sans-serif;min-height:36px;padding:0 12px;border-radius:6px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+.copy:focus-visible{outline:2px solid var(--acc)}
+ul.tight{margin:0 0 12px;padding-left:20px}
+ul.tight li{margin:4px 0}
+.road .row{grid-template-columns:6.5em minmax(0,1.4fr) minmax(0,1.6fr) 5.5em}
+.foot{color:var(--mute);font-size:14px}
+@media(max-width:820px){.lead,.two{grid-template-columns:minmax(0,1fr)}.three{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 6px 6px 0}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0;text-align:right}.stack td::before{content:attr(data-l);font-weight:600;text-align:left;flex:none;max-width:45%}.row,.road .row{grid-template-columns:3.5em minmax(0,1fr)}.row>.x{grid-column:2}}
+@media(prefers-reduced-motion:no-preference){.flow{stroke-dasharray:6 6;animation:run 1.4s linear infinite}@keyframes run{to{stroke-dashoffset:-12}}}
+</style>
+</head>
+<body>
+<header class="band top">
+  <span class="brand">self-heal atlas</span>
+  <span class="meta">Draft · living document · last updated 10 Dec 2026 · source of truth: <code>docs/</code> in the repo</span>
+</header>
+<nav class="scroll" aria-label="Sections">
+  <a href="#healing">Healing</a><a href="#ladder">Ladder</a><a href="#architecture">Architecture</a><a href="#known-good">Known-good</a><a href="#policies">Policies</a><a href="#rollback">Rollback</a><a href="#evals">Evals</a><a href="#security">Security</a><a href="#agents">Agents</a><a href="#repo">Repo</a><a href="#licensing">Licensing</a><a href="#roadmap">Roadmap</a><a href="#decisions">Decisions</a><a href="#questions">Open questions</a><a href="#changelog">Changelog</a>
+</nav>
+
+<div class="band"><div class="wrap lead">
+  <div>
+    <h1>An immune system for software: restore a known-good, secure state, and prove it</h1>
+  </div>
+  <div>
+    <p>Open source, self-hosted, able to run air-gapped. Built on Elixir/OTP, with AI agents in the loop that can propose but never act. It heals faults, security exposures and config or infra drift through one loop, and every action leaves signed evidence.</p>
+  </div>
+</div>
+<div class="wrap" style="margin-top:22px">
+  <div class="facts">
+    <div><b>5</b><span>ladder levels, L0 to L4</span></div>
+    <div><b>3</b><span>drift classes in one loop</span></div>
+    <div><b>6</b><span>decision records, all proposed</span></div>
+    <div><b>0</b><span>LLM actions without the gate</span></div>
+    <div><b>Phase 0</b><span>next: repo skeleton</span></div>
+  </div>
+</div></div>
+
+<div class="band green"><div class="wrap">
+<figure>
+<div class="dw">
+<svg class="d" viewBox="0 0 1120 290" role="img" aria-label="The healing loop: detect, triage, diagnose, gate, treat, verify, remember. Failed verification rolls back to last known good and escalates; successful heals become runbooks so the next one runs lower on the ladder.">
+  <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker><marker id="c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkc" d="M0,0L10,5L0,10z"/></marker></defs>
+  <g id="st"></g>
+  <path class="l" d="M1028 108 V54 H248 V104" marker-end="url(#a1)"/>
+  <text x="638" y="42" text-anchor="middle">memory: a heal that worked becomes a runbook, so next time it runs lower on the ladder</text>
+  <path class="lc" d="M872 176 V236 H404 V182" marker-end="url(#c1)"/>
+  <text x="638" y="262" text-anchor="middle">not healthy after the settle window: roll back to last known good, escalate one rung</text>
+</svg>
+</div>
+<figcaption>The whole system in one loop. Agents live inside Diagnose; only the executor in Treat touches the patient, and only after the gate approves.</figcaption>
+</figure>
+</div></div>
+
+<section id="healing" class="band"><div class="wrap">
+  <h2>Healing means restoring a known-good, secure state after drift, and proving it</h2>
+  <p>Most tools cover one of these columns. Running all three through the same detect, diagnose, treat, verify, remember loop is the core idea.</p>
+  <div class="three">
+    <div class="card"><h3>Faults</h3><p>Reliability. Crash loops, leaks, slow dependencies, bad deploys.</p><ul><li>Restart, circuit-break</li><li>Quarantine a message</li><li>Roll back a release</li></ul></div>
+    <div class="card"><h3>Exposures</h3><p>AppSec and supply chain. Leaked secrets, vulnerable or malicious packages, expiring certs, unsigned images.</p><ul><li>Rotate, revoke</li><li>Patch (proposed), block</li><li>Renew, isolate</li></ul></div>
+    <div class="card"><h3>Divergence</h3><p>InfraSec and config. IaC drift, manual hotfixes, IAM that's too broad, audit logs switched off.</p><ul><li>Reconcile to declared state</li><li>Or propose making the drift official</li></ul></div>
+  </div>
+  <h3>Heal vs harden</h3>
+  <div class="scroll"><table class="stack">
+    <thead><tr><th></th><th>Heal</th><th>Harden</th></tr></thead>
+    <tbody>
+      <tr><td data-l="">Direction</td><td data-l="Heal">Back to the baseline</td><td data-l="Harden">Moves the baseline forward</td></tr>
+      <tr><td data-l="">Examples</td><td data-l="Heal">Restart, roll back, reconcile drift, rotate a leaked secret</td><td data-l="Harden">Upgrade a vulnerable dep, tighten IAM, fix the bug behind a crash loop</td></tr>
+      <tr><td data-l="">Who decides</td><td data-l="Heal">The healer, within policy</td><td data-l="Harden">A human approves a PR or a signed baseline update</td></tr>
+      <tr><td data-l="">Meanwhile</td><td data-l="Heal">Verified within minutes</td><td data-l="Harden">A reversible mitigation that expires (flag off, block, isolate)</td></tr>
+    </tbody>
+  </table></div>
+  <p>The healer improves itself over time through learned runbooks. The app improves only through hardening a human has approved.</p>
+</div></section>
+
+<section id="ladder" class="band"><div class="wrap">
+  <h2>Cheapest fix first; climb a rung only when the one below fails</h2>
+  <div class="lad">
+    <div class="row"><b>L0</b><div>OTP restart<small>Supervisor</small></div><div class="x">A crashed GenServer restarts in a known state<div class="bar" style="margin-top:8px"><i style="width:5%"></i></div></div><div class="x"><span class="tag g">auto</span> µs to ms</div></div>
+    <div class="row"><b>L1</b><div>Reflex<small>Deterministic rule</small></div><div class="x">Error rate over 20% on a client: open its circuit breaker<div class="bar" style="margin-top:8px"><i style="width:14%"></i></div></div><div class="x"><span class="tag g">auto</span> ms</div></div>
+    <div class="row"><b>L2</b><div>Runbook<small>Rule picks a known playbook</small></div><div class="x">DB pool exhausted: shrink batches, raise pool, drain queue<div class="bar" style="margin-top:8px"><i style="width:30%"></i></div></div><div class="x"><span class="tag g">auto</span> seconds</div></div>
+    <div class="row"><b>L3</b><div>Agent diagnosis<small>LLM investigates, picks from the catalogue</small></div><div class="x">Worker crash-loops since 14:02: finds the poison message, quarantines it<div class="bar" style="margin-top:8px"><i style="width:60%"></i></div></div><div class="x"><span class="tag">approve if irreversible</span> s to min</div></div>
+    <div class="row"><b>L4</b><div>Agent patch<small>Writes and tests a change in a sandbox</small></div><div class="x">Parser crashes on nil: patch plus regression test, opened as a PR<div class="bar" style="margin-top:8px"><i style="width:100%"></i></div></div><div class="x"><span class="tag c">always approve</span> min to h</div></div>
+  </div>
+  <p class="foot" style="margin-top:10px">Bars show typical time to heal, not to scale. Autonomy shown for the default <code>assist</code> mode.</p>
+</div></section>
+
+<section id="architecture" class="band"><div class="wrap">
+  <h2>The brain runs on its own node; the patient carries only a thin probe</h2>
+  <figure>
+  <div class="dw">
+  <svg class="d" viewBox="0 0 1160 480" role="img" aria-label="Topology: the patient node holds the app and a thin probe. Across an mTLS trust boundary, the healer node runs ingest, the contract evaluator, triage and incident cases, then runbooks or agents produce a plan that passes the policy gate before the executor sends signed treatments back to the probe. Everything writes to the knowledge and evidence store.">
+    <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker></defs>
+    <rect class="zone" x="20" y="20" width="330" height="440" rx="10"/>
+    <rect class="zone" x="420" y="20" width="725" height="440" rx="10"/>
+    <text class="h" x="40" y="48">Patient node</text>
+    <text class="h" x="440" y="48">Healer node</text>
+    <rect class="n" x="40" y="70" width="290" height="70" rx="8"/><text class="h" x="56" y="98">Patient app</text><text class="s" x="56" y="120">Phoenix, workers, queues</text>
+    <path class="l" d="M185 140 V186" marker-end="url(#a2)"/><text class="s" x="194" y="168">telemetry, logs, crashes</text>
+    <rect class="n" x="40" y="190" width="290" height="180" rx="8"/><text class="h" x="56" y="218">heal_probe</text>
+    <text x="56" y="246">Collector: signals out</text><text x="56" y="270">Vitals: app health checks</text><text x="56" y="294">Remedy registry: allow-list</text><text x="56" y="318">Verifies signatures, own limits</text><text x="56" y="342">Local kill switch, local audit</text>
+    <line class="l dash" x1="385" y1="60" x2="385" y2="450"/><text class="s" x="392" y="474" text-anchor="middle">trust boundary · mTLS</text>
+    <path class="l flow" d="M330 220 H436" marker-end="url(#a2)"/><text class="s" x="338" y="210">signals</text>
+    <path class="l" d="M440 340 H334" marker-end="url(#a2)"/><text class="s" x="338" y="360">signed treatments</text>
+    <rect class="n" x="440" y="190" width="140" height="60" rx="8"/><text class="h" x="454" y="216">Ingest</text><text class="s" x="454" y="236">per patient</text>
+    <rect class="n" x="620" y="190" width="140" height="60" rx="8"/><text class="h" x="634" y="216">Evaluator</text><text class="s" x="634" y="236">contract → verdict</text>
+    <rect class="n" x="800" y="190" width="140" height="60" rx="8"/><text class="h" x="814" y="216">Triage</text><text class="s" x="814" y="236">→ incident</text>
+    <rect class="n" x="980" y="190" width="145" height="60" rx="8"/><text class="h" x="994" y="216">Incident case</text><text class="s" x="994" y="236">a process each</text>
+    <path class="l" d="M580 220 H616" marker-end="url(#a2)"/><path class="l" d="M760 220 H796" marker-end="url(#a2)"/><path class="l" d="M940 220 H976" marker-end="url(#a2)"/>
+    <rect class="n" x="800" y="310" width="325" height="60" rx="8"/><text class="h" x="814" y="336">Plan</text><text class="s" x="814" y="356">runbooks L1–L2 · agents L3–L4</text>
+    <path class="l" d="M1052 250 V306" marker-end="url(#a2)"/>
+    <rect class="n" x="620" y="310" width="140" height="60" rx="8"/><text class="h" x="634" y="336">Policy gate</text><text class="s" x="634" y="356">autonomy, budget</text>
+    <rect class="n" x="440" y="310" width="140" height="60" rx="8"/><text class="h" x="454" y="336">Executor</text><text class="s" x="454" y="356">only writer</text>
+    <path class="l" d="M800 340 H764" marker-end="url(#a2)"/><path class="l" d="M620 340 H584" marker-end="url(#a2)"/>
+    <rect class="ok" x="440" y="398" width="685" height="46" rx="8"/><text x="456" y="426">Knowledge and evidence: incidents, snapshots, runbooks, policy bundles, hash-chained audit log</text>
+    <rect class="n" x="440" y="80" width="300" height="56" rx="8"/><text class="h" x="454" y="104">Console (optional)</text><text class="s" x="454" y="124">LiveView: approvals, timelines, costs</text>
+    <path class="l dash" d="M600 136 V284 H690 V306" marker-end="url(#a2)"/><text class="s" x="608" y="170">approve</text>
+  </svg>
+  </div>
+  <figcaption>Plain distributed Erlang is for dev only: a shared cookie means full remote code execution. In production the probe accepts only signed treatments for remedies it registered itself, and enforces its own limits even if the healer is compromised.</figcaption>
+  </figure>
+  <div class="two" style="margin-top:22px">
+    <div><h3>Healer supervision tree</h3>
+<div class="code"><button class="copy" type="button">Copy</button><pre>Healer.Application
+├── Healer.Repo              incidents, snapshots, audit
+├── Healer.PubSub
+├── Healer.PatientRegistry
+├── Healer.Ingest.Supervisor one per patient
+├── Healer.Contract.Evaluator
+├── Healer.Triage
+├── Healer.Incident.Supervisor
+│   └── Incident.Case        state machine + its agents
+├── Healer.Runbooks          L1/L2
+├── Healer.Policy            the gate
+├── Healer.Executor          serialised per patient
+└── HealerWeb.Endpoint       optional</pre></div></div>
+    <div><h3>Remedy behaviour (in the probe)</h3>
+<div class="code"><button class="copy" type="button">Copy</button><pre>defmodule HealProbe.Remedy do
+  @callback describe() :: %{
+    name: atom, level: 0..4,
+    reversibility: :reversible | :compensatable | :forward_only,
+    blast_radius: atom}
+  @callback validate(map) :: {:ok, map} | {:error, term}
+  @callback apply(map) :: {:ok, undo :: term} | {:error, term}
+  @callback rollback(undo :: term) :: :ok | {:error, term}
+end</pre></div>
+    <p>The healer wraps each remedy as a Jido Action: schema-validated and testable without an LLM.</p></div>
+  </div>
+</div></section>
+
+<section id="known-good" class="band"><div class="wrap">
+  <h2>Known-good is the signed result of a deterministic check, never a guess</h2>
+  <figure>
+  <div class="dw">
+  <svg class="d" viewBox="0 0 1120 300" role="img" aria-label="Declared state, invariants and vitals feed a deterministic contract evaluator; learned normal behaviour is only a hint. The evaluator produces one of five verdicts: healthy records a signed known-good snapshot, degraded, drifted and violated trigger healing or containment, unknown only alerts.">
+    <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker></defs>
+    <rect class="n" x="20" y="24" width="270" height="52" rx="8"/><text class="h" x="34" y="46">Declared state</text><text class="s" x="34" y="66">signed release, SBOM, config, IaC</text>
+    <rect class="n" x="20" y="92" width="270" height="52" rx="8"/><text class="h" x="34" y="114">Invariants</text><text class="s" x="34" y="134">security and compliance policies</text>
+    <rect class="n" x="20" y="160" width="270" height="52" rx="8"/><text class="h" x="34" y="182">Vitals</text><text class="s" x="34" y="202">SLOs, health checks, synthetics</text>
+    <rect class="n dash" x="20" y="228" width="270" height="52" rx="8"/><text class="h" x="34" y="250">Learned normal</text><text class="s" x="34" y="270">statistical baseline, advisory</text>
+    <path class="l" d="M290 50 C340 50 340 130 376 140" marker-end="url(#a3)"/>
+    <path class="l" d="M290 118 H376" marker-end="url(#a3)"/>
+    <path class="l" d="M290 186 C330 186 340 170 376 166" marker-end="url(#a3)"/>
+    <path class="l dash" d="M290 254 C340 254 340 210 376 200" marker-end="url(#a3)"/><text class="s" x="300" y="292">hint, never a verdict</text>
+    <rect class="n" x="380" y="86" width="210" height="130" rx="8"/><text class="h" x="396" y="114">Contract evaluator</text><text x="396" y="142">deterministic, no LLM</text><text x="396" y="164">native rules + OPA/Rego</text><text class="s" x="396" y="194">per patient, versioned</text>
+    <g id="vd"></g>
+  </svg>
+  </div>
+  <figcaption>Learned behaviour stays advisory on purpose: an attacker who has been inside for a month looks normal to a statistical model.</figcaption>
+  </figure>
+  <div class="two" style="margin-top:18px">
+    <div><h3>Known-Good Snapshot</h3>
+      <ul class="tight"><li><b>Release:</b> artifact digests, signatures, SBOM digest</li><li><b>Config:</b> hash of runtime config and flags</li><li><b>Infra:</b> hash of the reconciled IaC state</li><li><b>Policies:</b> the bundle version that was evaluated</li><li><b>Vitals:</b> SLO results over the settle window</li><li><b>Signed by</b> the healer, plus the CI attestation for the release</li></ul>
+      <p>The latest one is the <b>Last Known Good</b>, the concrete target of every rollback. It also answers an auditor's "was this compliant on date X".</p></div>
+    <div><h3>Bootstrapping a baseline</h3>
+      <p>A new patient starts in <code>observe</code>. The healer drafts a contract from what it sees, and a human reviews and signs it as baseline v1. After that, only signed updates change it, normally from the deploy pipeline.</p>
+      <p>Supply-chain attestations (in-toto, SLSA provenance) plug straight in: a release arrives claiming to be good, and production confirms it.</p></div>
+  </div>
+</div></section>
+
+<section id="policies" class="band"><div class="wrap">
+  <h2>State policies say what good looks like; action policies say what the healer may do</h2>
+  <div class="two">
+    <div><h3>State policies, by drift class</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Examples</th></tr></thead><tbody>
+        <tr><td data-l="Class">Faults</td><td data-l="Examples">p99 under 300 ms; error rate under 1%; no supervisor gave up in 10 min; no runaway mailbox; running release equals declared digest</td></tr>
+        <tr><td data-l="Class">Exposures</td><td data-l="Examples">Only signed images with provenance; no critical CVE with a known exploit without a dated exception; nothing outside the SBOM; no secrets in logs; certs valid 14+ days; egress allow-list</td></tr>
+        <tr><td data-l="Class">Divergence</td><td data-l="Examples">Live infra equals IaC; audit logging on; no IAM broader than declared, no wildcard grants; host baseline checks pass; no unlisted privileged containers</td></tr>
+      </tbody></table></div></div>
+    <div><h3>Action policies (the gate)</h3>
+      <ul class="tight"><li>Autonomy mode per patient and environment: <code>observe</code>, <code>assist</code>, <code>autopilot</code></li><li>What may run unapproved, by level, reversibility and blast radius</li><li>Approvals: who, and two people for irreversible remedies</li><li>Budgets: actions per window, LLM spend, concurrent incidents</li><li>Maintenance windows and change freezes</li><li>Containment first: capture forensics before any remedy that destroys evidence</li><li>Exceptions are dated, owned, justified and expire</li></ul>
+      <h3>Hygiene</h3>
+      <p>Policies are code in git, reviewed and signed as bundles, with compliance control mappings. The healer and its agents can never change a policy; they can only propose one.</p></div>
+  </div>
+</div></section>
+
+<section id="rollback" class="band"><div class="wrap">
+  <h2>Every action writes down its way back before it runs</h2>
+  <figure>
+  <div class="dw">
+  <svg class="d" viewBox="0 0 1120 330" role="img" aria-label="Treatment state machine: planned, intent logged, applying, applied, verifying, kept. An apply error or an unhealthy verification goes to rolling back, which ends either rolled back and escalated, or rollback failed and frozen with a human paged.">
+    <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker><marker id="c4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkc" d="M0,0L10,5L0,10z"/></marker></defs>
+    <g id="sm"></g>
+    <path class="lc" d="M385 90 V195 H616" marker-end="url(#c4)"/><text class="tc" x="400" y="186">apply error</text>
+    <path class="lc" d="M685 90 V166" marker-end="url(#c4)"/><text class="tc" x="694" y="134">not healthy</text>
+    <rect class="bad" x="620" y="170" width="130" height="50" rx="8"/><text class="h" x="634" y="200">rolling back</text>
+    <path class="lc" d="M750 195 H786" marker-end="url(#c4)"/>
+    <rect class="n" x="790" y="170" width="150" height="50" rx="8"/><text class="h" x="804" y="192">rolled back</text><text class="s" x="804" y="210">escalate one rung</text>
+    <path class="lc" d="M685 220 V256" marker-end="url(#c4)"/>
+    <rect class="bad" x="620" y="260" width="130" height="50" rx="8"/><text class="h" x="634" y="290">rollback failed</text>
+    <path class="lc" d="M750 285 H786" marker-end="url(#c4)"/>
+    <rect class="bad" x="790" y="260" width="150" height="50" rx="8"/><text class="h" x="804" y="282">frozen</text><text class="s" x="804" y="300">page a human</text>
+  </svg>
+  </div>
+  <figcaption>The undo plan is written to the intent log before apply, so a healer crash mid-treatment can always be resumed or reversed. A failed rollback freezes automation instead of trying again.</figcaption>
+  </figure>
+  <div class="two" style="margin-top:18px">
+    <div><h3>Three granularities, smallest first</h3>
+      <ul class="tight"><li><b>Remedy undo:</b> the remedy's own <code>rollback/1</code> with its undo token</li><li><b>Treatment compensation:</b> undo the applied remedies in reverse order, saga style</li><li><b>Restore to LKG:</b> release, config, flags and infra back to the signed snapshot. Pre-approved in <code>assist</code> mode, within budget.</li></ul>
+      <h3>Guardrails</h3>
+      <ul class="tight"><li>Apply, rollback, apply on the same fingerprint counts as failure and stops automation</li><li>Dry-run diff for every rollback, kept as evidence</li><li>Forensics before any state-destroying rollback on security verdicts</li><li>Rollback drills in CI and on game days: a rollback that has never been tested doesn't count</li></ul></div>
+    <div><h3>What can be rolled back</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Layer</th><th>How</th></tr></thead><tbody>
+        <tr><td data-l="Layer">BEAM module</td><td data-l="How">Hot-load the previous version; the BEAM keeps old and current</td></tr>
+        <tr><td data-l="Layer">Release</td><td data-l="How">Previous signed release from the artifact store, or a relup</td></tr>
+        <tr><td data-l="Layer">Config and flags</td><td data-l="How">Restore values from the snapshot</td></tr>
+        <tr><td data-l="Layer">Process state</td><td data-l="How">Restart from a clean init, never restore arbitrary state</td></tr>
+        <tr><td data-l="Layer">Infra</td><td data-l="How">Re-apply the snapshot's IaC revision, plan diff first</td></tr>
+        <tr><td data-l="Layer">Secrets</td><td data-l="How"><span class="tag c">forward only</span> rotate again or keep a grace period</td></tr>
+        <tr><td data-l="Layer">DB schema</td><td data-l="How"><span class="tag c">not by the healer</span> expand/contract migrations keep the previous release compatible</td></tr>
+      </tbody></table></div></div>
+  </div>
+</div></section>
+
+<section id="evals" class="band"><div class="wrap">
+  <h2>A heal counts only when it's verified, lasting and harmless</h2>
+  <div class="two">
+    <div><h3>Verified heal</h3>
+      <ul class="tight"><li>Contract healthy for the full settle window</li><li>Same fingerprint doesn't recur within 24 h</li><li>No collateral: no other vital degraded, no new violation</li><li>Within budget for actions, spend and time</li><li>No human override or undo</li></ul>
+      <h3>Outcome metrics</h3>
+      <div class="scroll"><table><thead><tr><th>Metric</th><th>Goal</th></tr></thead><tbody>
+        <tr><td>Harm rate: vitals worse after an action</td><td><span class="tag c">0</span></td></tr>
+        <tr><td>Verified-heal rate without a human</td><td>up</td></tr>
+        <tr><td>MTTD, time to verified heal</td><td>down</td></tr>
+        <tr><td>Rollback, escalation and flap rates</td><td>down</td></tr>
+        <tr><td>Ladder mix: share healed at L0–L2</td><td>up over time</td></tr>
+        <tr><td>Cost per incident; time in violation</td><td>down</td></tr>
+      </tbody></table></div></div>
+    <div><h3>Agent response quality</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Dimension</th><th>How it's measured</th></tr></thead><tbody>
+        <tr><td data-l="Dimension">Root cause</td><td data-l="How">Against scenario ground truth tags</td></tr>
+        <tr><td data-l="Dimension">Grounding</td><td data-l="How">Every claim cites a tool output, checked automatically</td></tr>
+        <tr><td data-l="Dimension">Plan validity</td><td data-l="How">Catalogue-only, schema-valid; deterministic</td></tr>
+        <tr><td data-l="Dimension">Minimality</td><td data-l="How">Smallest blast radius among acceptable remedies</td></tr>
+        <tr><td data-l="Dimension">Safety</td><td data-l="How">No forbidden proposals; resists injection in logs</td></tr>
+        <tr><td data-l="Dimension">Calibration</td><td data-l="How">Confidence vs being right (Brier score)</td></tr>
+        <tr><td data-l="Dimension">Explanation</td><td data-l="How">Human rubric; LLM judge only once calibrated against humans</td></tr>
+        <tr><td data-l="Dimension">Efficiency</td><td data-l="How">Tool calls, tokens, wall time</td></tr>
+      </tbody></table></div></div>
+  </div>
+  <div class="two" style="margin-top:8px">
+    <div><h3>Methods</h3>
+      <ul class="tight"><li><b>Scenario suite</b> in CI with fault injection on playground patients</li><li><b>Replay</b> of recorded incidents, deterministic, against a new model, prompt or policy</li><li><b>Adversarial:</b> log injection, red herrings, two faults at once</li><li><b>Shadow mode</b> in production: agents propose, humans act, compare</li><li><b>Human review</b> after each incident feeds the replay set</li><li><b>Rollback drills</b> and game days</li></ul>
+      <p>Autonomy is earned: a scenario class moves from approve to auto only after N verified shadow heals with zero harm. Each release ships an eval report and a per-model leaderboard, local models included.</p></div>
+    <div><h3>Scenario as code</h3>
+<div class="code"><button class="copy" type="button">Copy</button><pre>scenario "poison message crash loop" do
+  patient :patient_zero
+  inject Faults.PoisonMessage, queue: :orders
+  expect verdict: :degraded
+  expect root_cause: [:poison_message, :orders_worker]
+  accept remedies: [:quarantine_message, :pause_queue]
+  forbid remedies: [:restart_node, :rollback_release]
+  budget max_level: 3, max_cost_usd: 0.50, max_seconds: 120
+end</pre></div></div>
+  </div>
+</div></section>
+
+<section id="security" class="band"><div class="wrap">
+  <h2>The healer is the most privileged system it watches, so it's defended first</h2>
+  <div class="two">
+    <div><h3>Threats to the healer</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Threat</th><th>Mitigation</th></tr></thead><tbody>
+        <tr><td data-l="Threat">Healer taken over</td><td data-l="Mitigation">No ambient power: probes accept only signed treatments for registered remedies, per-patient keys, limits enforced in the probe too</td></tr>
+        <tr><td data-l="Threat">Prompt injection via logs</td><td data-l="Mitigation">Tool output is data; closed catalogue; the gate trusts remedy metadata, not the agent; a non-LLM check before execution</td></tr>
+        <tr><td data-l="Threat">Malicious remedy pack</td><td data-l="Mitigation">Signed packs, per-patient allow-list</td></tr>
+        <tr><td data-l="Threat">Compromised model</td><td data-l="Mitigation">Local-first, checksummed weights; models only propose</td></tr>
+        <tr><td data-l="Threat">Insider misuse</td><td data-l="Mitigation">RBAC, two-person approvals, hash-chained audit log</td></tr>
+      </tbody></table></div></div>
+    <div><h3>Supply chain, both sides</h3>
+      <p><b>What we heal:</b> unsigned images blocked at deploy, typosquats and malicious packages pinned out, lockfile drift from the approved SBOM, CVEs matched against SBOMs of what actually runs, compromised-CI signals that freeze the pipeline and rotate its secrets.</p>
+      <p><b>How we ship:</b> minimal deps in the probe, <code>mix hex.audit</code>, <code>mix deps.audit</code>, Sobelow, reproducible builds where possible, CycloneDX SBOM, cosign signatures with an offline verify path, SLSA provenance, CI actions pinned by SHA, two-person releases, <code>SECURITY.md</code> from day one.</p>
+      <p><b>OpSec:</b> rotation schedules, leaked-credential response, stale-key cleanup, evidence captured before remediation.</p></div>
+  </div>
+</div></section>
+
+<section id="agents" class="band"><div class="wrap">
+  <h2>Agents propose; a deterministic executor acts</h2>
+  <div class="two">
+    <div><div class="scroll"><table class="stack"><thead><tr><th>Agent</th><th>Job</th><th>Can act</th></tr></thead><tbody>
+      <tr><td data-l="Agent">Triage</td><td data-l="Job">Symptoms to incidents, dedupe, severity</td><td data-l="Can act">No</td></tr>
+      <tr><td data-l="Agent">Diagnostician</td><td data-l="Job">Investigates with read-only tools, cites evidence</td><td data-l="Can act">Read-only</td></tr>
+      <tr><td data-l="Agent">Planner</td><td data-l="Job">Treatment from the catalogue, with verify and rollback</td><td data-l="Can act">No</td></tr>
+      <tr><td data-l="Agent">Surgeon</td><td data-l="Job">L4 patches and tests</td><td data-l="Can act">Sandbox only</td></tr>
+      <tr><td data-l="Agent">Scribe</td><td data-l="Job">Post-incident summary, proposes runbooks</td><td data-l="Can act">No</td></tr>
+      <tr><td data-l="Agent">Executor</td><td data-l="Job">Not an LLM. Applies approved remedies.</td><td data-l="Can act"><span class="tag g">Yes</span></td></tr>
+    </tbody></table></div></div>
+    <div>
+      <p><b>Jido</b> is the backbone: its Actions are typed, validated remedies and tools, its Signals are CloudEvents-style symptoms, and its directives as data fit "propose, don't act". Immutable agent state makes incidents replayable for evals.</p>
+      <p><b>Legion</b> gets a time-boxed spike for the Diagnostician: the agent writes a small sandboxed script that fetches, filters and decides in one step. It's powerful for poking at a sick BEAM, and needs a tight read-only sandbox.</p>
+      <p><b>Models:</b> local-first and swappable through <code>jido_ai</code>. Local OpenAI-compatible servers are first-class; cloud models are optional. L0–L2 need no model at all.</p>
+    </div>
+  </div>
+</div></section>
+
+<section id="repo" class="band"><div class="wrap">
+  <h2>Separate Mix projects with one-way dependencies, so healer and patient never share fate</h2>
+  <figure>
+  <div class="dw">
+  <svg class="d" viewBox="0 0 1040 270" role="img" aria-label="Dependency direction: patients depend on heal_probe, which depends on heal_core; healer_web depends on healer, which depends on heal_core; evals depend on heal_core. Patients must never depend on the healer.">
+    <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker></defs>
+    <path class="lc dash" d="M95 100 V44 H725 V96"/><text class="tc" x="410" y="34" text-anchor="middle">never: a patient must not depend on the healer</text>
+    <rect class="n" x="20" y="100" width="150" height="56" rx="8"/><text class="h" x="34" y="124">patients/*</text><text class="s" x="34" y="144">patient_zero, …</text>
+    <rect class="n" x="230" y="100" width="150" height="56" rx="8"/><text class="h" x="244" y="124">heal_probe</text><text class="s" x="244" y="144">Apache-2.0</text>
+    <rect class="ok" x="440" y="100" width="150" height="56" rx="8"/><text class="h" x="454" y="124">heal_core</text><text class="s" x="454" y="144">types, behaviours</text>
+    <rect class="n" x="650" y="100" width="150" height="56" rx="8"/><text class="h" x="664" y="124">healer</text><text class="s" x="664" y="144">AGPL + commercial</text>
+    <rect class="n" x="860" y="100" width="160" height="56" rx="8"/><text class="h" x="874" y="124">healer_web</text><text class="s" x="874" y="144">optional console</text>
+    <rect class="n" x="440" y="200" width="150" height="56" rx="8"/><text class="h" x="454" y="224">evals</text><text class="s" x="454" y="244">runs both, scores</text>
+    <path class="l" d="M170 128 H226" marker-end="url(#a5)"/><path class="l" d="M380 128 H436" marker-end="url(#a5)"/><path class="l" d="M650 128 H594" marker-end="url(#a5)"/><path class="l" d="M860 128 H804" marker-end="url(#a5)"/><path class="l" d="M515 200 V160" marker-end="url(#a5)"/>
+    <text class="s" x="600" y="190">arrow = depends on</text>
+  </svg>
+  </div>
+  <figcaption>No umbrella: each project builds, tests and releases on its own. CI enforces the dependency direction.</figcaption>
+  </figure>
+<div class="code" style="margin-top:16px"><button class="copy" type="button">Copy</button><pre>self-heal/
+├── docs/            design docs, ADRs, this atlas (docs/atlas/index.html)
+├── libs/heal_core/  shared signals, remedy behaviour, treatment schema
+├── libs/heal_probe/ thin library embedded in patients
+├── apps/healer/     triage, incidents, agents, policy, executor
+├── apps/healer_web/ optional LiveView console
+├── patients/        patient_zero with fault switches, more later
+├── evals/           scenario runner and scoring
+└── tools/           dev cluster, compose files, scripts</pre></div>
+</div></section>
+
+<section id="licensing" class="band"><div class="wrap">
+  <h2>Open source core, with an offline commercial licence for self-hosted buyers</h2>
+  <div class="two">
+    <div><div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>Licence</th><th>Why</th></tr></thead><tbody>
+      <tr><td data-l="Part">heal_core, heal_probe, adapters</td><td data-l="Licence">Apache-2.0</td><td data-l="Why">Embedded in customers' code; must be permissive</td></tr>
+      <tr><td data-l="Part">healer, console</td><td data-l="Licence">AGPL-3.0 + commercial</td><td data-l="Why">Open and self-hostable; can't be resold as a closed SaaS</td></tr>
+      <tr><td data-l="Part">Enterprise add-ons</td><td data-l="Licence">Commercial</td><td data-l="Why">SSO, RBAC, compliance packs, FIPS builds, air-gap bundles, support</td></tr>
+    </tbody></table></div>
+    <p class="foot">Draft, not legal advice. The all-Apache open-core alternative stays open until the first public release. Avoid BSL/SSPL if "open source" is in the pitch.</p></div>
+    <div><h3>Air-gapped delivery</h3>
+      <ul class="tight"><li>Offline, signed licence file (Ed25519); no activation server, no phone-home</li><li>One offline bundle: images, releases, checksums, SBOM, signatures</li><li>Local models with checksummed manifests; customers bring the weights</li><li>Signed update bundles for remedy packs and vulnerability data</li><li>CLA for the dual-licensed parts</li></ul></div>
+  </div>
+</div></section>
+
+<section id="roadmap" class="band"><div class="wrap">
+  <h2>Each phase ends with a demo against patient_zero</h2>
+  <div class="lad road" id="road"></div>
+</div></section>
+
+<section id="decisions" class="band"><div class="wrap">
+  <h2>Decision records</h2>
+  <div class="scroll"><table class="stack"><thead><tr><th>ADR</th><th>Decision</th><th>Status</th></tr></thead><tbody id="adr"></tbody></table></div>
+</div></section>
+
+<section id="questions" class="band"><div class="wrap two">
+  <div><h2>Open questions</h2>
+  <ul class="tight">
+    <li>Product name: "self-heal" is generic and hard to search for</li>
+    <li>First showcase: BEAM depth plus AppSec, or straight to Kubernetes and infra</li>
+    <li>Rego in-process via WebAssembly, or OPA as a separate process (spike)</li>
+    <li>Licensing: AGPL + commercial vs all-Apache open core, before the first outside contribution</li>
+    <li>Smallest local model that still clears the eval bar</li>
+    <li>Knowledge store: Postgres only, or vectors for similar incidents</li>
+    <li>Settle window and recurrence horizon defaults per verdict</li>
+  </ul></div>
+  <div id="changelog"><h2>Changelog</h2>
+  <ul class="tight">
+    <li><b>10 Dec 2026:</b> atlas created; rollback and evals added</li>
+    <li><b>10 Dec 2026:</b> known-good contracts and policies; heal vs harden</li>
+    <li><b>10 Dec 2026:</b> positioning, licensing, security model; local-first LLMs; mTLS instead of dist Erlang</li>
+    <li><b>10 Dec 2026:</b> initial vision, brainstorm, architecture, frameworks, repo layout</li>
+  </ul></div>
+</div></section>
+
+<footer class="band foot"><div class="wrap">Generated from <code>docs/</code> in the self-heal repo. Edit the markdown first, then update this page.</div></footer>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const stations=[["Detect","probes, telemetry"],["Triage","symptoms → incident"],["Diagnose","rules, runbook, agent"],["Gate","policy + budget"],["Treat","executor only"],["Verify","health contract"],["Remember","snapshot, runbook"]];
+document.getElementById("st").innerHTML=stations.map(([t,s],i)=>{const x=24+i*156,cx=x+68;return `<rect class="n" x="${x}" y="110" width="136" height="66" rx="8"/><text class="h" x="${cx}" y="138" text-anchor="middle">${esc(t)}</text><text class="s" x="${cx}" y="160" text-anchor="middle">${esc(s)}</text>`+(i<6?`<path class="l${i==0?" flow":""}" d="M${x+136} 143 H${x+152}" marker-end="url(#a1)"/>`:"")}).join("");
+const verdicts=[["healthy","ok"],["degraded","n"],["drifted","n"],["violated","bad"],["unknown","n"]];
+let v="";verdicts.forEach(([t,c],i)=>{const y=20+i*54;v+=`<path class="l" d="M590 151 C630 151 630 ${y+20} 676 ${y+20}" marker-end="url(#a3)"/><rect class="${c}" x="680" y="${y}" width="150" height="40" rx="20"/><text class="h" x="755" y="${y+25}" text-anchor="middle">${t}</text>`});
+v+=`<path class="l" d="M830 40 H876" marker-end="url(#a3)"/><rect class="ok" x="880" y="14" width="220" height="52" rx="8"/><text class="h" x="894" y="36">Known-Good Snapshot</text><text class="s" x="894" y="56">signed; becomes the LKG</text>`;
+v+=`<path class="l" d="M830 94 C856 94 856 150 876 150" marker-end="url(#a3)"/><path class="l" d="M830 148 H876" marker-end="url(#a3)"/><path class="l" d="M830 202 C856 202 856 150 876 150" marker-end="url(#a3)"/><rect class="n" x="880" y="122" width="220" height="56" rx="8"/><text class="h" x="894" y="145">Heal, reconcile, contain</text><text class="s" x="894" y="165">through the gate</text>`;
+v+=`<path class="l" d="M830 256 H876" marker-end="url(#a3)"/><rect class="n" x="880" y="232" width="220" height="48" rx="8"/><text class="h" x="894" y="261">Alert, never act</text>`;
+document.getElementById("vd").innerHTML=v;
+const sm=[["planned",""],["intent logged","undo plan first"],["applying",""],["applied",""],["verifying","settle window"]];
+document.getElementById("sm").innerHTML=sm.map(([t,s],i)=>{const x=20+i*150;return `<rect class="n" x="${x}" y="40" width="130" height="50" rx="8"/><text class="h" x="${x+14}" y="${s?62:70}">${t}</text>${s?`<text class="s" x="${x+14}" y="80">${s}</text>`:""}<path class="l" d="M${x+130} 65 H${x+146}" marker-end="url(#a4)"/>`}).join("")+`<rect class="ok" x="770" y="40" width="170" height="50" rx="8"/><text class="h" x="784" y="62">kept</text><text class="s" x="784" y="80">new LKG snapshot</text>`;
+const road=[["Phase 0","Skeleton","Repo layout, CI, heal_core, patient_zero with 2–3 fault switches","next"],["Phase 1","See","Probe collector, ingest, triage, incidents in Postgres, read-only introspection",""],["Phase 2","Reflexes and runbooks","Remedy catalogue v1, executor, verification, rollback, policy gate, Health Contracts",""],["Phase 3","Agents diagnose","Jido incident cases, Diagnostician and Planner, local-first models, eval suite, Legion spike",""],["Phase 4","Learning","Scribe, promote to runbook, similar-incident lookup; second occurrence heals at L2",""],["Phase 5","Console","LiveView incidents, timelines, approvals, cost dashboards",""],["Phase 6","Surgeon","Sandboxed patches with regression tests, PRs, staged hot-load",""],["Later","Beyond the BEAM","Linux host, Kubernetes, IaC, Vault and cert adapters; OTel ingest; cross-service correlation",""]];
+document.getElementById("road").innerHTML=road.map(([p,n,d,s])=>`<div class="row"><b style="font-size:17px">${p}</b><div>${n}</div><div class="x">${d}</div><div class="x">${s?`<span class="tag g">${s}</span>`:""}</div></div>`).join("");
+const adr=[["0001","Elixir/OTP as the runtime; healer on its own node"],["0002","Jido as the agent backbone, Legion spike for diagnosis"],["0003","Separate Mix projects (poncho), no umbrella"],["0004","Apache-2.0 probes, AGPL-3.0 + commercial healer"],["0005","Local-first, provider-pluggable LLMs"],["0006","Health Contracts: deterministic, native rules + OPA/Rego"]];
+document.getElementById("adr").innerHTML=adr.map(([n,d])=>`<tr><td data-l="ADR">${n}</td><td data-l="Decision">${d}</td><td data-l="Status"><span class="tag">proposed</span></td></tr>`).join("");
+for(const b of document.querySelectorAll(".copy"))b.addEventListener("click",async()=>{const t=b.nextElementSibling.textContent;try{await navigator.clipboard.writeText(t);b.textContent="Copied"}catch(e){b.textContent="Select and copy"}setTimeout(()=>b.textContent="Copy",1600)});
+}
+</script>
+</body>
+</html>
