@@ -98,3 +98,7 @@ plans; a deterministic executor validates and runs them.
 - Where does knowledge live? Postgres first; vectors later if needed.
 - Do we want deterministic replay of incidents for testing the agents? (Yes, probably.)
 - Can we heal non-Elixir apps through OpenTelemetry + a generic adapter later?
+- A restart can't be undone (process state is lost), so `restart_child` is
+  `:forward_only`. But the safety doc says forward-only remedies always need
+  approval. Policy probably needs a carve-out: forward-only with a small blast
+  radius (one process or subtree) may run automatically at L0–L1. Decide in Phase 2.

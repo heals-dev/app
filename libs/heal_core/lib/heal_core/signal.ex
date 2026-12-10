@@ -1,0 +1,95 @@
+defmodule HealCore.Signal do
+  @moduledoc """
+  A symptom reported by a probe: a crash, a supervisor giving up, a telemetry
+  reading, a failed vital, detected drift or a security event.
+
+  The shape follows CloudEvents loosely (`id`, `source`, `subject`, `time`,
+  `data`), so signals from non-BEAM probes can share the format later.
+
+  The `fingerprint/1` of a signal identifies *what kind of problem* it is, not
+  the single occurrence: two crashes of the same worker share a fingerprint.
+  Triage uses it to correlate signals into one incident.
+  """
+
+  @kinds [:crash, :supervisor_gave_up, :telemetry, :log, :vital, :drift, :security]
+  @severities [:debug, :info, :warning, :error, :critical]
+
+  @fields [:id, :patient, :kind, :source, :at, :severity, :subject, :data]
+
+  @enforce_keys [:id, :patient, :kind, :source, :at]
+  defstruct [:id, :patient, :kind, :source, :at, severity: :info, subject: nil, data: %{}]
+
+  @type kind :: :crash | :supervisor_gave_up | :telemetry | :log | :vital | :drift | :security
+  @type severity :: :debug | :info | :warning | :error | :critical
+
+  @type t :: %__MODULE__{
+          id: String.t(),
+          patient: atom() | String.t(),
+          kind: kind(),
+          source: atom() | String.t(),
+          at: DateTime.t(),
+          severity: severity(),
+          subject: atom() | String.t() | nil,
+          data: map()
+        }
+
+  @doc "The signal kinds a probe may report."
+  @spec kinds() :: [kind()]
+  def kinds, do: @kinds
+
+  @doc "The severities, lowest first."
+  @spec severities() :: [severity()]
+  def severities, do: @severities
+
+  @doc """
+  Builds a signal from a map or keyword list, filling in `id` and `at` when
+  they are missing.
+
+      iex> {:ok, s} = HealCore.Signal.new(patient: :patient_zero, kind: :crash, source: MyApp.Worker)
+      iex> s.severity
+      :info
+  """
+  @spec new(map() | keyword()) :: {:ok, t()} | {:error, {:invalid, atom(), term()}}
+  def new(attrs) when is_list(attrs), do: attrs |> Map.new() |> new()
+
+  def new(attrs) when is_map(attrs) do
+    attrs =
+      attrs
+      |> Map.put_new_lazy(:id, &new_id/0)
+      |> Map.put_new_lazy(:at, &DateTime.utc_now/0)
+
+    with :ok <- check(:id, attrs[:id], &(is_binary(&1) and &1 != "")),
+         :ok <- check(:patient, attrs[:patient], &name?/1),
+         :ok <- check(:kind, attrs[:kind], &(&1 in @kinds)),
+         :ok <- check(:source, attrs[:source], &name?/1),
+         :ok <- check(:at, attrs[:at], &match?(%DateTime{}, &1)),
+         :ok <- check(:severity, Map.get(attrs, :severity, :info), &(&1 in @severities)),
+         :ok <- check(:subject, attrs[:subject], &(is_nil(&1) or name?(&1))),
+         :ok <- check(:data, Map.get(attrs, :data, %{}), &is_map/1) do
+      {:ok, struct!(__MODULE__, Map.take(attrs, @fields))}
+    end
+  end
+
+  @doc """
+  A stable fingerprint for correlating signals: the same patient, kind,
+  source and subject always give the same fingerprint, whatever the id, time,
+  severity or data.
+  """
+  @spec fingerprint(t()) :: String.t()
+  def fingerprint(%__MODULE__{} = s) do
+    {s.patient, s.kind, s.source, s.subject}
+    |> :erlang.term_to_binary([:deterministic])
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 16)
+  end
+
+  defp new_id, do: 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
+
+  defp name?(value),
+    do: (is_atom(value) and not is_nil(value)) or (is_binary(value) and value != "")
+
+  defp check(field, value, fun) do
+    if fun.(value), do: :ok, else: {:error, {:invalid, field, value}}
+  end
+end

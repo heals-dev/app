@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs the same checks as CI for every Mix project in the repo, or for the
+# projects given as arguments: tools/ci.sh libs/heal_core
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+projects=("$@")
+[ ${#projects[@]} -eq 0 ] && projects=(libs/heal_core libs/heal_probe patients/patient_zero)
+
+for p in "${projects[@]}"; do
+  echo "==> $p"
+  (
+    cd "$p"
+    mix deps.get --check-locked
+    mix format --check-formatted
+    mix compile --warnings-as-errors --force
+    mix credo --strict
+    mix test --warnings-as-errors
+  )
+done

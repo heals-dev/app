@@ -2,7 +2,7 @@
 
 Each phase ends with something we can demo against `patient_zero`.
 
-## Phase 0 — Skeleton
+## Phase 0 — Skeleton (built, on branch `phase-0`)
 
 - Repo layout from [04](04-monorepo-layout.md), CI, formatter, Credo
 - `heal_core` signal + remedy behaviour
@@ -10,6 +10,12 @@ Each phase ends with something we can demo against `patient_zero`.
 - Dev cluster script
 
 **Demo:** patient_zero runs; faults can be toggled from IEx.
+
+Built: `heal_core` (signal, remedy behaviour, treatment, verdict), `heal_probe`
+(remedy allow-list, `restart_child`), `patient_zero` (crash loop, slow
+dependency, mailbox leak, `quarantine_message`), `tools/ci.sh`, GitHub CI with
+actions pinned by SHA, toolchain pinned in `.tool-versions`. A human plays the
+healer: the crash loop heals with `quarantine_message` + `restart_child`.
 
 ## Phase 1 — See (Monitor)
 

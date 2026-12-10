@@ -1,0 +1,12 @@
+# Build artefacts (every Mix project in the repo)
+_build/
+deps/
+cover/
+doc/
+*.ez
+erl_crash.dump
+.elixir_ls/
+.fetch
+
+# OS / editors
+.DS_Store
