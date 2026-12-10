@@ -1,0 +1,10 @@
+# Images are built from the repository root (see each Dockerfile); keep
+# build output, local keys and certificates out of the build context.
+**/_build
+**/deps
+**/cover
+**/.elixir_ls
+.ci
+.git
+tools/dev/certs
+tools/dev/keys

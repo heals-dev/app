@@ -1,4 +1,4 @@
-package link
+package probelink
 
 import (
 	"context"
@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
 )
@@ -64,7 +63,7 @@ func startHealer(t *testing.T, addr string, refuse bool) (*fakeHealer, string, f
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func testConfig(addr string) Config {
-	return Config{Addr: addr, Patient: "checkout", ProbeVersion: "test", FlushEvery: 20 * time.Millisecond, MinBackoff: 20 * time.Millisecond, MaxBackoff: 300 * time.Millisecond, Log: quiet()}
+	return Config{Addr: addr, Patient: "checkout", ProbeKind: "k8s", ProbeVersion: "test", FlushEvery: 20 * time.Millisecond, MinBackoff: 20 * time.Millisecond, MaxBackoff: 300 * time.Millisecond, Log: quiet()}
 }
 
 func sig(id string) *healsv1.Signal { return &healsv1.Signal{Id: id, Patient: "checkout"} }
@@ -241,39 +240,5 @@ func TestDefaults(t *testing.T) {
 	l := New(Config{Addr: "x", Patient: "p"})
 	if l.cfg.MaxBuffer != 1000 || l.cfg.FlushEvery != 500*time.Millisecond || l.cfg.MinBackoff != 500*time.Millisecond || l.cfg.MaxBackoff != 30*time.Second || l.cfg.Log == nil {
 		t.Errorf("defaults: %+v", l.cfg)
-	}
-}
-
-func TestManagerOpensOneLinkPerPatient(t *testing.T) {
-	f, addr, _ := startHealer(t, "", false)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	m := NewManager(ctx, testConfig(addr))
-
-	sym := func(patient string) detect.Symptom {
-		return detect.Symptom{Patient: patient, Kind: "crash", Source: "deployment/" + patient, Severity: "error", At: time.Now()}
-	}
-	m.Emit(sym("checkout"))
-	m.Emit(sym("payments"))
-	m.Emit(sym("checkout"))
-	m.Emit(detect.Symptom{Patient: "checkout", Severity: "unknown"}) // refused, not sent
-
-	patients := map[string]bool{}
-	for len(patients) < 2 {
-		patients[next(t, f, isHello).GetHello().GetPatient()] = true
-	}
-	if !patients["checkout"] || !patients["payments"] {
-		t.Errorf("hellos: %v", patients)
-	}
-	if n := len(m.Links()); n != 2 {
-		t.Errorf("links: %d", n)
-	}
-
-	total := 0
-	for total < 3 {
-		total += len(next(t, f, isBatch).GetSignals().GetSignals())
-	}
-	if total != 3 {
-		t.Errorf("signals delivered: %d", total)
 	}
 }

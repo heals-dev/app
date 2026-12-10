@@ -1,6 +1,4 @@
-// This is the SDK copy of heal-k8s's link (Go internal packages can't be
-// shared across modules); keep the two in step.
-// Package link streams one patient's signals to the healer over the heals
+// Package probelink streams one patient's signals to the healer over the heals
 // probe protocol (docs/14-protocol.md): dial out, Hello, wait for Welcome,
 // then batches and heartbeats. A bounded buffer holds signals while the healer
 // is unreachable; when it is full the oldest are dropped and counted, and the
@@ -16,9 +14,9 @@
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange); its certificate names the probe
-// (spiffe://heals.dev/patient/<name> for an SDK probe). Without it the link is plaintext, which the
+// (spiffe://heals.dev/patient/<name> for an SDK probe, spiffe://heals.dev/probe/<id> for a multi-patient one). Without it the link is plaintext, which the
 // healer only accepts on loopback.
-package link
+package probelink
 
 import (
 	"context"

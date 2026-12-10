@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
@@ -28,7 +29,7 @@ func NewManager(ctx context.Context, base Config) *Manager {
 func (m *Manager) Emit(s detect.Symptom) {
 	sig, err := signal.ToWire(s)
 	if err != nil {
-		m.base.logger().Warn("dropping symptom", "symptom", s.String(), "err", err)
+		logger(m.base).Warn("dropping symptom", "symptom", s.String(), "err", err)
 		return
 	}
 	m.link(s.Patient).Enqueue(sig)
@@ -59,11 +60,9 @@ func (m *Manager) link(patient string) *Link {
 	return l
 }
 
-func (c Config) logger() interface {
-	Warn(string, ...any)
-} {
+func logger(c Config) *slog.Logger {
 	if c.Log != nil {
 		return c.Log
 	}
-	return New(c).cfg.Log
+	return slog.Default()
 }

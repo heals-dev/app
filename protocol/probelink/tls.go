@@ -1,4 +1,4 @@
-package link
+package probelink
 
 import (
 	"crypto/tls"

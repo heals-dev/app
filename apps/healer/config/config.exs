@@ -84,6 +84,14 @@ config :healer, :runbooks, [
     ]
   },
   %{
+    name: "checkout/payment_gateway_down",
+    patient: "checkout",
+    kind: "crash",
+    source: "payments-gateway",
+    reason: "checkout's payment gateway is failing: open the circuit to the fallback queue.",
+    steps: [%{remedy: "open_circuit", params: %{}}]
+  },
+  %{
     name: "checkout/crash_loop_after_deploy",
     patient: "checkout",
     kind: "crash",

@@ -11,7 +11,7 @@ if ! kind get clusters | grep -qx heals; then
   kind create cluster --name heals --kubeconfig "$KC" --wait 120s
 fi
 
-docker build -q -t heals/checkout:dev examples/polyglot-shop/checkout
+docker build -q -t heals/checkout:dev -f examples/polyglot-shop/checkout/Dockerfile .
 kind load docker-image heals/checkout:dev --name heals
 kubectl --kubeconfig "$KC" apply -f examples/polyglot-shop/k8s/checkout.yaml
 kubectl --kubeconfig "$KC" -n shop rollout status deployment/checkout --timeout=120s
