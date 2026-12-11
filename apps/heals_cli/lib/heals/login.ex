@@ -17,6 +17,9 @@ defmodule Heals.Login do
      request) and saves the session in a file with mode 0600, written to a
      temporary file first and renamed.
 
+  A session file that others may read is refused, not used: `chmod 600` it,
+  or `heals login` again.
+
   The session file holds the tokens and where to refresh them. Before a
   request, a token that expires within a minute is refreshed with the
   refresh token, if the provider gave one; otherwise `heals login` again.
@@ -119,10 +122,14 @@ defmodule Heals.Login do
   def token(nil, _deps), do: :none
 
   def token(file, deps) do
+    with :ok <- private_file(file), do: read_session(file, deps)
+  end
+
+  defp read_session(file, deps) do
     case File.read(file) do
       {:ok, text} ->
         with {:ok, s} <- parse(text, file) do
-          fresh(s, file, perms(file), deps)
+          fresh(s, file, nil, deps)
         end
 
       {:error, :enoent} ->
@@ -392,26 +399,45 @@ defmodule Heals.Login do
   # --- The session file -------------------------------------------------------
 
   @doc """
-  Writes `session` to `file`, mode 0600: a new file made read-write for
-  the owner only before anything is written to it, then renamed over the
-  old one. The folder is made (0700) if missing.
+  Writes `session` to `file`, mode 0600, so that no one else can ever open
+  it: the file is made in a new folder of the same folder that is only the
+  owner's (0700) before the file exists, written there, made 0600, and
+  renamed over the old one. (Erlang can't give a mode when it creates a
+  file, so a file made in place would be readable by others until a
+  chmod.) The folder is made (0700) if missing.
   """
   @spec save(String.t(), map()) :: :ok | {:error, String.t()}
   def save(file, session) do
     dir = Path.dirname(file)
-    tmp = Path.join(dir, ".#{Path.basename(file)}.#{random()}")
+    private = Path.join(dir, ".#{Path.basename(file)}.#{random()}")
+    tmp = Path.join(private, "session")
 
-    with :ok <- mkdir(dir),
-         {:ok, fd} <- :file.open(tmp, [:write, :exclusive, :binary]),
-         :ok <- File.chmod(tmp, 0o600),
-         :ok <- :file.write(fd, JSON.encode!(session)),
-         :ok <- :file.close(fd),
-         :ok <- File.rename(tmp, file) do
-      :ok
-    else
-      {:error, why} ->
-        File.rm(tmp)
-        {:error, "can't save the session in #{file}: #{:file.format_error(why)}"}
+    result =
+      with :ok <- mkdir(dir),
+           :ok <- File.mkdir(private),
+           :ok <- File.chmod(private, 0o700),
+           :ok <- owner_only(private),
+           # Exclusive: never a file (or link) someone else put there.
+           :ok <- File.write(tmp, JSON.encode!(session), [:exclusive]),
+           :ok <- File.chmod(tmp, 0o600),
+           :ok <- File.rename(tmp, file) do
+        :ok
+      end
+
+    File.rm(tmp)
+    File.rmdir(private)
+
+    case result do
+      :ok -> :ok
+      {:error, why} -> {:error, "can't save the session in #{file}: #{:file.format_error(why)}"}
+    end
+  end
+
+  defp owner_only(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :directory, mode: mode}} when Bitwise.band(mode, 0o077) == 0 -> :ok
+      {:ok, _} -> {:error, :eperm}
+      error -> error
     end
   end
 
@@ -423,13 +449,16 @@ defmodule Heals.Login do
     end
   end
 
-  defp perms(path) do
+  # A session file others may read or write is refused: its tokens may
+  # already be someone else's to use.
+  defp private_file(path) do
     case File.stat(path) do
       {:ok, %{mode: mode}} when Bitwise.band(mode, 0o077) != 0 ->
-        "warning: #{path} can be read by others; chmod 600 it"
+        {:error,
+         "the session file #{path} can be read by others: chmod 600 it, or run heals login again"}
 
       _ ->
-        nil
+        :ok
     end
   end
 

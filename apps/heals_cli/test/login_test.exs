@@ -250,14 +250,21 @@ defmodule Heals.LoginTest do
 
     # No refresh token.
     File.write!(file, JSON.encode!(Map.delete(new, "refresh_token")))
-    File.chmod!(file, 0o644)
 
     assert {:error, "your sign-in to https://idp.example expired: run heals login"} =
              Login.token(file, deps(agent))
 
-    # Others can read it: a warning.
+    # Others can read it: refused, whatever it holds.
     File.write!(file, JSON.encode!(Map.put(new, "expires_at", now(agent) + 3_600)))
-    assert {:ok, _, "warning: " <> _} = Login.token(file, deps(agent))
+    assert {:ok, _, nil} = Login.token(file, deps(agent))
+
+    for mode <- [0o640, 0o604, 0o620] do
+      File.chmod!(file, mode)
+      assert {:error, "the session file " <> text} = Login.token(file, deps(agent))
+      assert text =~ "can be read by others"
+    end
+
+    File.chmod!(file, 0o600)
 
     File.write!(file, "{}")
     assert {:error, "the session file " <> _} = Login.token(file, deps(agent))
@@ -384,6 +391,65 @@ defmodule Heals.LoginTest do
              CLI.run(["login"], env, idp(agent, [tokens(agent)]), deps(agent))
 
     assert {:error, "can't remove" <> _} = CLI.run(["logout"], %{"HEALS_LOGIN_FILE" => "/"}, http)
+  end
+
+  # The files a function creates: the paths it opens or writes, traced.
+  defp files_created(fun) do
+    me = self()
+
+    collector =
+      spawn_link(fn ->
+        collect = fn collect, acc ->
+          receive do
+            {:trace, ^me, :call, {:file, _f, [path | _]}} -> collect.(collect, [path | acc])
+            {:get, from} -> send(from, {:paths, Enum.reverse(acc)})
+          end
+        end
+
+        collect.(collect, [])
+      end)
+
+    :erlang.trace_pattern({:file, :open, 2}, true, [:global])
+    :erlang.trace_pattern({:file, :write_file, 3}, true, [:global])
+    :erlang.trace(me, true, [:call, {:tracer, collector}])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(me, false, [:call])
+      ref = :erlang.trace_delivered(me)
+      assert_receive {:trace_delivered, ^me, ^ref}
+    end
+
+    send(collector, {:get, me})
+    assert_receive {:paths, paths}
+    Enum.map(paths, &to_string/1)
+  end
+
+  test "the session file is never created where others could open it",
+       %{session_file: file} do
+    # A folder others may list and open files in.
+    dir = Path.dirname(file)
+    File.mkdir_p!(dir)
+    File.chmod!(dir, 0o755)
+
+    created = files_created(fn -> assert :ok = Login.save(file, %{"id_token" => "secret"}) end)
+    assert created != []
+
+    # Made in a folder of its own, only the owner's, never directly here.
+    for path <- created do
+      refute Path.dirname(path) == dir, path
+      assert Path.dirname(Path.dirname(path)) == dir, path
+    end
+
+    assert mode(file) == 0o600
+    assert File.ls!(dir) == ["login.json"]
+    assert mode(dir) == 0o755
+
+    # Saved again over the old one.
+    assert :ok = Login.save(file, %{"id_token" => "newer"})
+    assert File.ls!(dir) == ["login.json"]
+    assert %{"id_token" => "newer"} = file |> File.read!() |> JSON.decode!()
   end
 
   test "TLS to the provider: system CAs or a pinned CA, http only to loopback" do
