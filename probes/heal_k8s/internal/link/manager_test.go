@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -9,14 +10,17 @@ import (
 	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
 )
 
-// healer welcomes every probe and reports what it receives.
+// healer welcomes every probe (except the patients in refuse, which it
+// refuses as not_authorized) and reports what it receives.
 type healer struct {
 	healsv1.UnimplementedProbeLinkServer
-	got chan *healsv1.ProbeMessage
+	got    chan *healsv1.ProbeMessage
+	refuse map[string]bool
 }
 
 func (h *healer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
@@ -26,6 +30,11 @@ func (h *healer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, h
 			return nil
 		}
 		h.got <- msg
+		if hello := msg.GetHello(); hello != nil && h.refuse[hello.GetPatient()] {
+			r := &healsv1.Refusal{Reason: "not_authorized", Detail: "certificate does not allow this patient"}
+			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Refusal{Refusal: r}})
+			return nil
+		}
 		if msg.GetHello() != nil {
 			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 10, HeartbeatSeconds: 60}
 			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
@@ -33,29 +42,42 @@ func (h *healer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, h
 	}
 }
 
-func TestManagerOpensOneLinkPerPatient(t *testing.T) {
+var shop = patients.Set{"checkout": {"shop"}, "payments": {"shop"}}
+
+func startHealer(t *testing.T, refuse map[string]bool) (*healer, string) {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &healer{got: make(chan *healsv1.ProbeMessage, 100)}
+	h := &healer{got: make(chan *healsv1.ProbeMessage, 100), refuse: refuse}
 	srv := grpc.NewServer()
 	healsv1.RegisterProbeLinkServer(srv, h)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
+	return h, lis.Addr().String()
+}
 
+func newManager(ctx context.Context, addr string, ps patients.Set) *Manager {
+	return NewManager(ctx, Config{Addr: addr, ProbeVersion: "test", FlushEvery: 20 * time.Millisecond,
+		MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, ps)
+}
+
+func sym(patient, ns string) detect.Symptom {
+	return detect.Symptom{Patient: patient, Namespace: ns, Kind: "crash", Source: "deployment/" + patient, Severity: "error", At: time.Now()}
+}
+
+func TestManagerOpensOneLinkPerPatient(t *testing.T) {
+	h, addr := startHealer(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m := NewManager(ctx, Config{Addr: lis.Addr().String(), ProbeVersion: "test", FlushEvery: 20 * time.Millisecond,
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	m := newManager(ctx, addr, shop)
 
-	sym := func(patient string) detect.Symptom {
-		return detect.Symptom{Patient: patient, Kind: "crash", Source: "deployment/" + patient, Severity: "error", At: time.Now()}
-	}
-	m.Emit(sym("checkout"))
-	m.Emit(sym("payments"))
-	m.Emit(sym("checkout"))
-	m.Emit(detect.Symptom{Patient: "checkout", Severity: "unknown"}) // refused, not sent
+	m.Emit(sym("checkout", "shop"))
+	m.Emit(sym("payments", "shop"))
+	m.Emit(sym("checkout", "shop"))
+	m.Emit(detect.Symptom{Patient: "checkout", Namespace: "shop", Severity: "unknown"}) // refused, not sent
 
 	patients, signals := map[string]string{}, 0
 	deadline := time.After(5 * time.Second)
@@ -78,5 +100,86 @@ func TestManagerOpensOneLinkPerPatient(t *testing.T) {
 	}
 	if signals != 3 {
 		t.Errorf("signals delivered: %d", signals)
+	}
+}
+
+// A pod in another namespace that carries a configured patient's label, or
+// names a patient that isn't configured, opens no link and sends nothing.
+func TestSymptomsOutsideThePatientsNamespacesAreDropped(t *testing.T) {
+	h, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newManager(ctx, addr, shop)
+
+	for i := 0; i < 50; i++ {
+		m.Emit(sym("checkout", "evil"))         // forged label in a foreign namespace
+		m.Emit(sym(fmt.Sprint("p", i), "evil")) // a new label value each time
+	}
+	m.Emit(sym("checkout", "shop"))
+
+	deadline := time.After(5 * time.Second)
+	signals := 0
+	for signals < 1 {
+		select {
+		case msg := <-h.got:
+			if hello := msg.GetHello(); hello != nil && hello.GetPatient() != "checkout" {
+				t.Fatalf("a link opened for %q", hello.GetPatient())
+			}
+			for _, s := range msg.GetSignals().GetSignals() {
+				if ns := s.GetData().GetFields()["namespace"].GetStringValue(); ns != "shop" {
+					t.Fatalf("a signal from namespace %q was sent", ns)
+				}
+				signals++
+			}
+		case <-deadline:
+			t.Fatal("the allowed symptom never arrived")
+		}
+	}
+	if n := len(m.Links()); n != 1 {
+		t.Errorf("links: %d, want 1", n)
+	}
+	d := m.Dropped()
+	if d["foreign_namespace"] != 50 || d["unknown_patient"] != 50 {
+		t.Errorf("dropped: %v", d)
+	}
+}
+
+// A link the healer refuses as not_authorized stops for good and is removed;
+// later symptoms for that patient are dropped, not retried.
+func TestALinkRefusedForIdentityStops(t *testing.T) {
+	h, addr := startHealer(t, map[string]bool{"payments": true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newManager(ctx, addr, shop)
+
+	m.Emit(sym("payments", "shop"))
+	deadline := time.After(5 * time.Second)
+	for {
+		if _, open := m.Links()["payments"]; !open && m.Dropped()["refused_by_healer"] == 0 {
+			m.Emit(sym("payments", "shop"))
+			if m.Dropped()["refused_by_healer"] == 1 {
+				break
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("link never stopped: %v", m.Links())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	hellos := 0
+	drain := time.After(300 * time.Millisecond)
+	for done := false; !done; {
+		select {
+		case msg := <-h.got:
+			if msg.GetHello() != nil {
+				hellos++
+			}
+		case <-drain:
+			done = true
+		}
+	}
+	if hellos != 1 {
+		t.Errorf("hellos after refusal: %d, want exactly the first", hellos)
 	}
 }

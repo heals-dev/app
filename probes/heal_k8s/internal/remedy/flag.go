@@ -10,6 +10,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
 
 // DefaultFlagKey is the ConfigMap data key flagd reads by convention.
@@ -24,7 +26,10 @@ const DefaultFlagKey = "flags.flagd.json"
 //
 // Params: configmap, namespace (optional), key (default flags.flagd.json),
 // flag, and variant and/or state.
-type SetFlag struct{ cs kubernetes.Interface }
+type SetFlag struct {
+	cs kubernetes.Interface
+	ps patients.Set
+}
 
 func (s *SetFlag) Describe() *healsv1.RemedyDescriptor {
 	return &healsv1.RemedyDescriptor{
@@ -41,7 +46,7 @@ type flagChange struct {
 }
 
 func (s *SetFlag) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
-	cm, err := configMap(ctx, s.cs, patient, params)
+	cm, err := configMap(ctx, s.cs, s.ps, patient, params)
 	if err != nil {
 		return Target{}, err
 	}
@@ -166,30 +171,27 @@ func readFlag(cm *corev1.ConfigMap, key, name string) (map[string]json.RawMessag
 	return doc, flag, nil
 }
 
-// configMap resolves params.configmap to a ConfigMap labelled for patient.
-func configMap(ctx context.Context, cs kubernetes.Interface, patient string, params map[string]any) (*corev1.ConfigMap, error) {
+// configMap resolves params.configmap to a ConfigMap labelled for patient in
+// one of the patient's configured namespaces (see deployment).
+func configMap(ctx context.Context, cs kubernetes.Interface, ps patients.Set, patient string, params map[string]any) (*corev1.ConfigMap, error) {
 	name, _ := params["configmap"].(string)
 	if name == "" {
 		return nil, errors.New("params.configmap is required")
 	}
-	ns, _ := params["namespace"].(string)
+	ns, err := namespace(ps, patient, params)
+	if err != nil {
+		return nil, err
+	}
 	list, err := cs.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{LabelSelector: PatientLabel + "=" + patient})
 	if err != nil {
 		return nil, err
 	}
-	var found []corev1.ConfigMap
 	for _, c := range list.Items {
-		if c.Name == name {
-			found = append(found, c)
+		if c.Name == name && c.Namespace == ns {
+			return &c, nil
 		}
 	}
-	switch len(found) {
-	case 0:
-		return nil, fmt.Errorf("no configmap %q labelled %s=%s", name, PatientLabel, patient)
-	case 1:
-		return &found[0], nil
-	}
-	return nil, fmt.Errorf("configmap %q is in several namespaces: give params.namespace", name)
+	return nil, fmt.Errorf("no configmap %s/%s labelled %s=%s", ns, name, PatientLabel, patient)
 }
 
 func mustJSON(v any) json.RawMessage {

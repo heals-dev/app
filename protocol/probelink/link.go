@@ -59,6 +59,12 @@ type Config struct {
 	// treatment is answered as refused.
 	Remedies []*healsv1.RemedyDescriptor
 	Treat    func(ctx context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
+
+	// OnRefused, when set, is told each time the healer refuses this link's
+	// Hello (reason as in Refusal.reason, e.g. "not_authorized"). Returning
+	// true stops the link for good: Run returns and the status is "refused".
+	// Without it, or when it returns false, the link retries after MaxBackoff.
+	OnRefused func(reason, detail string) (stop bool)
 }
 
 // Link is one patient's connection to the healer.
@@ -80,6 +86,12 @@ type Link struct {
 }
 
 var errRefused = errors.New("refused by healer")
+
+// refusal is the healer's Refusal of a Hello; it matches errRefused.
+type refusal struct{ reason, detail string }
+
+func (r *refusal) Error() string        { return "refused by healer: " + r.reason }
+func (r *refusal) Is(target error) bool { return target == errRefused }
 
 // New returns a link; call Run to connect.
 func New(cfg Config) *Link {
@@ -142,6 +154,10 @@ func (l *Link) Run(ctx context.Context) {
 			return
 		}
 		wait := backoff
+		if ref := (*refusal)(nil); errors.As(err, &ref) && l.cfg.OnRefused != nil && l.cfg.OnRefused(ref.reason, ref.detail) {
+			l.setStatus("refused", "")
+			return
+		}
 		if errors.Is(err, errRefused) {
 			wait = l.cfg.MaxBackoff
 		} else if err == nil {
@@ -187,7 +203,7 @@ func (l *Link) session(ctx context.Context) error {
 	}
 	if r := first.GetRefusal(); r != nil {
 		l.cfg.Log.Warn("healer refused this probe", "patient", l.cfg.Patient, "reason", r.GetReason(), "detail", r.GetDetail())
-		return errRefused
+		return &refusal{reason: r.GetReason(), detail: r.GetDetail()}
 	}
 	w := first.GetWelcome()
 	if w == nil {

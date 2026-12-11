@@ -53,7 +53,7 @@ func flagOf(doc map[string]any, name string) map[string]any {
 
 func TestSetFlagFlipsAndUndoes(t *testing.T) {
 	ctx, cs := context.Background(), flagCluster()
-	r := Catalogue(cs)["set_flag"]
+	r := Catalogue(cs, testPatients)["set_flag"]
 	before := flagDoc(t, cs, "flags")
 
 	target, err := r.Validate(ctx, "checkout", map[string]any{"configmap": "flags", "flag": "new-checkout", "variant": "off", "state": "DISABLED"})
@@ -90,7 +90,7 @@ func TestSetFlagUndoRemovesAFieldThatWasAbsent(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "flags", Namespace: "shop", Labels: map[string]string{PatientLabel: "checkout"}},
 		Data:       map[string]string{DefaultFlagKey: `{"flags":{"x":{"variants":{"on":true,"off":false},"defaultVariant":"on"}}}`},
 	})
-	r := Catalogue(cs)["set_flag"]
+	r := Catalogue(cs, testPatients)["set_flag"]
 	target, err := r.Validate(ctx, "checkout", map[string]any{"configmap": "flags", "flag": "x", "state": "DISABLED"})
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestSetFlagUndoRemovesAFieldThatWasAbsent(t *testing.T) {
 
 func TestSetFlagRefusals(t *testing.T) {
 	ctx, cs := context.Background(), flagCluster()
-	r := Catalogue(cs)["set_flag"]
+	r := Catalogue(cs, testPatients)["set_flag"]
 	bad := []map[string]any{
 		{"configmap": "payments-flags", "flag": "banner", "variant": "b"}, // another patient's
 		{"configmap": "flags", "flag": "nope", "variant": "on"},

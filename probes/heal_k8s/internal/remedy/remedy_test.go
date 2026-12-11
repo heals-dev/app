@@ -11,7 +11,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
+
+// testPatients: checkout and payments both live in namespace shop.
+var testPatients = patients.Set{"checkout": {"shop"}, "payments": {"shop"}}
 
 func image(img string) corev1.PodTemplateSpec {
 	return corev1.PodTemplateSpec{
@@ -58,7 +63,7 @@ func get(t *testing.T, cs *fake.Clientset, name string) *appsv1.Deployment {
 }
 
 func TestCatalogueAndDescriptors(t *testing.T) {
-	c := Catalogue(fake.NewClientset())
+	c := Catalogue(fake.NewClientset(), testPatients)
 	var names []string
 	for _, d := range Descriptors(c) {
 		names = append(names, d.GetName())
@@ -73,7 +78,7 @@ func TestCatalogueAndDescriptors(t *testing.T) {
 
 func TestRollbackRolloutAndItsUndo(t *testing.T) {
 	ctx, cs := context.Background(), cluster()
-	r := Catalogue(cs)["rollback_rollout"]
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
 
 	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"})
 	if err != nil {
@@ -100,14 +105,14 @@ func TestRollbackRolloutAndItsUndo(t *testing.T) {
 
 func TestTargetsMustBelongToThePatient(t *testing.T) {
 	ctx, cs := context.Background(), cluster()
-	for _, r := range Catalogue(cs) {
+	for _, r := range Catalogue(cs, testPatients) {
 		params := map[string]any{"workload": "deployment/payments", "replicas": float64(1)}
 		if _, err := r.Validate(ctx, "checkout", params); err == nil {
 			t.Errorf("%s: a treatment for checkout reached payments", r.Describe().GetName())
 		}
 	}
 	for _, w := range []any{"pod/checkout", "deployment/", nil, "deployment/missing"} {
-		if _, err := Catalogue(cs)["restart_rollout"].Validate(ctx, "checkout", map[string]any{"workload": w}); err == nil {
+		if _, err := Catalogue(cs, testPatients)["restart_rollout"].Validate(ctx, "checkout", map[string]any{"workload": w}); err == nil {
 			t.Errorf("workload %v: want an error", w)
 		}
 	}
@@ -116,14 +121,14 @@ func TestTargetsMustBelongToThePatient(t *testing.T) {
 func TestRollbackNeedsAPreviousRevision(t *testing.T) {
 	ctx, cs := context.Background(), cluster()
 	_ = cs.AppsV1().ReplicaSets("shop").Delete(ctx, "checkout-a", metav1.DeleteOptions{})
-	if _, err := Catalogue(cs)["rollback_rollout"].Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil {
+	if _, err := Catalogue(cs, testPatients)["rollback_rollout"].Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil {
 		t.Fatal("want an error without a previous revision")
 	}
 }
 
 func TestScaleBoundsAndUndo(t *testing.T) {
 	ctx, cs := context.Background(), cluster()
-	s := Catalogue(cs)["scale"]
+	s := Catalogue(cs, testPatients)["scale"]
 	for _, bad := range []any{float64(-1), float64(51), 2.5, "3", nil} {
 		if _, err := s.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "replicas": bad}); err == nil {
 			t.Errorf("replicas %v: want an error", bad)
@@ -150,7 +155,7 @@ func TestScaleBoundsAndUndo(t *testing.T) {
 
 func TestRestartIsForwardOnly(t *testing.T) {
 	ctx, cs := context.Background(), cluster()
-	r := Catalogue(cs)["restart_rollout"]
+	r := Catalogue(cs, testPatients)["restart_rollout"]
 	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "namespace": "shop"})
 	if err != nil {
 		t.Fatal(err)
@@ -163,5 +168,51 @@ func TestRestartIsForwardOnly(t *testing.T) {
 	}
 	if err := r.Rollback(ctx, nil); !errors.Is(err, ErrForwardOnly) {
 		t.Fatalf("rollback: %v", err)
+	}
+}
+
+// A workload labelled for a patient in a namespace that is not the patient's
+// is never a target: the label alone proves nothing (anyone who can create a
+// deployment in any namespace can set it).
+func TestTargetsOnlyInThePatientsNamespaces(t *testing.T) {
+	ctx := context.Background()
+	forged := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: "checkout", Namespace: "evil", Labels: map[string]string{PatientLabel: "checkout"},
+	}, Spec: appsv1.DeploymentSpec{Template: image("evil:v1")}}
+	cs := fake.NewClientset(forged)
+	for _, r := range Catalogue(cs, testPatients) {
+		for _, params := range []map[string]any{
+			{"workload": "deployment/checkout", "replicas": float64(1), "configmap": "checkout"},
+			{"workload": "deployment/checkout", "replicas": float64(1), "configmap": "checkout", "namespace": "evil"},
+			{"workload": "deployment/checkout", "replicas": float64(1), "configmap": "checkout", "namespace": 7},
+		} {
+			if _, err := r.Validate(ctx, "checkout", params); err == nil {
+				t.Errorf("%s %v: reached a workload outside the patient's namespaces", r.Describe().GetName(), params)
+			}
+		}
+	}
+	// An unconfigured patient gets nothing, whatever its labels.
+	if _, err := Catalogue(cluster(), patients.Set{"payments": {"shop"}})["scale"].Validate(ctx, "checkout",
+		map[string]any{"workload": "deployment/checkout", "replicas": float64(3)}); err == nil {
+		t.Error("an unconfigured patient must be refused")
+	}
+}
+
+// A patient that spans namespaces must name one, and only one of its own.
+func TestAPatientInSeveralNamespacesNamesOne(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	ps := patients.Set{"checkout": {"shop", "shop-eu"}}
+	s := Catalogue(cs, ps)["scale"]
+	params := map[string]any{"workload": "deployment/checkout", "replicas": float64(3)}
+	if _, err := s.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "params.namespace") {
+		t.Fatalf("want a params.namespace error, got %v", err)
+	}
+	params["namespace"] = "shop"
+	target, err := s.Validate(ctx, "checkout", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.Namespace != "shop" {
+		t.Fatalf("namespace %q", target.Namespace)
 	}
 }

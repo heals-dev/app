@@ -10,6 +10,8 @@ import (
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
 
 // MaxReplicas bounds what a treatment may scale to.
@@ -17,7 +19,10 @@ const MaxReplicas = 50
 
 // Scale sets a deployment's replicas (params.replicas, 0 to MaxReplicas).
 // Reversible: the undo restores the previous count.
-type Scale struct{ cs kubernetes.Interface }
+type Scale struct {
+	cs kubernetes.Interface
+	ps patients.Set
+}
 
 func (s *Scale) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("scale", 2, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
@@ -30,7 +35,7 @@ func (s *Scale) Validate(ctx context.Context, patient string, params map[string]
 	if !ok || n != float64(int32(n)) || n < 0 || n > MaxReplicas {
 		return Target{}, fmt.Errorf("replicas must be a whole number from 0 to %d", MaxReplicas)
 	}
-	d, err := deployment(ctx, s.cs, patient, params)
+	d, err := deployment(ctx, s.cs, s.ps, patient, params)
 	if err != nil {
 		return Target{}, err
 	}

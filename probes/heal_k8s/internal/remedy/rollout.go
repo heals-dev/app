@@ -13,6 +13,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
 
 const revisionAnnotation = "deployment.kubernetes.io/revision"
@@ -20,7 +22,10 @@ const revisionAnnotation = "deployment.kubernetes.io/revision"
 // RollbackRollout returns a deployment to its previous revision, like
 // `kubectl rollout undo`. The usual fix for a crash loop after a bad deploy.
 // Reversible: the undo puts the template it replaced back.
-type RollbackRollout struct{ cs kubernetes.Interface }
+type RollbackRollout struct {
+	cs kubernetes.Interface
+	ps patients.Set
+}
 
 func (r *RollbackRollout) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("rollback_rollout", 2, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
@@ -28,7 +33,7 @@ func (r *RollbackRollout) Describe() *healsv1.RemedyDescriptor {
 }
 
 func (r *RollbackRollout) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
-	d, err := deployment(ctx, r.cs, patient, params)
+	d, err := deployment(ctx, r.cs, r.ps, patient, params)
 	if err != nil {
 		return Target{}, err
 	}
@@ -111,7 +116,10 @@ func revision(annotations map[string]string) int {
 
 // RestartRollout restarts every pod of a deployment, like
 // `kubectl rollout restart`. Forward-only: the old pods are gone.
-type RestartRollout struct{ cs kubernetes.Interface }
+type RestartRollout struct {
+	cs kubernetes.Interface
+	ps patients.Set
+}
 
 func (r *RestartRollout) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("restart_rollout", 1, healsv1.Reversibility_REVERSIBILITY_FORWARD_ONLY,
@@ -119,7 +127,7 @@ func (r *RestartRollout) Describe() *healsv1.RemedyDescriptor {
 }
 
 func (r *RestartRollout) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
-	d, err := deployment(ctx, r.cs, patient, params)
+	d, err := deployment(ctx, r.cs, r.ps, patient, params)
 	if err != nil {
 		return Target{}, err
 	}

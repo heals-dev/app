@@ -18,7 +18,7 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `libs/heal_protocol` | The probe protocol for Elixir: generated messages, conversions, Ed25519 signing, admission checks. |
 | `protocol/` | The language-neutral probe protocol: `.proto` schema, generated Go code, shared conformance vectors. |
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). Its probe streams signals to a local healer in dev. |
-| `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals. |
+| `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals, only in the namespaces `--patients` gives each patient. |
 | `examples/polyglot-shop` | Kubernetes manifests for the services to break and heal; the services live with their SDKs (`checkout` in heals-dev/sdk-go). |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 

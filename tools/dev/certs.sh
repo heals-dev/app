@@ -55,5 +55,5 @@ cat <<HINT
 healer:        HEALS_TLS_CERT=$(pwd)/healer.crt HEALS_TLS_KEY=$(pwd)/healer.key HEALS_TLS_CA=$(pwd)/ca.crt \\
                HEALS_MULTI_PATIENT_PROBES='k8s:*' tools/dev/healer.sh
 BEAM probe:    {HealProbe, ..., healer: "localhost:7443", tls: [certfile: ".../patient-<name>.crt", keyfile: ".../patient-<name>.key", cacertfile: ".../ca.crt"]}
-heal-k8s:      --healer localhost:7443 --tls-cert $(pwd)/probe-k8s.crt --tls-key $(pwd)/probe-k8s.key --tls-ca $(pwd)/ca.crt
+heal-k8s:      --healer localhost:7443 --patients checkout=shop --tls-cert $(pwd)/probe-k8s.crt --tls-key $(pwd)/probe-k8s.key --tls-ca $(pwd)/ca.crt
 HINT

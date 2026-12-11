@@ -1,7 +1,8 @@
 // heal-k8s watches Kubernetes workloads labelled heals.dev/patient=<name> and
-// streams their symptoms to the heals healer.
+// streams their symptoms to the heals healer. --patients says which namespaces
+// each patient lives in: the label counts, and a remedy acts, only there.
 //
-//	heal-k8s --healer 127.0.0.1:7443 --kubeconfig ~/.kube/heals-kind
+//	heal-k8s --healer 127.0.0.1:7443 --kubeconfig ~/.kube/heals-kind --patients "checkout=shop"
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/link"
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/treat"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/watch"
@@ -40,6 +42,8 @@ func main() {
 	tlsServerName := flag.String("tls-server-name", "", "name in the healer's certificate, when --healer is an IP address")
 	healerKeys := flag.String("healer-key", "", "comma-separated public key files of the healer to pin; without them no treatment runs")
 	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
+	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
+		"patients and their namespaces, 'patient=ns[,ns...];...' (default $HEALS_PATIENTS); required")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -47,6 +51,12 @@ func main() {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	ps, err := patients.Parse(*patientSpec)
+	if err != nil {
+		log.Error("--patients", "err", err)
+		os.Exit(2)
+	}
 
 	cfg, err := restConfig(*kubeconfig)
 	if err != nil {
@@ -73,16 +83,16 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs)
+	catalogue := remedy.Catalogue(cs, ps)
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{
 		Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg,
 		Remedies: remedy.Descriptors(catalogue), Treat: exec.Handle,
-	})
+	}, ps)
 	go report(ctx, links, log)
 
-	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer)
+	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
 	if err := watch.Run(ctx, cs, *namespace, func(s detect.Symptom) {
 		log.Info("symptom", "patient", s.Patient, "source", s.Source, "subject", s.Subject, "kind", s.Kind, "reason", s.Reason)
 		links.Emit(s)
@@ -146,6 +156,9 @@ func report(ctx context.Context, links *link.Manager, log *slog.Logger) {
 		case <-t.C:
 			for p, s := range links.Links() {
 				log.Info("link", "patient", p, "status", s.Status, "sent", s.Sent, "buffered", s.Buffered, "pending", s.Pending, "dropped", s.Dropped)
+			}
+			if d := links.Dropped(); len(d) > 0 {
+				log.Info("symptoms ignored", "by_reason", d)
 			}
 		}
 	}
