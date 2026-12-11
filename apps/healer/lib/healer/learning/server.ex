@@ -104,13 +104,19 @@ defmodule Healer.Learning.Server do
     end
   end
 
-  # Learning never takes the healer down: an event that fails is logged.
+  # Learning never takes the healer down: an event that fails is logged,
+  # whether it raised or its query exited (a lost connection, the pool gone).
   defp safely(what, fun) do
     fun.()
   rescue
     e ->
       Logger.error(
         "learning: #{LogText.quoted(what)} failed: #{LogText.quoted(Exception.message(e))}"
+      )
+  catch
+    :exit, reason ->
+      Logger.error(
+        "learning: #{LogText.quoted(what)} failed: #{LogText.quoted(Exception.format_exit(reason))}"
       )
   end
 

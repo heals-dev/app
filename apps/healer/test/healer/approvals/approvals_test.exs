@@ -442,13 +442,26 @@ defmodule Healer.ApprovalsTest do
              Repo.all(from e in IntentEntry, where: e.event == "kill_switch", order_by: e.seq)
   end
 
-  test "the sweep runs on its own when configured" do
-    put_approvals(sweep_ms: 10)
+  test "the sweep runs on its own when configured, and stops when it isn't" do
+    put_approvals(sweep_ms: 60_000)
     send(Healing, :sweep)
-    _ = :sys.get_state(Healing)
+    assert %{sweep: {tag, timer}} = :sys.get_state(Healing)
+    assert is_integer(Process.read_timer(timer))
+
+    # A sweep by hand replaces the pending timer: never two.
+    send(Healing, :sweep)
+    assert %{sweep: {tag2, _}} = :sys.get_state(Healing)
+    assert tag2 != tag
+    refute Process.read_timer(timer)
+
+    # A stale timer message is ignored.
+    send(Healing, {:sweep, tag})
+    assert %{sweep: {^tag2, _}} = :sys.get_state(Healing)
+
+    # Off: nothing left armed to sweep during a later test.
     put_approvals(sweep_ms: nil)
     send(Healing, :sweep)
-    _ = :sys.get_state(Healing)
+    assert %{sweep: nil} = :sys.get_state(Healing)
   end
 
   test "an answer that can't be recorded is an error, not a crash", %{patient: p} do

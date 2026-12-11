@@ -80,6 +80,15 @@ defmodule Healer.Healing.Contract.Watch do
       )
 
       {[], s}
+  catch
+    # A query that exits (a lost connection, the pool gone) fails the round
+    # too, never the watch.
+    :exit, reason ->
+      Logger.warning(
+        "healer: contract watch round failed: #{LogText.quoted(Exception.format_exit(reason))}"
+      )
+
+      {[], s}
   end
 
   defp patient(patient, now, repeat, s, {sent, last}) do

@@ -75,18 +75,38 @@ defmodule Healer.DataCase do
   end
 
   # Incident processes and treatment executors outlive the test that started
-  # them. Stop them, then let the intent log finish any write already asked
-  # for, before the sandbox owner goes: a query in flight when it does fails
-  # in a later test.
+  # them. Stop them, then let the shared servers finish any work already
+  # asked for, before the sandbox owner goes: a query in flight when it does
+  # fails in a later test.
+  #
+  # Each process is suspended before it is stopped: `:sys.suspend/1` returns
+  # once the callback it is in has returned, so it never dies holding the
+  # sandbox connection. One that did (killed mid-query) would make the
+  # ownership proxy shut the connection down ("client ... exited") and every
+  # process waiting for it, such as Healer.Healing in a sweep, would exit too.
   defp stop_incidents do
     for sup <- [Healer.IncidentSupervisor, Healer.ExecutorSupervisor],
-        {_, pid, _, _} <- DynamicSupervisor.which_children(sup) do
+        {_, pid, _, _} <- DynamicSupervisor.which_children(sup),
+        is_pid(pid) do
+      quiesce(pid)
       DynamicSupervisor.terminate_child(sup, pid)
     end
 
-    for name <- [Healer.Healing.IntentLog, Healer.Healing, Healer.Learning.Server],
+    for name <- [
+          Healer.Healing.IntentLog,
+          Healer.Healing,
+          Healer.Learning.Server,
+          Healer.Healing.Contract.Watch
+        ],
         pid = Process.whereis(name),
         do: :sys.get_state(pid)
+  end
+
+  # Gone already, or stuck past the timeout in a callback: stop it anyway.
+  defp quiesce(pid) do
+    :sys.suspend(pid, 5_000)
+  catch
+    :exit, _ -> :ok
   end
 
   defp sleep_then(ms, fun) do

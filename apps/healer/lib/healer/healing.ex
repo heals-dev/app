@@ -196,8 +196,7 @@ defmodule Healer.Healing do
       __MODULE__
     )
 
-    schedule_sweep()
-    {:ok, %{}}
+    {:ok, schedule_sweep(%{sweep: nil})}
   end
 
   # Coalescing: each signal updates its incident, but the healer only needs
@@ -255,27 +254,46 @@ defmodule Healer.Healing do
 
   def handle_cast({:incident, _closed}, s), do: {:noreply, s}
 
+  # The approvals sweep. One timer at most: a sweep run by hand (`:sweep`)
+  # replaces the pending one, and a timer message whose ref is not the
+  # current one (cancelled, or from before a config change) is ignored, so
+  # turning `sweep_ms` off stops the sweeps for good.
   @impl true
-  def handle_info(:sweep, s) do
+  def handle_info(:sweep, s), do: {:noreply, sweep(s)}
+  def handle_info({:sweep, tag}, %{sweep: {tag, _timer}} = s), do: {:noreply, sweep(s)}
+  def handle_info({:sweep, _stale}, s), do: {:noreply, s}
+
+  defp sweep(s) do
     safely(&Approvals.sweep/0)
-    schedule_sweep()
-    {:noreply, s}
+    schedule_sweep(s)
   end
 
-  defp schedule_sweep do
+  defp schedule_sweep(s) do
+    with {_tag, timer} <- s.sweep, do: Process.cancel_timer(timer)
+
     case Application.get_env(:healer, :approvals, [])[:sweep_ms] do
-      ms when is_integer(ms) and ms > 0 -> Process.send_after(self(), :sweep, ms)
-      _ -> :ok
+      ms when is_integer(ms) and ms > 0 ->
+        tag = make_ref()
+        %{s | sweep: {tag, Process.send_after(self(), {:sweep, tag}, ms)}}
+
+      _ ->
+        %{s | sweep: nil}
     end
   end
 
   # An answer that can't be recorded is the caller's error, never a crash of
   # this process (a restart would interrupt every treatment in flight).
+  # A query that exits (its connection lost, the pool gone) is the same: a
+  # sweep that fails is logged and the next one runs as usual.
   defp safely(fun) do
     fun.()
   rescue
     e ->
       Logger.error("healer: approvals: #{LogText.quoted(Exception.message(e))}")
+      {:error, :not_recorded}
+  catch
+    :exit, reason ->
+      Logger.error("healer: approvals: #{LogText.quoted(Exception.format_exit(reason))}")
       {:error, :not_recorded}
   end
 
