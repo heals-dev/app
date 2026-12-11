@@ -1,0 +1,342 @@
+defmodule Heals.CLITest do
+  use ExUnit.Case, async: true
+
+  alias Heals.{CLI, HTTP}
+
+  @hash String.duplicate("ab", 48)
+  @env %{"HEALS_TOKEN" => "heals_tok", "HEALS_URL" => "http://127.0.0.1:7490"}
+
+  @request %{
+    "id" => "11111111-1111-1111-1111-111111111111",
+    "patient" => "checkout",
+    "state" => "pending",
+    "level" => 3,
+    "reversible" => false,
+    "required" => 2,
+    "remaining" => 1,
+    "steps_hash" => @hash,
+    "expires_at" => "2026-12-12T10:00:00Z",
+    "steps" => [
+      %{
+        "remedy" => "purge",
+        "params" => %{"queue" => "orders"},
+        "reversibility" => "forward_only",
+        "level" => 3,
+        "blast_radius" => "application"
+      }
+    ],
+    "incident" => %{"id" => "i1", "kind" => "crash", "source" => "orders", "signal_count" => 4},
+    "verdict" => %{"verdict" => "degraded"},
+    "proposer" => %{"origin" => "runbook", "runbook" => "checkout/purge"},
+    "gate" => %{"decision" => "approve", "why" => "needs_approval"},
+    "decisions" => [
+      %{
+        "approver" => "carol",
+        "decision" => "approve",
+        "channel" => "webhook:oncall",
+        "at" => "t",
+        "reason" => "ok"
+      },
+      %{"approver" => "dan", "decision" => "deny", "channel" => "api", "at" => "t"}
+    ],
+    "timeline" => [
+      %{"seq" => 1, "event" => "proposed"},
+      %{"seq" => 2, "event" => "approval_requested"}
+    ]
+  }
+
+  # A fake HTTP function: answers from `answers` (path => {status, body}) and
+  # tells the test what was sent.
+  defp http(answers) do
+    me = self()
+
+    fn method, url, headers, body, opts ->
+      send(me, {:sent, method, url, headers, body && JSON.decode!(body), opts})
+      path = path(url)
+
+      case Map.get(answers, {method, path}) do
+        {status, body} -> {:ok, status, text(body)}
+        nil -> {:error, "no answer for #{method} #{path}"}
+      end
+    end
+  end
+
+  defp text(body) when is_binary(body), do: body
+  defp text(body), do: JSON.encode!(body)
+
+  defp path(url) do
+    uri = URI.parse(url)
+    uri.path <> if(uri.query, do: "?" <> uri.query, else: "")
+  end
+
+  defp run(argv, answers, env \\ @env), do: CLI.run(argv, env, http(answers))
+
+  test "main prints, and halts with 1 on an error" do
+    import ExUnit.CaptureIO
+    assert capture_io(fn -> CLI.main(["help"]) end) =~ "usage: heals"
+
+    assert capture_io(:stderr, fn ->
+             CLI.main(["bogus", "--nope"], fn code -> send(self(), {:halt, code}) end)
+           end) =~ "unknown option"
+
+    assert_received {:halt, 1}
+  end
+
+  test "an answer the CLI doesn't know is printed as it is" do
+    id = @request["id"]
+    answers = %{{:post, "/v1/approvals/#{id}/deny"} => {200, %{"state" => "odd"}}}
+    assert {:ok, ~s({"state":"odd"})} = run(["deny", id, "--reason", "x"], answers)
+
+    reversible = %{@request | "reversible" => true}
+    answers = %{{:get, "/v1/approvals"} => {200, %{"approvals" => [reversible]}}}
+    assert {:ok, line} = run(["approvals"], answers)
+    assert line =~ "level 3 reversible"
+  end
+
+  test "help and usage" do
+    assert {:ok, "usage" <> _} = run([], %{})
+    assert {:ok, "usage" <> _} = run(["help"], %{})
+    assert {:ok, "usage" <> _} = run(["--help"], %{})
+    assert {:error, "unknown option --token" <> _} = run(["whoami", "--token", "x"], %{})
+    assert {:error, "usage" <> _} = run(["bogus"], %{})
+  end
+
+  test "the token comes from a file or the environment, never argv" do
+    assert {:error, "no token" <> _} = run(["whoami"], %{}, %{})
+    dir = System.tmp_dir!() |> Path.join("heals-cli-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    file = Path.join(dir, "token")
+    File.write!(file, "heals_fromfile\n")
+    File.chmod!(file, 0o600)
+    me = %{{:get, "/v1/whoami"} => {200, %{"id" => "alice", "name" => "Alice", "roles" => []}}}
+
+    assert {:ok, "alice (Alice)" <> _} = run(["whoami", "--token-file", file], me, %{})
+    assert_received {:sent, :get, "https://localhost:7490/v1/whoami", headers, nil, _}
+    assert {"authorization", "Bearer heals_fromfile"} in headers
+
+    File.chmod!(file, 0o644)
+    assert {:ok, "warning: " <> _} = run(["whoami"], me, %{"HEALS_TOKEN_FILE" => file})
+
+    File.write!(file, "  \n")
+    assert {:error, "the token file is empty" <> _} = run(["whoami", "--token-file", file], me)
+
+    assert {:error, "can't read the token file" <> _} =
+             run(["whoami", "--token-file", dir <> "/no"], me)
+  end
+
+  test "approvals lists, filtered by patient" do
+    answers = %{
+      {:get, "/v1/approvals"} => {200, %{"approvals" => [@request]}},
+      {:get, "/v1/approvals?patient=check+out"} => {200, %{"approvals" => []}}
+    }
+
+    assert {:ok, line} = run(["approvals"], answers)
+    assert line =~ "checkout  level 3 forward-only  purge  approvals 1/2"
+
+    assert {:ok, "No pending approval requests."} =
+             run(["approvals", "--patient", "check out"], answers)
+
+    assert {:ok, json} = run(["approvals", "--json"], answers)
+    assert %{"approvals" => [_]} = JSON.decode!(json)
+  end
+
+  test "show prints the request in full" do
+    answers = %{{:get, "/v1/approvals/#{@request["id"]}"} => {200, @request}}
+    assert {:ok, text} = run(["show", @request["id"]], answers)
+
+    for part <- [
+          "patient      checkout",
+          "purge {\"queue\":\"orders\"}",
+          "forward_only, level 3, blast radius application",
+          "steps hash   #{@hash}",
+          "approvals    1 of 2",
+          "approved by carol via webhook:oncall at t: ok",
+          "denied by   dan via api",
+          "1 proposed, 2 approval_requested"
+        ],
+        do: assert(text =~ part, part)
+
+    assert {:ok, json} = run(["show", @request["id"], "--json"], answers)
+    assert JSON.decode!(json)["id"] == @request["id"]
+  end
+
+  test "approve sends the hash of the steps it shows" do
+    id = @request["id"]
+
+    answers = %{
+      {:get, "/v1/approvals/#{id}"} => {200, @request},
+      {:post, "/v1/approvals/#{id}/approve"} => {200, %{"state" => "pending", "remaining" => 1}}
+    }
+
+    assert {:ok, text} = run(["approve", id, "--reason", "fine"], answers)
+    assert text =~ "Approving:\n  step 1       purge"
+    assert text =~ "steps hash #{@hash}"
+    assert text =~ "Recorded: 1 more approval(s) needed."
+    assert_received {:sent, :post, _, _, %{"steps_hash" => @hash, "reason" => "fine"}, _}
+
+    assert {:ok, ~s({"remaining":1,"state":"pending"})} = run(["approve", id, "--json"], answers)
+    assert_received {:sent, :post, _, _, body, _}
+    refute Map.has_key?(body, "reason")
+
+    # Pinned to what was shown earlier.
+    assert {:error, "the request's steps changed" <> _} =
+             run(["approve", id, "--steps-hash", String.duplicate("0", 96)], answers)
+
+    assert {:ok, _} = run(["approve", id, "--steps-hash", @hash], answers)
+
+    approved =
+      Map.put(answers, {:post, "/v1/approvals/#{id}/approve"}, {200, %{"state" => "approved"}})
+
+    assert {:ok, text} = run(["approve", id], approved)
+    assert text =~ "Approved: the treatment starts now."
+  end
+
+  test "deny needs a reason" do
+    id = @request["id"]
+    answers = %{{:post, "/v1/approvals/#{id}/deny"} => {200, %{"state" => "denied"}}}
+    assert {:error, "deny needs --reason"} = run(["deny", id], answers)
+
+    assert {:ok, "Denied: the treatment will not run."} =
+             run(["deny", id, "--reason", "no"], answers)
+
+    assert_received {:sent, :post, _, _, %{"reason" => "no"}, _}
+    assert {:ok, ~s({"state":"denied"})} = run(["deny", id, "--reason", "no", "--json"], answers)
+  end
+
+  test "ids are path segments, nothing more" do
+    assert {:error, _} = run(["show", "../whoami"], %{})
+    assert_received {:sent, :get, url, _, _, _}
+    assert url == "http://127.0.0.1:7490/v1/approvals/..%2Fwhoami"
+  end
+
+  test "refusals are explained" do
+    id = @request["id"]
+
+    for {status, code, text} <- [
+          {401, "unauthorized", "the token was not accepted"},
+          {403, "self_approval", "someone else must approve"},
+          {409, "stale_steps", "the steps changed"},
+          {410, "expired", "nothing was applied"},
+          {409, "not_pending:approved", "not_pending:approved"}
+        ] do
+      answers = %{{:get, "/v1/approvals/#{id}"} => {status, %{"error" => code}}}
+      assert {:error, msg} = run(["show", id], answers)
+      assert msg == "refused (#{status}): " <> msg_tail(msg)
+      assert msg =~ text
+    end
+
+    assert {:error, "refused (429): too many requests" <> _} =
+             run(["show", id], %{{:get, "/v1/approvals/#{id}"} => {429, "slow down"}})
+
+    assert {:error, "refused (500): http_500"} =
+             run(["show", id], %{{:get, "/v1/approvals/#{id}"} => {500, "oops"}})
+
+    assert {:error, "the healer's answer is not JSON"} =
+             run(["show", id], %{{:get, "/v1/approvals/#{id}"} => {200, "<html>"}})
+  end
+
+  defp msg_tail(msg), do: msg |> String.split(": ", parts: 2) |> List.last()
+
+  test "whoami and the kill switch" do
+    answers = %{
+      {:get, "/v1/whoami"} =>
+        {200,
+         %{
+           "id" => "boss",
+           "name" => "Boss",
+           "roles" => [%{"scope" => "*", "role" => "kill_switch"}],
+           "kill_switch" => true
+         }},
+      {:post, "/v1/kill-switch"} => {200, %{"kill_switch" => false}}
+    }
+
+    assert {:ok, text} = run(["whoami"], answers)
+    assert text =~ "roles: *=kill_switch" and text =~ "kill switch: on"
+    assert {:ok, json} = run(["whoami", "--json"], answers)
+    assert JSON.decode!(json)["id"] == "boss"
+    assert {:ok, "Kill switch off."} = run(["kill-switch", "off"], answers)
+    assert_received {:sent, :post, _, _, %{"on" => false}, _}
+    assert {:error, "usage" <> _} = run(["kill-switch", "maybe"], answers)
+  end
+
+  test "the CA and URL travel to the HTTP function" do
+    env = Map.merge(@env, %{"HEALS_CA" => "/ca.pem", "HEALS_URL" => "https://h:1/"})
+    _ = CLI.run(["whoami"], env, http(%{}))
+    assert_received {:sent, :get, "https://h:1/v1/whoami", _, nil, [ca: "/ca.pem"]}
+    _ = CLI.run(["whoami", "--url", "https://x", "--ca", "/b.pem"], env, http(%{}))
+    assert_received {:sent, :get, "https://x/v1/whoami", _, nil, [ca: "/b.pem"]}
+  end
+
+  describe "HTTP" do
+    test "https needs a CA file and verifies against it" do
+      assert {:error, "https needs" <> _} = HTTP.ssl_opts("https://h:1", nil)
+      assert {:error, "CA file not found" <> _} = HTTP.ssl_opts("https://h:1", "/nope.pem")
+      ca = Path.join(System.tmp_dir!(), "heals-cli-ca-#{System.unique_integer([:positive])}.pem")
+      File.write!(ca, "")
+      on_exit(fn -> File.rm(ca) end)
+
+      assert {:ok, opts} = HTTP.ssl_opts("https://healer.internal:7490", ca)
+      assert opts[:verify] == :verify_peer and opts[:versions] == [:"tlsv1.3"]
+      assert opts[:supported_groups] == [:secp384r1mlkem1024, :mlkem1024]
+      assert opts[:server_name_indication] == ~c"healer.internal"
+      assert {:ok, ip} = HTTP.ssl_opts("https://127.0.0.1:7490", ca)
+      assert ip[:server_name_indication] == :disable
+    end
+
+    test "plain http only to loopback" do
+      assert {:ok, []} = HTTP.ssl_opts("http://127.0.0.1:1", nil)
+      assert {:ok, []} = HTTP.ssl_opts("http://localhost:1", nil)
+      assert {:ok, []} = HTTP.ssl_opts("http://[::1]:1", nil)
+      assert {:error, "plain http only" <> _} = HTTP.ssl_opts("http://10.0.0.1:1", nil)
+      assert {:error, "the healer URL" <> _} = HTTP.ssl_opts("ftp://x", nil)
+      assert HTTP.loopback?("127.1.2.3")
+      assert HTTP.loopback?("0:0:0:0:0:0:0:1")
+      refute HTTP.loopback?("example.com")
+    end
+
+    test "a real request over loopback" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listen)
+
+      server =
+        Task.async(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          {:ok, req} = :gen_tcp.recv(sock, 0, 5_000)
+          body = ~s({"ok":true})
+
+          :gen_tcp.send(
+            sock,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+              body
+          )
+
+          :gen_tcp.close(sock)
+          req
+        end)
+
+      assert {:ok, 200, ~s({"ok":true})} =
+               HTTP.request(
+                 :post,
+                 "http://127.0.0.1:#{port}/v1/x",
+                 [{"authorization", "Bearer t"}],
+                 "{}",
+                 []
+               )
+
+      req = Task.await(server)
+      assert req =~ "POST /v1/x HTTP/1.1"
+      assert req =~ "authorization: Bearer t"
+      :gen_tcp.close(listen)
+
+      assert {:error, "could not reach the healer" <> _} =
+               HTTP.request(:get, "http://127.0.0.1:#{port}/v1/x", [], nil, [])
+
+      assert {:error, "https needs" <> _} =
+               HTTP.request(:get, "https://127.0.0.1:1/", [], nil, [])
+    end
+  end
+end
