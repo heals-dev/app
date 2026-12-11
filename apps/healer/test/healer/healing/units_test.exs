@@ -165,6 +165,28 @@ defmodule Healer.Healing.UnitsTest do
       Repo.query!("ALTER TABLE intent_log ENABLE TRIGGER USER")
     end
 
+    test "probe-sent strings with NUL or invalid UTF-8 are stored cleaned; the log keeps running" do
+      pid = Process.whereis(IntentLog)
+      detail = "bad" <> <<0>> <> "bytes" <> <<0xFF, 0xFE>> <> String.duplicate("x", 5_000)
+
+      {:ok, e} =
+        IntentLog.append(nil, "step_result", %{
+          "detail" => detail,
+          "nested" => [%{("k" <> <<0>>) => "v" <> <<0>>}],
+          "odd" => {:a, self()}
+        })
+
+      stored = Repo.get_by!(IntentEntry, seq: e.seq)
+      assert stored.data["detail"] =~ "bad\uFFFDbytes\uFFFD"
+      refute stored.data["detail"] =~ <<0>>
+      assert String.length(stored.data["detail"]) == 2_000
+      assert [%{"k\uFFFD" => "v\uFFFD"}] = stored.data["nested"]
+      assert is_binary(stored.data["odd"])
+      assert :ok = IntentLog.verify()
+      assert Process.whereis(IntentLog) == pid
+      assert {:ok, _} = IntentLog.append(nil, "applied", %{step: 0})
+    end
+
     test "the database refuses to change or remove entries" do
       {:ok, a} = IntentLog.append(nil, "proposed", %{})
 

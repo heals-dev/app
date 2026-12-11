@@ -135,12 +135,18 @@ defmodule Healer.Healing.IntentLog do
 
   @impl true
   def handle_call({:append, treatment_id, event, data}, _from, state) do
+    {:reply, insert(treatment_id, event, data), state}
+  end
+
+  # One process writes the log for every treatment, so an entry that can't be
+  # written is an error for its caller, never a crash of the log.
+  defp insert(treatment_id, event, data) do
     {prev, seq} = last()
 
     entry = %IntentEntry{
       seq: seq + 1,
       treatment_id: treatment_id,
-      event: event,
+      event: clean(event),
       data: stringify(data),
       at: DateTime.utc_now(),
       prev_hash: prev,
@@ -153,7 +159,14 @@ defmodule Healer.Healing.IntentLog do
          do:
            Logger.info("intent log head seq=#{e.seq} hash=#{Base.encode16(e.hash, case: :lower)}")
 
-    {:reply, reply, state}
+    reply
+  rescue
+    e ->
+      Logger.error(
+        "intent log: entry not written: #{Exception.message(e) |> String.slice(0, 200)}"
+      )
+
+      {:error, :not_written}
   end
 
   # Read from the database each time: the log may have been appended to by a
@@ -185,11 +198,29 @@ defmodule Healer.Healing.IntentLog do
   defp sorted(list) when is_list(list), do: Enum.map(list, &sorted/1)
   defp sorted(other), do: other
 
-  defp stringify(%{} = map), do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)
+  # Entry data can carry strings a probe sent (a treatment result's detail):
+  # every string is made storable (valid UTF-8, no NUL, which Postgres text
+  # refuses) and capped, keys included.
+  defp stringify(%{} = map),
+    do: Map.new(map, fn {k, v} -> {clean(to_string(k)), stringify(v)} end)
+
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
 
   defp stringify(atom) when is_atom(atom) and atom not in [nil, true, false],
-    do: Atom.to_string(atom)
+    do: clean(Atom.to_string(atom))
 
-  defp stringify(other), do: other
+  defp stringify(s) when is_binary(s), do: clean(s)
+  defp stringify(n) when is_number(n) or is_boolean(n) or is_nil(n), do: n
+  defp stringify(other), do: clean(inspect(other, limit: 20))
+
+  @max_string 2_000
+
+  @doc false
+  @spec clean(binary()) :: binary()
+  def clean(s) when is_binary(s) do
+    s
+    |> String.replace_invalid("\uFFFD")
+    |> String.replace(<<0>>, "\uFFFD")
+    |> String.slice(0, @max_string)
+  end
 end
