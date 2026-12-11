@@ -38,21 +38,32 @@ defmodule Healer.Ingest.OTLP do
 
   def traces(_), do: {[], 0}
 
+  # A resource's attributes are converted once, then shared by all its records:
+  # converting them per record would cost attributes × records.
   defp collect(resources, scopes_key, items_key, fun) do
     {signals, skipped} =
-      for resource <- resources,
-          scope <- List.wrap(resource[scopes_key]),
-          item <- List.wrap(scope[items_key]),
-          reduce: {[], 0} do
-        {acc, skipped} ->
-          case fun.(item, attrs(get_in(resource, ["resource", "attributes"]))) do
-            {:ok, s} -> {[s | acc], skipped}
-            _ -> {acc, skipped + 1}
-          end
-      end
+      Enum.reduce(resources, {[], 0}, fn resource, acc ->
+        resource_attrs = attrs(resource_attributes(resource))
+
+        for scope <- List.wrap(map_get(resource, scopes_key)),
+            item <- List.wrap(map_get(scope, items_key)),
+            reduce: acc do
+          {acc, skipped} ->
+            case fun.(item, resource_attrs) do
+              {:ok, s} -> {[s | acc], skipped}
+              _ -> {acc, skipped + 1}
+            end
+        end
+      end)
 
     {Enum.reverse(signals), skipped}
   end
+
+  defp resource_attributes(%{"resource" => %{"attributes" => list}}), do: list
+  defp resource_attributes(_), do: nil
+
+  defp map_get(%{} = m, key), do: Map.get(m, key)
+  defp map_get(_, _), do: nil
 
   defp log_signal(record, resource) do
     with {:ok, patient, service} <- identity(resource),

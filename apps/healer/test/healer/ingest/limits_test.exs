@@ -29,7 +29,10 @@ defmodule Healer.Ingest.LimitsTest do
     import Bitwise
 
     # A length-delimited field (wire type 2).
-    defp ld(field, inner), do: <<field <<< 3 ||| 2, byte_size(inner)>> <> inner
+    defp ld(field, inner), do: <<field <<< 3 ||| 2>> <> uvarint(byte_size(inner)) <> inner
+
+    defp uvarint(n) when n < 128, do: <<n>>
+    defp uvarint(n), do: <<1::1, n &&& 127::7>> <> uvarint(n >>> 7)
 
     test "counts resources, scopes and records; other fields are skipped" do
       # One resource holding one scope holding two records: 4 items.
@@ -39,19 +42,73 @@ defmodule Healer.Ingest.LimitsTest do
       other = <<3 <<< 3 ||| 0, 150, 1, 4 <<< 3 ||| 1, 0::64, 5 <<< 3 ||| 5, 0::32>>
       body = ld(1, resource) <> other
 
-      assert :ok = Limits.check_otlp(body, 4)
-      assert {:error, "OTLP request has more than 3 items"} = Limits.check_otlp(body, 3)
+      assert :ok = Limits.check_otlp(:logs, body, max_items: 4)
+
+      assert {:error, "OTLP request has more than 3 items"} =
+               Limits.check_otlp(:logs, body, max_items: 3)
     end
 
     test "malformed wire data is an error, never a crash" do
-      assert :error = Limits.check_otlp(<<0x0A, 10, 1, 2>>)
-      assert :error = Limits.check_otlp(<<3 <<< 3 ||| 3>>)
+      assert :error = Limits.check_otlp(:logs, <<0x0A, 10, 1, 2>>)
+      assert :error = Limits.check_otlp(:logs, <<3 <<< 3 ||| 3>>)
 
       assert :error =
-               Limits.check_otlp(<<0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF>>)
+               Limits.check_otlp(
+                 :logs,
+                 <<0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF>>
+               )
 
-      assert :error = Limits.check_otlp(<<4 <<< 3 ||| 1, 0::16>>)
-      assert :ok = Limits.check_otlp(<<>>)
+      assert :error = Limits.check_otlp(:logs, <<4 <<< 3 ||| 1, 0::16>>)
+      assert :ok = Limits.check_otlp(:logs, <<>>)
+    end
+
+    # One log record holding the given fields.
+    defp record(fields), do: ld(1, ld(2, ld(2, fields)))
+
+    test "attributes count against the element budget, not only records" do
+      # One record with 50 attributes, each a key and a string value.
+      attr = ld(1, "k") <> ld(2, ld(1, "v"))
+      body = record(String.duplicate(ld(6, attr), 50))
+
+      # 3 items + 50 attributes + 50 values = 103 elements.
+      assert :ok = Limits.check_otlp(:logs, body, max_elements: 103)
+
+      assert {:error, "OTLP request has more than 102 elements"} =
+               Limits.check_otlp(:logs, body, max_elements: 102)
+    end
+
+    test "nested array and kvlist values count and are bounded in depth" do
+      # body = AnyValue whose array holds an AnyValue whose kvlist holds a
+      # KeyValue whose value is an AnyValue: nested n times.
+      nest = fn n ->
+        Enum.reduce(1..n, ld(1, "x"), fn _, inner -> ld(5, ld(1, ld(6, ld(1, ld(2, inner))))) end)
+      end
+
+      # request > resource_logs > scope_logs > log_record > body (AnyValue): depth 4.
+      shallow = record(ld(5, nest.(2)))
+      assert :ok = Limits.check_otlp(:logs, shallow)
+
+      deep = record(ld(5, nest.(10)))
+
+      assert {:error, "OTLP request nested deeper than 32"} =
+               Limits.check_otlp(:logs, deep)
+
+      assert {:error, "OTLP request has more than 20 elements"} =
+               Limits.check_otlp(:logs, record(ld(5, nest.(5))), max_elements: 20, max_depth: 100)
+    end
+
+    test "span attributes, events and links count" do
+      kv = ld(1, "k") <> ld(2, ld(1, "v"))
+      event = ld(3, kv)
+      link = ld(4, kv)
+      span = ld(9, kv) <> ld(11, event) <> ld(13, link) <> ld(15, ld(2, "msg"))
+      body = ld(1, ld(2, ld(2, span)))
+
+      # 3 items; span: attribute (2), event (1 + 2), link (1 + 2), status (1).
+      assert :ok = Limits.check_otlp(:traces, body, max_elements: 12)
+
+      assert {:error, "OTLP request has more than 11 elements"} =
+               Limits.check_otlp(:traces, body, max_elements: 11)
     end
   end
 

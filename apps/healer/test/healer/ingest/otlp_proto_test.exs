@@ -182,8 +182,8 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert conn.resp_body =~ "more than 10000 items"
     assert Incidents.for_patient(p) == []
 
-    assert :ok = Limits.check_otlp(ExportLogsServiceRequest.encode(logs(p)))
-    assert :error = Limits.check_otlp(<<0xFF, 0xFF, 0xFF>>)
+    assert :ok = Limits.check_otlp(:logs, ExportLogsServiceRequest.encode(logs(p)))
+    assert :error = Limits.check_otlp(:logs, <<0xFF, 0xFF, 0xFF>>)
   end
 
   test "deeply nested or huge JSON is refused before it is decoded" do

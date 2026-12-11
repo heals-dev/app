@@ -155,6 +155,33 @@ defmodule Healer.Ingest.ParsersTest do
 
       assert DateTime.diff(DateTime.utc_now(), s.at) < 5
     end
+
+    test "each resource keeps its own identity; its attributes are converted once, not per record" do
+      two = %{
+        "resourceLogs" => [
+          %{
+            "resource" => resource([{"service.name", "a"}]),
+            "scopeLogs" => [%{"logRecords" => [@error, @error]}]
+          },
+          %{"resource" => resource([{"service.name", "b"}]), "scopeLogs" => "not a list"},
+          %{
+            "resource" => resource([{"service.name", "c"}]),
+            "scopeLogs" => [%{"logRecords" => [@error]}]
+          }
+        ]
+      }
+
+      {signals, 0} = OTLP.logs(two)
+      assert Enum.map(signals, & &1.patient) == ["a", "a", "c"]
+
+      # 4000 resource attributes x 2000 records: converted per record this is
+      # 8 million conversions; converted once it takes milliseconds.
+      big = resource([{"service.name", "big"} | Enum.map(1..4000, &{"attr.#{&1}", "v"})])
+      records = List.duplicate(%{@error | "attributes" => []}, 2000)
+      {micros, {out, 0}} = :timer.tc(fn -> OTLP.logs(logs(big, records)) end)
+      assert length(out) == 2000
+      assert micros < 1_000_000
+    end
   end
 
   describe "OTLP traces" do

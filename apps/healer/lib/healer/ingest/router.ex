@@ -157,7 +157,7 @@ defmodule Healer.Ingest.Router do
 
   # Counted on the wire before anything is built (Healer.Ingest.Limits).
   defp otlp_decode(:protobuf, kind, body) do
-    with :ok <- Limits.check_otlp(body),
+    with :ok <- Limits.check_otlp(kind, body),
          {:ok, export} <- OTLPProto.decode(kind, body) do
       {:ok, export}
     else
