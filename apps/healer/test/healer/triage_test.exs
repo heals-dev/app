@@ -594,6 +594,21 @@ defmodule Healer.TriageTest do
       assert {:ok, ^id} = Triage.ingest(small)
     end
 
+    test "strings and keys are cut by bytes, not graphemes; other keys and data kept or dropped",
+         %{patient: p} do
+      # One grapheme of 200 KB: a base character and combining marks.
+      huge = "a" <> String.duplicate("\u0301", 100_000)
+      {:ok, s} = Triage.normalize(signal(p, %{data: %{huge => huge, :n => 1, "v" => [huge]}}))
+      [key] = s.data |> Map.keys() |> Enum.filter(&(is_binary(&1) and &1 != "v"))
+      assert byte_size(key) <= 255 and String.valid?(key)
+      assert byte_size(s.data[key]) <= 4_096 and String.valid?(s.data[key])
+      assert s.data[:n] == 1
+      bounded!(s.data)
+
+      {:ok, s} = Triage.normalize(%{signal(p) | data: [1, 2]})
+      assert s.data == %{}
+    end
+
     test "a sender can't forge the marker", %{patient: p} do
       {:ok, s} = Triage.normalize(signal(p, %{data: %{"_truncated" => "no", "a" => 1}}))
       assert s.data == %{"a" => 1}

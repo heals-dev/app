@@ -53,8 +53,6 @@ defmodule Healer.LogText do
   defp cut(bin, n) when byte_size(bin) <= n, do: bin
   defp cut(bin, n), do: binary_part(bin, 0, boundary(bin, n))
 
-  defp boundary(_bin, 0), do: 0
-
   defp boundary(bin, n) do
     case :binary.at(bin, n) do
       b when Bitwise.band(b, 0xC0) == 0x80 -> boundary(bin, n - 1)
