@@ -1,0 +1,115 @@
+# The healer for the polyglot playground. tools/dev/playground.sh runs it in
+# apps/healer as `mix run --no-start <this file>`: the config (config.exs,
+# runtime.exs and the environment the script sets) is loaded, then this file
+# swaps in the shop's runbooks, starts the healer, and logs each probe session
+# as it opens or closes, with the principal its certificate proved.
+#
+# Every runbook names its executor and its senders as exact principals:
+# "patient:<name>" is only the service's own SDK or BEAM probe, with the
+# certificate for spiffe://heals.dev/patient/<name>; "probe:k8s" is only
+# heal-k8s, with the certificate for spiffe://heals.dev/probe/k8s. So the
+# checkout app can't make heal-k8s roll back its own deployment, and
+# heal-k8s's reports can't trigger the app's circuit breaker.
+require Logger
+
+runbooks = [
+  %{
+    name: "checkout/payment_gateway_down",
+    patient: "checkout",
+    kind: "crash",
+    source: "payments-gateway",
+    executor: "patient:checkout",
+    senders: ["patient:checkout"],
+    reason: "checkout's payment gateway is failing: open the circuit to the fallback queue.",
+    steps: [%{remedy: "open_circuit", params: %{}}]
+  },
+  %{
+    name: "checkout/crash_loop_after_deploy",
+    patient: "checkout",
+    kind: "crash",
+    source: "deployment/checkout",
+    executor: "probe:k8s",
+    senders: ["probe:k8s"],
+    reason: "checkout is crash-looping after a deploy: return it to its previous revision.",
+    steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
+  },
+  %{
+    name: "payments/poison_message",
+    patient: "payments",
+    kind: "crash",
+    source: "payments-consumer",
+    executor: "patient:payments",
+    senders: ["patient:payments"],
+    reason: "A poison payment blocks the queue: quarantine it.",
+    steps: [%{remedy: "quarantine_message", params: %{}}]
+  },
+  %{
+    name: "notifications/bad_config",
+    patient: "notifications",
+    kind: "crash",
+    source: "notifications-sender",
+    executor: "patient:notifications",
+    senders: ["patient:notifications"],
+    reason: "Every send fails since a config push: put the last known-good config back.",
+    steps: [%{remedy: "revert_config", params: %{}}]
+  },
+  %{
+    name: "orders/orders_gave_up",
+    patient: "orders",
+    kind: "supervisor_gave_up",
+    source: "Elixir.PatientZero.Orders.Supervisor",
+    executor: "patient:orders",
+    senders: ["patient:orders"],
+    reason: "The orders supervisor gave up: quarantine the poison order, restart the subtree.",
+    steps: [
+      %{remedy: "quarantine_message", params: %{}},
+      %{
+        remedy: "restart_child",
+        params: %{"supervisor" => "Elixir.Orders.Supervisor", "child" => "{{source}}"}
+      }
+    ]
+  }
+]
+
+Application.put_env(:healer, :runbooks, runbooks)
+{:ok, _} = Application.ensure_all_started(:healer)
+
+link = Application.get_env(:healer, :probe_link)
+
+Logger.info(
+  "playground: healer up on #{:inet.ntoa(link[:ip])}:#{link[:port]}, " <>
+    "tls: #{link[:tls] != nil}, runbooks: #{Enum.map_join(runbooks, ", ", & &1.name)}"
+)
+
+# Probe sessions as they come and go, by the principal each certificate
+# proved: "patient:<name>" or "probe:<id>" over mutual TLS; a plaintext
+# loopback probe would show as "loopback:<name>".
+sessions = fn ->
+  Healer.SessionRegistry
+  |> Registry.select([{{:"$1", :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+  |> MapSet.new(fn {patient, m} ->
+    {patient, m.principal, m.probe_kind, Enum.sort(m.remedies), m.session_id}
+  end)
+end
+
+watch = fn watch, seen ->
+  Process.sleep(1_000)
+  now = sessions.()
+
+  for {patient, principal, kind, remedies, id} <- MapSet.difference(now, seen) do
+    Logger.info(
+      "playground: session up patient=#{patient} principal=#{principal} probe=#{kind} " <>
+        "remedies=#{Enum.join(remedies, ",")} session=#{String.slice(id, 0, 8)}"
+    )
+  end
+
+  for {patient, principal, _, _, id} <- MapSet.difference(seen, now) do
+    Logger.info(
+      "playground: session down patient=#{patient} principal=#{principal} session=#{String.slice(id, 0, 8)}"
+    )
+  end
+
+  watch.(watch, now)
+end
+
+watch.(watch, MapSet.new())
