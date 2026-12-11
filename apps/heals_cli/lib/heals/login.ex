@@ -186,7 +186,8 @@ defmodule Heals.Login do
     with {:ok, doc} <- get(deps, url, ca) do
       cond do
         doc["issuer"] != issuer ->
-          {:error, "the provider calls itself #{inspect(doc["issuer"])}, not #{issuer}"}
+          {:error,
+           "the provider calls itself #{Heals.Text.clean(inspect(doc["issuer"]), 512)}, not #{issuer}"}
 
         not is_binary(doc["device_authorization_endpoint"]) ->
           {:error, "the provider doesn't offer the device authorization grant"}
@@ -335,7 +336,7 @@ defmodule Heals.Login do
 
   defp claims(_jwt), do: {:error, "the provider's token is not a JWT"}
 
-  defp who(s), do: s["email"] || s["subject"] || "(unknown)"
+  defp who(s), do: Heals.Text.clean(s["email"] || s["subject"] || "(unknown)", 256)
 
   # --- HTTP -------------------------------------------------------------------
 

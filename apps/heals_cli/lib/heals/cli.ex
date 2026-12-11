@@ -29,7 +29,12 @@ defmodule Heals.CLI do
   `approve` fetches the request first and prints the steps and their hash,
   then approves exactly that hash. With `--steps-hash` it approves only if
   the request still has the hash you were shown (by `heals show`). `--json`
-  prints the API's answer as it is.
+  prints the API's answer as it is, but for control characters.
+
+  Every string the healer sends is cleaned before it is printed
+  (`Heals.Text`): control characters, escape sequences and bidirectional
+  controls become `?`, and long strings are cut, so what a probe or another
+  approver wrote can't rewrite your terminal.
   """
 
   @default_url "https://localhost:7490"
@@ -280,8 +285,10 @@ defmodule Heals.CLI do
 
     case ctx.http.(method, ctx.url <> path, headers, body, ca: ctx.ca) do
       {:ok, status, resp} when status in 200..299 ->
+        # Every string in it cleaned once, here: nothing printed from the
+        # answer can carry a control sequence (Heals.Text).
         case JSON.decode(resp) do
-          {:ok, decoded} -> {:ok, decoded}
+          {:ok, decoded} -> {:ok, Heals.Text.tree(decoded)}
           {:error, _} -> {:error, "the healer's answer is not JSON"}
         end
 
@@ -313,7 +320,7 @@ defmodule Heals.CLI do
   defp refusal(status, resp) do
     code =
       case JSON.decode(resp) do
-        {:ok, %{"error" => e}} when is_binary(e) -> e
+        {:ok, %{"error" => e}} when is_binary(e) -> Heals.Text.clean(e, 128)
         _ -> "http_#{status}"
       end
 

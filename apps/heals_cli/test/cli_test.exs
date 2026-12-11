@@ -162,6 +162,65 @@ defmodule Heals.CLITest do
     assert JSON.decode!(json)["id"] == @request["id"]
   end
 
+  test "nothing the healer relays reaches the terminal as a control sequence" do
+    esc = "\e]8;;http://x\a\e[2J\e[1A\u009b31m\u202eevil\r\n  steps hash   fake"
+
+    r =
+      @request
+      |> put_in(["incident", "subject"], esc)
+      |> put_in(["gate", "why"], esc)
+      |> put_in(["proposer", "by"], esc)
+      |> Map.put("advice", esc)
+      |> Map.put("decisions", [%{"approver" => esc, "decision" => "approve", "reason" => esc}])
+      |> Map.put("steps", [%{"remedy" => esc, "params" => %{esc => esc}, "level" => esc}])
+
+    id = r["id"]
+
+    answers = %{
+      {:get, "/v1/approvals/#{id}"} => {200, r},
+      {:get, "/v1/approvals"} => {200, %{"approvals" => [r]}},
+      {:post, "/v1/approvals/#{id}/approve"} => {200, %{"state" => esc}},
+      {:post, "/v1/approvals/#{id}/deny"} => {409, %{"error" => esc}},
+      {:get, "/v1/whoami"} =>
+        {200, %{"id" => esc, "name" => esc, "roles" => [%{"scope" => esc, "role" => esc}]}}
+    }
+
+    outputs =
+      for argv <- [
+            ["show", id],
+            ["show", id, "--json"],
+            ["approvals"],
+            ["approve", id],
+            ["deny", id, "--reason", "x"],
+            ["whoami"]
+          ] do
+        {_, text} = run(argv, answers)
+        text
+      end
+
+    for text <- outputs do
+      refute text =~ ~r/[\x{0}-\x{9}\x{b}-\x{1f}\x{7f}-\x{9f}\x{202a}-\x{202e}]/u, inspect(text)
+      # Only the CLI's own newlines: the relayed one is gone.
+      refute text =~ "\n  steps hash   fake"
+    end
+
+    long = String.duplicate("a", 10_000)
+    answers = %{{:get, "/v1/approvals/#{id}"} => {200, %{r | "patient" => long}}}
+    {:ok, text} = run(["show", id], answers)
+    refute text =~ long
+  end
+
+  test "Text.clean keeps letters and drops controls, bidi and bad bytes" do
+    assert Heals.Text.clean("café ok") == "café ok"
+    assert Heals.Text.clean("a\e[31mb") == "a?[31mb"
+    assert Heals.Text.clean("x\u202ey\u2066z\u200b") == "x?y?z?"
+    assert Heals.Text.clean(<<"a", 0xFF, "b">>) == "a?b"
+    assert Heals.Text.clean("\u0085\u009b") == "??"
+    assert Heals.Text.clean("abcdef", 3) == "abc…"
+    assert Heals.Text.clean(nil) == ""
+    assert Heals.Text.clean(42) == "42"
+  end
+
   test "approve sends the hash of the steps it shows" do
     id = @request["id"]
 
