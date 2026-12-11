@@ -174,8 +174,12 @@ if issuer = System.get_env("HEALS_OIDC_ISSUER") do
         if text = System.get_env("HEALS_OIDC_GROUP_ROLES") do
           for entry <- String.split(text, ";", trim: true) do
             case String.split(entry, ":", parts: 2) do
-              [group, roles] -> {String.trim(group), String.split(roles, ",", trim: true)}
-              _ -> raise ArgumentError, "HEALS_OIDC_GROUP_ROLES: #{inspect(entry)} is not group:glob=role,..."
+              [group, roles] ->
+                {String.trim(group), String.split(roles, ",", trim: true)}
+
+              _ ->
+                raise ArgumentError,
+                      "HEALS_OIDC_GROUP_ROLES: #{inspect(entry)} is not group:glob=role,..."
             end
           end
         end
