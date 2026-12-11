@@ -31,6 +31,11 @@ config :healer, :probe_link,
   # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
   multi_patient_probes: %{},
   port: 7443,
+  # Signals one probe session may send: a token bucket, refilled at
+  # signals_per_second up to signals_burst. Signals past it are rejected in the
+  # BatchAck and never stored.
+  signals_per_second: 200,
+  signals_burst: 1000,
   start: config_env() != :test
 
 config :healer, :http_ingest,
@@ -62,6 +67,10 @@ config :healer, :triage,
   max_open_per_patient: 100,
   # All patients together; past it signals share one global overflow incident.
   max_open_total: 5_000,
+  # One sender (an ingest token; a probe counts per patient); past it that
+  # sender's new fingerprints share its own overflow incident, so it can't fill
+  # the global cap for everyone else.
+  max_open_per_principal: 500,
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,

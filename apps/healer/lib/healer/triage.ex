@@ -22,6 +22,16 @@ defmodule Healer.Triage do
   each signal is still stored under its own patient. Opening an incident is
   serialised (count, decide, start under one lock), so concurrent senders
   can't overrun either cap.
+
+  Each incident also counts against the principal whose signal opened it: an
+  HTTP ingest token (`ingest:token-N`), tokenless loopback ingest
+  (`ingest:loopback`), or for a probe the patient it reports for
+  (`patient:<name>`). A principal has at most `max_open_per_principal`
+  incidents open (default 500); past that its new fingerprints go to an
+  overflow incident of its own (patient `heals.overflow`). So one sender that
+  may report for many patients can't fill the global cap and stop new
+  incidents, and treatments, for everyone else: it takes ten principals at
+  their cap to reach the global one, which stays as the last resort.
   """
 
   require Logger
@@ -38,11 +48,11 @@ defmodule Healer.Triage do
   is restarting, or it just closed), the registry can still point at it for
   a moment. Triage then looks again and retries, up to #{@attempts} times.
   """
-  @spec ingest(Signal.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}
-  def ingest(%Signal{} = signal) do
+  @spec ingest(Signal.t(), String.t() | nil) :: {:ok, Ecto.UUID.t()} | {:error, term()}
+  def ingest(%Signal{} = signal, principal \\ nil) do
     with {:ok, signal} <- normalize(signal) do
       key = {to_string(signal.patient), Signal.fingerprint(signal)}
-      ingest(key, signal, @attempts)
+      ingest(key, signal, principal || "patient:" <> to_string(signal.patient), @attempts)
     end
   end
 
@@ -50,17 +60,26 @@ defmodule Healer.Triage do
   @global_overflow_patient "heals.overflow"
   @default_max_open 100
   @default_max_total 5_000
+  @default_max_principal 500
 
   # The incident a new fingerprint opens: its own, the patient's overflow, or
   # the global overflow. Called with the open lock held.
-  defp route({patient, _fp} = key, signal) do
+  defp route({patient, _fp} = key, signal, principal) do
     cfg = Application.fetch_env!(:healer, :triage)
     max = cfg[:max_open_per_patient] || @default_max_open
     total = cfg[:max_open_total] || @default_max_total
+    per_principal = cfg[:max_open_per_principal] || @default_max_principal
     open_total = Registry.count(Healer.IncidentRegistry)
     overflowed = %{signal | source: "heals.overflow", subject: nil}
 
     cond do
+      principal_count(principal) >= per_principal ->
+        Logger.warning(
+          "triage: #{principal} has #{per_principal} open incidents; signal goes to its overflow"
+        )
+
+        {{@global_overflow_patient, principal_overflow(principal)}, overflowed}
+
       open_total >= total ->
         Logger.warning("triage: #{total} incidents open; signal goes to the global overflow")
         {{@global_overflow_patient, @overflow}, overflowed}
@@ -73,6 +92,17 @@ defmodule Healer.Triage do
         {{patient, @overflow}, overflowed}
     end
   end
+
+  defp principal_count(principal) do
+    Registry.count_select(Healer.IncidentRegistry, [
+      {{:_, :_, :"$1"}, [{:==, :"$1", principal}], [true]}
+    ])
+  end
+
+  # One overflow incident per principal; the fingerprint names it by hash, so
+  # it fits its column whatever the principal.
+  defp principal_overflow(principal),
+    do: @overflow <> "-" <> Base.encode16(:crypto.hash(:sha256, principal), case: :lower)
 
   defp open_count(patient) do
     Registry.count_select(Healer.IncidentRegistry, [
@@ -142,17 +172,17 @@ defmodule Healer.Triage do
   defp data_key(k) when is_binary(k), do: k |> clean() |> cut(@column)
   defp data_key(k), do: k
 
-  defp ingest(_key, _signal, 0), do: {:error, :incident_unavailable}
+  defp ingest(_key, _signal, _principal, 0), do: {:error, :incident_unavailable}
 
-  defp ingest(key, signal, attempts) do
-    with {:ok, pid} <- incident_for(key, signal) do
+  defp ingest(key, signal, principal, attempts) do
+    with {:ok, pid} <- incident_for(key, signal, principal) do
       try do
         Case.record(pid, signal)
       catch
         :exit, {reason, _} = exit ->
           if gone?(reason) do
             Process.sleep(5)
-            ingest(key, signal, attempts - 1)
+            ingest(key, signal, principal, attempts - 1)
           else
             exit(exit)
           end
@@ -165,7 +195,7 @@ defmodule Healer.Triage do
   defp gone?({:shutdown, _}), do: true
   defp gone?(_), do: false
 
-  defp incident_for(key, signal) do
+  defp incident_for(key, signal, principal) do
     case Registry.lookup(Healer.IncidentRegistry, key) do
       [{pid, _}] ->
         {:ok, pid}
@@ -173,17 +203,24 @@ defmodule Healer.Triage do
       [] ->
         # Count, decide and start under one lock, so concurrent senders can't
         # each see room under a cap and all start an incident.
-        :global.trans({{__MODULE__, :open}, self()}, fn -> open(route(key, signal)) end, [node()])
+        :global.trans(
+          {{__MODULE__, :open}, self()},
+          fn -> open(route(key, signal, principal), principal) end,
+          [node()]
+        )
     end
   end
 
-  defp open({key, opener}) do
+  defp open({key, opener}, principal) do
     case Registry.lookup(Healer.IncidentRegistry, key) do
       [{pid, _}] ->
         {:ok, pid}
 
       [] ->
-        case DynamicSupervisor.start_child(Healer.IncidentSupervisor, {Case, {key, opener}}) do
+        case DynamicSupervisor.start_child(
+               Healer.IncidentSupervisor,
+               {Case, {key, opener, principal}}
+             ) do
           {:ok, pid} -> {:ok, pid}
           {:error, {:already_started, pid}} -> {:ok, pid}
           {:error, reason} -> {:error, reason}

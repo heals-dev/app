@@ -21,9 +21,15 @@ defmodule Healer.Incident.Case do
   alias Healer.Repo
 
   @doc false
-  def start_link({key, _signal} = arg) do
-    GenServer.start_link(__MODULE__, arg, name: {:via, Registry, {Healer.IncidentRegistry, key}})
+  # Registered under its key, with the principal that opened it as the value
+  # (Healer.Triage counts a principal's open incidents by it).
+  def start_link({key, signal, principal}) do
+    GenServer.start_link(__MODULE__, {key, signal},
+      name: {:via, Registry, {Healer.IncidentRegistry, key, principal}}
+    )
   end
+
+  def start_link({key, signal}), do: start_link({key, signal, nil})
 
   @doc "Records a signal. Duplicates (same patient and signal id) are ignored."
   @spec record(pid(), Signal.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}

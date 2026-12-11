@@ -269,7 +269,13 @@ defmodule Healer.TriageTest do
       {:cont, _, s} =
         Session.handle(
           %V1.ProbeMessage{
-            body: {:hello, %V1.Hello{patient: p, protocol_version: HealProtocol.version()}}
+            body:
+              {:hello,
+               %V1.Hello{
+                 probe_nonce: :crypto.strong_rand_bytes(16),
+                 patient: p,
+                 protocol_version: HealProtocol.version()
+               }}
           },
           Session.new()
         )
@@ -349,6 +355,78 @@ defmodule Healer.TriageTest do
 
       # Three of its own plus the one overflow incident.
       assert open == 4
+    end
+
+    test "one principal reporting for many patients can't fill the global cap for others", %{
+      patient: p,
+      triage: triage
+    } do
+      open_now = Registry.count(Healer.IncidentRegistry)
+
+      Application.put_env(
+        :healer,
+        :triage,
+        triage
+        |> Keyword.put(:max_open_per_principal, 3)
+        |> Keyword.put(:max_open_total, open_now + 6)
+      )
+
+      # The flooding sender names 20 patients; it opens 3, then its own overflow.
+      for i <- 1..20,
+          do: {:ok, _} = Triage.ingest(signal("#{p}-flood-#{i}", %{}), "ingest:token-1")
+
+      flood =
+        Registry.count_select(Healer.IncidentRegistry, [
+          {{:_, :_, :"$1"}, [{:==, :"$1", "ingest:token-1"}], [true]}
+        ])
+
+      assert flood == 4
+      assert Registry.count(Healer.IncidentRegistry) == open_now + 4
+
+      # Another sender still opens its own incident, below the global cap.
+      {:ok, id} = Triage.ingest(signal("#{p}-other", %{}), "ingest:token-2")
+      assert Incidents.get(id).patient == "#{p}-other"
+
+      # A probe's signals count per patient, without naming a principal.
+      {:ok, probe_id} = Triage.ingest(signal(p, %{source: "probe-src"}))
+      assert Incidents.get(probe_id).source == "probe-src"
+    end
+
+    test "an ingest token is its own principal, through the router", %{patient: p, triage: triage} do
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 1))
+      ingest = Application.fetch_env!(:healer, :http_ingest)
+      tok = String.duplicate("t", 40)
+
+      Application.put_env(
+        :healer,
+        :http_ingest,
+        Keyword.put(ingest, :tokens, [%{token: tok, patients: :any}])
+      )
+
+      on_exit(fn -> Application.put_env(:healer, :http_ingest, ingest) end)
+      Healer.Ingest.Throttle.reset()
+
+      alerts =
+        for i <- 1..3,
+            do: %{
+              "status" => "firing",
+              "labels" => %{"alertname" => "A#{i}", "heals_patient" => "#{p}-via-#{i}"},
+              "fingerprint" => "f#{i}"
+            }
+
+      conn =
+        Plug.Test.conn(:post, "/ingest/alertmanager", Jason.encode!(%{"alerts" => alerts}))
+        |> Map.put(:host, "localhost")
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Conn.put_req_header("authorization", "Bearer " <> tok)
+        |> Router.call([])
+
+      assert %{"accepted" => 3} = Jason.decode!(conn.resp_body)
+
+      # One incident of its own, then its overflow: two under this principal.
+      assert Registry.count_select(Healer.IncidentRegistry, [
+               {{:_, :_, :"$1"}, [{:==, :"$1", "ingest:token-1"}], [true]}
+             ]) == 2
     end
 
     test "made-up patient names can't open unbounded incidents: a global cap", %{

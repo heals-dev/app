@@ -36,20 +36,43 @@ defmodule Healer.Ingest.Access do
   @min_token_bytes 32
 
   @typedoc "What one sender may do."
-  @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean()}
+  @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean(), principal: String.t()}
 
   @doc "The configured tokens, normalised. Raises on a malformed entry."
+  # Each token is a principal for triage's caps (`Healer.Triage`): the short
+  # form is `ingest:token`, entries of `tokens` are `ingest:token-1`, ... in
+  # order. The token itself never leaves this module.
   @spec tokens(keyword()) :: [
-          %{token: String.t(), patients: :any | [String.t()], probe_kinds: boolean()}
+          %{
+            token: String.t(),
+            patients: :any | [String.t()],
+            probe_kinds: boolean(),
+            principal: String.t()
+          }
         ]
   def tokens(cfg) do
     short =
       case cfg[:token] do
-        nil -> []
-        token -> [%{token: token, patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}]
+        nil ->
+          []
+
+        token ->
+          [
+            %{
+              token: token,
+              patients: :any,
+              probe_kinds: cfg[:allow_probe_kinds] == true,
+              principal: "ingest:token"
+            }
+          ]
       end
 
-    short ++ Enum.map(cfg[:tokens] || [], &entry/1)
+    entries =
+      (cfg[:tokens] || [])
+      |> Enum.with_index(1)
+      |> Enum.map(fn {e, i} -> Map.put(entry(e), :principal, "ingest:token-#{i}") end)
+
+    short ++ entries
   end
 
   defp entry(%{token: token, patients: patients} = e),
@@ -116,7 +139,13 @@ defmodule Healer.Ingest.Access do
     case tokens(cfg) do
       [] ->
         if insecure_loopback?(cfg),
-          do: {:ok, %{patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}},
+          do:
+            {:ok,
+             %{
+               patients: :any,
+               probe_kinds: cfg[:allow_probe_kinds] == true,
+               principal: "ingest:loopback"
+             }},
           else: :error
 
       _ when bearer == "" ->
@@ -125,7 +154,7 @@ defmodule Healer.Ingest.Access do
       tokens ->
         case Enum.reduce(tokens, nil, &match(bearer, &1, &2)) do
           nil -> :error
-          e -> {:ok, Map.take(e, [:patients, :probe_kinds])}
+          e -> {:ok, Map.take(e, [:patients, :probe_kinds, :principal])}
         end
     end
   end

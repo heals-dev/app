@@ -115,7 +115,7 @@ defmodule Healer.Ingest.Router do
   defp record(conn, signals) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
     {allowed, refused} = Access.admit(signals, conn.assigns.ingest_grant, cfg)
-    {accepted, rejected} = Healer.Ingest.record(allowed)
+    {accepted, rejected} = Healer.Ingest.record(allowed, conn.assigns.ingest_grant[:principal])
     {accepted, rejected + refused}
   end
 

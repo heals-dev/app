@@ -7,10 +7,11 @@ defmodule Healer.Ingest do
   require Logger
 
   @doc "Records signals; returns `{accepted, rejected}`. One failure never stops the rest."
-  @spec record([HealCore.Signal.t()]) :: {non_neg_integer(), non_neg_integer()}
-  def record(signals) do
+  @spec record([HealCore.Signal.t()], String.t() | nil) ::
+          {non_neg_integer(), non_neg_integer()}
+  def record(signals, principal \\ nil) do
     Enum.reduce(signals, {0, 0}, fn signal, {ok, failed} ->
-      case safe_ingest(signal) do
+      case safe_ingest(signal, principal) do
         {:ok, _incident} ->
           {ok + 1, failed}
 
@@ -21,8 +22,8 @@ defmodule Healer.Ingest do
     end)
   end
 
-  defp safe_ingest(signal) do
-    Healer.Triage.ingest(signal)
+  defp safe_ingest(signal, principal) do
+    Healer.Triage.ingest(signal, principal)
   catch
     :exit, reason -> {:error, {:triage_failed, reason}}
   end
