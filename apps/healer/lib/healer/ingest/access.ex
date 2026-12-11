@@ -1,0 +1,127 @@
+defmodule Healer.Ingest.Access do
+  @moduledoc """
+  Who may send what through HTTP ingest.
+
+  Each ingest token names the patients it may report for, the way
+  `multi_patient_probes` does for probes:
+
+      config :healer, :http_ingest,
+        tokens: [
+          %{token: "...", patients: ["checkout", "payments"]},
+          %{token: "...", patients: :any, probe_kinds: true}
+        ]
+
+  `token: "..."` is the short form of one token for every patient
+  (`patients: :any`). With no token at all, ingest only starts on loopback
+  (`Healer.Ingest.Transport`) and any local sender may name any patient.
+
+  The probe-only kinds `crash` and `supervisor_gave_up` are what runbooks
+  act on fastest, and a probe reports them for its own patient. Ingest may not
+  send them unless the token allows it (`probe_kinds: true`, or
+  `allow_probe_kinds: true` for the short form and for loopback without a
+  token).
+
+  A request carries at most `max_signals` signals (default 500); the rest are
+  reported as rejected.
+  """
+
+  alias HealCore.Signal
+
+  @probe_kinds [:crash, :supervisor_gave_up]
+  @default_max_signals 500
+
+  @typedoc "What one sender may do."
+  @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean()}
+
+  @doc "The configured tokens, normalised. Raises on a malformed entry."
+  @spec tokens(keyword()) :: [
+          %{token: String.t(), patients: :any | [String.t()], probe_kinds: boolean()}
+        ]
+  def tokens(cfg) do
+    short =
+      case cfg[:token] do
+        nil -> []
+        token -> [%{token: token, patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}]
+      end
+
+    short ++ Enum.map(cfg[:tokens] || [], &entry/1)
+  end
+
+  defp entry(%{token: token, patients: patients} = e),
+    do: %{token: token, patients: patients, probe_kinds: Map.get(e, :probe_kinds) == true}
+
+  defp entry(other),
+    do:
+      raise(
+        ArgumentError,
+        "http_ingest token entry needs token and patients: #{inspect(Map.drop(other, [:token]))}"
+      )
+
+  @doc "Checks the token config at startup."
+  @spec validate(keyword()) :: :ok | {:error, String.t()}
+  def validate(cfg) do
+    Enum.reduce_while(tokens(cfg), :ok, fn e, :ok ->
+      cond do
+        not is_binary(e.token) or e.token == "" ->
+          {:halt, {:error, "HTTP ingest token is empty: set a token or remove it"}}
+
+        e.patients != :any and
+            not (is_list(e.patients) and e.patients != [] and
+                     Enum.all?(e.patients, &(is_binary(&1) and &1 != ""))) ->
+          {:halt, {:error, "HTTP ingest token patients must be :any or a list of patient names"}}
+
+        true ->
+          {:cont, :ok}
+      end
+    end)
+  rescue
+    e in ArgumentError -> {:error, Exception.message(e)}
+  end
+
+  @doc "Whether this config has any token."
+  @spec tokens?(keyword()) :: boolean()
+  def tokens?(cfg), do: tokens(cfg) != []
+
+  @doc """
+  The grant for a request's bearer token: `{:ok, grant}`, or `:error` when
+  tokens are configured and none matches. An empty bearer never matches.
+  """
+  @spec grant(keyword(), String.t()) :: {:ok, grant()} | :error
+  def grant(cfg, bearer) do
+    case tokens(cfg) do
+      [] ->
+        {:ok, %{patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}}
+
+      _ when bearer == "" ->
+        :error
+
+      tokens ->
+        case Enum.reduce(tokens, nil, &match(bearer, &1, &2)) do
+          nil -> :error
+          e -> {:ok, Map.take(e, [:patients, :probe_kinds])}
+        end
+    end
+  end
+
+  # Compares against every token, so the time doesn't tell which one matched.
+  defp match(bearer, e, found) do
+    if Plug.Crypto.secure_compare(bearer, e.token) and is_nil(found), do: e, else: found
+  end
+
+  @doc """
+  The signals this grant allows, at most `max_signals` of them, and how many
+  were refused.
+  """
+  @spec admit([Signal.t()], grant(), keyword()) :: {[Signal.t()], non_neg_integer()}
+  def admit(signals, grant, cfg) do
+    max = cfg[:max_signals] || @default_max_signals
+    allowed = signals |> Enum.take(max) |> Enum.filter(&allowed?(&1, grant))
+    {allowed, length(signals) - length(allowed)}
+  end
+
+  defp allowed?(%Signal{patient: patient, kind: kind}, grant) do
+    patient_ok = grant.patients == :any or patient in grant.patients
+    kind_ok = grant.probe_kinds or kind not in @probe_kinds
+    patient_ok and kind_ok
+  end
+end

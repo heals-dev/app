@@ -22,6 +22,43 @@ defmodule Healer.Ingest.TransportTest do
              Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1)
   end
 
+  test "off loopback, ingest needs a token; an empty token is refused", %{pki: pki} do
+    tls = Keyword.take(pki.server, [:certfile, :keyfile])
+
+    assert {:error, "HTTP ingest on 10.0.0.5 needs a token" <> _} =
+             Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1, tls: tls)
+
+    assert {:ok, _} = Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1, tls: tls, token: "t")
+
+    assert {:ok, _} =
+             Transport.bandit_opts(
+               ip: {10, 0, 0, 5},
+               port: 1,
+               tls: tls,
+               tokens: [%{token: "t", patients: ["checkout"]}]
+             )
+
+    assert {:error, "HTTP ingest token is empty" <> _} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, token: "")
+
+    assert {:error, "HTTP ingest token is empty" <> _} =
+             Transport.bandit_opts(
+               ip: {127, 0, 0, 1},
+               port: 1,
+               tokens: [%{token: "", patients: :any}]
+             )
+
+    assert {:error, "HTTP ingest token patients" <> _} =
+             Transport.bandit_opts(
+               ip: {127, 0, 0, 1},
+               port: 1,
+               tokens: [%{token: "t", patients: []}]
+             )
+
+    assert {:error, "http_ingest token entry" <> _} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, tokens: [%{token: "t"}])
+  end
+
   defp https_get(pki, extra) do
     transport = [cacertfile: pki.cacertfile, verify: :verify_peer] ++ extra
 

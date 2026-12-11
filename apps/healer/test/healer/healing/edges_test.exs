@@ -4,6 +4,10 @@ defmodule Healer.Healing.EdgesTest do
 
   alias Healer.Healing
   alias Healer.Healing.{Executor, IntentLog, Signer, Treatment}
+  alias Healer.ProbeLink.Session
+  alias Healer.TestRemedies
+  alias HealProtocol.Convert
+  alias Heals.V1
 
   @moduletag :capture_log
 
@@ -47,6 +51,74 @@ defmodule Healer.Healing.EdgesTest do
     assert events(t.id) == ~w(apply_intent not_sent step_failed rollback_intent rolled_back)
   end
 
+  defp executor(t) do
+    eventually(fn -> Registry.lookup(Healer.TreatmentRegistry, t.id) != [] end)
+    [{pid, _}] = Registry.lookup(Healer.TreatmentRegistry, t.id)
+    pid
+  end
+
+  test "a result counts only from the session the treatment is bound to", %{patient: p} do
+    t = treatment(p, [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}])
+    t = t |> Ecto.Changeset.change(session_id: "bound") |> Repo.update!()
+    {:ok, _} = DynamicSupervisor.start_child(Healer.ExecutorSupervisor, {Executor, t})
+
+    applied = %V1.TreatmentResult{
+      treatment_id: t.id,
+      step_index: 0,
+      outcome: :OUTCOME_APPLIED
+    }
+
+    send(executor(t), {:treatment_result, "other", applied})
+    t = wait_state(t.id, "rolled_back")
+    assert [%{"outcome" => "no answer"}] = t.steps
+
+    t2 = treatment(p, [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}])
+    t2 = t2 |> Ecto.Changeset.change(session_id: "bound") |> Repo.update!()
+    {:ok, _} = DynamicSupervisor.start_child(Healer.ExecutorSupervisor, {Executor, t2})
+    send(executor(t2), {:treatment_result, "bound", %{applied | treatment_id: t2.id}})
+    eventually(fn -> "applied" in events(t2.id) end, 3_000)
+  end
+
+  defp register_session(p, remedy) do
+    {:ok, d} = HealCore.Remedy.descriptor(remedy)
+
+    hello = %V1.Hello{
+      patient: p,
+      probe_kind: "fake",
+      protocol_version: HealProtocol.version(),
+      remedies: [Convert.descriptor_to_wire(d)]
+    }
+
+    {:cont, [%{body: {:welcome, w}}], s} =
+      Session.handle(
+        %V1.ProbeMessage{body: {:hello, hello}},
+        Session.new()
+      )
+
+    {w.session_id, s}
+  end
+
+  test "at approval, a gone session is replaced only by one with the same offer", %{patient: p} do
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+
+    waiting = fn ->
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(session_id: "gone")
+      |> Repo.update!()
+    end
+
+    {_, s} = register_session(p, TestRemedies.BumpHigh)
+    t = waiting.()
+    assert {:error, :probe_changed} = Healing.approve(t.id)
+    assert %{state: "awaiting_approval", session_id: "gone"} = Repo.get!(Treatment, t.id)
+    Session.close(s)
+
+    {id, _} = register_session(p, TestRemedies.Bump)
+    assert :ok = Healing.approve(t.id)
+    assert %{session_id: ^id} = Repo.get!(Treatment, t.id)
+    assert "rebound" in events(t.id)
+  end
+
   test "an executor that crashes leaves the treatment interrupted", %{patient: p} do
     # A remedy name that isn't a string can't be put on the wire: the executor crashes mid-step.
     t = treatment(p, [%{"remedy" => 42, "params" => %{}, "reversibility" => "reversible"}])
@@ -81,7 +153,7 @@ defmodule Healer.Healing.EdgesTest do
       Application.put_env(:healer, :signing, key_file: nil)
       assert :ok = Signer.load()
       refute Signer.ready?()
-      assert {:error, :no_signing_key} = Signer.sign(%Heals.V1.TreatmentStep{})
+      assert {:error, :no_signing_key} = Signer.sign(%V1.TreatmentStep{})
     after
       Application.put_env(:healer, :signing, signing)
       :ok = Signer.load()

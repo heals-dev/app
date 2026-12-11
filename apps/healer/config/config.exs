@@ -2,21 +2,31 @@ import Config
 
 config :healer, ecto_repos: [Healer.Repo]
 
-# DEV/TEST credentials match tools/dev/compose.yml. Production reads DATABASE_URL (runtime.exs).
-config :healer, Healer.Repo,
-  username: "heals",
-  password: "heals-dev-only",
-  hostname: "localhost",
-  # HEALS_DB_PORT: for running the tests inside a container (tools/ci-container.sh).
-  port: String.to_integer(System.get_env("HEALS_DB_PORT", "5433")),
-  database: "heals_#{config_env()}",
-  pool_size: 10
+config :healer, Healer.Repo, pool_size: 10
+
+# Dev and test only; the credentials match tools/dev/compose.yml. Production
+# reads DATABASE_URL (runtime.exs).
+if config_env() in [:dev, :test] do
+  config :healer, Healer.Repo,
+    username: "heals",
+    password: "heals-dev-only",
+    hostname: "localhost",
+    # HEALS_DB_PORT: for running the tests inside a container (tools/ci-container.sh).
+    port: String.to_integer(System.get_env("HEALS_DB_PORT", "5433")),
+    database: "heals_#{config_env()}"
+end
 
 config :healer, :probe_link,
-  # Without tls, the endpoint only starts on loopback. With tls, every probe
-  # needs a client certificate (spiffe://heals.dev/patient/<name> or /probe/<id>).
+  # With tls, every probe needs a client certificate (spiffe://heals.dev/patient/<name>
+  # or /probe/<id>). Without tls, nothing proves who a probe is: any local process
+  # could report for any patient. So plaintext is an explicit opt-in
+  # (insecure_loopback, HEALS_INSECURE_LOOPBACK=1), only on loopback, set here for
+  # dev and test only; and in that mode treatments are only suggested, never run
+  # on their own, unless insecure_loopback_act (HEALS_INSECURE_LOOPBACK_ACT=1).
   ip: {127, 0, 0, 1},
   tls: nil,
+  insecure_loopback: config_env() in [:dev, :test],
+  insecure_loopback_act: config_env() == :test,
   trust_domain: "heals.dev",
   # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
   multi_patient_probes: %{},
@@ -24,17 +34,27 @@ config :healer, :probe_link,
   start: config_env() != :test
 
 config :healer, :http_ingest,
-  # Alertmanager webhook and OTLP/HTTP JSON. Without tls it only starts on
-  # loopback; set HEALS_INGEST_TOKEN to require a bearer token.
+  # Alertmanager webhook and OTLP/HTTP. Without tls it only starts on
+  # loopback; off loopback it needs TLS and a token (Healer.Ingest.Access).
   ip: {127, 0, 0, 1},
   port: 7480,
   tls: nil,
+  # One token for every patient (HEALS_INGEST_TOKEN), or tokens that each name
+  # their patients (HEALS_INGEST_TOKENS): [%{token: "...", patients: ["checkout"]}].
   token: nil,
+  tokens: [],
+  # crash and supervisor_gave_up are probe kinds; ingest may send them only
+  # when this (or a token's probe_kinds: true) says so.
+  allow_probe_kinds: false,
+  max_signals: 500,
   start: config_env() != :test
 
 config :healer, :triage,
   # An incident with no new signals for this long is closed.
   quiet_after_ms: 5 * 60 * 1000,
+  # Past this many open incidents a patient's new fingerprints share one
+  # overflow incident (Healer.Triage).
+  max_open_per_patient: 100,
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,
@@ -66,6 +86,12 @@ config :healer, :signing,
     if(config_env() == :dev, do: Path.expand("../../../tools/dev/keys/healer.key.json", __DIR__)),
   key_id: "healer-dev",
   generate_if_missing: config_env() == :dev
+
+# The intent log's chain key (HEALS_INTENT_LOG_KEY in production, at least
+# 32 bytes; Healer.Healing.IntentLog). Dev and test only carry this one.
+if config_env() in [:dev, :test] do
+  config :healer, :intent_log, key: "heals-dev-only-intent-log-key-not-for-production"
+end
 
 # Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks).
 config :healer, :runbooks, [

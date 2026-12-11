@@ -83,7 +83,12 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   (the default) or JSON, gzip allowed (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`;
   OTLP/gRPC isn't served). Error logs and error spans become signals; the
   patient is the `heals.patient` resource attribute or `service.name`.
-- Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>`.
+- Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>` (one
+  token for every patient), or `HEALS_INGEST_TOKENS="checkout,payments=<token>;*=<token>"`
+  so each token reports only for its own patients. Off loopback, ingest needs
+  TLS and a token; an empty token is refused. Ingest can't send the probe
+  kinds `crash` and `supervisor_gave_up` unless allowed (`allow_probe_kinds`,
+  or a token's `probe_kinds: true`), and a request carries at most 500 signals.
 
 Mutual TLS between probes and the healer (TLS 1.3, hybrid post-quantum key
 exchange, P-384 certificates; see `heals-dev/docs`: `15-cryptography.md`):
@@ -93,8 +98,18 @@ tools/dev/certs.sh                # dev CA, healer, patient and operator certifi
 ```
 
 It prints the environment for the healer (`HEALS_TLS_CERT`, `HEALS_TLS_KEY`,
-`HEALS_TLS_CA`) and the probe options. Without TLS the healer only binds to
-loopback.
+`HEALS_TLS_CA`) and the probe options. Without TLS nothing proves who a probe
+is, so a plaintext probe link is an explicit opt-in, on loopback only
+(`HEALS_INSECURE_LOOPBACK=1`), and in that mode treatments are only suggested
+unless `HEALS_INSECURE_LOOPBACK_ACT=1` too. `tools/dev/healer.sh` sets both for
+the demos.
+
+Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
+`HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384
+chain), and `HEALS_DB_CA` for a database that isn't on loopback. The intent
+log is append-only in the database too; keep its head (logged on every append
+as `intent log head seq=... hash=...`) somewhere outside Postgres and check it
+with `Healer.Healing.IntentLog.verify(anchor: ...)`.
 
 Ask a running app what's going on (read-only):
 

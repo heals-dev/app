@@ -8,10 +8,11 @@ defmodule Healer.Ingest.Router do
       optionally gzip-compressed (`Healer.Ingest.Body`)
     * `GET /healthz`
 
-  Bound to localhost by default; anywhere else it needs TLS
-  (`Healer.Ingest.Transport`). When a token is configured
-  (`HEALS_INGEST_TOKEN`), every ingest request needs
-  `Authorization: Bearer <token>`. Bodies are capped at 4 MB.
+  Bound to localhost by default; anywhere else it needs TLS and a token
+  (`Healer.Ingest.Transport`). When tokens are configured, every ingest
+  request needs `Authorization: Bearer <token>`, and the token decides which
+  patients and kinds it may report (`Healer.Ingest.Access`); other signals are
+  counted as rejected. Bodies are capped at 4 MB.
 
   JSON responses report what happened: `{"accepted": n, "rejected": n,
   "skipped": n}`. OTLP protobuf requests get the OTLP export response, with
@@ -20,7 +21,7 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
-  alias Healer.Ingest.{Alertmanager, Body, OTLP, OTLPProto}
+  alias Healer.Ingest.{Access, Alertmanager, Body, OTLP, OTLPProto}
 
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
   @parsers Plug.Parsers.init(
@@ -69,17 +70,18 @@ defmodule Healer.Ingest.Router do
   def authorize(%{request_path: "/healthz"} = conn, _opts), do: conn
 
   def authorize(conn, _opts) do
-    case Application.fetch_env!(:healer, :http_ingest)[:token] do
-      nil ->
-        conn
-
-      token ->
-        if Plug.Crypto.secure_compare(bearer(conn), token) do
-          conn
-        else
-          conn |> send_resp(401, "unauthorized") |> halt()
-        end
+    case Access.grant(Application.fetch_env!(:healer, :http_ingest), bearer(conn)) do
+      {:ok, grant} -> assign(conn, :ingest_grant, grant)
+      :error -> conn |> send_resp(401, "unauthorized") |> halt()
     end
+  end
+
+  # Only the signals this sender may send; the rest count as rejected.
+  defp record(conn, signals) do
+    cfg = Application.fetch_env!(:healer, :http_ingest)
+    {allowed, refused} = Access.admit(signals, conn.assigns.ingest_grant, cfg)
+    {accepted, rejected} = Healer.Ingest.record(allowed)
+    {accepted, rejected + refused}
   end
 
   defp bearer(conn) do
@@ -94,7 +96,7 @@ defmodule Healer.Ingest.Router do
          {:ok, body, conn} <- Body.read(conn),
          {:ok, export} <- otlp_decode(encoding, kind, body) do
       {signals, skipped} = apply(OTLP, kind, [export])
-      {accepted, rejected} = Healer.Ingest.record(signals)
+      {accepted, rejected} = record(conn, signals)
 
       case encoding do
         :protobuf ->
@@ -150,7 +152,7 @@ defmodule Healer.Ingest.Router do
   end
 
   defp respond(conn, {signals, skipped}) do
-    {accepted, rejected} = Healer.Ingest.record(signals)
+    {accepted, rejected} = record(conn, signals)
 
     conn
     |> put_resp_content_type("application/json")

@@ -28,6 +28,7 @@ defmodule Healer.Healing.Treatment do
     field :state, :string
     field :decision, :string
     field :reason, :string
+    field :session_id, :string
     timestamps()
   end
 end
@@ -47,5 +48,6 @@ defmodule Healer.Healing.IntentEntry do
     field :at, :utc_datetime_usec
     field :prev_hash, :binary
     field :hash, :binary
+    field :alg, :string, default: "hmac-sha384"
   end
 end

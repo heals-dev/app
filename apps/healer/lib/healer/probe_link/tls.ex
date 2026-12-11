@@ -8,8 +8,11 @@ defmodule Healer.ProbeLink.TLS do
   The protocol profile is `HealProtocol.TLS`: TLS 1.3 only, AES-256-GCM,
   hybrid post-quantum key exchange (P-384 + ML-KEM-1024) first.
 
-  Without TLS the endpoint may only bind to a loopback address. Anything else
-  refuses to start, so an unauthenticated port is never exposed by accident.
+  Without TLS nothing proves who a probe is, so plaintext is an explicit
+  opt-in (`insecure_loopback: true`, `HEALS_INSECURE_LOOPBACK=1`), and only on
+  a loopback address. Anything else refuses to start, so an unauthenticated
+  port is never opened by accident. In that mode the policy gate only suggests
+  treatments (`acting?/1`) unless `insecure_loopback_act: true` too.
   """
 
   @doc "Adapter options for `GRPC.Server.Supervisor`, or an error explaining the refusal."
@@ -19,11 +22,19 @@ defmodule Healer.ProbeLink.TLS do
 
     case cfg[:tls] do
       nil ->
-        if loopback?(ip),
-          do: {:ok, [ip: ip]},
-          else:
+        cond do
+          not loopback?(ip) ->
             {:error,
              "ProbeLink without TLS may only bind to loopback, not #{:inet.ntoa(ip)}: configure tls"}
+
+          cfg[:insecure_loopback] != true ->
+            {:error,
+             "ProbeLink without TLS can't tell probes apart: configure tls, or set " <>
+               "HEALS_INSECURE_LOOPBACK=1 (insecure_loopback: true) for local development"}
+
+          true ->
+            {:ok, [ip: ip]}
+        end
 
       tls when is_list(tls) ->
         ssl =
@@ -38,6 +49,13 @@ defmodule Healer.ProbeLink.TLS do
         {:ok, [ip: ip, cred: GRPC.Credential.new(ssl: ssl)]}
     end
   end
+
+  @doc """
+  Whether treatments may run without a human for probes on this link:
+  always with TLS; on a plaintext link only with `insecure_loopback_act: true`.
+  """
+  @spec acting?(keyword()) :: boolean()
+  def acting?(cfg), do: is_list(cfg[:tls]) or cfg[:insecure_loopback_act] == true
 
   @doc false
   def loopback?({127, _, _, _}), do: true

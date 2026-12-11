@@ -6,10 +6,12 @@ defmodule Healer.Healing.Executor do
 
   1. Write the intent to the log (`apply_intent`), with the step and whether
      it can be undone, *before* sending anything.
-  2. Sign the step (`Healer.Healing.Signer`) and send it to a connected probe
-     of the patient that offers the remedy.
-  3. Wait for the probe's `TreatmentResult`. Applied: record the undo ref and
-     go on. Rejected, failed or no answer in time: roll back.
+  2. Sign the step (`Healer.Healing.Signer`) and send it to the probe session
+     the treatment is bound to (the one whose descriptors the policy gate
+     decided on). If that session is gone, the step is not sent anywhere else.
+  3. Wait for that session's `TreatmentResult`; results from any other session
+     are ignored. Applied: record the undo ref and go on. Rejected, failed or
+     no answer in time: roll back.
   4. After the last step, wait a short grace (the change taking effect, e.g. a
      rollout replacing pods) and then the settle window, and take the verdict
      over failures after the grace: `:healthy` keeps the treatment; anything
@@ -80,9 +82,10 @@ defmodule Healer.Healing.Executor do
   end
 
   def handle_info(
-        {:treatment_result, %V1.TreatmentResult{step_index: i} = r},
-        %{waiting: {i, timer}} = s
-      ) do
+        {:treatment_result, session_id, %V1.TreatmentResult{step_index: i} = r},
+        %{waiting: {i, timer}, t: %Treatment{session_id: session_id}} = s
+      )
+      when is_binary(session_id) do
     Process.cancel_timer(timer)
     s = %{s | waiting: nil}
 
@@ -93,8 +96,9 @@ defmodule Healer.Healing.Executor do
     end
   end
 
-  # A late or unexpected result: the step already timed out.
-  def handle_info({:treatment_result, _r}, s), do: {:noreply, s}
+  # A late or unexpected result (the step already timed out), or one from a
+  # session this treatment isn't bound to.
+  def handle_info({:treatment_result, _session_id, _r}, s), do: {:noreply, s}
 
   def handle_info({:step_timeout, i}, %{waiting: {i, _}} = s) do
     s = %{s | waiting: nil}
@@ -194,7 +198,7 @@ defmodule Healer.Healing.Executor do
     timer = Process.send_after(self(), {:step_timeout, index}, cfg(:step_timeout_ms))
 
     with {:ok, envelope} <- Signer.sign(step),
-         {:ok, stream} <- stream_for(s.t.patient, remedy) do
+         {:ok, stream} <- stream_for(s.t, remedy) do
       try do
         GRPC.Server.send_reply(stream, %V1.HealerMessage{
           body: {:treatment, %V1.TreatmentRequest{envelope: envelope}}
@@ -210,12 +214,17 @@ defmodule Healer.Healing.Executor do
     %{s | waiting: {index, timer}}
   end
 
-  defp stream_for(patient, remedy) do
+  # Only the bound session, and only if it still offers the remedy.
+  defp stream_for(%Treatment{session_id: nil}, _remedy), do: {:error, :no_probe}
+
+  defp stream_for(%Treatment{patient: patient, session_id: session_id}, remedy) do
     Healer.SessionRegistry
     |> Registry.lookup(patient)
-    |> Enum.find_value({:error, :no_probe}, fn {_pid, meta} ->
+    |> Enum.find_value({:error, :probe_gone}, fn {_pid, meta} ->
       offered = Enum.map(meta[:remedies] || [], &to_string/1)
-      if remedy in offered and meta[:stream], do: {:ok, meta.stream}
+
+      if meta[:session_id] == session_id and remedy in offered and meta[:stream],
+        do: {:ok, meta.stream}
     end)
   end
 

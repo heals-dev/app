@@ -37,6 +37,26 @@ defmodule Healer.TestRemedies do
     end
   end
 
+  # Same name as Bump, but level 4 and forward-only: what another probe of the
+  # same patient might claim.
+  defmodule BumpHigh do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :bump,
+        domain: :app,
+        level: 4,
+        reversibility: :forward_only,
+        blast_radius: :process,
+        description: "Adds one, for good."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, nil}
+    def rollback(_), do: {:error, :forward_only}
+  end
+
   defmodule Picky do
     @moduledoc false
     @behaviour HealCore.Remedy

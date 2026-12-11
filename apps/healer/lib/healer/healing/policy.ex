@@ -13,7 +13,10 @@ defmodule Healer.Healing.Policy do
   5. The patient is frozen (a rollback failed) → `deny :frozen`.
   6. Budgets: too many treatments for the patient in the window →
      `deny :budget`; the same fingerprint treated again → `deny :flapping`.
-  7. Autonomy, by the treatment's level (its highest step) and whether every
+  7. Probes on a plaintext link (`insecure_loopback`, nothing proves who they
+     are) and acting not allowed there → `suggest :plaintext_link`: a human
+     decides, whatever the level.
+  8. Autonomy, by the treatment's level (its highest step) and whether every
      step can be undone:
 
       | Mode | L0–L1 | L2 | L3 reversible | L3 irreversible | L4 |
@@ -34,6 +37,15 @@ defmodule Healer.Healing.Policy do
     mode = if ctx.kill_switch?, do: :observe, else: ctx.mode
     descriptors = Enum.map(steps, &Map.get(ctx.descriptors, &1.remedy))
 
+    with :ok <- guards(steps, descriptors, ctx) do
+      if Map.get(ctx, :plaintext_link?, false),
+        do: {:suggest, :plaintext_link},
+        else: autonomy(mode, level(descriptors), reversible?(descriptors))
+    end
+  end
+
+  # Rules 2 to 6: a denial, or :ok.
+  defp guards(steps, descriptors, ctx) do
     cond do
       not ctx.signer_ready? -> {:deny, :no_signing_key}
       ctx.verdict != :degraded -> {:deny, :"verdict_#{ctx.verdict}"}
@@ -41,7 +53,7 @@ defmodule Healer.Healing.Policy do
       ctx.frozen? -> {:deny, :frozen}
       ctx.recent_for_patient >= ctx.limits.per_patient -> {:deny, :budget}
       ctx.recent_for_fingerprint >= ctx.limits.per_fingerprint -> {:deny, :flapping}
-      true -> autonomy(mode, level(descriptors), reversible?(descriptors))
+      true -> :ok
     end
   end
 

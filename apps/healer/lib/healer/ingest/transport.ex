@@ -7,24 +7,42 @@ defmodule Healer.Ingest.Transport do
   key exchange first). Senders authenticate with the bearer token.
 
   Without TLS it may only bind to loopback, like the probe link: a token sent
-  in plaintext over a network would be worthless.
+  in plaintext over a network would be worthless. Off loopback it also needs
+  at least one token (`Healer.Ingest.Access`): TLS alone doesn't say who
+  sends. An empty token is refused.
   """
 
+  alias Healer.Ingest.Access
   alias Healer.ProbeLink.TLS
 
   @doc "Bandit options for this config, or why the healer refuses to start."
   @spec bandit_opts(keyword()) :: {:ok, keyword()} | {:error, String.t()}
   def bandit_opts(cfg) do
     ip = Keyword.fetch!(cfg, :ip)
+
+    cond do
+      (error = Access.validate(cfg)) != :ok ->
+        error
+
+      not TLS.loopback?(ip) and is_nil(cfg[:tls]) ->
+        {:error,
+         "HTTP ingest without TLS may only bind to loopback, not #{:inet.ntoa(ip)}: configure tls"}
+
+      not TLS.loopback?(ip) and not Access.tokens?(cfg) ->
+        {:error,
+         "HTTP ingest on #{:inet.ntoa(ip)} needs a token (HEALS_INGEST_TOKEN or http_ingest tokens)"}
+
+      true ->
+        listen(cfg, ip)
+    end
+  end
+
+  defp listen(cfg, ip) do
     base = [plug: Healer.Ingest.Router, ip: ip, port: Keyword.fetch!(cfg, :port)]
 
     case cfg[:tls] do
       nil ->
-        if TLS.loopback?(ip),
-          do: {:ok, base},
-          else:
-            {:error,
-             "HTTP ingest without TLS may only bind to loopback, not #{:inet.ntoa(ip)}: configure tls"}
+        {:ok, base}
 
       tls when is_list(tls) ->
         {:ok,
