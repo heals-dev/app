@@ -419,9 +419,8 @@ defmodule Heals.Login do
            :ok <- owner_only(private),
            # Exclusive: never a file (or link) someone else put there.
            :ok <- File.write(tmp, JSON.encode!(session), [:exclusive]),
-           :ok <- File.chmod(tmp, 0o600),
-           :ok <- File.rename(tmp, file) do
-        :ok
+           :ok <- File.chmod(tmp, 0o600) do
+        File.rename(tmp, file)
       end
 
     File.rm(tmp)

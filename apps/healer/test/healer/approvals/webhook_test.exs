@@ -10,7 +10,7 @@ defmodule Healer.Approvals.WebhookTest do
   import Healer.ApprovalFixtures
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Request, Router, Webhook}
+  alias Healer.Approvals.{Approvers, Request, Router, Webhook}
   alias Healer.Approvals.Webhook.Sender
   alias Healer.Ingest.Throttle
   alias Healer.TestRemedies
@@ -293,7 +293,7 @@ defmodule Healer.Approvals.WebhookTest do
       refused.(callback(params(r, "nobody")), 403, "unknown_approver")
       # A revoked approver's answers can't be relayed either.
       approver!("frank", ["*=approve"], ["oncall"])
-      :ok = Healer.Approvals.Approvers.revoke("frank", by: "test")
+      :ok = Approvers.revoke("frank", by: "test")
       refused.(callback(params(r, "frank")), 403, "unknown_approver")
       refused.(callback(params(r, "dave")), 403, "not_relayed")
       refused.(callback(params(r, "erin")), 403, "forbidden")
