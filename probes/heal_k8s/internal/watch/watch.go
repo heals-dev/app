@@ -1,5 +1,6 @@
 // Package watch runs Kubernetes informers for pods and deployments and passes
-// every symptom detect finds to emit.
+// every symptom detect finds to emit, once detect.Quorum has decided what it
+// counts for.
 package watch
 
 import (
@@ -49,9 +50,12 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 		return nil
 	}
 
+	// A pod's symptom counts for its Deployment only once enough of the
+	// Deployment's pods report it (detect.Quorum).
+	quorum := detect.NewQuorum(detect.QuorumWindow)
 	send := func(symptoms []detect.Symptom) {
 		for _, s := range symptoms {
-			emit(s)
+			emit(quorum.Count(s))
 		}
 	}
 

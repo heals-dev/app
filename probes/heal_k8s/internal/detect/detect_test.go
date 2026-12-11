@@ -1,12 +1,15 @@
 package detect
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var now = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
@@ -17,7 +20,7 @@ func ptr[T any](v T) *T { return &v }
 func pod(statuses ...corev1.ContainerStatus) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "checkout-7f9c-abcde",
+			Name:      "checkout-7f9c-bcdfg",
 			Namespace: "shop",
 			Labels:    map[string]string{PatientLabel: "checkout", "pod-template-hash": "7f9c"},
 			OwnerReferences: []metav1.OwnerReference{
@@ -94,12 +97,14 @@ func (f fakeOwners) DaemonSet(_, n string) (*appsv1.DaemonSet, bool) { v, ok := 
 
 func sel(l map[string]string) *metav1.LabelSelector { return &metav1.LabelSelector{MatchLabels: l} }
 
+var revision4 = map[string]string{"deployment.kubernetes.io/revision": "4"}
+
 func newOwners() fakeOwners {
 	tmpl := map[string]string{PatientLabel: "checkout", "pod-template-hash": "7f9c"}
 	return fakeOwners{
 		rs: map[string]*appsv1.ReplicaSet{
 			"checkout-7f9c": {
-				ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", UID: "rs-uid", OwnerReferences: []metav1.OwnerReference{
+				ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", UID: "rs-uid", Annotations: revision4, OwnerReferences: []metav1.OwnerReference{
 					{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: ptr(true)},
 				}},
 				Spec: appsv1.ReplicaSetSpec{
@@ -110,7 +115,7 @@ func newOwners() fakeOwners {
 		},
 		dep: map[string]*appsv1.Deployment{
 			"checkout": {
-				ObjectMeta: metav1.ObjectMeta{Name: "checkout", UID: "dep-uid"},
+				ObjectMeta: metav1.ObjectMeta{Name: "checkout", UID: "dep-uid", Annotations: revision4},
 				Spec:       appsv1.DeploymentSpec{Selector: sel(map[string]string{PatientLabel: "checkout"})},
 			},
 			"payments": {
@@ -135,7 +140,7 @@ func TestWorkload(t *testing.T) {
 	if got := Workload(p, owners); got != "deployment/checkout" {
 		t.Errorf("deployment pod: got %q", got)
 	}
-	if got := Workload(p, nil); got != "pod/checkout-7f9c-abcde" {
+	if got := Workload(p, nil); got != "pod/checkout-7f9c-bcdfg" {
 		t.Errorf("nothing to check against: got %q", got)
 	}
 
@@ -145,7 +150,7 @@ func TestWorkload(t *testing.T) {
 	}
 
 	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "not-controller", UID: "rs-uid"}}
-	if got := Workload(p, owners); got != "pod/checkout-7f9c-abcde" {
+	if got := Workload(p, owners); got != "pod/checkout-7f9c-bcdfg" {
 		t.Errorf("no controller: got %q", got)
 	}
 }
@@ -187,11 +192,11 @@ func TestASpoofedOwnerIsNotTrusted(t *testing.T) {
 		p := pod(lastTerminated(running("app", 3), "Error", 1))
 		o := newOwners()
 		spoof(p, &o)
-		if got := Workload(p, o); got != "pod/checkout-7f9c-abcde" {
+		if got := Workload(p, o); got != "pod/checkout-7f9c-bcdfg" {
 			t.Errorf("%s: got %q, want the pod's own name", name, got)
 		}
 		s := one(t, PodSymptoms(pod(running("app", 2)), p, o, now))
-		if s.Source != "pod/checkout-7f9c-abcde" {
+		if s.Source != "pod/checkout-7f9c-bcdfg" {
 			t.Errorf("%s: symptom source %q", name, s.Source)
 		}
 	}
@@ -211,7 +216,7 @@ func TestAPodNotRunningItsOwnersTemplateKeepsItsOwnName(t *testing.T) {
 		p := pod(lastTerminated(running("app", 3), "Error", 1))
 		forge(p)
 		s := one(t, PodSymptoms(pod(running("app", 2)), p, owners, now))
-		if s.Source != "pod/checkout-7f9c-abcde" {
+		if s.Source != "pod/checkout-7f9c-bcdfg" {
 			t.Errorf("%s: source %q, want the pod's own name", name, s.Source)
 		}
 	}
@@ -221,7 +226,7 @@ func TestAPodNotRunningItsOwnersTemplateKeepsItsOwnName(t *testing.T) {
 	rs := *o.rs["checkout-7f9c"]
 	rs.Spec.Template.Spec.Containers = nil
 	o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
-	if got := Workload(pod(), o); got != "pod/checkout-7f9c-abcde" {
+	if got := Workload(pod(), o); got != "pod/checkout-7f9c-bcdfg" {
 		t.Errorf("empty template: got %q", got)
 	}
 }
@@ -242,7 +247,7 @@ func TestAContainerOutsideTheTemplateSpeaksOnlyForThePod(t *testing.T) {
 	crashedExtra := extra
 	crashedExtra.RestartCount = 1
 	s := one(t, PodSymptoms(withExtra(app, extra), withExtra(app, crashedExtra), owners, now))
-	if s.Subject != "container/extra" || s.Source != "pod/checkout-7f9c-abcde" {
+	if s.Subject != "container/extra" || s.Source != "pod/checkout-7f9c-bcdfg" {
 		t.Errorf("extra container crash: %+v", s)
 	}
 
@@ -255,7 +260,7 @@ func TestAContainerOutsideTheTemplateSpeaksOnlyForThePod(t *testing.T) {
 	notReady := extra
 	notReady.Ready = false
 	s = one(t, PodSymptoms(withReady(withExtra(app, extra), true), withReady(withExtra(app, notReady), false), owners, now))
-	if s.Subject != "readiness" || s.Source != "pod/checkout-7f9c-abcde" {
+	if s.Subject != "readiness" || s.Source != "pod/checkout-7f9c-bcdfg" {
 		t.Errorf("readiness lost by the extra container: %+v", s)
 	}
 	appDown := running("app", 0)
@@ -426,5 +431,126 @@ func TestSymptomString(t *testing.T) {
 	s := Symptom{Patient: "p", Namespace: "n", Source: "deployment/x", Subject: "container/a", Kind: "crash", Reason: "Error"}
 	if got := s.String(); got != "p n/deployment/x container/a crash Error" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A pod of a ReplicaSet must carry a name its controller would make: the
+// ReplicaSet's name, "-" and five characters of the random-name alphabet.
+func TestAPodNameTheControllerWouldNotMakeKeepsItsOwnName(t *testing.T) {
+	for _, name := range []string{
+		"checkout-7f9c-abcde",  // vowels are not in the alphabet
+		"checkout-7f9c-bcdf",   // too short
+		"checkout-7f9c-bcdfgh", // too long
+		"checkout-7f9c",        // no suffix
+		"checkout-bcdfg",       // another prefix
+		"payments-7f9c-bcdfg",
+	} {
+		p := pod(lastTerminated(running("app", 3), "Error", 1))
+		p.Name = name
+		if got := Workload(p, owners); got != "pod/"+name {
+			t.Errorf("%s: got %q", name, got)
+		}
+		s := one(t, PodSymptoms(pod(running("app", 2)), p, owners, now))
+		if s.Source != "pod/"+name || s.Vote != nil {
+			t.Errorf("%s: symptom %+v", name, s)
+		}
+	}
+
+	// generateName is cut to 58 characters before the suffix.
+	long := "checkout-" + strings.Repeat("x", 60)
+	if !ControllerMadeName(long[:58]+"z2457", long) || ControllerMadeName(long+"-z2457", long) {
+		t.Error("long ReplicaSet names are cut to 58 characters")
+	}
+}
+
+// Only the Deployment's current ReplicaSet speaks for it.
+func TestAPodOfAnOldReplicaSetKeepsItsOwnName(t *testing.T) {
+	o := newOwners()
+	rs := *o.rs["checkout-7f9c"]
+	rs.Annotations = map[string]string{"deployment.kubernetes.io/revision": "3"}
+	o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+	if got := Workload(pod(), o); got != "pod/checkout-7f9c-bcdfg" {
+		t.Errorf("old ReplicaSet: got %q", got)
+	}
+	rs.Annotations = nil
+	if got := Workload(pod(), o); got != "pod/checkout-7f9c-bcdfg" {
+		t.Errorf("ReplicaSet without a revision: got %q", got)
+	}
+}
+
+// crashOf is the symptom of pod name (uid) of checkout's current ReplicaSet,
+// with owners whose Deployment wants replicas.
+func crashOf(t *testing.T, name, uid string, replicas int32, at time.Time) Symptom {
+	t.Helper()
+	o := newOwners()
+	d := *o.dep["checkout"]
+	d.Spec.Replicas = ptr(replicas)
+	o.dep = map[string]*appsv1.Deployment{"checkout": &d}
+	old, cur := pod(running("app", 2)), pod(lastTerminated(running("app", 3), "OOMKilled", 137))
+	for _, p := range []*corev1.Pod{old, cur} {
+		p.Name, p.UID = name, types.UID(uid)
+	}
+	s := one(t, PodSymptoms(old, cur, o, at))
+	if s.Source != "deployment/checkout" || s.Vote == nil || s.Vote.Pod != name {
+		t.Fatalf("verified pod: %+v", s)
+	}
+	return s
+}
+
+// One pod, however well it copies a replica, can't speak for a Deployment of
+// several replicas: a second pod of the current ReplicaSet must report the
+// same symptom within the window.
+func TestASymptomCountsForTheDeploymentOnlyWithAQuorum(t *testing.T) {
+	q := NewQuorum(QuorumWindow)
+
+	s := q.Count(crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now))
+	if s.Source != "pod/checkout-7f9c-bcdfg" || s.Vote != nil {
+		t.Errorf("one pod: %+v", s)
+	}
+	// The same pod again is still one pod.
+	if s := q.Count(crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now.Add(time.Second))); s.Source != "pod/checkout-7f9c-bcdfg" {
+		t.Errorf("one pod twice: %+v", s)
+	}
+	// Another subject is another question.
+	other := crashOf(t, "checkout-7f9c-zzzzz", "b", 3, now.Add(2*time.Second))
+	other.Subject = "readiness"
+	if s := q.Count(other); s.Source != "pod/checkout-7f9c-zzzzz" {
+		t.Errorf("another subject: %+v", s)
+	}
+	// A second pod: the quorum is reached.
+	if s := q.Count(crashOf(t, "checkout-7f9c-zzzzz", "b", 3, now.Add(3*time.Second))); s.Source != "deployment/checkout" {
+		t.Errorf("two pods: %+v", s)
+	}
+
+	// Reports older than the window don't count.
+	q = NewQuorum(QuorumWindow)
+	q.Count(crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now))
+	if s := q.Count(crashOf(t, "checkout-7f9c-zzzzz", "b", 3, now.Add(QuorumWindow))); s.Source != "pod/checkout-7f9c-zzzzz" {
+		t.Errorf("expired report counted: %+v", s)
+	}
+
+	// A one-replica Deployment has one pod to report: it is enough.
+	q = NewQuorum(QuorumWindow)
+	if s := q.Count(crashOf(t, "checkout-7f9c-bcdfg", "a", 1, now)); s.Source != "deployment/checkout" {
+		t.Errorf("one replica: %+v", s)
+	}
+
+	// Symptoms of other sources pass unchanged.
+	sts := Symptom{Source: "statefulset/db", Kind: "crash"}
+	if s := q.Count(sts); s.Source != "statefulset/db" {
+		t.Errorf("statefulset: %+v", s)
+	}
+}
+
+// The quorum keeps a bounded number of questions.
+func TestQuorumStateIsBounded(t *testing.T) {
+	q := NewQuorum(QuorumWindow)
+	for i := range quorumKeys + 10 {
+		s := crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now)
+		s.Subject = fmt.Sprintf("container/c%d", i)
+		q.Count(s)
+	}
+	if len(q.votes) > quorumKeys {
+		t.Errorf("%d keys kept", len(q.votes))
 	}
 }

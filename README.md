@@ -159,6 +159,13 @@ ends `interrupted` and the patient is frozen.
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
 development, loopback only); without either the link refuses to start.
 
+heal-k8s takes a namespace's pods as speaking for its patient, so the right to
+create pods in a patient's namespace is authority over that patient: heals
+treats it as within the patient's trust boundary. Grant pod `create` there
+only to whoever already deploys the patient. A single pod still can't speak
+for a Deployment of several replicas: a Deployment-level symptom needs a
+quorum of its current pods (see `probes/heal_k8s/README.md`).
+
 HTTP ingest tokens are at least 32 bytes. Without any token, ingest needs
 `HEALS_INGEST_INSECURE_LOOPBACK=1` (on in dev and test, and set by
 `tools/dev/healer.sh`), stays on loopback, and refuses requests whose `Host`

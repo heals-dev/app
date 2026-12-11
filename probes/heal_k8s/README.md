@@ -36,7 +36,36 @@ namespace can set `heals.dev/patient` to any value. So:
   ReplicaSet's pods (likewise for StatefulSets and DaemonSets). Owner
   references and labels are written by the pod's creator, so anything the API
   doesn't confirm is reported as `pod/<name>`, a source no rollout remedy
-  targets.
+  targets. The pod must also run its owner's template (every template
+  container by name, with the same image, command and args), a pod of a
+  Deployment must belong to its current ReplicaSet (same
+  `deployment.kubernetes.io/revision`), and a pod of a ReplicaSet must have a
+  name the ReplicaSet controller makes: the ReplicaSet's name, `-`, and five
+  characters of the Kubernetes random-name alphabet. The name check is a cheap
+  extra bar, not a security boundary: whoever creates a pod picks its name.
+- A symptom counts for a Deployment, and can drive a Deployment remedy such
+  as `rollback_rollout`, only by quorum: at least min(2, desired replicas)
+  distinct verified pods of its current ReplicaSet must report it (same kind
+  and subject) within 10 minutes. Until then each pod's symptom is reported as
+  `pod/<name>`, for that pod only. A one-replica Deployment has one pod, so
+  one verified pod is enough there. A rollout that stalls on crashing pods is
+  also reported from the Deployment's own status (`ProgressDeadlineExceeded`),
+  which pods can't forge.
+
+### Who can create pods is part of the patient
+
+These checks only keep a stray pod from speaking for a workload; they cannot
+prove a pod was made by its controller. Anyone who can create pods in a
+namespace can copy every field of a Deployment's pods (owner references,
+labels, template, a controller-style name) and can create as many copies as a
+quorum needs. **heals treats the right to create pods in a patient's
+namespace as authority over that patient**: it is within the patient's trust
+boundary, like the right to edit its Deployments. Grant `create` (and
+`update`/`patch`) on pods in a patient's namespaces only to the principals
+that already deploy that patient: its CI/CD identity, its controllers, its
+owners. Don't share a patient's namespace with other tenants or workloads, and
+don't map namespaces where untrusted principals create pods to a patient in
+`--patients`.
 
 `--namespace` still limits what the operator watches (empty means all). The
 operator needs `get` on replicasets, deployments, statefulsets and daemonsets

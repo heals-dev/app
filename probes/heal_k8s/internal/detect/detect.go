@@ -1,12 +1,15 @@
-// Package detect turns Kubernetes object changes into symptoms. It is pure:
-// every function compares an old and a new object and returns what changed
-// for the worse, so it is tested without a cluster.
+// Package detect turns Kubernetes object changes into symptoms. Its
+// functions are pure: each compares an old and a new object and returns what
+// changed for the worse, so it is tested without a cluster. Quorum is the one
+// piece with state: it decides whether a pod's symptom speaks for its
+// Deployment, from what the Deployment's other pods report.
 package detect
 
 import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -30,6 +33,20 @@ type Symptom struct {
 	Reason    string // e.g. "OOMKilled", "CrashLoopBackOff"
 	Data      map[string]any
 	At        time.Time
+
+	// Vote is set when Source names a Deployment: the symptom then counts
+	// for the Deployment only once Quorum has seen enough of its pods report
+	// it, and otherwise for the pod alone. Nil for every other source.
+	Vote *Vote
+}
+
+// Vote is one verified pod of a Deployment's current ReplicaSet reporting a
+// symptom (Quorum).
+type Vote struct {
+	Pod        string // the pod's name, the source when there is no quorum
+	PodUID     string
+	ReplicaSet string // the UID of the current ReplicaSet
+	Needed     int    // distinct pods needed: min(2, desired replicas)
 }
 
 // startFailures are waiting reasons that mean a container can't start at all.
@@ -71,60 +88,125 @@ type Owners interface {
 // name, with the same image, command and args. A pod made to crash with
 // another image or command keeps its own name. (PodSymptoms goes further: a
 // container the template doesn't have speaks only for the pod.)
+//
+// A pod of a ReplicaSet must also carry a name the ReplicaSet controller
+// makes: the ReplicaSet's name and "-" (cut to 58 characters), then five
+// characters of the Kubernetes random-name alphabet. This is a cheap extra
+// bar, not a security boundary: whoever creates the pod chooses its name.
+// And a pod of a Deployment must belong to its current ReplicaSet (the same
+// deployment.kubernetes.io/revision).
+//
+// None of these checks can prove a pod was made by its controller: anyone who
+// can create pods in the namespace can copy every field. So the source
+// Workload returns for a Deployment's pod is only a claim; Quorum decides
+// whether a symptom counts for the Deployment.
 func Workload(pod *corev1.Pod, owners Owners) string {
-	source, _ := workload(pod, owners)
-	return source
+	return workload(pod, owners).source
 }
 
-// workload is Workload, with the template of the owner it names (nil for the
-// pod's own name).
-func workload(pod *corev1.Pod, owners Owners) (string, *corev1.PodTemplateSpec) {
-	self := "pod/" + pod.Name
+// owner is what workload confirms: the source, and, unless the source is the
+// pod's own name, the owner's template; vote is set for a Deployment.
+type owner struct {
+	source string
+	tmpl   *corev1.PodTemplateSpec
+	vote   *Vote
+}
+
+// workload is Workload, with the template of the owner it names.
+func workload(pod *corev1.Pod, owners Owners) owner {
+	self := owner{source: "pod/" + pod.Name}
 	ref := controller(pod.OwnerReferences)
 	if ref == nil || owners == nil {
-		return self, nil
+		return self
 	}
 	ns := pod.Namespace
 
-	var source string
-	var tmpl *corev1.PodTemplateSpec
+	var o owner
 	switch ref.Kind {
 	case "ReplicaSet":
 		rs, ok := owners.ReplicaSet(ns, ref.Name)
-		if !ok || rs.UID != ref.UID || !selects(rs.Spec.Selector, pod.Labels) {
-			return self, nil
+		if !ok || rs.UID != ref.UID || !selects(rs.Spec.Selector, pod.Labels) ||
+			!ControllerMadeName(pod.Name, rs.Name) {
+			return self
 		}
-		source, tmpl = "replicaset/"+rs.Name, &rs.Spec.Template
+		o = owner{source: "replicaset/" + rs.Name, tmpl: &rs.Spec.Template}
 		if dref := controller(rs.OwnerReferences); dref != nil {
 			if dref.Kind != "Deployment" {
-				return self, nil
+				return self
 			}
 			d, ok := owners.Deployment(ns, dref.Name)
 			if !ok || d.UID != dref.UID || !selects(d.Spec.Selector, rs.Spec.Template.Labels) ||
-				!selects(d.Spec.Selector, pod.Labels) {
-				return self, nil
+				!selects(d.Spec.Selector, pod.Labels) || !current(rs, d) {
+				return self
 			}
-			source = "deployment/" + d.Name
+			o.source = "deployment/" + d.Name
+			o.vote = &Vote{Pod: pod.Name, PodUID: string(pod.UID), ReplicaSet: string(rs.UID), Needed: needed(d)}
 		}
 	case "StatefulSet":
 		ss, ok := owners.StatefulSet(ns, ref.Name)
 		if !ok || ss.UID != ref.UID || !selects(ss.Spec.Selector, pod.Labels) {
-			return self, nil
+			return self
 		}
-		source, tmpl = "statefulset/"+ss.Name, &ss.Spec.Template
+		o = owner{source: "statefulset/" + ss.Name, tmpl: &ss.Spec.Template}
 	case "DaemonSet":
 		ds, ok := owners.DaemonSet(ns, ref.Name)
 		if !ok || ds.UID != ref.UID || !selects(ds.Spec.Selector, pod.Labels) {
-			return self, nil
+			return self
 		}
-		source, tmpl = "daemonset/"+ds.Name, &ds.Spec.Template
+		o = owner{source: "daemonset/" + ds.Name, tmpl: &ds.Spec.Template}
 	default:
-		return self, nil
+		return self
 	}
-	if !runsTemplate(pod, tmpl) {
-		return self, nil
+	if !runsTemplate(pod, o.tmpl) {
+		return self
 	}
-	return source, tmpl
+	return o
+}
+
+// revision is the annotation the Deployment controller keeps on a Deployment
+// and on each of its ReplicaSets.
+const revision = "deployment.kubernetes.io/revision"
+
+// current reports whether rs is d's current ReplicaSet.
+func current(rs *appsv1.ReplicaSet, d *appsv1.Deployment) bool {
+	r := rs.Annotations[revision]
+	return r != "" && r == d.Annotations[revision]
+}
+
+// needed is how many distinct pods must report a symptom for it to count for
+// d: min(2, desired replicas). A one-replica Deployment has only one pod to
+// report, so one verified pod is enough there.
+func needed(d *appsv1.Deployment) int {
+	replicas := int32(1)
+	if d.Spec.Replicas != nil {
+		replicas = *d.Spec.Replicas
+	}
+	return int(max(1, min(2, replicas)))
+}
+
+// randomNameChars is the alphabet of the suffix Kubernetes adds to a
+// generateName (k8s.io/apimachinery/pkg/util/rand): no vowels, no 0, 1 or 3.
+const randomNameChars = "bcdfghjklmnpqrstvwxz2456789"
+
+// ControllerMadeName reports whether pod is a name the ReplicaSet controller
+// would give a pod of ReplicaSet rs: generateName rs+"-", cut to 58
+// characters, followed by 5 random characters. Anyone creating a pod can pick
+// such a name, so it raises the bar but proves nothing.
+func ControllerMadeName(pod, rs string) bool {
+	base := rs + "-"
+	if len(base) > 58 {
+		base = base[:58]
+	}
+	suffix, ok := strings.CutPrefix(pod, base)
+	if !ok || len(suffix) != 5 {
+		return false
+	}
+	for _, c := range []byte(suffix) {
+		if !strings.ContainsRune(randomNameChars, rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 // runsTemplate reports whether every container of the template runs in the
@@ -236,15 +318,115 @@ func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 
 	if len(out) > 0 {
 		self := "pod/" + pod.Name
-		source, tmpl := workload(pod, owners)
+		o := workload(pod, owners)
 		for i := range out {
-			out[i].Source = source
-			if tmpl != nil && !speaksForOwner(out[i], pod, tmpl) {
+			out[i].Source = o.source
+			if o.tmpl != nil && !speaksForOwner(out[i], pod, o.tmpl) {
 				out[i].Source = self
+			} else if o.vote != nil {
+				v := *o.vote
+				out[i].Vote = &v
 			}
 		}
 	}
 	return out
+}
+
+// QuorumWindow is how long a pod's report of a symptom counts towards its
+// Deployment's quorum.
+const QuorumWindow = 10 * time.Minute
+
+const (
+	quorumKeys    = 1024 // (deployment, replicaset, kind, subject) tracked
+	quorumBallots = 2    // the most a quorum needs (Vote.Needed)
+)
+
+// Quorum decides whether a pod's symptom counts for its Deployment. Whoever
+// can create pods in a namespace can copy any field of a Deployment's pods,
+// so no single pod is trusted to speak for the Deployment: a symptom counts
+// for it, and can drive a Deployment remedy such as a rollout undo, only once
+// at least Vote.Needed (min(2, desired replicas)) distinct verified pods of
+// its current ReplicaSet have reported it (same kind and subject) within the
+// window. Until then the symptom counts for the reporting pod alone. A
+// one-replica Deployment needs one pod. The ReplicaSet controller deletes
+// pods beyond its replica count that it owns, so forged copies don't last;
+// and a rollout that stalls on crashing pods is reported from the
+// Deployment's own status (DeploymentSymptoms), which pods can't forge.
+//
+// This does not make a namespace's pod creators untrusted: heals treats the
+// right to create pods in a patient's namespace as authority over that
+// patient. Quorum only keeps one stray pod from speaking for the Deployment.
+type Quorum struct {
+	window time.Duration
+
+	mu    sync.Mutex
+	votes map[quorumKey][]ballot
+}
+
+type quorumKey struct{ ns, source, replicaSet, kind, subject string }
+
+type ballot struct {
+	pod string
+	at  time.Time
+}
+
+// NewQuorum returns a quorum whose reports count for window.
+func NewQuorum(window time.Duration) *Quorum {
+	return &Quorum{window: window, votes: map[quorumKey][]ballot{}}
+}
+
+// Count records s's vote, if it has one, and returns s as it counts: with the
+// Deployment as its source once the quorum is reached, else with the pod's
+// own name. The returned symptom carries no vote.
+func (q *Quorum) Count(s Symptom) Symptom {
+	v := s.Vote
+	if v == nil {
+		return s
+	}
+	s.Vote = nil
+	id := v.PodUID
+	if id == "" {
+		id = v.Pod
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	key := quorumKey{s.Namespace, s.Source, v.ReplicaSet, s.Kind, s.Subject}
+	ballots, known := q.votes[key]
+	ballots = slices.DeleteFunc(slices.Clone(ballots), func(b ballot) bool {
+		return b.pod == id || s.At.Sub(b.at) >= q.window
+	})
+	ballots = append(ballots, ballot{pod: id, at: s.At})
+	if len(ballots) > quorumBallots {
+		ballots = ballots[len(ballots)-quorumBallots:]
+	}
+	if !known && len(q.votes) >= quorumKeys {
+		q.evict(s.At)
+	}
+	q.votes[key] = ballots
+
+	if len(ballots) < v.Needed {
+		s.Source = "pod/" + v.Pod
+	}
+	return s
+}
+
+// evict drops keys whose ballots have all expired, or the one with the
+// oldest latest ballot if none has. Called with q.mu held.
+func (q *Quorum) evict(now time.Time) {
+	var oldest quorumKey
+	var at time.Time
+	for k, bs := range q.votes {
+		last := bs[len(bs)-1].at
+		if now.Sub(last) >= q.window {
+			delete(q.votes, k)
+		} else if at.IsZero() || last.Before(at) {
+			oldest, at = k, last
+		}
+	}
+	if len(q.votes) >= quorumKeys {
+		delete(q.votes, oldest)
+	}
 }
 
 func restarted(base Symptom, subject string, cs corev1.ContainerStatus) Symptom {

@@ -113,13 +113,15 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 	podLabels := map[string]string{detect.PatientLabel: "checkout", "pod-template-hash": "7f9c"}
 
 	dep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "dep-uid"},
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "dep-uid",
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"}},
 		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{
 			MatchLabels: map[string]string{detect.PatientLabel: "checkout"},
 		}},
 	}
 	rs := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", Namespace: "shop", UID: "rs-uid",
+			Annotations:     map[string]string{"deployment.kubernetes.io/revision": "3"},
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: &ctrl}}},
 		Spec: appsv1.ReplicaSetSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: podLabels},
@@ -132,7 +134,7 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 
 	crashing := func(rsName, uid string) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-x", Namespace: "shop", Labels: podLabels,
+			ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-bcdfg", Namespace: "shop", Labels: podLabels,
 				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rsName, UID: types.UID(uid), Controller: &ctrl}}},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2"}}},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
@@ -147,7 +149,7 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 	}
 
 	got = detect.PodSymptoms(nil, crashing("payments-1234", "rs-uid"), owners, time.Now())
-	if len(got) != 1 || got[0].Source != "pod/checkout-7f9c-x" {
+	if len(got) != 1 || got[0].Source != "pod/checkout-7f9c-bcdfg" {
 		t.Fatalf("spoofed chain: %+v", got)
 	}
 
@@ -302,5 +304,60 @@ func TestAFullOwnerCacheDropsTheOldest(t *testing.T) {
 	}
 	if n := len(owners.cache); n != ownerCacheSize {
 		t.Fatalf("cache holds %d, want %d", n, ownerCacheSize)
+	}
+}
+
+// Run passes pod symptoms through a quorum: one pod of a two-replica
+// Deployment speaks for itself; a second one reporting the same symptom
+// speaks for the Deployment.
+func TestRunNeedsAQuorumForADeployment(t *testing.T) {
+	ctrl := true
+	replicas := int32(2)
+	podLabels := map[string]string{detect.PatientLabel: "checkout", "pod-template-hash": "7f9c"}
+	rev := map[string]string{"deployment.kubernetes.io/revision": "3"}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "dep-uid", Annotations: rev},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{
+			MatchLabels: map[string]string{detect.PatientLabel: "checkout"},
+		}},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", Namespace: "shop", UID: "rs-uid", Annotations: rev,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: &ctrl}}},
+		Spec: appsv1.ReplicaSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: podLabels},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2"}}}},
+		},
+	}
+	cs := fake.NewClientset(dep, rs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &sink{}
+	go func() { _ = Run(ctx, cs, cs, "shop", allowAll, s.emit) }()
+	time.Sleep(100 * time.Millisecond) // let informers start
+
+	crash := func(name string) {
+		t.Helper()
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", UID: types.UID(name), Labels: podLabels,
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "checkout-7f9c", UID: "rs-uid", Controller: &ctrl}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+			}},
+		}
+		if _, err := cs.CoreV1().Pods("shop").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	crash("checkout-7f9c-bcdfg")
+	if got := s.wait(t, 1); got[0].Source != "pod/checkout-7f9c-bcdfg" || got[0].Vote != nil {
+		t.Errorf("one pod: %+v", got[0])
+	}
+	crash("checkout-7f9c-zzzzz")
+	if got := s.wait(t, 2); got[1].Source != "deployment/checkout" {
+		t.Errorf("two pods: %+v", got[1])
 	}
 }
