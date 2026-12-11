@@ -192,7 +192,9 @@ defmodule Healer.Healing.Executor do
       undo_ref: undo_ref,
       issued_at: Convert.timestamp(now),
       expires_at: Convert.timestamp(DateTime.add(now, cfg(:step_timeout_ms), :millisecond)),
-      nonce: :crypto.strong_rand_bytes(16)
+      nonce: :crypto.strong_rand_bytes(16),
+      # Probes admit a step only on the session it was issued for (1.3).
+      session_id: s.t.session_id || ""
     }
 
     timer = Process.send_after(self(), {:step_timeout, index}, cfg(:step_timeout_ms))

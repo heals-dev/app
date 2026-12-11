@@ -59,6 +59,7 @@ defmodule HealProtocol.ConformanceTest do
       patient: c["patient"],
       now: now,
       store_started_at: started,
+      session_id: c["session_id"],
       seen_nonce?: &MapSet.member?(seen, &1),
       registered?: &(&1 in c["registered"]),
       kill_switch?: c["kill_switch"],

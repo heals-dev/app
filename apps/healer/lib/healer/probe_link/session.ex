@@ -109,9 +109,9 @@ defmodule Healer.ProbeLink.Session do
   defp hello(h, s) do
     with :ok <-
            check(
-             HealProtocol.compatible?(h.protocol_version),
+             HealProtocol.serves?(h.protocol_version),
              "unsupported_protocol_version",
-             "healer speaks #{HealProtocol.version()}, probe sent #{inspect(h.protocol_version)}"
+             "healer speaks #{HealProtocol.version()} and serves 1.3 and later (steps bound to a session), probe sent #{inspect(h.protocol_version)}"
            ),
          :ok <- check(h.patient != "", "missing_patient", "Hello must name the patient"),
          :ok <-

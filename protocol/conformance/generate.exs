@@ -32,7 +32,8 @@ step = fn overrides ->
         undo_ref: "",
         issued_at: Convert.timestamp(DateTime.add(now, -5)),
         expires_at: Convert.timestamp(DateTime.add(now, 60)),
-        nonce: :crypto.hash(:md5, "nonce-1")
+        nonce: :crypto.hash(:md5, "nonce-1"),
+        session_id: "sess-1"
       },
       overrides
     )
@@ -46,6 +47,7 @@ base_ctx = %{
   "patient" => "checkout",
   "now" => DateTime.to_iso8601(now),
   "store_started_at" => DateTime.to_iso8601(DateTime.add(now, -3600)),
+  "session_id" => "sess-1",
   "seen_nonces_hex" => [],
   "registered" => ["quarantine_message", "restart_pod"],
   "kill_switch" => false,
@@ -103,6 +105,18 @@ cases = [
    %{"store_started_at" => DateTime.to_iso8601(DateTime.add(now, -20))}, "ok", true},
   {"a missing issued_at is refused", sign.(step.(%{issued_at: nil}), "mldsa-test"), %{}, "expired", true},
   {"replayed nonce", good, %{"seen_nonces_hex" => [hex.(:crypto.hash(:md5, "nonce-1"))]}, "replay", true},
+  {"a step issued for another session is a replay", sign.(step.(%{session_id: "sess-0"}), "mldsa-test"), %{},
+   "replay", true},
+  {"a step with no session is a replay", sign.(step.(%{session_id: ""}), "mldsa-test"), %{}, "replay", true},
+  {"a probe with no session admits nothing", good, %{"session_id" => ""}, "replay", true},
+  # The run-2 finding: a step dated ahead of the probe clock ran, then the
+  # probe restarted before that time. The new nonce store started before the
+  # step's issued_at, so only the new session stops it.
+  {"a future-dated step from before a restart is refused on the new session",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, 20)), expires_at: Convert.timestamp(DateTime.add(now, 80))}), "mldsa-test"),
+   %{"store_started_at" => DateTime.to_iso8601(DateTime.add(now, -2)), "session_id" => "sess-2"}, "replay", true},
+  {"a wrong session wins over a later failure", sign.(step.(%{session_id: "sess-0", remedy: "drop_database"}), "mldsa-test"),
+   %{"kill_switch" => true}, "replay", true},
   {"remedy not registered", sign.(step.(%{remedy: "drop_database"}), "mldsa-test"), %{}, "unknown_remedy", true},
   {"kill switch on", good, %{"kill_switch" => true}, "kill_switch", true},
   {"over local limits", good, %{"within_limits" => false}, "rate_limited", true},
@@ -124,7 +138,7 @@ fingerprints =
 
 vectors = %{
   "about" =>
-    "heals probe protocol v1.2 conformance vectors. Keys were generated for these vectors only: test use only.",
+    "heals probe protocol v1.3 conformance vectors. Keys were generated for these vectors only: test use only.",
   "keys" =>
     for {id, k} <- Enum.sort(keys) do
       %{"key_id" => id, "algorithm" => Envelope.name(k.algorithm), "public_key_hex" => hex.(k.public)}

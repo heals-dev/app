@@ -39,7 +39,8 @@ defmodule Healer.ProbeLinkTest do
 
     replies =
       exchange(channel, [
-        {:hello, %V1.Hello{patient: p, probe_kind: "beam", protocol_version: "1.0"}},
+        {:hello,
+         %V1.Hello{patient: p, probe_kind: "beam", protocol_version: HealProtocol.version()}},
         {:signals, %V1.SignalBatch{signals: Enum.map(signals, &Convert.signal_to_wire/1)}},
         {:heartbeat, %V1.Heartbeat{}}
       ])

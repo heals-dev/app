@@ -72,8 +72,10 @@ func (e *Executor) SetKillSwitch(on bool) {
 	e.killing = on
 }
 
-// Handle admits and runs one step for patient. It always returns a result.
-func (e *Executor) Handle(ctx context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+// Handle admits and runs one step for patient, which arrived on the link
+// session `session` (a step issued for any other session is a replay). It
+// always returns a result.
+func (e *Executor) Handle(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.cfg.Now()
@@ -85,6 +87,7 @@ func (e *Executor) Handle(ctx context.Context, patient string, env *healsv1.Sign
 		Patient:        patient,
 		Now:            now,
 		StoreStartedAt: e.started,
+		SessionID:      session,
 		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
 		Registered:     func(name string) bool { _, ok := e.cfg.Remedies[name]; return ok },
 		KillSwitch:     e.killing,

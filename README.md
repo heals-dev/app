@@ -89,9 +89,13 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   TLS and a token; an empty token is refused. Ingest can't send the probe
   kinds `crash` and `supervisor_gave_up` unless allowed (`allow_probe_kinds`,
   or a token's `probe_kinds: true`), and a request carries at most 500 signals.
+- Bodies are bounded before they're decoded: gzip inflates to at most 4 MB
+  (`max_inflated_bytes`), JSON nests at most 32 deep and holds at most 100,000
+  values, and an OTLP protobuf holds at most 10,000 resources, scopes and
+  records, counted on the wire.
 
-Mutual TLS between probes and the healer (TLS 1.3, hybrid post-quantum key
-exchange, P-384 certificates; see `heals-dev/docs`: `15-cryptography.md`):
+Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
+exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
 
 ```sh
 tools/dev/certs.sh                # dev CA, healer, patient and operator certificates
@@ -109,10 +113,18 @@ certificate must carry the URI SAN `spiffe://heals.dev/healer` (BEAM probe
 `tls: [healer_id: ...]`, heal-k8s `--healer-id` to change it). Certificates
 from an older `certs.sh` lack it: run `tools/dev/certs.sh` again.
 
-A probe refuses a treatment step (as `expired`) that expired more than 30 s
-ago, was issued more than 30 s in the future, is valid for more than 300 s,
-or was issued before the probe's nonce store started (a restart), so a
-captured step can't be replayed after a restart. Keep the healer's
+Every signed treatment step names the session it was issued for
+(`TreatmentStep.session_id`, the `Welcome.session_id` of the probe the healer
+bound the treatment to; protocol 1.3). A probe refuses a step for any other
+session, or for none, as `replay`: a restart or reconnect starts a new
+session, so a captured step can't run again, whatever its times say. The
+healer serves only probes that speak 1.3 or later and refuses older ones with
+`unsupported_protocol_version`; update the healer and every probe and SDK
+together.
+
+A probe also refuses a step (as `expired`) that expired more than 30 s ago,
+was issued more than 30 s in the future, is valid for more than 300 s, or was
+issued before the probe's nonce store started. Keep the healer's
 `step_timeout_ms` at 300 s or less (default 15 s).
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local

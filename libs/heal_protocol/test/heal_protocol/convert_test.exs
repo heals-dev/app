@@ -187,11 +187,20 @@ defmodule HealProtocol.ConvertTest do
   end
 
   test "protocol version compatibility is by major version" do
-    assert HealProtocol.version() == "1.2"
+    assert HealProtocol.version() == "1.3"
     assert HealProtocol.compatible?("1.0")
     assert HealProtocol.compatible?("1.7")
     refute HealProtocol.compatible?("2.0")
     refute HealProtocol.compatible?("")
+    assert HealProtocol.serves?("1.3")
+    assert HealProtocol.serves?("1.3.1")
+    assert HealProtocol.serves?("1.9")
+    refute HealProtocol.serves?("1.2")
+    refute HealProtocol.serves?("1.0")
+    refute HealProtocol.serves?("1")
+    refute HealProtocol.serves?("2.0")
+    refute HealProtocol.serves?("")
+    refute HealProtocol.serves?("one.three")
   end
 
   test "rejection reasons map to wire enums" do

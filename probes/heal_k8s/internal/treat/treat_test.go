@@ -84,6 +84,7 @@ func (f *fixture) step(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.
 	s := &healsv1.TreatmentStep{
 		TreatmentId: "t1", Patient: "checkout", Action: healsv1.Action_ACTION_APPLY, Remedy: "count",
 		Params: params, IssuedAt: timestamppb.Now(), ExpiresAt: timestamppb.New(time.Now().Add(time.Minute)), Nonce: nonce,
+		SessionId: "s1",
 	}
 	if mod != nil {
 		mod(s)
@@ -97,7 +98,7 @@ func (f *fixture) step(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.
 }
 
 func (f *fixture) send(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.TreatmentResult {
-	return f.e.Handle(context.Background(), "checkout", f.step(t, mod))
+	return f.e.Handle(context.Background(), "checkout", "s1", f.step(t, mod))
 }
 
 func TestApplyThenUndoOnce(t *testing.T) {
@@ -124,8 +125,8 @@ func TestRefusalsAndNothingRuns(t *testing.T) {
 	forged.Signature, _ = other.Sign(nil, forged.GetPayload(), nil)
 
 	cases := map[healsv1.RejectReason]*healsv1.TreatmentResult{
-		healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE:    f.e.Handle(context.Background(), "checkout", forged),
-		healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH: f.e.Handle(context.Background(), "payments", f.step(t, nil)),
+		healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE:    f.e.Handle(context.Background(), "checkout", "s1", forged),
+		healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH: f.e.Handle(context.Background(), "payments", "s1", f.step(t, nil)),
 		healsv1.RejectReason_REJECT_REASON_EXPIRED:          f.send(t, func(s *healsv1.TreatmentStep) { s.ExpiresAt = timestamppb.New(time.Now().Add(-time.Hour)) }),
 		healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY:   f.send(t, func(s *healsv1.TreatmentStep) { s.Remedy = "delete_namespace" }),
 		healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS: f.send(t, func(s *healsv1.TreatmentStep) {
@@ -139,8 +140,8 @@ func TestRefusalsAndNothingRuns(t *testing.T) {
 	}
 
 	replayed := f.step(t, nil)
-	f.e.Handle(context.Background(), "checkout", replayed)
-	if got := f.e.Handle(context.Background(), "checkout", replayed); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+	f.e.Handle(context.Background(), "checkout", "s1", replayed)
+	if got := f.e.Handle(context.Background(), "checkout", "s1", replayed); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
 		t.Errorf("replay: %v", got)
 	}
 	f.e.SetKillSwitch(true)
@@ -197,11 +198,11 @@ func TestAStepFromBeforeARestartIsRefused(t *testing.T) {
 	issued := time.Now().Add(-time.Minute)
 	f.e.started = issued.Add(-time.Minute) // this executor was running before the step
 	env := f.step(t, func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(issued) })
-	if r := f.e.Handle(context.Background(), "checkout", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+	if r := f.e.Handle(context.Background(), "checkout", "s1", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 		t.Fatalf("first run: %v", r)
 	}
 	restarted := New(Config{Keys: f.e.cfg.Keys, Remedies: f.e.cfg.Remedies, Log: f.e.cfg.Log})
-	r := restarted.Handle(context.Background(), "checkout", env)
+	r := restarted.Handle(context.Background(), "checkout", "s1", env)
 	if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED || f.c.n != 1 {
 		t.Fatalf("replay after restart: %v, count %d", r, f.c.n)
 	}
@@ -224,5 +225,33 @@ func TestStepsValidTooLongOrFromTheFutureAreRefused(t *testing.T) {
 	}
 	if f.c.n != 0 {
 		t.Fatalf("something ran: %d", f.c.n)
+	}
+}
+
+// A step is admitted only on the session it was issued for: another session,
+// none, or a probe without one is a replay. A future-dated step that ran
+// can't run again after a restart, which starts a new session.
+func TestStepsAreBoundToTheirSession(t *testing.T) {
+	f := setup(t)
+	for _, c := range []struct{ step, link string }{{"s0", "s1"}, {"", "s1"}, {"s1", ""}} {
+		env := f.step(t, func(s *healsv1.TreatmentStep) { s.SessionId = c.step })
+		if r := f.e.Handle(context.Background(), "checkout", c.link, env); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+			t.Errorf("step %q on link %q: got %v", c.step, c.link, r)
+		}
+	}
+	if f.c.n != 0 {
+		t.Fatal("a refused step ran")
+	}
+
+	ahead := f.step(t, func(s *healsv1.TreatmentStep) {
+		s.IssuedAt = timestamppb.New(time.Now().Add(20 * time.Second))
+		s.ExpiresAt = timestamppb.New(time.Now().Add(80 * time.Second))
+	})
+	if r := f.e.Handle(context.Background(), "checkout", "s1", ahead); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("first run: %v", r)
+	}
+	restarted := New(f.e.cfg)
+	if r := restarted.Handle(context.Background(), "checkout", "s2", ahead); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("after a restart: got %v, want a replay", r)
 	}
 }

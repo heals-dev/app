@@ -95,16 +95,62 @@ defmodule HealProbe.ExecutorTest do
         params: JSON.to_struct(%{"by" => 2}),
         issued_at: Convert.timestamp(now),
         expires_at: Convert.timestamp(DateTime.add(now, 60)),
-        nonce: :crypto.strong_rand_bytes(16)
+        nonce: :crypto.strong_rand_bytes(16),
+        session_id: "sess"
       },
       overrides
     )
   end
 
   defp send_step(pair, overrides \\ []),
-    do: Executor.handle(Envelope.sign(step(overrides), "healer-1", pair))
+    do: Executor.handle(Envelope.sign(step(overrides), "healer-1", pair), "sess")
 
   defp tally, do: Agent.get(Tally, & &1)
+
+  test "a step issued for another session, or for none, is refused as a replay", %{pair: pair} do
+    for {step_session, link_session} <- [
+          {"old", "sess"},
+          {"", "sess"},
+          {"sess", nil},
+          {"sess", ""}
+        ] do
+      envelope = Envelope.sign(step(session_id: step_session), "healer-1", pair)
+
+      assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
+               Executor.handle(envelope, link_session)
+    end
+
+    assert tally() == 0
+  end
+
+  test "a future-dated step that ran can't run again on the session after a restart", %{
+    pair: pair
+  } do
+    now = DateTime.utc_now()
+    # Issued ahead of this probe's clock (allowed up to 30 s), so a nonce store
+    # started after the first run is older than the step: only the session stops it.
+    envelope =
+      Envelope.sign(
+        step(
+          issued_at: Convert.timestamp(DateTime.add(now, 20)),
+          expires_at: Convert.timestamp(DateTime.add(now, 80))
+        ),
+        "healer-1",
+        pair
+      )
+
+    assert %TreatmentResult{outcome: :OUTCOME_APPLIED} = Executor.handle(envelope, "sess")
+    assert tally() == 2
+
+    pinned = :sys.get_state(Executor).keys
+    stop_supervised!(Executor)
+    start_supervised!({Executor, patient: "p", healer_keys: pinned})
+
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
+             Executor.handle(envelope, "sess-after-restart")
+
+    assert tally() == 2
+  end
 
   test "an admitted step runs; its undo_ref rolls it back", %{pair: pair} do
     assert %TreatmentResult{outcome: :OUTCOME_APPLIED, undo_ref: ref, treatment_id: "t1"} =
@@ -138,7 +184,7 @@ defmodule HealProbe.ExecutorTest do
     envelope =
       Envelope.sign(step(issued_at: Convert.timestamp(DateTime.add(now, -60))), "healer-1", pair)
 
-    assert %TreatmentResult{outcome: :OUTCOME_APPLIED} = Executor.handle(envelope)
+    assert %TreatmentResult{outcome: :OUTCOME_APPLIED} = Executor.handle(envelope, "sess")
     assert tally() == 2
 
     # A restart empties the nonce store; the step was issued before it started.
@@ -146,7 +192,7 @@ defmodule HealProbe.ExecutorTest do
     start_supervised!({Executor, patient: "p", healer_keys: pinned})
 
     assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_EXPIRED} =
-             Executor.handle(envelope)
+             Executor.handle(envelope, "sess")
 
     assert tally() == 2
   end
@@ -172,7 +218,7 @@ defmodule HealProbe.ExecutorTest do
     past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))
 
     assert %{reject_reason: :REJECT_REASON_BAD_SIGNATURE} =
-             Executor.handle(Envelope.sign(step([]), "healer-1", other))
+             Executor.handle(Envelope.sign(step([]), "healer-1", other), "sess")
 
     assert %{reject_reason: :REJECT_REASON_PATIENT_MISMATCH} = send_step(pair, patient: "q")
     assert %{reject_reason: :REJECT_REASON_EXPIRED} = send_step(pair, expires_at: past)
@@ -273,7 +319,7 @@ defmodule HealProbe.ExecutorTest do
              outcome: :OUTCOME_REJECTED,
              reject_reason: :REJECT_REASON_BAD_SIGNATURE,
              treatment_id: ""
-           } = Executor.handle(garbage)
+           } = Executor.handle(garbage, "sess")
   end
 
   test "an undo that fails is reported as failed", %{pair: pair} do

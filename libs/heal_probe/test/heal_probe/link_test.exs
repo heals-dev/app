@@ -277,7 +277,9 @@ defmodule HealProbe.LinkTest do
         params: HealProtocol.JSON.to_struct(params),
         issued_at: HealProtocol.Convert.timestamp(now),
         expires_at: HealProtocol.Convert.timestamp(DateTime.add(now, 60)),
-        nonce: :crypto.strong_rand_bytes(16)
+        nonce: :crypto.strong_rand_bytes(16),
+        # The fake healer's Welcome in :treat mode names session "s-t".
+        session_id: "s-t"
       }
       |> HealProtocol.Envelope.sign("healer-1", pair)
     end

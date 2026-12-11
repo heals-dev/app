@@ -9,6 +9,7 @@ defmodule HealProbe.LinkQueriesTest do
   defp state(queries \\ %{}),
     do: %{
       status: :connecting,
+      session_id: "s",
       queries: queries,
       query_times: [],
       refusal_logs: [],

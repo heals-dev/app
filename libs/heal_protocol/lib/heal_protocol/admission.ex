@@ -19,6 +19,10 @@ defmodule HealProtocol.Admission do
       can't know whether that step already ran, for example before a
       restart. No skew applies here, so a restart soon after a step was
       issued can't readmit it. Every probe passes it.
+    * `:session_id`: the probe's current session (`Welcome.session_id`). A
+      step issued for another session, or for none, is a `:replay`: a
+      restart or reconnect starts a new session, so a captured step can't
+      run again, whatever its times say. Without it every step is refused.
     * `:seen_nonce?`: `(nonce -> boolean)`, true if already used
     * `:registered?`: `(remedy_name -> boolean)`
     * `:kill_switch?`: boolean
@@ -82,6 +86,7 @@ defmodule HealProtocol.Admission do
     with {:ok, step} <- signature(envelope, ctx),
          :ok <- reject_unless(step.patient == ctx.patient, :patient_mismatch),
          :ok <- reject_unless(fresh?(step, ctx), :expired),
+         :ok <- reject_unless(this_session?(step, ctx), :replay),
          :ok <- reject_unless(not ctx.seen_nonce?.(step.nonce), :replay),
          :ok <- reject_unless(ctx.registered?.(step.remedy), :unknown_remedy),
          :ok <- reject_unless(not ctx.kill_switch?, :kill_switch),
@@ -116,6 +121,11 @@ defmodule HealProtocol.Admission do
     else
       _ -> false
     end
+  end
+
+  defp this_session?(%TreatmentStep{session_id: id}, ctx) do
+    current = Map.get(ctx, :session_id)
+    is_binary(current) and current != "" and id == current
   end
 
   defp before_store?(_issued, nil), do: false

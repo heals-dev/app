@@ -240,10 +240,12 @@ defmodule HealProbe.Link do
       {:noreply, log_refusal(s, :rate_limited)}
     else
       link = self()
+      # The step must have been issued for this session (protocol 1.3).
+      session_id = s.session_id
 
       {pid, _ref} =
         spawn_monitor(fn ->
-          send(link, {:treatment_done, HealProbe.Executor.handle(envelope)})
+          send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id)})
         end)
 
       {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}

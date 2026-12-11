@@ -16,4 +16,5 @@ defmodule Heals.V1.TreatmentStep do
   field :issued_at, 8, type: Google.Protobuf.Timestamp, json_name: "issuedAt"
   field :expires_at, 9, type: Google.Protobuf.Timestamp, json_name: "expiresAt"
   field :nonce, 10, type: :bytes
+  field :session_id, 11, type: :string, json_name: "sessionId"
 end

@@ -16,6 +16,7 @@ defmodule HealProtocol.AdmissionTest do
         keys: keys,
         patient: "p",
         now: DateTime.utc_now(),
+        session_id: "s",
         seen_nonce?: fn _ -> false end,
         registered?: fn _ -> true end,
         kill_switch?: false,
@@ -35,7 +36,8 @@ defmodule HealProtocol.AdmissionTest do
       params: JSON.to_struct(%{}),
       issued_at: issued && Convert.timestamp(issued),
       expires_at: expires && Convert.timestamp(expires),
-      nonce: :crypto.strong_rand_bytes(16)
+      nonce: :crypto.strong_rand_bytes(16),
+      session_id: "s"
     }
   end
 

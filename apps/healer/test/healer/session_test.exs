@@ -22,7 +22,7 @@ defmodule Healer.ProbeLink.SessionTest do
            patient: patient,
            probe_kind: "beam",
            probe_version: "0.1.0",
-           protocol_version: "1.0",
+           protocol_version: HealProtocol.version(),
            remedies: [Convert.descriptor_to_wire(d)]
          },
          overrides
@@ -75,6 +75,14 @@ defmodule Healer.ProbeLink.SessionTest do
     assert {:halt,
             [%V1.HealerMessage{body: {:refusal, %{reason: "unsupported_protocol_version"}}}], _} =
              Session.handle(hello(p, %{protocol_version: "2.0"}), Session.new())
+  end
+
+  test "a probe older than 1.3 is refused: it wouldn't check a step's session", %{patient: p} do
+    for v <- ["1.2", "1.0", ""] do
+      assert {:halt,
+              [%V1.HealerMessage{body: {:refusal, %{reason: "unsupported_protocol_version"}}}], _} =
+               Session.handle(hello(p, %{protocol_version: v}), Session.new())
+    end
   end
 
   test "a Hello without a patient, or with a bad remedy, is refused", %{patient: p} do

@@ -3,7 +3,8 @@ defmodule HealProbe.Executor do
   Runs signed treatment steps from the healer, after the admission checks
   (`HealProtocol.Admission`, in their fixed order):
 
-  bad signature → another patient → expired → replayed nonce → remedy not
+  bad signature → another patient → expired → another session or a replayed
+  nonce → remedy not
   registered here → local kill switch on → over the local rate limit →
   the remedy's own validation.
 
@@ -32,10 +33,14 @@ defmodule HealProbe.Executor do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Admits and runs one signed step. Always answers with a `TreatmentResult`."
-  @spec handle(SignedEnvelope.t()) :: TreatmentResult.t()
-  def handle(%SignedEnvelope{} = envelope),
-    do: GenServer.call(__MODULE__, {:handle, envelope}, @run_timeout + 1_000)
+  @doc """
+  Admits and runs one signed step that arrived on the link's session
+  `session_id` (`Welcome.session_id`). A step issued for any other session is
+  refused as a replay. Always answers with a `TreatmentResult`.
+  """
+  @spec handle(SignedEnvelope.t(), String.t() | nil) :: TreatmentResult.t()
+  def handle(%SignedEnvelope{} = envelope, session_id),
+    do: GenServer.call(__MODULE__, {:handle, envelope, session_id}, @run_timeout + 1_000)
 
   @doc "Turns the local kill switch on or off. With it on, no treatment runs."
   @spec kill_switch(boolean()) :: :ok
@@ -70,11 +75,11 @@ defmodule HealProbe.Executor do
   @impl true
   def handle_call({:kill_switch, on?}, _from, s), do: {:reply, :ok, %{s | kill_switch: on?}}
 
-  def handle_call({:handle, envelope}, _from, s) do
+  def handle_call({:handle, envelope, session_id}, _from, s) do
     now = DateTime.utc_now()
     s = prune(s, now)
 
-    case Admission.admit(envelope, context(s, now)) do
+    case Admission.admit(envelope, Map.put(context(s, now), :session_id, session_id)) do
       {:ok, step} ->
         s = %{s | nonces: Map.put(s.nonces, step.nonce, expiry(step)), recent: [now | s.recent]}
         {result, s} = run(step, s)
