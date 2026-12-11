@@ -98,7 +98,7 @@ defmodule HealProtocol.Envelope do
          {:ok, ^alg} <- Map.fetch(@by_name, name),
          true <- alg in allowed,
          true <- do_verify(alg, payload, sig, pub),
-         {:ok, step} <- decode(payload) do
+         {:ok, step} <- decode_step(payload) do
       {:ok, step}
     else
       _ -> {:error, :bad_signature}
@@ -129,6 +129,25 @@ defmodule HealProtocol.Envelope do
   rescue
     _ -> false
   end
+
+  @doc """
+  Decodes a serialized `TreatmentStep`, after `HealProtocol.WireCheck` has
+  walked it, so the bytes of an envelope (which the link's own check sees
+  only as one `bytes` field) can't make the decoder do quadratic work.
+  `:error` for a payload past the bounds or not valid protobuf.
+
+  Decode an unverified payload only when its ids are needed for a reply;
+  `verify/3` checks the signature over the raw bytes first.
+  """
+  @spec decode_step(binary()) :: {:ok, TreatmentStep.t()} | :error
+  def decode_step(payload) when is_binary(payload) do
+    case HealProtocol.WireCheck.check(TreatmentStep, payload) do
+      :ok -> decode(payload)
+      _ -> :error
+    end
+  end
+
+  def decode_step(_), do: :error
 
   defp decode(payload) do
     {:ok, TreatmentStep.decode(payload)}

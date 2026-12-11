@@ -34,7 +34,7 @@ defmodule HealProbe.Executor do
 
   require Logger
 
-  alias HealProtocol.{Admission, Convert, Keys}
+  alias HealProtocol.{Admission, Convert, Envelope, Keys}
   alias Heals.V1.{SignedEnvelope, TreatmentResult, TreatmentStep}
 
   @default_rate 6
@@ -338,11 +338,15 @@ defmodule HealProbe.Executor do
   def refuse(%SignedEnvelope{} = envelope, reason), do: rejected(envelope, reason)
 
   # A refused envelope may not even decode; answer with what can be read.
+  # Its payload is unverified: one whose signature failed is never decoded,
+  # and any other is decoded only past the wire check, so a peer without the
+  # signing key can't make the decoder (here or in the link) do quadratic work.
   defp rejected(%SignedEnvelope{payload: payload}, reason) do
     step =
-      try do
-        TreatmentStep.decode(payload)
-      rescue
+      with true <- reason != :bad_signature,
+           {:ok, step} <- Envelope.decode_step(payload) do
+        step
+      else
         _ -> %TreatmentStep{}
       end
 

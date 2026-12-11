@@ -62,4 +62,42 @@ defmodule HealProtocol.AdmissionTest do
     assert Admission.skew_seconds() == 30
     assert Admission.max_lifetime_seconds() == 300
   end
+
+  describe "an envelope's payload is wire-checked before it is decoded" do
+    import Bitwise
+
+    defp ld(num, bin), do: <<num <<< 3 ||| 2>> <> varint(byte_size(bin)) <> bin
+    defp varint(n) when n < 128, do: <<n>>
+    defp varint(n), do: <<(n &&& 127) ||| 128>> <> varint(n >>> 7)
+
+    # A step whose params repeat a singular field: the decoder would merge
+    # thousands of one-element lists with `++`.
+    defp quadratic do
+      one = ld(6, ld(1, <<0x1A, 0>>))
+      params = ld(1, ld(1, "k") <> ld(2, :binary.copy(one, 20_000)))
+      TreatmentStep.encode(%TreatmentStep{treatment_id: "t-x", step_index: 3}) <> ld(6, params)
+    end
+
+    test "decode_step refuses it, and a well-formed step decodes" do
+      assert :error = Envelope.decode_step(quadratic())
+      assert :error = Envelope.decode_step(<<255, 255>>)
+
+      assert {:ok, %TreatmentStep{treatment_id: "t"}} =
+               Envelope.decode_step(TreatmentStep.encode(%TreatmentStep{treatment_id: "t"}))
+    end
+
+    test "verify refuses it even with a good signature", %{pair: pair, keys: keys} do
+      payload = quadratic()
+      sig = :crypto.sign(:ecdsa, :sha384, payload, [pair.private, :secp384r1])
+
+      envelope = %Heals.V1.SignedEnvelope{
+        payload: payload,
+        key_id: "k",
+        signature: sig,
+        algorithm: "ecdsa-p384-sha384"
+      }
+
+      assert {:error, :bad_signature} = Envelope.verify(envelope, keys)
+    end
+  end
 end

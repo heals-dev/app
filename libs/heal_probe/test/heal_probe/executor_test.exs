@@ -579,4 +579,50 @@ defmodule HealProbe.ExecutorTest do
     assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
     :ok = Executor.kill_switch(false)
   end
+
+  describe "a refused envelope's payload is never decoded unchecked" do
+    import Bitwise
+
+    defp ld(num, bin), do: <<num <<< 3 ||| 2>> <> varint(byte_size(bin)) <> bin
+    defp varint(n) when n < 128, do: <<n>>
+    defp varint(n), do: <<(n &&& 127) ||| 128>> <> varint(n >>> 7)
+
+    # Readable ids, then params repeating a singular field: decoding merges
+    # the repeats with `++`, quadratic in their number.
+    defp quadratic do
+      one = ld(6, ld(1, <<0x1A, 0>>))
+      params = ld(1, ld(1, "k") <> ld(2, :binary.copy(one, 20_000)))
+      TreatmentStep.encode(%TreatmentStep{treatment_id: "t-x", step_index: 3}) <> ld(6, params)
+    end
+
+    defp forged(payload),
+      do: %Heals.V1.SignedEnvelope{
+        payload: payload,
+        key_id: "healer-1",
+        signature: "x",
+        algorithm: "ml-dsa-87"
+      }
+
+    test "a bad signature is answered without decoding the payload" do
+      ok = TreatmentStep.encode(%TreatmentStep{treatment_id: "t-ok", step_index: 1})
+
+      assert %TreatmentResult{treatment_id: "", step_index: 0, outcome: :OUTCOME_REJECTED} =
+               Executor.handle(forged(ok), "sess")
+
+      {us, result} = :timer.tc(fn -> Executor.handle(forged(quadratic()), "sess") end)
+      assert %{treatment_id: "", reject_reason: :REJECT_REASON_BAD_SIGNATURE} = result
+      assert us < 1_000_000
+    end
+
+    test "a refusal before admission decodes only a payload past the wire check" do
+      ok = TreatmentStep.encode(%TreatmentStep{treatment_id: "t-ok", step_index: 1})
+
+      assert %{treatment_id: "t-ok", step_index: 1} =
+               Executor.refuse(forged(ok), :rate_limited)
+
+      {us, result} = :timer.tc(fn -> Executor.refuse(forged(quadratic()), :rate_limited) end)
+      assert %{treatment_id: "", reject_reason: :REJECT_REASON_RATE_LIMITED} = result
+      assert us < 1_000_000
+    end
+  end
 end
