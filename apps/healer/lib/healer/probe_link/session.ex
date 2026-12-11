@@ -85,11 +85,15 @@ defmodule Healer.ProbeLink.Session do
   end
 
   # A treatment step's result: handed to the executor driving that treatment,
-  # and only if it is for this probe's patient.
+  # only if it is for this probe's patient, and with this session's id: the
+  # executor takes it only from the session the treatment is bound to.
   def handle(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
     case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
-      [{executor, patient}] when patient == s.patient -> send(executor, {:treatment_result, r})
-      _ -> :ok
+      [{executor, patient}] when patient == s.patient ->
+        send(executor, {:treatment_result, s.session_id, r})
+
+      _ ->
+        :ok
     end
 
     {:cont, [], s}

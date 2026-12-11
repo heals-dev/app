@@ -74,6 +74,19 @@ defmodule Healer.Healing.UnitsTest do
       end
     end
 
+    test "on a plaintext link nothing runs on its own, not even level 1" do
+      for names <- [["restart"], ["quarantine"], ["failover"]] do
+        assert {:suggest, :plaintext_link} =
+                 Policy.decide(steps(names), ctx(%{plaintext_link?: true, mode: :autopilot}))
+      end
+
+      assert {:deny, :budget} =
+               Policy.decide(
+                 steps(["restart"]),
+                 ctx(%{plaintext_link?: true, recent_for_patient: 3})
+               )
+    end
+
     test "the kill switch drops a patient to observe" do
       assert {:suggest, _} =
                Policy.decide(steps(["quarantine"]), ctx(%{kill_switch?: true, mode: :autopilot}))
@@ -134,12 +147,98 @@ defmodule Healer.Healing.UnitsTest do
       assert b.seq == a.seq + 1 and b.prev_hash == a.hash
       assert :ok = IntentLog.verify()
 
-      Repo.update_all(from(e in IntentEntry, where: e.seq == ^a.seq),
-        set: [data: %{"steps" => [], "why" => "level_2"}]
-      )
+      tamper(fn ->
+        Repo.update_all(from(e in IntentEntry, where: e.seq == ^a.seq),
+          set: [data: %{"steps" => [], "why" => "level_2"}]
+        )
+      end)
 
       assert {:error, {:broken_at, seq}} = IntentLog.verify()
       assert seq == a.seq
+    end
+
+    # What someone with the database's owner rights could do: switch the
+    # append-only triggers off (inside the test's transaction, rolled back).
+    defp tamper(fun) do
+      Repo.query!("ALTER TABLE intent_log DISABLE TRIGGER USER")
+      fun.()
+      Repo.query!("ALTER TABLE intent_log ENABLE TRIGGER USER")
+    end
+
+    test "the database refuses to change or remove entries" do
+      {:ok, a} = IntentLog.append(nil, "proposed", %{})
+
+      assert_raise Postgrex.Error, ~r/append-only/, fn ->
+        Repo.query!("UPDATE intent_log SET event = 'x' WHERE seq = $1", [a.seq])
+      end
+    end
+
+    test "deletes and truncation are refused too" do
+      {:ok, a} = IntentLog.append(nil, "proposed", %{})
+
+      assert_raise Postgrex.Error, ~r/append-only/, fn ->
+        Repo.query!("DELETE FROM intent_log WHERE seq = $1", [a.seq])
+      end
+    end
+
+    test "truncation is refused" do
+      IntentLog.append(nil, "proposed", %{})
+
+      assert_raise Postgrex.Error, ~r/append-only/, fn ->
+        Repo.query!("TRUNCATE intent_log")
+      end
+    end
+
+    test "entries are keyed: a chain rewritten without the key doesn't verify" do
+      {:ok, a} = IntentLog.append(nil, "proposed", %{})
+      assert a.alg == "hmac-sha384"
+      assert :ok = IntentLog.verify()
+
+      cfg = Application.get_env(:healer, :intent_log)
+      Application.put_env(:healer, :intent_log, key: String.duplicate("k", 32))
+      on_exit(fn -> Application.put_env(:healer, :intent_log, cfg) end)
+      assert {:error, {:broken_at, _}} = IntentLog.verify()
+    end
+
+    test "unkeyed entries verify only as a prefix, never after a keyed one" do
+      genesis = :binary.copy(<<0>>, 48)
+      at = DateTime.utc_now()
+      seq0 = IntentLog.head().seq
+
+      legacy = fn seq, prev ->
+        canonical = Jason.encode!([seq, nil, "old", [], DateTime.to_iso8601(at)])
+        hash = :crypto.hash(:sha384, prev <> canonical)
+
+        Repo.insert!(%IntentEntry{
+          seq: seq,
+          event: "old",
+          data: %{},
+          at: at,
+          prev_hash: prev,
+          hash: hash,
+          alg: "sha384"
+        })
+      end
+
+      assert seq0 == 0, "the sandboxed log starts empty"
+      old = legacy.(1, genesis)
+      {:ok, _} = IntentLog.append(nil, "new", %{})
+      assert :ok = IntentLog.verify()
+      legacy.(old.seq + 2, IntentLog.head().hash)
+      assert {:error, {:broken_at, seq}} = IntentLog.verify()
+      assert seq == old.seq + 2
+    end
+
+    test "an anchored head shows entries cut off the end" do
+      {:ok, _} = IntentLog.append(nil, "a", %{})
+      {:ok, b} = IntentLog.append(nil, "b", %{})
+      anchor = IntentLog.head()
+      assert anchor == %{seq: b.seq, hash: b.hash}
+      assert :ok = IntentLog.verify(anchor: anchor)
+
+      tamper(fn -> Repo.query!("DELETE FROM intent_log WHERE seq = $1", [b.seq]) end)
+      assert :ok = IntentLog.verify()
+      assert {:error, {:anchor, _}} = IntentLog.verify(anchor: anchor)
     end
   end
 
@@ -152,6 +251,20 @@ defmodule Healer.Healing.UnitsTest do
       {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}))
       assert Health.verdict(p) == :degraded
       assert Health.verdict(p, since: DateTime.add(DateTime.utc_now(), 1)) == :healthy
+      Registry.unregister(Healer.SessionRegistry, p)
+    end
+
+    test "a future-dated failure is clamped to its arrival, so it can't hold a patient degraded",
+         %{patient: p} do
+      {:ok, _} = Registry.register(Healer.SessionRegistry, p, %{})
+      year_ahead = DateTime.add(DateTime.utc_now(), 365 * 86_400)
+      {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash, at: year_ahead}))
+
+      [e] = Repo.all(from e in Healer.Incidents.SignalEvent, where: e.patient == ^p)
+      assert DateTime.diff(e.occurred_at, e.received_at, :millisecond) <= 30_000
+
+      assert Health.verdict(p) == :degraded
+      assert Health.verdict(p, since: DateTime.add(DateTime.utc_now(), 60)) == :healthy
       Registry.unregister(Healer.SessionRegistry, p)
     end
   end

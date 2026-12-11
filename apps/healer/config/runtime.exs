@@ -4,6 +4,10 @@ if key = System.get_env("HEALS_SIGNING_KEY") do
   config :healer, :signing, key_file: key, generate_if_missing: false
 end
 
+if key = System.get_env("HEALS_INTENT_LOG_KEY") do
+  config :healer, :intent_log, key: key
+end
+
 if System.get_env("HEALS_KILL_SWITCH") == "1" do
   config :healer, :healing, kill_switch: true
 end
@@ -28,6 +32,14 @@ if cert = System.get_env("HEALS_TLS_CERT") do
       keyfile: System.fetch_env!("HEALS_TLS_KEY"),
       cacertfile: System.fetch_env!("HEALS_TLS_CA")
     ]
+end
+
+if System.get_env("HEALS_INSECURE_LOOPBACK") == "1" do
+  config :healer, :probe_link, insecure_loopback: true
+end
+
+if System.get_env("HEALS_INSECURE_LOOPBACK_ACT") == "1" do
+  config :healer, :probe_link, insecure_loopback_act: true
 end
 
 if ip = System.get_env("HEALS_PROBE_LINK_IP") do
@@ -58,6 +70,22 @@ end
 
 if token = System.get_env("HEALS_INGEST_TOKEN") do
   config :healer, :http_ingest, token: token
+end
+
+# "checkout,payments=<token>;*=<token>": each token with the patients it may
+# report for ("*" for any).
+if tokens = System.get_env("HEALS_INGEST_TOKENS") do
+  parsed =
+    for entry <- String.split(tokens, ";", trim: true) do
+      [patients, token] = String.split(entry, "=", parts: 2)
+
+      %{
+        token: token,
+        patients: if(patients == "*", do: :any, else: String.split(patients, ",", trim: true))
+      }
+    end
+
+  config :healer, :http_ingest, tokens: parsed
 end
 
 if port = System.get_env("HEALS_INGEST_PORT") do

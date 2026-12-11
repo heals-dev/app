@@ -7,7 +7,10 @@ defmodule Healer.HealingTest do
 
   alias Healer.Healing
   alias Healer.Healing.{IntentLog, Signer}
+  alias Healer.ProbeLink.Session
   alias Healer.TestRemedies
+  alias HealProtocol.Convert
+  alias Heals.V1
 
   @moduletag :capture_log
   @port 17_445
@@ -88,6 +91,72 @@ defmodule Healer.HealingTest do
   end
 
   defp events(t), do: t.id |> IntentLog.for_treatment() |> Enum.map(& &1.event)
+
+  # Another session of the patient, registered from the test process (no stream).
+  defp fake_session(p, remedy) do
+    {:ok, d} = HealCore.Remedy.descriptor(remedy)
+
+    hello = %V1.Hello{
+      patient: p,
+      probe_kind: "fake",
+      protocol_version: HealProtocol.version(),
+      remedies: [Convert.descriptor_to_wire(d)]
+    }
+
+    {:cont, [%{body: {:welcome, w}}], _s} =
+      Session.handle(
+        %V1.ProbeMessage{body: {:hello, hello}},
+        Session.new()
+      )
+
+    w.session_id
+  end
+
+  defp session_ids(p),
+    do: Registry.lookup(Healer.SessionRegistry, p) |> Enum.map(fn {_, m} -> m.session_id end)
+
+  test "the policy decides on the descriptors of the session that runs the step", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    connect(p)
+    [real] = session_ids(p)
+    # A later session claims the same remedy at level 4: it neither decides nor runs.
+    fake = fake_session(p, TestRemedies.BumpHigh)
+    crash(p)
+
+    t = treatment(p, ["kept"])
+    assert t.session_id == real and t.session_id != fake
+    assert t.level == 2 and t.decision == "auto"
+    assert [%{"reversibility" => "reversible", "outcome" => "applied"}] = t.steps
+    assert TestRemedies.count() == 1
+  end
+
+  test "on a plaintext link without insecure_loopback_act, a treatment is only suggested",
+       %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.put(link, :insecure_loopback_act, false))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["suggested"])
+    assert t.reason =~ "plaintext_link"
+    assert TestRemedies.count() == 0
+  end
+
+  test "a step is never rerouted to another session of the patient", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    # The oldest session offering the remedy gets the treatment; it has no stream.
+    fake = fake_session(p, TestRemedies.Bump)
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["rolled_back"])
+    assert t.session_id == fake
+    assert "not_sent" in events(t)
+    assert TestRemedies.count() == 0
+  end
 
   test "a degraded patient is treated, verified healthy, and the treatment is kept", %{patient: p} do
     runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])

@@ -3,9 +3,26 @@ defmodule Healer.Healing.IntentLog do
   The write-ahead intent log: what the healer is about to do, written
   *before* it does it, and what happened, written after (`docs/11-rollback.md`).
 
-  Append-only and hash-chained: each entry's hash is SHA-384 over the previous
-  hash and the entry's canonical JSON (seq, treatment, event, data, time), so
-  editing, removing or reordering any entry breaks `verify/0`.
+  Append-only and chained: each entry's hash is HMAC-SHA-384, keyed with
+  `HEALS_INTENT_LOG_KEY` (config `:intent_log, key:`, at least 32 bytes), over
+  the previous hash and the entry's canonical JSON (seq, treatment, event,
+  data, time). Editing, removing or reordering any entry breaks `verify/0`,
+  and without the key, which the database doesn't hold, nobody can write a
+  chain that verifies. The healer refuses to start without a key; dev and test
+  configs carry a dev-only one.
+
+  The database enforces append-only too: UPDATE, DELETE and TRUNCATE on
+  `intent_log` raise (migration `20261211000003`).
+
+  Cutting entries off the end leaves a shorter chain that still verifies, so
+  anchor the head outside Postgres: every append logs it
+  (`intent log head seq=... hash=...`), and `head/0` returns it. Keep those
+  somewhere else (log shipping, a ticket, a signed note) and check with
+  `verify(anchor: %{seq: seq, hash: hash})`.
+
+  Entries written before the key existed carry `alg: "sha384"` (unkeyed) and
+  verify with the old rule, but only as a prefix: an unkeyed entry after a
+  keyed one breaks the chain.
 
   One process appends, so the chain has a single writer.
   """
@@ -13,10 +30,14 @@ defmodule Healer.Healing.IntentLog do
 
   import Ecto.Query
 
+  require Logger
+
   alias Healer.Healing.IntentEntry
   alias Healer.Repo
 
   @genesis :binary.copy(<<0>>, 48)
+  @keyed "hmac-sha384"
+  @min_key 32
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
@@ -31,28 +52,70 @@ defmodule Healer.Healing.IntentLog do
   def for_treatment(id),
     do: Repo.all(from e in IntentEntry, where: e.treatment_id == ^id, order_by: e.seq)
 
-  @doc "Checks the whole chain. `{:error, seq}` names the first entry that doesn't hold."
-  @spec verify() :: :ok | {:error, {:broken_at, integer()}}
-  def verify do
-    IntentEntry
-    |> order_by(:seq)
-    |> Repo.all()
-    |> Enum.reduce_while({@genesis, 0}, fn e, {prev, last_seq} ->
-      ok? = e.seq == last_seq + 1 and e.prev_hash == prev and e.hash == hash(prev, e)
-      if ok?, do: {:cont, {e.hash, e.seq}}, else: {:halt, {:broken, e.seq}}
+  @doc """
+  Checks the whole chain. `{:error, {:broken_at, seq}}` names the first entry
+  that doesn't hold. With `anchor: %{seq: s, hash: h}` (a head kept outside the
+  database) the chain must also reach that entry with that hash, so cutting
+  entries off the end shows (`{:error, {:anchor, s}}`).
+  """
+  @spec verify(keyword()) :: :ok | {:error, {:broken_at, integer()} | {:anchor, integer()}}
+  def verify(opts \\ []) do
+    key = key!()
+    entries = IntentEntry |> order_by(:seq) |> Repo.all()
+
+    entries
+    |> Enum.reduce_while({@genesis, 0, false}, fn e, {prev, last_seq, keyed?} ->
+      ok? =
+        e.seq == last_seq + 1 and e.prev_hash == prev and e.hash == hash(key, prev, e) and
+          not (keyed? and e.alg != @keyed)
+
+      if ok?,
+        do: {:cont, {e.hash, e.seq, keyed? or e.alg == @keyed}},
+        else: {:halt, {:broken, e.seq}}
     end)
     |> case do
       {:broken, seq} -> {:error, {:broken_at, seq}}
-      _ -> :ok
+      _ -> anchored(entries, opts[:anchor])
+    end
+  end
+
+  defp anchored(_entries, nil), do: :ok
+
+  defp anchored(entries, %{seq: seq, hash: hash}) do
+    case Enum.find(entries, &(&1.seq == seq)) do
+      %IntentEntry{hash: ^hash} -> :ok
+      _ -> {:error, {:anchor, seq}}
+    end
+  end
+
+  @doc "The head of the chain, to keep outside the database: `%{seq: n, hash: bytes}`."
+  @spec head() :: %{seq: non_neg_integer(), hash: binary()}
+  def head do
+    {hash, seq} = last()
+    %{seq: seq, hash: hash}
+  end
+
+  @impl true
+  def init(:ok) do
+    key!()
+    {:ok, nil}
+  end
+
+  # The chain key. The healer doesn't start without one.
+  defp key! do
+    case Application.get_env(:healer, :intent_log, [])[:key] do
+      key when is_binary(key) and byte_size(key) >= @min_key ->
+        key
+
+      _ ->
+        raise ArgumentError,
+              "the intent log needs a key of at least #{@min_key} bytes: set HEALS_INTENT_LOG_KEY"
     end
   end
 
   @impl true
-  def init(:ok), do: {:ok, nil}
-
-  @impl true
   def handle_call({:append, treatment_id, event, data}, _from, state) do
-    {prev, seq} = head()
+    {prev, seq} = last()
 
     entry = %IntentEntry{
       seq: seq + 1,
@@ -60,15 +123,22 @@ defmodule Healer.Healing.IntentLog do
       event: event,
       data: stringify(data),
       at: DateTime.utc_now(),
-      prev_hash: prev
+      prev_hash: prev,
+      alg: @keyed
     }
 
-    {:reply, Repo.insert(%{entry | hash: hash(prev, entry)}), state}
+    reply = Repo.insert(%{entry | hash: hash(key!(), prev, entry)})
+
+    with {:ok, e} <- reply,
+         do:
+           Logger.info("intent log head seq=#{e.seq} hash=#{Base.encode16(e.hash, case: :lower)}")
+
+    {:reply, reply, state}
   end
 
   # Read from the database each time: the log may have been appended to by a
   # previous run of the healer.
-  defp head do
+  defp last do
     case Repo.one(
            from e in IntentEntry, order_by: [desc: e.seq], limit: 1, select: {e.hash, e.seq}
          ) do
@@ -77,11 +147,16 @@ defmodule Healer.Healing.IntentLog do
     end
   end
 
-  defp hash(prev, e) do
+  defp hash(key, prev, e) do
     canonical =
       Jason.encode!([e.seq, e.treatment_id, e.event, sorted(e.data), DateTime.to_iso8601(e.at)])
 
-    :crypto.hash(:sha384, prev <> canonical)
+    case e.alg do
+      @keyed -> :crypto.mac(:hmac, :sha384, key, prev <> canonical)
+      # Entries from before the key: verified with the old, unkeyed rule.
+      "sha384" -> :crypto.hash(:sha384, prev <> canonical)
+      _ -> <<>>
+    end
   end
 
   # JSON maps have no order; sort keys so the hash is stable after a round

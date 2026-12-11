@@ -3,6 +3,7 @@ defmodule Healer.TriageTest do
 
   alias Healer.{Incidents, Triage}
   alias Healer.Incidents.Incident
+  alias Healer.Ingest.Router
 
   @moduletag :capture_log
 
@@ -212,5 +213,113 @@ defmodule Healer.TriageTest do
     assert Incidents.get(id).first_seen_at == ~U[2026-12-10 12:00:00.000000Z]
     {:ok, ^id} = Triage.ingest(signal(p, %{at: ~U[2026-12-10 12:00:05Z]}))
     assert Incidents.get(id).last_seen_at == ~U[2026-12-10 12:00:05.000000Z]
+  end
+
+  describe "signals the database can't store" do
+    alias Healer.Incident.Case
+    alias Healer.Incidents.SignalEvent
+    import Ecto.Query
+
+    test "an overlong or NUL id, or a bad patient, is rejected without a crash", %{patient: p} do
+      assert {:error, {:invalid_signal, :id}} =
+               Triage.ingest(%{signal(p) | id: String.duplicate("x", 256)})
+
+      assert {:error, {:invalid_signal, :id}} = Triage.ingest(%{signal(p) | id: "a\0b"})
+
+      assert {:error, {:invalid_signal, :patient}} =
+               Triage.ingest(%{signal(p) | patient: String.duplicate("p", 300)})
+
+      assert {:ok, _} = Triage.ingest(signal(p))
+    end
+
+    test "NUL bytes, invalid UTF-8 and overlong strings are made storable", %{patient: p} do
+      bad = %{
+        signal(p)
+        | source: "src\0" <> String.duplicate("é", 200),
+          subject: <<"sub", 0xFF, 0>>,
+          data: %{"msg" => "a\0b", <<"k", 0>> => [String.duplicate("z", 10_000)]}
+      }
+
+      assert {:ok, _} = Triage.ingest(bad)
+      [e] = Repo.all(from e in SignalEvent, where: e.patient == ^p)
+      assert byte_size(e.source) <= 255 and String.valid?(e.source)
+      refute String.contains?(e.source <> e.subject, <<0>>)
+      assert e.data["msg"] == "a\uFFFDb"
+      assert [long] = e.data["k\uFFFD"]
+      assert byte_size(long) == 4_096
+    end
+
+    test "a store the database refuses is that signal's error; the incident lives", %{patient: p} do
+      {:ok, _} = Triage.ingest(signal(p))
+
+      [{pid, _}] =
+        Registry.lookup(Healer.IncidentRegistry, {p, HealCore.Signal.fingerprint(signal(p))})
+
+      assert {:error, {:store_failed, _}} =
+               Case.record(pid, %{signal(p) | id: String.duplicate("x", 300)})
+
+      assert Process.alive?(pid)
+      assert {:ok, _} = Case.record(pid, signal(p))
+    end
+
+    test "both entry paths: a probe session and HTTP ingest", %{patient: p} do
+      alias Healer.ProbeLink.Session
+      alias Heals.V1
+
+      {:cont, _, s} =
+        Session.handle(
+          %V1.ProbeMessage{
+            body: {:hello, %V1.Hello{patient: p, protocol_version: HealProtocol.version()}}
+          },
+          Session.new()
+        )
+
+      wire = HealProtocol.Convert.signal_to_wire(%{signal(p) | id: String.duplicate("i", 400)})
+      nul = HealProtocol.Convert.signal_to_wire(%{signal(p) | data: %{"m" => "x\0y"}})
+
+      {:cont, [], s} =
+        Session.handle(
+          %V1.ProbeMessage{body: {:signals, %V1.SignalBatch{signals: [wire, nul]}}},
+          s
+        )
+
+      assert s.rejected == 1 and s.accepted == 1
+      Session.close(s)
+
+      alert = %{
+        "status" => "firing",
+        "labels" => %{"alertname" => "A\0B", "heals_patient" => p},
+        "startsAt" => "2026-12-10T12:00:00Z",
+        "fingerprint" => String.duplicate("f", 400)
+      }
+
+      conn =
+        Plug.Test.conn(
+          :post,
+          "/ingest/alertmanager",
+          Jason.encode!(%{"alerts" => [alert, %{alert | "fingerprint" => "ok"}]})
+        )
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Router.call([])
+
+      assert %{"accepted" => 1, "rejected" => 1} = Jason.decode!(conn.resp_body)
+    end
+  end
+
+  test "past the per-patient cap, new fingerprints share one overflow incident", %{patient: p} do
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_patient, 2))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    ids = for i <- 1..5, do: elem(Triage.ingest(signal(p, %{source: "src-#{i}"})), 1)
+    assert length(Enum.uniq(ids)) == 3
+
+    incidents = Incidents.for_patient(p)
+
+    assert [%{source: "heals.overflow", signal_count: 3, kind: "crash"}] =
+             Enum.filter(incidents, &(&1.source == "heals.overflow"))
+
+    # An existing incident still takes its own signals.
+    assert {:ok, hd(ids)} == Triage.ingest(signal(p, %{source: "src-1"}))
   end
 end

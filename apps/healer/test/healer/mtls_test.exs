@@ -96,12 +96,22 @@ defmodule Healer.MTLSTest do
   end
 
   describe "transport rules" do
-    test "plaintext only on loopback" do
-      assert {:ok, [ip: {127, 0, 0, 1}]} = TLS.adapter_opts(ip: {127, 0, 0, 1})
-      assert {:ok, _} = TLS.adapter_opts(ip: {0, 0, 0, 0, 0, 0, 0, 1})
+    test "plaintext only on loopback, and only as an explicit opt-in" do
+      insecure = [insecure_loopback: true]
+      assert {:ok, [ip: {127, 0, 0, 1}]} = TLS.adapter_opts([ip: {127, 0, 0, 1}] ++ insecure)
+      assert {:ok, _} = TLS.adapter_opts([ip: {0, 0, 0, 0, 0, 0, 0, 1}] ++ insecure)
 
       assert {:error, "ProbeLink without TLS may only bind to loopback, not 0.0.0.0" <> _} =
-               TLS.adapter_opts(ip: {0, 0, 0, 0})
+               TLS.adapter_opts([ip: {0, 0, 0, 0}] ++ insecure)
+
+      assert {:error, "ProbeLink without TLS can't tell probes apart" <> _} =
+               TLS.adapter_opts(ip: {127, 0, 0, 1})
+    end
+
+    test "on a plaintext link, treatments run on their own only when allowed too" do
+      refute TLS.acting?(insecure_loopback: true)
+      assert TLS.acting?(insecure_loopback: true, insecure_loopback_act: true)
+      assert TLS.acting?(tls: [certfile: "c", keyfile: "k", cacertfile: "ca"])
     end
 
     test "with TLS, client certificates are required", %{pki: pki} do

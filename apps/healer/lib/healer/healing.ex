@@ -7,8 +7,11 @@ defmodule Healer.Healing do
      within the cooldown, or if the patient already has one running;
   2. asks the runbooks for a plan (`Healer.Healing.Runbooks`); no plan, no
      treatment;
-  3. asks the policy gate (`Healer.Healing.Policy`) with the current verdict,
-     the remedies the patient's probes offer, budgets and autonomy mode;
+  3. binds the treatment to one connected probe session of the patient (the
+     first that offers every step's remedy) and asks the policy gate
+     (`Healer.Healing.Policy`) with the current verdict, *that session's*
+     remedy descriptors, budgets and autonomy mode. The executor sends the
+     steps only to that session; if it is gone, the steps fail;
   4. records the treatment with its decision, writes `proposed` to the intent
      log, and starts the executor when the decision is `:auto`. `:approve` and
      `:suggest` wait for `approve/1`.
@@ -24,6 +27,7 @@ defmodule Healer.Healing do
 
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
   alias Healer.Incidents.Incident
+  alias Healer.ProbeLink.TLS
   alias Healer.Repo
 
   @active ~w(approved applying verifying rolling_back)
@@ -32,7 +36,8 @@ defmodule Healer.Healing do
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
   @doc "Approves a treatment waiting for a human, and starts it."
-  @spec approve(Ecto.UUID.t()) :: :ok | {:error, :not_found | {:not_awaiting, String.t()}}
+  @spec approve(Ecto.UUID.t()) ::
+          :ok | {:error, :not_found | :probe_changed | {:not_awaiting, String.t()}}
   def approve(id), do: GenServer.call(__MODULE__, {:approve, id})
 
   @doc "A patient's treatments, newest first."
@@ -85,10 +90,16 @@ defmodule Healer.Healing do
         {:reply, {:error, :not_found}, s}
 
       %Treatment{state: state} = t when state in ["awaiting_approval", "suggested"] ->
-        t = set_state!(t, "approved")
-        {:ok, _} = IntentLog.append(t.id, "approved", %{by: "operator"})
-        start(t)
-        {:reply, :ok, s}
+        case rebind(t) do
+          {:ok, t} ->
+            t = set_state!(t, "approved")
+            {:ok, _} = IntentLog.append(t.id, "approved", %{by: "operator"})
+            start(t)
+            {:reply, :ok, s}
+
+          :error ->
+            {:reply, {:error, :probe_changed}, s}
+        end
 
       %Treatment{state: state} ->
         {:reply, {:error, {:not_awaiting, state}}, s}
@@ -123,8 +134,9 @@ defmodule Healer.Healing do
   end
 
   defp propose(incident, plan) do
-    descriptors = descriptors(incident.patient)
     steps = Enum.map(plan.steps, &%{remedy: &1.remedy, params: &1.params})
+    session = bind(incident.patient, Enum.map(steps, & &1.remedy))
+    descriptors = descriptors(session)
     {decision, why} = Policy.decide(steps, context(incident, descriptors))
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
 
@@ -146,6 +158,7 @@ defmodule Healer.Healing do
             }
           end),
         state: state_for(decision),
+        session_id: session && session[:session_id],
         decision: Atom.to_string(decision),
         reason: "#{plan.reason} (#{why})"
       })
@@ -156,6 +169,7 @@ defmodule Healer.Healing do
         runbook: plan.name,
         decision: decision,
         why: why,
+        session: t.session_id,
         steps: t.steps
       })
 
@@ -180,6 +194,7 @@ defmodule Healer.Healing do
       mode: Map.get(cfg(:modes), incident.patient, cfg(:mode)),
       kill_switch?: cfg(:kill_switch),
       signer_ready?: Signer.ready?(),
+      plaintext_link?: not TLS.acting?(Application.fetch_env!(:healer, :probe_link)),
       verdict: Health.verdict(incident.patient),
       descriptors: descriptors,
       frozen?:
@@ -206,12 +221,60 @@ defmodule Healer.Healing do
 
   defp count(query), do: Repo.aggregate(query, :count)
 
-  # What the patient's connected probes offer, by remedy name.
-  defp descriptors(patient) do
+  # The patient's connected sessions, oldest first.
+  defp sessions(patient) do
     Healer.SessionRegistry
     |> Registry.lookup(patient)
-    |> Enum.flat_map(fn {_pid, meta} -> meta[:descriptors] || [] end)
-    |> Map.new(&{to_string(&1.name), &1})
+    |> Enum.map(fn {_pid, meta} -> meta end)
+    |> Enum.sort_by(&connected_at/1)
+  end
+
+  defp connected_at(%{connected_at: %DateTime{} = at}), do: DateTime.to_unix(at, :microsecond)
+  defp connected_at(_meta), do: 0
+
+  # The session that offers the most of these remedies (all of them, if one
+  # does), oldest first on a tie; nil without a session.
+  defp bind(patient, remedies) do
+    patient
+    |> sessions()
+    |> Enum.max_by(
+      &Enum.count(Enum.uniq(remedies), fn r -> Map.has_key?(descriptors(&1), r) end),
+      fn -> nil end
+    )
+  end
+
+  # One session's remedy descriptors, by name.
+  defp descriptors(nil), do: %{}
+  defp descriptors(meta), do: Map.new(meta[:descriptors] || [], &{to_string(&1.name), &1})
+
+  # At approval the bound session may be gone (the probe reconnected). Another
+  # session of the patient may take over only if it offers every step with the
+  # reversibility the policy saw and no higher level.
+  defp rebind(%Treatment{} = t) do
+    sessions = sessions(t.patient)
+
+    if t.session_id && Enum.any?(sessions, &(&1[:session_id] == t.session_id)) do
+      {:ok, t}
+    else
+      case Enum.find(sessions, &same_offer?(t, descriptors(&1))) do
+        nil ->
+          :error
+
+        meta ->
+          {:ok, _} =
+            IntentLog.append(t.id, "rebound", %{from: t.session_id, to: meta[:session_id]})
+
+          {:ok, t |> Ecto.Changeset.change(session_id: meta[:session_id]) |> Repo.update!()}
+      end
+    end
+  end
+
+  defp same_offer?(t, descriptors) do
+    found = Enum.map(t.steps, &descriptors[&1["remedy"]])
+
+    nil not in found and Policy.level(found) <= (t.level || 0) and
+      Enum.zip(t.steps, found)
+      |> Enum.all?(fn {st, d} -> st["reversibility"] == Atom.to_string(d.reversibility) end)
   end
 
   defp cfg(key), do: Application.fetch_env!(:healer, :healing)[key]

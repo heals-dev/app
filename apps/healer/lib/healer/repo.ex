@@ -16,7 +16,9 @@ defmodule Healer.Repo do
   @doc false
   @spec secure(keyword()) :: {:ok, keyword()}
   def secure(config) do
-    host = config[:hostname] || hostname(config[:url]) || "localhost"
+    # Ecto connects to the URL's host when there is a URL (it overrides
+    # :hostname), so that's the host to check.
+    host = hostname(config[:url]) || config[:hostname] || "localhost"
 
     cond do
       ca = config[:ssl_cacertfile] ->
@@ -36,7 +38,13 @@ defmodule Healer.Repo do
   end
 
   defp hostname(nil), do: nil
-  defp hostname(url), do: URI.parse(url).host
+
+  defp hostname(url) do
+    case URI.parse(url).host do
+      host when is_binary(host) and host != "" -> host
+      _ -> nil
+    end
+  end
 
   defp loopback?(host) when host in ["localhost", "::1"], do: true
 

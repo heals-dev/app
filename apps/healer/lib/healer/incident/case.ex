@@ -48,7 +48,7 @@ defmodule Healer.Incident.Case do
 
   @impl true
   def handle_call({:record, signal}, _from, state) do
-    case store(state.incident, signal) do
+    case safe_store(state.incident, signal) do
       {:ok, :new, incident} ->
         emit(:updated, incident)
         {:reply, {:ok, incident.id}, rearm(%{state | incident: incident})}
@@ -112,7 +112,29 @@ defmodule Healer.Incident.Case do
     end
   end
 
+  # One signal the database refuses is that signal's error, never the end of
+  # the incident (or, repeated, of the healer).
+  defp safe_store(incident, signal) do
+    store(incident, signal)
+  rescue
+    e -> {:error, {:store_failed, e.__struct__}}
+  end
+
+  # A sender's clock may be ahead, by mistake or on purpose: a failure is never
+  # later than its arrival plus this skew, so a future-dated crash can't keep a
+  # patient degraded.
+  @max_skew_ms 30_000
+
+  @doc false
+  @spec occurred_at(DateTime.t(), DateTime.t()) :: DateTime.t()
+  def occurred_at(at, received_at) do
+    latest = DateTime.add(received_at, @max_skew_ms, :millisecond)
+    at |> usec() |> then(&if(DateTime.compare(&1, latest) == :gt, do: usec(latest), else: &1))
+  end
+
   defp store(incident, s) do
+    now = DateTime.utc_now()
+
     row = %{
       id: Ecto.UUID.generate(),
       incident_id: incident.id,
@@ -123,8 +145,8 @@ defmodule Healer.Incident.Case do
       subject: s.subject && to_string(s.subject),
       severity: Atom.to_string(s.severity),
       data: s.data,
-      occurred_at: usec(s.at),
-      received_at: DateTime.utc_now()
+      occurred_at: occurred_at(s.at, now),
+      received_at: now
     }
 
     # insert_all reports how many rows went in: 0 means this signal was a redelivery.

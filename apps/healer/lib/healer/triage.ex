@@ -3,7 +3,21 @@ defmodule Healer.Triage do
   Routes each signal to the open incident with the same patient and
   fingerprint, starting one if needed. The fingerprint is always recomputed
   here; a probe's own fingerprint is never trusted.
+
+  Every signal, from a probe or from HTTP ingest, comes through here, so this
+  is where it is made safe to store (`normalize/1`): an id or patient that
+  doesn't fit its column or holds a NUL byte is rejected; source and subject
+  are cut to #{255} bytes; NUL bytes and invalid UTF-8 in any string become
+  U+FFFD; data strings are capped.
+
+  A patient has at most `max_open_per_patient` incidents open at a time
+  (config `:triage`, default 100). Past that, a new fingerprint's signals go to
+  one overflow incident for the patient (source `heals.overflow`, which no
+  runbook matches), so a flood of distinct signals can't start unbounded
+  processes. The signals keep their own kind, so health still sees them.
   """
+
+  require Logger
 
   alias HealCore.Signal
   alias Healer.Incident.Case
@@ -19,9 +33,94 @@ defmodule Healer.Triage do
   """
   @spec ingest(Signal.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}
   def ingest(%Signal{} = signal) do
-    key = {to_string(signal.patient), Signal.fingerprint(signal)}
-    ingest(key, signal, @attempts)
+    with {:ok, signal} <- normalize(signal) do
+      key = {to_string(signal.patient), Signal.fingerprint(signal)}
+      ingest(key, signal, @attempts)
+    end
   end
+
+  @overflow "heals-overflow"
+  @default_max_open 100
+
+  # The incident a new fingerprint opens: its own, or the overflow one.
+  defp route({patient, _fp} = key, signal) do
+    max = Application.fetch_env!(:healer, :triage)[:max_open_per_patient] || @default_max_open
+
+    if open_count(patient) < max do
+      {key, signal}
+    else
+      Logger.warning("triage: #{patient} has #{max} open incidents; signal goes to overflow")
+      {{patient, @overflow}, %{signal | source: "heals.overflow", subject: nil}}
+    end
+  end
+
+  defp open_count(patient) do
+    Registry.count_select(Healer.IncidentRegistry, [
+      {{{:"$1", :_}, :_, :_}, [{:==, :"$1", patient}], [true]}
+    ])
+  end
+
+  @column 255
+  @data_string 4_096
+  @data_depth 8
+
+  @doc "The signal made safe to store, or why it can't be."
+  @spec normalize(Signal.t()) :: {:ok, Signal.t()} | {:error, {:invalid_signal, atom()}}
+  def normalize(%Signal{} = s) do
+    cond do
+      not key?(s.id) ->
+        {:error, {:invalid_signal, :id}}
+
+      not key?(to_string(s.patient)) ->
+        {:error, {:invalid_signal, :patient}}
+
+      true ->
+        {:ok,
+         %{
+           s
+           | source: field(s.source),
+             subject: s.subject && field(s.subject),
+             data: data(s.data, 0)
+         }}
+    end
+  end
+
+  # Ids and patients are keys: changing them would merge or misroute, so a bad
+  # one is refused, not repaired.
+  defp key?(v),
+    do:
+      is_binary(v) and v != "" and byte_size(v) <= @column and String.valid?(v) and
+        not String.contains?(v, <<0>>)
+
+  defp field(v), do: v |> to_string() |> clean() |> cut(@column)
+
+  defp clean(v), do: v |> String.replace_invalid("\uFFFD") |> String.replace(<<0>>, "\uFFFD")
+
+  # At most n bytes, never splitting a character.
+  defp cut(v, n) when byte_size(v) <= n, do: v
+
+  defp cut(v, n) do
+    v
+    |> String.graphemes()
+    |> Enum.reduce_while({"", 0}, fn g, {acc, size} ->
+      if size + byte_size(g) > n,
+        do: {:halt, {acc, size}},
+        else: {:cont, {acc <> g, size + byte_size(g)}}
+    end)
+    |> elem(0)
+  end
+
+  defp data(_v, depth) when depth > @data_depth, do: nil
+  defp data(v, _depth) when is_binary(v), do: v |> clean() |> cut(@data_string)
+  defp data(v, depth) when is_list(v), do: Enum.map(v, &data(&1, depth + 1))
+
+  defp data(%{} = v, depth) when not is_struct(v),
+    do: Map.new(v, fn {k, val} -> {data_key(k), data(val, depth + 1)} end)
+
+  defp data(v, _depth), do: v
+
+  defp data_key(k) when is_binary(k), do: k |> clean() |> cut(@column)
+  defp data_key(k), do: k
 
   defp ingest(_key, _signal, 0), do: {:error, :incident_unavailable}
 
@@ -52,7 +151,18 @@ defmodule Healer.Triage do
         {:ok, pid}
 
       [] ->
-        case DynamicSupervisor.start_child(Healer.IncidentSupervisor, {Case, {key, signal}}) do
+        {key, opener} = route(key, signal)
+        open(key, opener)
+    end
+  end
+
+  defp open(key, opener) do
+    case Registry.lookup(Healer.IncidentRegistry, key) do
+      [{pid, _}] ->
+        {:ok, pid}
+
+      [] ->
+        case DynamicSupervisor.start_child(Healer.IncidentSupervisor, {Case, {key, opener}}) do
           {:ok, pid} -> {:ok, pid}
           {:error, {:already_started, pid}} -> {:ok, pid}
           {:error, reason} -> {:error, reason}
