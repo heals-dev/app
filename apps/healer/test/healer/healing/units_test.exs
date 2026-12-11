@@ -173,6 +173,30 @@ defmodule Healer.Healing.UnitsTest do
       assert :none = Runbooks.match(crash, ["loopback:other"], [in_app])
     end
 
+    test "the shipped rollback runbook is triggered and run by heal-k8s only" do
+      shipped = Application.fetch_env!(:healer, :runbooks)
+      crash = %Incident{patient: "checkout", kind: "crash", source: "deployment/checkout"}
+
+      assert {:ok, %{name: "checkout/crash_loop_after_deploy", executor: "probe:k8s"}} =
+               Runbooks.match(crash, ["probe:k8s"], shipped)
+
+      # Another multi-patient probe allowed for checkout, or checkout's own app,
+      # can't make heal-k8s roll the deployment back.
+      assert :none = Runbooks.match(crash, ["probe:other"], shipped)
+      assert :none = Runbooks.match(crash, ["patient:checkout", "ingest:token-1"], shipped)
+
+      # The kind demo's heal-k8s streams over plaintext loopback: still matched.
+      assert {:ok, %{executor: "probe:k8s"}} =
+               Runbooks.match(crash, ["loopback:checkout"], shipped)
+
+      refute Runbooks.allows?("probe:k8s", "probe:other", "checkout")
+      assert Runbooks.allows?("probe:k8s", "loopback:checkout", "checkout")
+      refute Runbooks.allows?("probe:k8s", "loopback:other", "checkout")
+      assert Runbooks.allows?("patient:checkout", "loopback:checkout", "checkout")
+      refute Runbooks.allows?("patient:other", "loopback:checkout", "checkout")
+      refute Runbooks.allows?("ingest:token-1", "loopback:checkout", "checkout")
+    end
+
     test "allows? goes by the principal, and allows no one for an unknown kind" do
       assert Runbooks.allows?(:patient, "patient:pz", "pz")
       refute Runbooks.allows?(:patient, "patient:pz", "other")

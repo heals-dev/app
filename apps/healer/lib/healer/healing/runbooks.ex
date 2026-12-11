@@ -41,17 +41,26 @@ defmodule Healer.Healing.Runbooks do
       so a patient's own app can't make the operator roll back its
       deployment by reporting a crash for `deployment/<name>`.
 
+  A runbook that drives an infrastructure remedy (a rollout, a flag, a
+  scale) names the exact principal of the operator that carries it, as
+  executor and sender: `"probe:k8s"` for heal-k8s with a certificate for
+  `spiffe://<domain>/probe/k8s`. `:probe` is any multi-patient probe the
+  operator allows for the patient, so with it any of them could trigger the
+  rollback with one report (skipping heal-k8s's own checks of the symptom),
+  and the heal-k8s session would carry it out.
+
   A probe on a plaintext loopback link (`insecure_loopback`, development
   only) has no certificate: its principal is `loopback:<patient>`, and it
-  counts as both `:patient` and `:probe` for its patient, as the Hello is all
-  there is to go by.
+  counts as `:patient`, `:probe` and any exact `patient:` or `probe:`
+  principal for its patient, as the Hello is all there is to go by.
 
       %{
         name: "checkout/crash_loop_after_deploy",
         patient: "checkout",
         kind: "crash",
         source: "deployment/checkout",
-        executor: :probe,                # heal-k8s; senders default to [:probe]
+        executor: "probe:k8s",           # heal-k8s, by its certificate
+        senders: ["probe:k8s"],          # its own reports only
         steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
       }
   """
@@ -106,6 +115,11 @@ defmodule Healer.Healing.Runbooks do
   def allows?(_who, nil, _patient), do: false
 
   def allows?(who, "loopback:" <> p, patient) when who in [:patient, :probe], do: p == patient
+
+  def allows?("probe:" <> id, "loopback:" <> p, patient) when id != "",
+    do: p == patient
+
+  def allows?("patient:" <> q, "loopback:" <> p, patient), do: q == patient and p == patient
   def allows?(:patient, principal, patient), do: principal == "patient:" <> patient
   def allows?(:probe, "probe:" <> id, _patient), do: id != ""
   def allows?(:ingest, "ingest:" <> id, _patient), do: id != ""

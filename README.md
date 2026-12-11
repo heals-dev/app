@@ -203,10 +203,16 @@ or one probe's principal, `"probe:<id>"`. A treatment binds only to a session
 of that kind. A runbook matches only an incident with a signal in the health
 window from its `senders:` (`:patient`, `:probe`, `:ingest` or exact
 principals; default `[executor]`), so a patient's own app can't make heal-k8s
-roll back its deployment by reporting a crash for `deployment/<name>`. The
-shipped `checkout/crash_loop_after_deploy` runbook is `executor: :probe`. On a
-plaintext loopback link a probe proves nothing and counts as either kind for
-its patient (principal `loopback:<patient>`).
+roll back its deployment by reporting a crash for `deployment/<name>`. A
+runbook that drives an infrastructure remedy names the exact operator
+principal as executor and sender: the shipped
+`checkout/crash_loop_after_deploy` runbook is `executor: "probe:k8s"`,
+`senders: ["probe:k8s"]`, the principal of a certificate for
+`spiffe://<domain>/probe/k8s` (`tools/dev/certs.sh`). With `:probe`, any
+multi-patient probe allowed for the patient could trigger it. If your heal-k8s
+certificate names another id, change both to its `probe:<id>`. On a plaintext
+loopback link a probe proves nothing and counts as any kind or principal for
+its patient (principal `loopback:<patient>`), so the local kind demo works.
 
 Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
 `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384

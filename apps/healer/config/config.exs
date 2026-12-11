@@ -158,10 +158,19 @@ if config_env() in [:dev, :test] do
 end
 
 # Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks). Each
-# names the kind of probe that runs it (`executor:`, default :patient: the
-# patient's own in-app or SDK probe; :probe: a multi-patient probe such as
-# heal-k8s) and is triggered only by signals from `senders:` (default: the
-# executor's kind).
+# names the probe that runs it (`executor:`, default :patient: the patient's
+# own in-app or SDK probe; :probe: any multi-patient probe allowed for the
+# patient; "probe:<id>": that one probe, by its certificate) and is triggered
+# only by signals from `senders:` (default: [executor]).
+#
+# A runbook that drives an infrastructure remedy (a rollout, a flag, a
+# scale) names the exact operator principal as executor and sender, such as
+# "probe:k8s" for the certificate spiffe://<domain>/probe/k8s
+# (tools/dev/certs.sh). With :probe, any multi-patient probe the operator
+# allows for the patient could trigger it with one report, and the heal-k8s
+# session would carry it out. Use the principal your heal-k8s certificate
+# names. On a plaintext loopback link (development) the probe counts as any
+# principal for its patient, so the kind demo works unchanged.
 config :healer, :runbooks, [
   %{
     name: "patient_zero/orders_gave_up",
@@ -206,8 +215,10 @@ config :healer, :runbooks, [
     patient: "checkout",
     kind: "crash",
     source: "deployment/checkout",
-    # Run by heal-k8s, and triggered only by its own reports.
-    executor: :probe,
+    # Run by heal-k8s (spiffe://<domain>/probe/k8s), and triggered only by
+    # its own reports, not by any other multi-patient probe.
+    executor: "probe:k8s",
+    senders: ["probe:k8s"],
     reason: "checkout is crash-looping: return the deployment to its previous revision.",
     steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
   }
@@ -218,7 +229,8 @@ config :healer, :runbooks, [
   #   patient: "checkout",
   #   kind: "crash",
   #   source: "deployment/checkout",
-  #   executor: :probe,
+  #   executor: "probe:k8s",
+  #   senders: ["probe:k8s"],
   #   steps: [%{remedy: "set_flag",
   #             params: %{"configmap" => "checkout-flags", "flag" => "new-checkout", "variant" => "off"}}]
   # }
