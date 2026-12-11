@@ -188,6 +188,55 @@ defmodule Healer.ProbeLink.SessionTest do
     Enum.each([a, b], &Session.close/1)
   end
 
+  test "concurrent Hellos can't overrun max_sessions_per_sender", %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.put(cfg, :max_sessions_per_sender, 2))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    {:ok, d} = Remedy.descriptor(RestartChild)
+    # A full Hello: checking its remedies takes a while, which widens any gap
+    # between counting the sender's sessions and registering this one.
+    full = %{remedies: List.duplicate(Convert.descriptor_to_wire(d), 64)}
+
+    # A race may not show every time, so run several, each its own sender.
+    for round <- 1..10 do
+      {open, verdicts} = race_hellos("#{p}-r#{round}", full, 100)
+      assert open <= 2
+      assert Enum.count(verdicts, &(&1 == :cont)) == open
+    end
+  end
+
+  # n Hellos for one patient, each in its own process, as each stream is. They
+  # start together and stay alive (keeping their sessions) until counted.
+  defp race_hellos(patient, overrides, n) do
+    test = self()
+    gate = make_ref()
+
+    pids =
+      for _ <- 1..n do
+        spawn_link(fn ->
+          msg = hello(patient, overrides)
+
+          receive do
+            ^gate -> :ok
+          end
+
+          {verdict, _, _} = Session.handle(msg, Session.new())
+          send(test, {:hello, self(), verdict})
+
+          receive do
+            :done -> :ok
+          end
+        end)
+      end
+
+    Enum.each(pids, &send(&1, gate))
+    verdicts = for pid <- pids, do: receive(do: ({:hello, ^pid, v} -> v))
+    open = length(Registry.lookup(Healer.SessionRegistry, patient))
+    Enum.each(pids, &send(&1, :done))
+    {open, verdicts}
+  end
+
   test "a Hello is bounded before anything in it is kept", %{patient: p} do
     {:ok, d} = Remedy.descriptor(RestartChild)
     wire = Convert.descriptor_to_wire(d)

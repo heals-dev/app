@@ -149,28 +149,10 @@ defmodule Healer.ProbeLink.Session do
            ),
          :ok <- bounded(h),
          principal = principal(s.identity, h.patient),
-         :ok <-
-           check(
-             sessions(principal) < max_sessions(),
-             "too_many_sessions",
-             "this probe already has #{max_sessions()} sessions open"
-           ),
-         {:ok, remedies} <- remedies(h.remedies) do
+         {:ok, remedies} <- remedies(h.remedies),
+         id = session_id(h.probe_nonce),
+         :ok <- register(h, s, principal, remedies, id) do
       cfg = Application.fetch_env!(:healer, :triage)
-      id = session_id(h.probe_nonce)
-
-      {:ok, _} =
-        Registry.register(Healer.SessionRegistry, h.patient, %{
-          session_id: id,
-          principal: principal,
-          probe_kind: h.probe_kind,
-          probe_version: h.probe_version,
-          remedies: Enum.map(remedies, & &1.name),
-          descriptors: remedies,
-          queries: h.queries,
-          stream: s.stream,
-          connected_at: DateTime.utc_now()
-        })
 
       welcome = %V1.Welcome{
         session_id: id,
@@ -204,7 +186,35 @@ defmodule Healer.ProbeLink.Session do
   def principal({:probe, id}, _patient), do: "probe:" <> id
   def principal(_identity, patient), do: "patient:" <> patient
 
-  # Sessions this sender already has, for any patient (replicas each have one).
+  # Registers the session, within the sender's session cap. Register first,
+  # then count, and take it back if over: a check before registering would let
+  # concurrent Hellos all see room and all register. This way the last of any
+  # over-cap group to register always sees the whole group, so the cap holds;
+  # at worst a racing Hello is refused when there was room, and retries.
+  defp register(h, s, principal, remedies, id) do
+    {:ok, _} =
+      Registry.register(Healer.SessionRegistry, h.patient, %{
+        session_id: id,
+        principal: principal,
+        probe_kind: h.probe_kind,
+        probe_version: h.probe_version,
+        remedies: Enum.map(remedies, & &1.name),
+        descriptors: remedies,
+        queries: h.queries,
+        stream: s.stream,
+        connected_at: DateTime.utc_now()
+      })
+
+    if sessions(principal) <= max_sessions() do
+      :ok
+    else
+      Registry.unregister_match(Healer.SessionRegistry, h.patient, %{session_id: id})
+
+      {:refuse, "too_many_sessions", "this probe already has #{max_sessions()} sessions open"}
+    end
+  end
+
+  # Sessions this sender has, for any patient (replicas each have one).
   defp sessions(principal) do
     Registry.count_select(Healer.SessionRegistry, [
       {{:_, :_, :"$1"}, [{:==, {:map_get, :principal, :"$1"}, principal}], [true]}
