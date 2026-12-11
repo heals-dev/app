@@ -109,6 +109,7 @@ defmodule Healer.Healing.EdgesTest do
     end
 
     {_, s} = register_session(p, TestRemedies.BumpHigh)
+    degraded(p)
     t = waiting.()
     assert {:error, :probe_changed} = Healing.approve(t.id)
     assert %{state: "awaiting_approval", session_id: "gone"} = Repo.get!(Treatment, t.id)
@@ -118,6 +119,41 @@ defmodule Healer.Healing.EdgesTest do
     assert :ok = Healing.approve(t.id)
     assert %{session_id: ^id} = Repo.get!(Treatment, t.id)
     assert "rebound" in events(t.id)
+  end
+
+  defp degraded(p), do: {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}))
+
+  test "approval runs the policy gate's checks again", %{patient: p} do
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    {id, _} = register_session(p, TestRemedies.Bump)
+
+    waiting = fn ->
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(session_id: id, fingerprint: "fp-#{System.unique_integer()}")
+      |> Repo.update!()
+    end
+
+    # Healthy (no failure in the window): nothing to heal any more.
+    t = waiting.()
+    assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id)
+    assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
+    degraded(p)
+
+    # Another treatment of the patient in flight.
+    other = treatment(p, steps, "applying")
+    assert {:error, {:policy, :busy}} = Healing.approve(t.id)
+    other |> Ecto.Changeset.change(state: "kept") |> Repo.update!()
+
+    # Frozen by a failed rollback.
+    frozen = treatment(p, steps, "rollback_failed")
+    assert {:error, {:policy, :frozen}} = Healing.approve(t.id)
+    Repo.delete!(frozen)
+
+    # Past the patient's budget (3 in the window: the kept one and two more).
+    for _ <- 1..2, do: treatment(p, steps, "rolled_back")
+    assert {:error, {:policy, :budget}} = Healing.approve(t.id)
+    assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
+    refute "approved" in events(t.id)
   end
 
   test "an executor that crashes leaves the treatment interrupted", %{patient: p} do

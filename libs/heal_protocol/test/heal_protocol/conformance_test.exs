@@ -37,6 +37,19 @@ defmodule HealProtocol.ConformanceTest do
         reason -> assert result == {:reject, String.to_existing_atom(reason)}
       end
     end
+
+    test "admission spends the nonce: #{v["name"]}" do
+      envelope = @v["envelope_b64"] |> Base.decode64!() |> SignedEnvelope.decode()
+
+      spends =
+        case Admission.check(envelope, context(@v["context"])) do
+          {:ok, %TreatmentStep{}} -> true
+          {:reject, reason, %TreatmentStep{}} -> Admission.spends_nonce?(reason)
+          {:reject, :bad_signature, nil} -> false
+        end
+
+      assert spends == @v["spends_nonce"]
+    end
   end
 
   defp context(c) do

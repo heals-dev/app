@@ -5,7 +5,9 @@ defmodule Healer.Ingest.Limits do
   allocation:
 
     * **JSON:** at most #{32} levels of nesting and #{100_000} values
-      (objects, arrays, and the items in them), counted by one pass over the
+      (objects, arrays, and the items in them), and number literals of at
+      most #{64} characters (so `Jason` never builds a huge integer, which
+      costs time quadratic in its digits), counted by one pass over the
       bytes before `Jason` builds anything. Also used for Alertmanager bodies
       (`decode!/1` is the `Plug.Parsers` JSON decoder).
     * **OTLP protobuf:** at most #{10_000} resources, scopes and records
@@ -26,6 +28,7 @@ defmodule Healer.Ingest.Limits do
   @max_depth 32
   @max_values 100_000
   @max_otlp_items 10_000
+  @max_number 64
 
   @doc "Decodes JSON within the bounds; raises like `Jason.decode!/1` otherwise."
   @spec decode!(binary()) :: term()
@@ -47,7 +50,10 @@ defmodule Healer.Ingest.Limits do
     end
   end
 
-  @doc "Checks nesting depth and value count of a JSON text without decoding it."
+  @doc """
+  Checks nesting depth, value count and the length of number literals (at
+  most #{@max_number} characters) of a JSON text without decoding it.
+  """
   @spec check_json(binary(), pos_integer(), pos_integer()) :: :ok | {:error, String.t()}
   def check_json(body, max_depth \\ @max_depth, max_values \\ @max_values),
     do: scan(body, 0, 0, max_depth, max_values)
@@ -68,7 +74,20 @@ defmodule Healer.Ingest.Limits do
     do: scan(rest, max(d - 1, 0), v, md, mv)
 
   defp scan(<<?,, rest::binary>>, d, v, md, mv), do: scan(rest, d, v + 1, md, mv)
+
+  defp scan(<<c, rest::binary>>, d, v, md, mv) when c in ?0..?9 or c == ?-,
+    do: number(rest, 1, d, v, md, mv)
+
   defp scan(<<_, rest::binary>>, d, v, md, mv), do: scan(rest, d, v, md, mv)
+
+  # A number literal outside a string: its digits, sign, point and exponent.
+  defp number(_rest, len, _d, _v, _md, _mv) when len > @max_number,
+    do: {:error, "JSON number longer than #{@max_number} characters"}
+
+  defp number(<<c, rest::binary>>, len, d, v, md, mv) when c in ?0..?9 or c in ~c"+-.eE",
+    do: number(rest, len + 1, d, v, md, mv)
+
+  defp number(rest, _len, d, v, md, mv), do: scan(rest, d, v, md, mv)
 
   defp string(<<?\\, _, rest::binary>>, d, v, md, mv), do: string(rest, d, v, md, mv)
   defp string(<<?", rest::binary>>, d, v, md, mv), do: scan(rest, d, v, md, mv)

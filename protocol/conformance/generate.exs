@@ -152,7 +152,10 @@ vectors = %{
         "envelope_b64" => b64.(env),
         "context" => Map.merge(base_ctx, ctx),
         "expect" => expect,
-        "signature_valid" => valid
+        "signature_valid" => valid,
+        # Whether the probe records the step's nonce, so the same envelope is
+        # a replay from then on: every outcome past the session check.
+        "spends_nonce" => expect == "ok" or HealProtocol.Admission.spends_nonce?(String.to_existing_atom(expect))
       }
     end
 }

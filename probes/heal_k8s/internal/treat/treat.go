@@ -152,8 +152,12 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 			return err
 		},
 	})
-	if reason == "" {
-		reason = e.record(patient, step, now)
+	// A step refused past the session check spends its nonce as well: sent
+	// again later in the session, it is a replay, not a second chance.
+	if step != nil && admission.SpendsNonce(reason) {
+		if spent := e.record(patient, step, now, reason == ""); reason == "" {
+			reason = spent
+		}
 	}
 	if reason != "" {
 		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", reason)
@@ -226,9 +230,10 @@ func (e *Executor) within(patient string) bool {
 	return len(e.recent[patient]) < e.cfg.MaxPerMinute
 }
 
-// record keeps an admitted step's nonce and counts it against the rate
-// limit. The nonce is checked again: validation ran without the lock.
-func (e *Executor) record(patient string, step *healsv1.TreatmentStep, now time.Time) admission.Reason {
+// record spends a step's nonce and, when it was admitted, counts it against
+// the rate limit. The nonce is checked again: validation ran without the
+// lock, so a step that another call spent meanwhile is a replay.
+func (e *Executor) record(patient string, step *healsv1.TreatmentStep, now time.Time, admitted bool) admission.Reason {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	nonce := hex.EncodeToString(step.GetNonce())
@@ -236,7 +241,9 @@ func (e *Executor) record(patient string, step *healsv1.TreatmentStep, now time.
 		return admission.Replay
 	}
 	e.nonces[nonce] = step.GetExpiresAt().AsTime().Add(admission.Skew)
-	e.recent[patient] = append(e.recent[patient], now)
+	if admitted {
+		e.recent[patient] = append(e.recent[patient], now)
+	}
 	return ""
 }
 

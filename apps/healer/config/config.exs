@@ -50,6 +50,22 @@ config :healer, :probe_link,
   # may keep together; a Hello past it is refused. One Hello is at most 64 KiB
   # (Healer.ProbeLink.Session).
   max_hello_bytes_per_sender: 16 * 1024 * 1024,
+  # A stream must send its Hello within hello_timeout_ms, then some message at
+  # least every idle_timeout_ms (default: four heartbeat intervals); otherwise
+  # it is closed. A peer (its certificate's identity under TLS, else its
+  # address) may have max_pending_per_peer streams waiting for their Hello.
+  hello_timeout_ms: 10_000,
+  idle_timeout_ms: nil,
+  max_pending_per_peer: 64,
+  # Messages of any type one session may send: a token bucket. Past it a
+  # message is dropped unanswered; a session that keeps sending past it (a
+  # debt of more than a burst) is closed.
+  messages_per_second: 50,
+  messages_burst: 500,
+  # Warnings one sender's sessions may write together; the rest are dropped
+  # and counted.
+  log_lines_per_second: 1,
+  log_lines_burst: 10,
   start: config_env() != :test
 
 config :healer, :http_ingest,

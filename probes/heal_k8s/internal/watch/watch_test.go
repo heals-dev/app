@@ -2,6 +2,7 @@ package watch
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -53,7 +54,7 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 
 	s := &sink{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cs, "shop", allowAll, s.emit) }()
+	go func() { done <- Run(ctx, cs, cs, "shop", allowAll, s.emit) }()
 
 	labels := map[string]string{detect.PatientLabel: "checkout"}
 	pod := &corev1.Pod{
@@ -122,7 +123,8 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: &ctrl}}},
 		Spec: appsv1.ReplicaSetSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: podLabels},
-			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2"}}}},
 		},
 	}
 	cs := fake.NewClientset(dep, rs)
@@ -132,6 +134,7 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-x", Namespace: "shop", Labels: podLabels,
 				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rsName, UID: types.UID(uid), Controller: &ctrl}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2"}}},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
 				{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
 			}},
@@ -189,7 +192,7 @@ func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
 
 	allow := func(patient, ns string) bool { return patient == "checkout" && ns == "shop" }
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, "", allow, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, "", allow, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	var got []detect.Symptom
@@ -242,5 +245,62 @@ func TestOwnerLookupsAreCachedAndBounded(t *testing.T) {
 	}
 	if n := len(owners.cache); n > ownerCacheSize {
 		t.Errorf("cache holds %d answers, over %d", n, ownerCacheSize)
+	}
+}
+
+// Lookups across all owners have one budget: past a burst, a pod naming yet
+// another owner gets no lookup and keeps its own name as its source; the
+// budget refills with time. Lookups use their own client, not the one given
+// for informers (and remedies).
+func TestOwnerLookupsHaveAGlobalBudget(t *testing.T) {
+	cs, lookups := fake.NewClientset(), fake.NewClientset()
+	informerGets := countGets(cs, "replicasets")
+	gets := countGets(lookups, "replicasets")
+	owners := NewAPIOwners(context.Background(), lookups)
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+
+	for i := range 100 {
+		pod := crashingPod("shop", "checkout", fmt.Sprintf("fake-%d", i))
+		for _, sym := range detect.PodSymptoms(nil, pod, owners, now) {
+			if sym.Source != "pod/"+pod.Name {
+				t.Fatalf("source %q", sym.Source)
+			}
+		}
+	}
+	if n := gets.Load(); n != OwnerLookupBurst {
+		t.Fatalf("GETs for 100 distinct owners = %d, want the burst %d", n, OwnerLookupBurst)
+	}
+	if n := owners.Skipped.Load(); n != 100-OwnerLookupBurst {
+		t.Fatalf("skipped = %d, want %d", n, 100-OwnerLookupBurst)
+	}
+
+	now = now.Add(time.Second)
+	for i := range 10 {
+		owners.ReplicaSet("shop", fmt.Sprintf("later-%d", i))
+	}
+	if n := gets.Load(); n != OwnerLookupBurst+OwnerLookupsPerSecond {
+		t.Fatalf("GETs a second later = %d, want %d", n, OwnerLookupBurst+OwnerLookupsPerSecond)
+	}
+	if n := informerGets.Load(); n != 0 {
+		t.Fatalf("lookups used the informers' client: %d GETs", n)
+	}
+}
+
+// A full cache drops its oldest answer, never every answer still in use.
+func TestAFullOwnerCacheDropsTheOldest(t *testing.T) {
+	owners := NewAPIOwners(context.Background(), fake.NewClientset())
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+	for i := range ownerCacheSize {
+		owners.cache[ownerKey{"ReplicaSet", "shop", fmt.Sprint(i)}] = ownerAnswer{at: now.Add(time.Duration(i))}
+	}
+	now = now.Add(time.Second)
+	owners.ReplicaSet("shop", "new")
+	if _, ok := owners.cache[ownerKey{"ReplicaSet", "shop", "0"}]; ok {
+		t.Fatal("the oldest answer is still there")
+	}
+	if n := len(owners.cache); n != ownerCacheSize {
+		t.Fatalf("cache holds %d, want %d", n, ownerCacheSize)
 	}
 }

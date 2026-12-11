@@ -36,9 +36,20 @@ defmodule Healer.Healing do
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
-  @doc "Approves a treatment waiting for a human, and starts it."
+  @doc """
+  Approves a treatment waiting for a human, and starts it. The policy gate's
+  checks run again first (`Healer.Healing.Policy.recheck/2`): a treatment is
+  refused with `{:policy, why}` when the patient has another treatment in
+  flight (`:busy`), is frozen, is past its budget, or its verdict is no
+  longer degraded, whatever held when it was proposed.
+  """
   @spec approve(Ecto.UUID.t()) ::
-          :ok | {:error, :not_found | :probe_changed | {:not_awaiting, String.t()}}
+          :ok
+          | {:error,
+             :not_found
+             | :probe_changed
+             | {:not_awaiting, String.t()}
+             | {:policy, atom() | String.t()}}
   def approve(id), do: GenServer.call(__MODULE__, {:approve, id})
 
   @doc "A patient's treatments, newest first."
@@ -128,15 +139,22 @@ defmodule Healer.Healing do
         {:reply, {:error, :not_found}, s}
 
       %Treatment{state: state} = t when state in ["awaiting_approval", "suggested"] ->
-        case rebind(t) do
-          {:ok, t} ->
-            t = set_state!(t, "approved")
-            {:ok, _} = IntentLog.append(t.id, "approved", %{by: "operator"})
-            start(t)
-            {:reply, :ok, s}
-
+        with {:ok, t} <- rebind(t),
+             :ok <- recheck(t) do
+          t = set_state!(t, "approved")
+          {:ok, _} = IntentLog.append(t.id, "approved", %{by: "operator"})
+          start(t)
+          {:reply, :ok, s}
+        else
           :error ->
             {:reply, {:error, :probe_changed}, s}
+
+          {:deny, why} ->
+            Logger.warning(
+              "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
+            )
+
+            {:reply, {:error, {:policy, why}}, s}
         end
 
       %Treatment{state: state} ->
@@ -249,18 +267,22 @@ defmodule Healer.Healing do
           from t in Treatment,
             where: t.patient == ^incident.patient and t.state in ^acted and t.inserted_at > ^since
         ),
-      recent_for_fingerprint:
-        count(
-          from t in Treatment,
-            where:
-              t.fingerprint == ^incident.fingerprint and t.state in ^acted and
-                t.inserted_at > ^since
-        ),
+      recent_for_fingerprint: recent_for_fingerprint(incident.fingerprint, acted, since),
       limits: limits
     }
   end
 
   defp count(query), do: Repo.aggregate(query, :count)
+
+  # A treatment recorded without a fingerprint has no flapping budget to use.
+  defp recent_for_fingerprint(nil, _acted, _since), do: 0
+
+  defp recent_for_fingerprint(fingerprint, acted, since),
+    do:
+      count(
+        from t in Treatment,
+          where: t.fingerprint == ^fingerprint and t.state in ^acted and t.inserted_at > ^since
+      )
 
   # The patient's connected sessions, oldest first.
   defp sessions(patient) do
@@ -307,6 +329,24 @@ defmodule Healer.Healing do
 
           {:ok, t |> Ecto.Changeset.change(session_id: meta[:session_id]) |> Repo.update!()}
       end
+    end
+  end
+
+  # The gate's checks at approval: no other treatment of the patient in
+  # flight, then the guards of Policy.decide with the current context.
+  defp recheck(%Treatment{} = t) do
+    busy? =
+      Repo.exists?(
+        from o in Treatment,
+          where: o.patient == ^t.patient and o.state in @active and o.id != ^t.id
+      )
+
+    if busy? do
+      {:deny, :busy}
+    else
+      session = Enum.find(sessions(t.patient), &(&1[:session_id] == t.session_id))
+      steps = Enum.map(t.steps, &%{remedy: &1["remedy"], params: &1["params"]})
+      Policy.recheck(steps, context(t, descriptors(session)))
     end
   end
 

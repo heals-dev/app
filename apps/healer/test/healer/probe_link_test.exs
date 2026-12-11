@@ -89,6 +89,74 @@ defmodule Healer.ProbeLinkTest do
     assert %{signal_count: 1, severity: "critical"} = by_kind["supervisor_gave_up"]
   end
 
+  defp with_probe_link(changes) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.merge(cfg, changes))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+  end
+
+  defp hello(p),
+    do:
+      {:hello,
+       %V1.Hello{
+         probe_nonce: :crypto.strong_rand_bytes(16),
+         patient: p,
+         probe_kind: "beam",
+         protocol_version: HealProtocol.version()
+       }}
+
+  test "a stream that sends no Hello in time is closed", %{channel: channel} do
+    with_probe_link(hello_timeout_ms: 200)
+    stream = V1.ProbeLink.Stub.connect(channel)
+    eventually(fn -> Registry.count(Healer.PendingProbeRegistry) == 1 end)
+
+    assert {:error, %GRPC.RPCError{status: 4, message: "no Hello within the deadline"}} =
+             GRPC.Stub.recv(stream, timeout: 3_000)
+
+    eventually(fn -> Registry.count(Healer.PendingProbeRegistry) == 0 end)
+  end
+
+  test "a session that goes quiet is closed", %{channel: channel, patient: p} do
+    with_probe_link(idle_timeout_ms: 300)
+    stream = V1.ProbeLink.Stub.connect(channel)
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: hello(p)})
+    {:ok, replies} = GRPC.Stub.recv(stream, timeout: 3_000)
+    assert {:ok, %V1.HealerMessage{body: {:welcome, _}}} = Enum.at(replies, 0)
+    assert Registry.count(Healer.PendingProbeRegistry) == 0
+    assert Registry.lookup(Healer.SessionRegistry, p) != []
+
+    # A heartbeat keeps it open past the idle timeout...
+    Process.sleep(200)
+    GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:heartbeat, %V1.Heartbeat{}}})
+    Process.sleep(200)
+    assert Registry.lookup(Healer.SessionRegistry, p) != []
+    # ...and silence closes it.
+    eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) == [] end)
+  end
+
+  test "a peer has a bounded number of streams waiting for their Hello", %{
+    channel: channel,
+    patient: p
+  } do
+    with_probe_link(max_pending_per_peer: 2)
+    # A stream that said Hello no longer counts.
+    session = V1.ProbeLink.Stub.connect(channel)
+    session = GRPC.Stub.send_request(session, %V1.ProbeMessage{body: hello(p)})
+    {:ok, replies} = GRPC.Stub.recv(session, timeout: 3_000)
+    assert {:ok, %V1.HealerMessage{body: {:welcome, _}}} = Enum.at(replies, 0)
+
+    _waiting = for _ <- 1..2, do: V1.ProbeLink.Stub.connect(channel)
+    eventually(fn -> Registry.count(Healer.PendingProbeRegistry) == 2 end)
+
+    over = V1.ProbeLink.Stub.connect(channel)
+    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_pending"}}}}] =
+             Enum.to_list(replies)
+
+    assert Registry.count(Healer.PendingProbeRegistry) == 2
+  end
+
   test "a stream that doesn't start with Hello is refused", %{channel: channel} do
     assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
              exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])

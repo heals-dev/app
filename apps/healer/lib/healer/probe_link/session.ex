@@ -38,6 +38,14 @@ defmodule Healer.ProbeLink.Session do
       so an ack means the signals are in the database. If a signal failed for
       a reason that may pass (its incident was unavailable), the ack asks the
       probe to retry; redelivered signals are ignored by signal id.
+    * Every message, of any type, takes a token from the session's own
+      bucket (`messages_per_second`, bursts up to `messages_burst`, config
+      `:probe_link`). A message past it is dropped unanswered; a session that
+      keeps sending past it (a debt of more than a burst) is refused
+      (`too_many_messages`) and closed.
+    * The warnings a sender's sessions write are rate limited together
+      (`log_lines_per_second`, bursts of `log_lines_burst`); the rest are
+      counted and dropped.
 
   With mTLS the probe's certificate decides which patient(s) it may report
   for (`Healer.ProbeLink.Identity`); a Hello naming any other patient is
@@ -63,7 +71,12 @@ defmodule Healer.ProbeLink.Session do
             accepted: 0,
             rejected: 0,
             reported_dropped: 0,
-            rate_limited: 0
+            rate_limited: 0,
+            # The message bucket: tokens (negative is debt) as of msg_at.
+            msg_tokens: nil,
+            msg_at: nil,
+            messages_dropped: 0,
+            logs_dropped: 0
 
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
@@ -76,16 +89,35 @@ defmodule Healer.ProbeLink.Session do
   def new(stream \\ nil, identity \\ :none), do: %__MODULE__{stream: stream, identity: identity}
 
   @spec handle(V1.ProbeMessage.t(), t()) :: result()
-  def handle(%V1.ProbeMessage{body: {:hello, hello}}, %{state: :awaiting_hello} = s),
+  def handle(%V1.ProbeMessage{} = message, s) do
+    case pace(s) do
+      {:ok, s} ->
+        dispatch(message, s)
+
+      {:drop, s} ->
+        {:cont, [], dropped(s)}
+
+      {:close, s} ->
+        s = warn(s, fn -> "kept sending over the message rate, session closed" end)
+
+        refuse(
+          s,
+          "too_many_messages",
+          "a session may send #{elem(message_rate(), 0)} messages a second"
+        )
+    end
+  end
+
+  defp dispatch(%V1.ProbeMessage{body: {:hello, hello}}, %{state: :awaiting_hello} = s),
     do: hello(hello, s)
 
-  def handle(%V1.ProbeMessage{}, %{state: :awaiting_hello} = s),
+  defp dispatch(%V1.ProbeMessage{}, %{state: :awaiting_hello} = s),
     do: refuse(s, "expected_hello", "the first message must be Hello")
 
-  def handle(%V1.ProbeMessage{body: {:hello, _}}, s),
+  defp dispatch(%V1.ProbeMessage{body: {:hello, _}}, s),
     do: refuse(s, "duplicate_hello", "Hello was already received")
 
-  def handle(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
+  defp dispatch(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
     {batch, over, s} = admit(batch, s)
     {s, tally} = signals(batch, s)
     s = %{s | rejected: s.rejected + over}
@@ -93,13 +125,13 @@ defmodule Healer.ProbeLink.Session do
     {:cont, ack(batch.batch_id, tally), s}
   end
 
-  def handle(%V1.ProbeMessage{body: {:heartbeat, _}}, s),
+  defp dispatch(%V1.ProbeMessage{body: {:heartbeat, _}}, s),
     do:
       {:cont, [reply({:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}})], s}
 
   # The answer to a query the healer asked: handed to the waiting caller.
   # Answers to unknown or finished queries are dropped.
-  def handle(%V1.ProbeMessage{body: {:query_result, r}}, s) do
+  defp dispatch(%V1.ProbeMessage{body: {:query_result, r}}, s) do
     case Registry.lookup(Healer.QueryRegistry, r.query_id) do
       [{caller, patient}] when patient == s.patient ->
         send(caller, {:query_result, r.query_id, r})
@@ -114,7 +146,7 @@ defmodule Healer.ProbeLink.Session do
   # A treatment step's result: handed to the executor driving that treatment,
   # only if it is for this probe's patient, and with this session's id: the
   # executor takes it only from the session the treatment is bound to.
-  def handle(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
+  defp dispatch(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
     case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
       [{executor, patient}] when patient == s.patient ->
         send(executor, {:treatment_result, s.session_id, r})
@@ -126,7 +158,62 @@ defmodule Healer.ProbeLink.Session do
     {:cont, [], s}
   end
 
-  def handle(%V1.ProbeMessage{}, s), do: {:cont, [], s}
+  defp dispatch(%V1.ProbeMessage{}, s), do: {:cont, [], s}
+
+  # Takes a token from the session's message bucket. Past it the message is
+  # dropped, and the bucket goes into debt; a debt of more than a burst means
+  # the session keeps sending past its rate, and is closed.
+  defp pace(s) do
+    {rate, burst} = message_rate()
+    now = System.monotonic_time(:millisecond)
+
+    tokens =
+      case s.msg_at do
+        nil -> burst
+        at -> min(burst, s.msg_tokens + (now - at) * rate / 1000)
+      end
+
+    s = %{s | msg_tokens: tokens - 1, msg_at: now}
+
+    cond do
+      tokens >= 1 -> {:ok, s}
+      tokens - 1 < -burst -> {:close, s}
+      true -> {:drop, %{s | messages_dropped: s.messages_dropped + 1}}
+    end
+  end
+
+  # Logged at the 1st, 10th, 100th... drop: a flood costs no log budget
+  # (nor a call to Throttle) per message.
+  defp dropped(%{messages_dropped: n} = s) do
+    if Integer.digits(n) |> tl() |> Enum.all?(&(&1 == 0)),
+      do: warn(s, fn -> "over the message rate, #{n} messages dropped" end),
+      else: s
+  end
+
+  defp message_rate do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    {Keyword.get(cfg, :messages_per_second, 50), Keyword.get(cfg, :messages_burst, 500)}
+  end
+
+  # A warning about this session, within its sender's log budget (shared by
+  # all the sender's sessions); past it the line is counted and dropped, and
+  # the next one that is written says how many were.
+  defp warn(s, text) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    rate = Keyword.get(cfg, :log_lines_per_second, 1)
+    burst = Keyword.get(cfg, :log_lines_burst, 10)
+    key = {:probe_log, s.principal || {:stream, self()}}
+
+    if Throttle.take(key, 1, rate, burst) == 1 do
+      dropped =
+        if s.logs_dropped > 0, do: " (#{s.logs_dropped} earlier warnings dropped)", else: ""
+
+      Logger.warning("probe #{LogText.quoted(s.patient)}: #{text.()}#{dropped}")
+      %{s | logs_dropped: 0}
+    else
+      %{s | logs_dropped: s.logs_dropped + 1}
+    end
+  end
 
   @doc "Ends the session: unregisters the probe."
   @spec close(t()) :: :ok
@@ -312,11 +399,7 @@ defmodule Healer.ProbeLink.Session do
       {batch, 0, s}
     else
       {kept, over} = Enum.split(wire, got)
-
-      Logger.warning(
-        "probe #{LogText.quoted(s.patient)}: over the signal rate, #{length(over)} signals rejected"
-      )
-
+      s = warn(s, fn -> "over the signal rate, #{length(over)} signals rejected" end)
       {%{batch | signals: kept}, length(over), %{s | rate_limited: s.rate_limited + length(over)}}
     end
   end
@@ -338,14 +421,15 @@ defmodule Healer.ProbeLink.Session do
     max = Application.fetch_env!(:healer, :triage)[:max_batch_size]
     {kept, cut} = Enum.split(wire, max)
 
-    if cut != [],
-      do:
-        Logger.warning(
-          "probe #{LogText.quoted(s.patient)}: batch over #{max} signals, #{length(cut)} ignored"
-        )
+    s =
+      if cut != [],
+        do: warn(s, fn -> "batch over #{max} signals, #{length(cut)} ignored" end),
+        else: s
 
-    if dropped > 0,
-      do: Logger.warning("probe #{LogText.quoted(s.patient)}: dropped #{dropped} signals locally")
+    s =
+      if dropped > 0,
+        do: warn(s, fn -> "dropped #{dropped} signals locally" end),
+        else: s
 
     s = %{s | rejected: s.rejected + length(cut), reported_dropped: s.reported_dropped + dropped}
     tally = %{accepted: 0, rejected: length(cut), retry: false}
@@ -356,15 +440,16 @@ defmodule Healer.ProbeLink.Session do
            {:ok, _incident} <- safe_ingest(signal, acc.principal) do
         {%{acc | accepted: acc.accepted + 1}, %{t | accepted: t.accepted + 1}}
       else
-        {:error, reason} ->
-          Logger.warning(
-            "probe #{LogText.quoted(acc.patient)}: signal rejected: #{LogText.quoted(reason)}"
-          )
-
-          {%{acc | rejected: acc.rejected + 1},
-           %{t | rejected: t.rejected + 1, retry: t.retry or transient?(reason)}}
+        {:error, reason} -> rejected(acc, t, reason)
       end
     end)
+  end
+
+  defp rejected(s, tally, reason) do
+    s = warn(s, fn -> "signal rejected: #{LogText.quoted(reason)}" end)
+
+    {%{s | rejected: s.rejected + 1},
+     %{tally | rejected: tally.rejected + 1, retry: tally.retry or transient?(reason)}}
   end
 
   # Failures that may pass: the probe should send the batch again.

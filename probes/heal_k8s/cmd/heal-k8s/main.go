@@ -69,6 +69,15 @@ func main() {
 		log.Error("kubernetes client", "err", err)
 		os.Exit(1)
 	}
+	// Owner lookups get a client of their own, rate limited to their budget,
+	// so pods naming many owners never hold up remedies on cs's limiter.
+	lookupCfg := rest.CopyConfig(cfg)
+	lookupCfg.QPS, lookupCfg.Burst = watch.OwnerLookupsPerSecond, watch.OwnerLookupBurst
+	lookups, err := kubernetes.NewForConfig(lookupCfg)
+	if err != nil {
+		log.Error("kubernetes client", "err", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -97,7 +106,7 @@ func main() {
 	go report(ctx, links, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
-	if err := watch.Run(ctx, cs, *namespace, ps.Allows, func(s detect.Symptom) {
+	if err := watch.Run(ctx, cs, lookups, *namespace, ps.Allows, func(s detect.Symptom) {
 		log.Info("symptom", "patient", s.Patient, "source", s.Source, "subject", s.Subject, "kind", s.Kind, "reason", s.Reason)
 		links.Emit(s)
 	}); err != nil {

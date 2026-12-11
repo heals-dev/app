@@ -5,6 +5,7 @@ package watch
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
@@ -24,7 +25,11 @@ import (
 // create a pod in a watched namespace can set the patient label, so a pod
 // allow refuses gets no API lookups: its symptoms keep the pod's own name as
 // their source and are dropped (and counted) by emit's receiver as before.
-func Run(ctx context.Context, cs kubernetes.Interface, namespace string,
+//
+// lookups is the client owner lookups use (APIOwners): one of their own, so
+// they never wait on the rate limiter of the client remedies use, however
+// many owners pods name.
+func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string,
 	allow func(patient, namespace string) bool, emit func(detect.Symptom)) error {
 	now := time.Now
 
@@ -36,7 +41,7 @@ func Run(ctx context.Context, cs kubernetes.Interface, namespace string,
 	deps := informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithNamespace(namespace)).
 		Apps().V1().Deployments().Informer()
 
-	api := NewAPIOwners(ctx, cs)
+	api := NewAPIOwners(ctx, lookups)
 	owners := func(p *corev1.Pod) detect.Owners {
 		if patient, ok := detect.Patient(p.Labels); ok && allow(patient, p.Namespace) {
 			return api
@@ -95,17 +100,25 @@ func Run(ctx context.Context, cs kubernetes.Interface, namespace string,
 // It needs get on replicasets, deployments, statefulsets and daemonsets in the
 // watched namespaces. A lookup that fails counts as "not there".
 //
-// Lookups share the operator's rate-limited client with remedies, so each
-// answer, found or not, is kept for ownerTTL: a pod that keeps flapping costs
-// at most one lookup per owner per ownerTTL. At most ownerCacheSize answers
-// are kept.
+// Pods name their owners, so whoever creates pods chooses what is looked
+// up. Each answer, found or not, is kept for ownerTTL: a pod that keeps
+// flapping costs at most one lookup per owner per ownerTTL. Lookups across
+// all owners have one budget too, a token bucket of OwnerLookupsPerSecond
+// with bursts of OwnerLookupBurst: past it a lookup is skipped and counts as
+// "not there", so the symptom keeps the pod's own name as its source. At
+// most ownerCacheSize answers are kept; past it the oldest goes.
 type APIOwners struct {
 	ctx    context.Context
 	client kubernetes.Interface
 	now    func() time.Time
 
-	mu    sync.Mutex
-	cache map[ownerKey]ownerAnswer
+	mu     sync.Mutex
+	cache  map[ownerKey]ownerAnswer
+	tokens float64
+	filled time.Time // when tokens was last topped up
+
+	// Skipped counts lookups skipped over the budget.
+	Skipped atomic.Int64
 }
 
 type ownerKey struct{ kind, ns, name string }
@@ -120,22 +133,48 @@ const (
 	ownerLookup    = 5 * time.Second
 	ownerTTL       = 10 * time.Second
 	ownerCacheSize = 1024
+
+	// OwnerLookupsPerSecond and OwnerLookupBurst are the global lookup
+	// budget; the lookup client's own rate limit is set to match (main).
+	OwnerLookupsPerSecond = 2
+	OwnerLookupBurst      = 20
 )
 
 // NewAPIOwners returns owners that look up with client until ctx is done.
 func NewAPIOwners(ctx context.Context, client kubernetes.Interface) *APIOwners {
-	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{}}
+	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{}, tokens: OwnerLookupBurst}
+}
+
+// take spends a token of the lookup budget, if there is one. Called with
+// o.mu held.
+func (o *APIOwners) take() bool {
+	now := o.now()
+	if !o.filled.IsZero() {
+		o.tokens = min(OwnerLookupBurst, o.tokens+now.Sub(o.filled).Seconds()*OwnerLookupsPerSecond)
+	}
+	o.filled = now
+	if o.tokens < 1 {
+		return false
+	}
+	o.tokens--
+	return true
 }
 
 func lookup[T any](o *APIOwners, kind, ns, name string, get func(context.Context) (*T, error)) (*T, bool) {
 	key := ownerKey{kind, ns, name}
 	o.mu.Lock()
 	a, hit := o.cache[key]
-	o.mu.Unlock()
 	if hit && o.now().Sub(a.at) < ownerTTL {
+		o.mu.Unlock()
 		v, _ := a.obj.(*T)
 		return v, a.ok
 	}
+	if !o.take() {
+		o.mu.Unlock()
+		o.Skipped.Add(1)
+		return nil, false
+	}
+	o.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(o.ctx, ownerLookup)
 	defer cancel()
@@ -151,17 +190,21 @@ func lookup[T any](o *APIOwners, kind, ns, name string, get func(context.Context
 	return v, ok
 }
 
-// evict drops expired answers, or every answer if none has expired. Called
-// with o.mu held.
+// evict drops expired answers, or the oldest if none has expired, so a flood
+// of new names never wipes the answers still in use. Called with o.mu held.
 func (o *APIOwners) evict() {
 	now := o.now()
+	var oldest ownerKey
+	var at time.Time
 	for k, a := range o.cache {
 		if now.Sub(a.at) >= ownerTTL {
 			delete(o.cache, k)
+		} else if at.IsZero() || a.at.Before(at) {
+			oldest, at = k, a.at
 		}
 	}
 	if len(o.cache) >= ownerCacheSize {
-		clear(o.cache)
+		delete(o.cache, oldest)
 	}
 }
 

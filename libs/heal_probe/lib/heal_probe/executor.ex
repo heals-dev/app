@@ -148,9 +148,9 @@ defmodule HealProbe.Executor do
     now = DateTime.utc_now()
     s = prune(s, now)
 
-    case Admission.admit(envelope, Map.put(context(s, now), :session_id, session_id)) do
+    case Admission.check(envelope, Map.put(context(s, now), :session_id, session_id)) do
       {:ok, step} ->
-        s = %{s | nonces: Map.put(s.nonces, step.nonce, expiry(step)), recent: [now | s.recent]}
+        s = %{spend(s, step) | recent: [now | s.recent]}
 
         # Checked again right before the remedy runs: validation may have
         # taken a while, and the switch may have been turned on meanwhile.
@@ -168,11 +168,16 @@ defmodule HealProbe.Executor do
             {:reply, result, s}
         end
 
-      {:reject, reason} ->
+      {:reject, reason, step} ->
+        # A step refused past the session check uses up its nonce too: sent
+        # again later in the session, it is a replay, not a second chance.
+        s = if step && Admission.spends_nonce?(reason), do: spend(s, step), else: s
         result = rejected(envelope, reason)
         {:reply, result, log_refusal(s, reason)}
     end
   end
+
+  defp spend(s, step), do: %{s | nonces: Map.put(s.nonces, step.nonce, expiry(step))}
 
   defp context(s, now) do
     %{

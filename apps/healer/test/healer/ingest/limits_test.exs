@@ -23,6 +23,28 @@ defmodule Healer.Ingest.LimitsTest do
       # An unterminated string is left for the decoder to reject.
       assert :ok = Limits.check_json(~s(["abc), 2, 10)
     end
+
+    test "number literals are bounded before Jason builds a bignum" do
+      max = String.duplicate("9", 64)
+      assert {:ok, %{"n" => n}} = Limits.decode_json(~s({"n": #{max}}))
+      assert n == String.to_integer(max)
+      assert {:ok, [-1.5e10, 0]} = Limits.decode_json("[-1.5e10, 0]")
+
+      long = String.duplicate("9", 65)
+
+      for body <- [
+            long,
+            ~s({"n": #{long}}),
+            ~s([1, -#{long}]),
+            ~s([1#{String.duplicate("0", 64)}e5])
+          ] do
+        assert {:error, "JSON number longer than 64 characters"} = Limits.decode_json(body)
+      end
+
+      assert_raise Plug.BadRequestError, fn -> Limits.decode!(String.duplicate("1", 100_000)) end
+      # Digits in a string are not a number.
+      assert :ok = Limits.check_json(~s(["#{String.duplicate("9", 1000)}"]))
+    end
   end
 
   describe "OTLP wire counts" do

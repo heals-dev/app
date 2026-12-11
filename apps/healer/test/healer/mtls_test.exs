@@ -224,6 +224,43 @@ defmodule Healer.MTLSTest do
       refute connected?(p)
     end
 
+    test "a certificate that may report for no one has its stream closed at once", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
+
+      for client <- [
+            TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}"),
+            TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}")
+          ] do
+        ssl =
+          [
+            certfile: client[:certfile],
+            keyfile: client[:keyfile],
+            cacertfile: client[:cacertfile],
+            verify: :verify_peer
+          ] ++
+            HealProtocol.TLS.probe_ssl_opts() ++
+            HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
+
+        {:ok, channel} =
+          GRPC.Stub.connect("localhost:#{@port}",
+            adapter: GRPC.Client.Adapters.Mint,
+            cred: GRPC.Credential.new(ssl: ssl)
+          )
+
+        # No Hello sent: the healer refuses and closes without waiting for one.
+        stream = Heals.V1.ProbeLink.Stub.connect(channel)
+        {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+
+        assert [{:ok, %{body: {:refusal, %{reason: "not_authorized"}}}}] = Enum.to_list(replies)
+        assert Registry.count(Healer.PendingProbeRegistry) == 0
+        GRPC.Stub.disconnect(channel)
+      end
+    end
+
     test "a multi-patient probe connects only for the patients it is allowed", %{
       pki: pki,
       patient: p

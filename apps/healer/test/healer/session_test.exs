@@ -435,10 +435,57 @@ defmodule Healer.ProbeLink.SessionTest do
   test "a heartbeat is answered; results are accepted and ignored until Phase 2", %{patient: p} do
     s = ready(p)
 
-    assert {:cont, [%{body: {:heartbeat, %V1.Heartbeat{at: %{}}}}], ^s} =
+    assert {:cont, [%{body: {:heartbeat, %V1.Heartbeat{at: %{}}}}], s} =
              Session.handle(msg({:heartbeat, %V1.Heartbeat{}}), s)
 
-    assert {:cont, [], ^s} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
+    assert {:cont, [], _} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
+  end
+
+  defp with_probe_link(changes) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.merge(cfg, changes))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+  end
+
+  test "every message takes from the session's bucket: past it, dropped; kept up, closed",
+       %{patient: p} do
+    with_probe_link(messages_per_second: 0.001, messages_burst: 3)
+    heartbeat = msg({:heartbeat, %V1.Heartbeat{}})
+    # The Hello took the first token.
+    s = ready(p)
+    {:cont, [%{body: {:heartbeat, _}}], s} = Session.handle(heartbeat, s)
+    {:cont, [%{body: {:heartbeat, _}}], s} = Session.handle(heartbeat, s)
+
+    # Past the bucket nothing is answered or acknowledged, whatever the type.
+    {:cont, [], s} = Session.handle(heartbeat, s)
+    {:cont, [], s} = Session.handle(batch([], 5, 42), s)
+    {:cont, [], s} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
+    assert s.messages_dropped == 3
+    assert s.reported_dropped == 0
+
+    assert {:halt, [%{body: {:refusal, %V1.Refusal{reason: "too_many_messages"}}}], _} =
+             Session.handle(heartbeat, s)
+  end
+
+  test "a sender's warnings are rate limited; the dropped ones are counted", %{patient: p} do
+    with_probe_link(log_lines_per_second: 0.001, log_lines_burst: 2)
+    s = ready(p)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        s =
+          Enum.reduce(1..5, s, fn i, s ->
+            {:cont, [], s} = Session.handle(batch([], i), s)
+            s
+          end)
+
+        send(self(), {:session, s})
+      end)
+
+    assert_received {:session, s}
+    assert length(Regex.scan(~r/signals locally/, log)) == 2
+    assert s.logs_dropped == 3
+    assert s.reported_dropped == 15
   end
 
   test "a signal that fails in triage is rejected without ending the session", %{patient: p} do

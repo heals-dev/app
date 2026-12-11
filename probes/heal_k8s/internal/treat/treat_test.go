@@ -161,6 +161,36 @@ func TestRefusalsAndNothingRuns(t *testing.T) {
 	}
 }
 
+// A step refused past the session check spends its nonce: sent again in the
+// same session once the refusal no longer holds, it is a replay and doesn't
+// run. One refused at the session check keeps it.
+func TestARefusedStepSpendsItsNonce(t *testing.T) {
+	f := setup(t)
+	handle := func(session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		return f.e.Handle(context.Background(), "checkout", session, env)
+	}
+	killed := f.step(t, nil)
+	f.e.SetKillSwitch(true)
+	if got := handle("s1", killed); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Fatalf("kill switch on: %v", got)
+	}
+	f.e.SetKillSwitch(false)
+	if got := handle("s1", killed); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("sent again: %v", got)
+	}
+
+	elsewhere := f.step(t, nil)
+	if got := handle("s0", elsewhere); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("other session: %v", got)
+	}
+	if got := handle("s1", elsewhere); got.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("its own session: %v", got)
+	}
+	if f.c.n != 1 {
+		t.Fatalf("count %d, want 1", f.c.n)
+	}
+}
+
 func TestRateLimitPerPatient(t *testing.T) {
 	f := setup(t)
 	for range 4 {

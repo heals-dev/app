@@ -29,8 +29,12 @@ defmodule HealProtocol.Admission do
     * `:within_limits?`: `(step -> boolean)`, local rate and blast-radius limits
     * `:validate`: `(step -> :ok | {:error, term})`, the remedy's own validation
 
-  The probe must record the nonce of an admitted step (until it expires) so it
-  can't be replayed.
+  The probe must record the nonce (until the step expires) of every step that
+  gets past the session check, admitted or refused (`spends_nonce?/1`), so the
+  same envelope is a replay from then on: a step refused for a passing reason
+  (the kill switch, a rate limit, its params) can't be sent again and run
+  later in the session. `check/2` gives the decoded step with a refusal for
+  that.
 
   ## Freshness
 
@@ -80,11 +84,46 @@ defmodule HealProtocol.Admission do
   @spec skew_seconds() :: pos_integer()
   def skew_seconds, do: @skew_seconds
 
+  @doc """
+  Whether a refusal for `reason` uses up the step's nonce: every refusal past
+  the signature, patient, expiry and session checks (and the nonce check
+  itself). An admitted step always does.
+  """
+  @spec spends_nonce?(reason()) :: boolean()
+  def spends_nonce?(reason),
+    do: reason in [:unknown_remedy, :kill_switch, :rate_limited, :invalid_params]
+
   @doc "Admits a signed treatment step, or says why not."
   @spec admit(SignedEnvelope.t(), map()) :: {:ok, TreatmentStep.t()} | {:reject, reason()}
   def admit(%SignedEnvelope{} = envelope, ctx) do
-    with {:ok, step} <- signature(envelope, ctx),
-         :ok <- reject_unless(step.patient == ctx.patient, :patient_mismatch),
+    case check(envelope, ctx) do
+      {:ok, step} -> {:ok, step}
+      {:reject, reason, _step} -> {:reject, reason}
+    end
+  end
+
+  @doc """
+  Like `admit/2`, but a refusal carries the decoded step (nil when the
+  signature didn't verify), so the probe can spend its nonce
+  (`spends_nonce?/1`).
+  """
+  @spec check(SignedEnvelope.t(), map()) ::
+          {:ok, TreatmentStep.t()} | {:reject, reason(), TreatmentStep.t() | nil}
+  def check(%SignedEnvelope{} = envelope, ctx) do
+    case signature(envelope, ctx) do
+      {:ok, step} ->
+        case checks(step, ctx) do
+          {:ok, step} -> {:ok, step}
+          {:reject, reason} -> {:reject, reason, step}
+        end
+
+      {:reject, reason} ->
+        {:reject, reason, nil}
+    end
+  end
+
+  defp checks(step, ctx) do
+    with :ok <- reject_unless(step.patient == ctx.patient, :patient_mismatch),
          :ok <- reject_unless(fresh?(step, ctx), :expired),
          :ok <- reject_unless(this_session?(step, ctx), :replay),
          :ok <- reject_unless(not ctx.seen_nonce?.(step.nonce), :replay),

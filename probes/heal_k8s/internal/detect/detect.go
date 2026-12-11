@@ -5,6 +5,8 @@ package detect
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -63,45 +65,107 @@ type Owners interface {
 // exists with the UID named and selects the pod. Anything else, a bare pod
 // included, is "pod/<name>": a source no rollout remedy can target, so a pod
 // that names someone else's workload can't get it rolled back.
+//
+// The UID and the labels are copied as easily as they are read, so the pod
+// must also run its owner's template: every container of the template, by
+// name, with the same image, command and args. A pod made to crash with
+// another image or command keeps its own name. (PodSymptoms goes further: a
+// container the template doesn't have speaks only for the pod.)
 func Workload(pod *corev1.Pod, owners Owners) string {
+	source, _ := workload(pod, owners)
+	return source
+}
+
+// workload is Workload, with the template of the owner it names (nil for the
+// pod's own name).
+func workload(pod *corev1.Pod, owners Owners) (string, *corev1.PodTemplateSpec) {
 	self := "pod/" + pod.Name
 	ref := controller(pod.OwnerReferences)
 	if ref == nil || owners == nil {
-		return self
+		return self, nil
 	}
 	ns := pod.Namespace
 
+	var source string
+	var tmpl *corev1.PodTemplateSpec
 	switch ref.Kind {
 	case "ReplicaSet":
 		rs, ok := owners.ReplicaSet(ns, ref.Name)
 		if !ok || rs.UID != ref.UID || !selects(rs.Spec.Selector, pod.Labels) {
-			return self
+			return self, nil
 		}
-		dref := controller(rs.OwnerReferences)
-		if dref == nil {
-			return "replicaset/" + rs.Name
+		source, tmpl = "replicaset/"+rs.Name, &rs.Spec.Template
+		if dref := controller(rs.OwnerReferences); dref != nil {
+			if dref.Kind != "Deployment" {
+				return self, nil
+			}
+			d, ok := owners.Deployment(ns, dref.Name)
+			if !ok || d.UID != dref.UID || !selects(d.Spec.Selector, rs.Spec.Template.Labels) ||
+				!selects(d.Spec.Selector, pod.Labels) {
+				return self, nil
+			}
+			source = "deployment/" + d.Name
 		}
-		if dref.Kind != "Deployment" {
-			return self
-		}
-		d, ok := owners.Deployment(ns, dref.Name)
-		if !ok || d.UID != dref.UID || !selects(d.Spec.Selector, rs.Spec.Template.Labels) ||
-			!selects(d.Spec.Selector, pod.Labels) {
-			return self
-		}
-		return "deployment/" + d.Name
 	case "StatefulSet":
 		ss, ok := owners.StatefulSet(ns, ref.Name)
-		if ok && ss.UID == ref.UID && selects(ss.Spec.Selector, pod.Labels) {
-			return "statefulset/" + ss.Name
+		if !ok || ss.UID != ref.UID || !selects(ss.Spec.Selector, pod.Labels) {
+			return self, nil
 		}
+		source, tmpl = "statefulset/"+ss.Name, &ss.Spec.Template
 	case "DaemonSet":
 		ds, ok := owners.DaemonSet(ns, ref.Name)
-		if ok && ds.UID == ref.UID && selects(ds.Spec.Selector, pod.Labels) {
-			return "daemonset/" + ds.Name
+		if !ok || ds.UID != ref.UID || !selects(ds.Spec.Selector, pod.Labels) {
+			return self, nil
+		}
+		source, tmpl = "daemonset/"+ds.Name, &ds.Spec.Template
+	default:
+		return self, nil
+	}
+	if !runsTemplate(pod, tmpl) {
+		return self, nil
+	}
+	return source, tmpl
+}
+
+// runsTemplate reports whether every container of the template runs in the
+// pod, by name, with the same image, command and args. A template without
+// containers confirms nothing.
+func runsTemplate(pod *corev1.Pod, tmpl *corev1.PodTemplateSpec) bool {
+	if len(tmpl.Spec.Containers) == 0 {
+		return false
+	}
+	for _, want := range tmpl.Spec.Containers {
+		i := slices.IndexFunc(pod.Spec.Containers, func(c corev1.Container) bool { return c.Name == want.Name })
+		if i < 0 {
+			return false
+		}
+		got := pod.Spec.Containers[i]
+		if got.Image != want.Image || !slices.Equal(got.Command, want.Command) || !slices.Equal(got.Args, want.Args) {
+			return false
 		}
 	}
-	return self
+	return true
+}
+
+// fromTemplate reports whether container name is one of the template's.
+func fromTemplate(tmpl *corev1.PodTemplateSpec, name string) bool {
+	return slices.ContainsFunc(tmpl.Spec.Containers, func(c corev1.Container) bool { return c.Name == name })
+}
+
+// speaksForOwner reports whether symptom s of pod comes from its owner's
+// template: a container symptom from one of the template's containers, or
+// lost readiness while every container that isn't ready is one of them.
+// Anything else (a container added to the pod) speaks only for the pod.
+func speaksForOwner(s Symptom, pod *corev1.Pod, tmpl *corev1.PodTemplateSpec) bool {
+	if name, ok := strings.CutPrefix(s.Subject, "container/"); ok {
+		return fromTemplate(tmpl, name)
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if !cs.Ready && !fromTemplate(tmpl, cs.Name) {
+			return false
+		}
+	}
+	return true
 }
 
 func controller(refs []metav1.OwnerReference) *metav1.OwnerReference {
@@ -171,9 +235,13 @@ func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 	}
 
 	if len(out) > 0 {
-		source := Workload(pod, owners)
+		self := "pod/" + pod.Name
+		source, tmpl := workload(pod, owners)
 		for i := range out {
 			out[i].Source = source
+			if tmpl != nil && !speaksForOwner(out[i], pod, tmpl) {
+				out[i].Source = self
+			}
 		}
 	}
 	return out

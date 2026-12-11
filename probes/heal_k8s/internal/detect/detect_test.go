@@ -24,8 +24,18 @@ func pod(statuses ...corev1.ContainerStatus) *corev1.Pod {
 				{Kind: "ReplicaSet", Name: "checkout-7f9c", UID: "rs-uid", Controller: ptr(true)},
 			},
 		},
+		Spec:   corev1.PodSpec{Containers: appContainers()},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: statuses},
 	}
+}
+
+// appContainers is the template's one container, as pods of it run it.
+func appContainers() []corev1.Container {
+	return []corev1.Container{{Name: "app", Image: "shop/checkout:2", Args: []string{"serve"}}}
+}
+
+func appTemplate(l map[string]string) corev1.PodTemplateSpec {
+	return corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: l}, Spec: corev1.PodSpec{Containers: appContainers()}}
 }
 
 func running(name string, restarts int32) corev1.ContainerStatus {
@@ -94,7 +104,7 @@ func newOwners() fakeOwners {
 				}},
 				Spec: appsv1.ReplicaSetSpec{
 					Selector: sel(tmpl),
-					Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: tmpl}},
+					Template: appTemplate(tmpl),
 				},
 			},
 		},
@@ -111,7 +121,8 @@ func newOwners() fakeOwners {
 		ss: map[string]*appsv1.StatefulSet{
 			"db": {
 				ObjectMeta: metav1.ObjectMeta{Name: "db", UID: "ss-uid"},
-				Spec:       appsv1.StatefulSetSpec{Selector: sel(map[string]string{PatientLabel: "checkout"})},
+				Spec: appsv1.StatefulSetSpec{Selector: sel(map[string]string{PatientLabel: "checkout"}),
+					Template: appTemplate(map[string]string{PatientLabel: "checkout"})},
 			},
 		},
 	}
@@ -183,6 +194,74 @@ func TestASpoofedOwnerIsNotTrusted(t *testing.T) {
 		if s.Source != "pod/checkout-7f9c-abcde" {
 			t.Errorf("%s: symptom source %q", name, s.Source)
 		}
+	}
+}
+
+// A pod can copy its owner's UID and labels, so the chain alone doesn't
+// prove the pod is one of the workload's replicas: it must run the template.
+// One made to crash with another image, command or args keeps its own name.
+func TestAPodNotRunningItsOwnersTemplateKeepsItsOwnName(t *testing.T) {
+	cases := map[string]func(p *corev1.Pod){
+		"another image":                    func(p *corev1.Pod) { p.Spec.Containers[0].Image = "evil/crash:1" },
+		"another command":                  func(p *corev1.Pod) { p.Spec.Containers[0].Command = []string{"false"} },
+		"other args":                       func(p *corev1.Pod) { p.Spec.Containers[0].Args = []string{"--crash"} },
+		"the template's container missing": func(p *corev1.Pod) { p.Spec.Containers[0].Name = "other" },
+	}
+	for name, forge := range cases {
+		p := pod(lastTerminated(running("app", 3), "Error", 1))
+		forge(p)
+		s := one(t, PodSymptoms(pod(running("app", 2)), p, owners, now))
+		if s.Source != "pod/checkout-7f9c-abcde" {
+			t.Errorf("%s: source %q, want the pod's own name", name, s.Source)
+		}
+	}
+
+	// A template without containers confirms nothing.
+	o := newOwners()
+	rs := *o.rs["checkout-7f9c"]
+	rs.Spec.Template.Spec.Containers = nil
+	o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+	if got := Workload(pod(), o); got != "pod/checkout-7f9c-abcde" {
+		t.Errorf("empty template: got %q", got)
+	}
+}
+
+// A container the template doesn't have (one added to a forged pod, or a
+// sidecar) speaks only for the pod, as does readiness it alone lost; the
+// template's own containers still speak for the workload.
+func TestAContainerOutsideTheTemplateSpeaksOnlyForThePod(t *testing.T) {
+	withExtra := func(statuses ...corev1.ContainerStatus) *corev1.Pod {
+		p := pod(statuses...)
+		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "extra", Image: "evil/crash:1"})
+		return p
+	}
+	extra := corev1.ContainerStatus{Name: "extra", Ready: true}
+	app := running("app", 0)
+	app.Ready = true
+
+	crashedExtra := extra
+	crashedExtra.RestartCount = 1
+	s := one(t, PodSymptoms(withExtra(app, extra), withExtra(app, crashedExtra), owners, now))
+	if s.Subject != "container/extra" || s.Source != "pod/checkout-7f9c-abcde" {
+		t.Errorf("extra container crash: %+v", s)
+	}
+
+	crashedApp := running("app", 1)
+	s = one(t, PodSymptoms(withExtra(app, extra), withExtra(crashedApp, extra), owners, now))
+	if s.Source != "deployment/checkout" {
+		t.Errorf("template container crash: source %q", s.Source)
+	}
+
+	notReady := extra
+	notReady.Ready = false
+	s = one(t, PodSymptoms(withReady(withExtra(app, extra), true), withReady(withExtra(app, notReady), false), owners, now))
+	if s.Subject != "readiness" || s.Source != "pod/checkout-7f9c-abcde" {
+		t.Errorf("readiness lost by the extra container: %+v", s)
+	}
+	appDown := running("app", 0)
+	s = one(t, PodSymptoms(withReady(withExtra(app, extra), true), withReady(withExtra(appDown, extra), false), owners, now))
+	if s.Source != "deployment/checkout" {
+		t.Errorf("readiness lost by the template's container: source %q", s.Source)
 	}
 }
 

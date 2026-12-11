@@ -325,6 +325,22 @@ defmodule HealProbe.ExecutorTest do
     assert tally() == 2
   end
 
+  test "a step refused past the session check spends its nonce: sent again, it's a replay",
+       %{pair: pair} do
+    killed = Envelope.sign(step([]), "healer-1", pair)
+    :ok = Executor.kill_switch(true)
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = Executor.handle(killed, "sess")
+    :ok = Executor.kill_switch(false)
+    assert %{reject_reason: :REJECT_REASON_REPLAY} = Executor.handle(killed, "sess")
+
+    # A step refused at the session check keeps it: it wasn't this
+    # session's step, and it never ran.
+    elsewhere = Envelope.sign(step([]), "healer-1", pair)
+    assert %{reject_reason: :REJECT_REASON_REPLAY} = Executor.handle(elsewhere, "other")
+    assert %{outcome: :OUTCOME_APPLIED} = Executor.handle(elsewhere, "sess")
+    assert tally() == 2
+  end
+
   test "the local rate limit holds", %{pair: pair} do
     for _ <- 1..4, do: assert(%{outcome: :OUTCOME_APPLIED} = send_step(pair))
     assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)

@@ -5,6 +5,7 @@ defmodule Healer.Application do
       Healer.Supervisor
       ├── Healer.Repo                 incidents and signal events
       ├── Healer.SessionRegistry      connected probes, by patient (duplicate keys: replicas)
+      ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
@@ -31,6 +32,7 @@ defmodule Healer.Application do
         Healer.Repo,
         Healer.Ingest.Throttle,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
+        {Registry, keys: :duplicate, name: Healer.PendingProbeRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
@@ -103,7 +105,8 @@ defmodule Healer.Application do
   # life (default 4 MiB), so it would cut a healthy probe link after 4 MiB of
   # traffic. Probe streams live for days: it is made effectively unlimited.
   # One message is bounded by :grpc max_message_length (2 MiB, config.exs), and
-  # volume by the per-sender signal bucket (Healer.ProbeLink.Session).
+  # volume by each session's message bucket and the per-sender signal bucket
+  # (Healer.ProbeLink.Session).
   @probe_link_body_bytes 1 <<< 62
 
   @doc false

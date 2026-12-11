@@ -44,6 +44,15 @@ defmodule Healer.Healing.Policy do
     end
   end
 
+  @doc """
+  Rules 2 to 6 again, for a treatment a human is about to approve: what the
+  gate checked when it was proposed may no longer hold (the patient was
+  frozen, its budget used up, it got healthy). `:ok`, or the denial.
+  """
+  @spec recheck([map()], map()) :: :ok | {:deny, atom() | String.t()}
+  def recheck(steps, ctx),
+    do: guards(steps, Enum.map(steps, &Map.get(ctx.descriptors, &1.remedy)), ctx)
+
   # Rules 2 to 6: a denial, or :ok.
   defp guards(steps, descriptors, ctx) do
     cond do
