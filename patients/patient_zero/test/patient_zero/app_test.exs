@@ -17,8 +17,9 @@ defmodule PatientZero.AppTest do
   end
 
   describe "the application" do
-    test "registers exactly the two remedies patient zero allows" do
-      assert Enum.map(HealProbe.remedies(), & &1.name) == [:quarantine_message, :restart_child]
+    test "registers exactly the three remedies patient zero allows" do
+      assert Enum.map(HealProbe.remedies(), & &1.name) |> Enum.sort() ==
+               [:open_circuit, :quarantine_message, :restart_child]
     end
 
     test "the probe collects signals but has no healer in tests" do

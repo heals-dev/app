@@ -3,7 +3,7 @@ defmodule PatientZero.Application do
   The patient's supervision tree:
 
       PatientZero.Supervisor
-      ├── HealProbe                 allow-list + signals to the healer (dev)
+      ├── HealProbe                 allow-list, signals and vitals to the healer (dev)
       ├── PatientZero.TaskSupervisor
       ├── PatientZero.OrderQueue    durable queue, outlives the workers
       ├── PatientZero.Orders.Supervisor (transient)
@@ -21,19 +21,37 @@ defmodule PatientZero.Application do
   def start(_type, _args) do
     children =
       [
-        {HealProbe,
-         patient: "patient_zero",
-         healer: Application.get_env(:patient_zero, :healer),
-         insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
-         healer_keys: healer_keys(),
-         remedies: [HealProbe.Remedy.RestartChild, PatientZero.Remedy.QuarantineMessage],
-         telemetry: [
-           %{
-             event: [:patient_zero, :payment, :charge],
-             when: &PatientZero.Symptoms.payment_timed_out?/2,
-             severity: :warning
-           }
-         ]},
+        {
+          HealProbe,
+          # Vital signs for the healer's health contract (charge latency and
+          # errors, the event sink's mailbox), read every 5 s.
+          patient: "patient_zero",
+          healer: Application.get_env(:patient_zero, :healer),
+          insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
+          healer_keys: healer_keys(),
+          remedies: [
+            HealProbe.Remedy.RestartChild,
+            PatientZero.Remedy.QuarantineMessage,
+            PatientZero.Remedy.OpenCircuit
+          ],
+          vitals: [
+            %{
+              name: "payments.charge",
+              event: [:patient_zero, :payment, :charge],
+              measurement: :duration,
+              unit: :native,
+              error: &PatientZero.Symptoms.payment_timed_out?/2
+            },
+            %{name: "mailbox.event_sink", mailbox: PatientZero.EventSink}
+          ],
+          telemetry: [
+            %{
+              event: [:patient_zero, :payment, :charge],
+              when: &PatientZero.Symptoms.payment_timed_out?/2,
+              severity: :warning
+            }
+          ]
+        },
         {Task.Supervisor, name: PatientZero.TaskSupervisor},
         PatientZero.OrderQueue,
         PatientZero.Orders.Supervisor,

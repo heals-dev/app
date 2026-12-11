@@ -6,7 +6,7 @@ defmodule PatientZero.Faults do
   | Fault | What happens | Expected heal |
   |-------|--------------|---------------|
   | `:crash_loop` | A poison order sits at the head of the queue; the worker crashes on it until its supervisor gives up | Quarantine the message, then restart the orders subtree |
-  | `:slow_dependency` | The payment gateway takes 1 s; every charge times out | Open a circuit breaker (Phase 2) |
+  | `:slow_dependency` | The payment gateway takes 1 s; every charge times out | Open the circuit breaker (`open_circuit`), from the latency contract |
   | `:mailbox_leak` | Each event takes 20 ms; the sink's mailbox grows | Shed load or restart the sink, then find the cause |
 
   From IEx:
@@ -42,7 +42,11 @@ defmodule PatientZero.Faults do
   def clear(fault) when fault in [:slow_dependency, :mailbox_leak], do: put(fault, false)
 
   @spec clear_all() :: :ok
-  def clear_all, do: Enum.each(@faults, &clear/1)
+  def clear_all do
+    Enum.each(@faults, &clear/1)
+    PatientZero.Payments.open_circuit(false)
+    :ok
+  end
 
   @doc "The faults that are currently active."
   @spec active() :: [fault()]
