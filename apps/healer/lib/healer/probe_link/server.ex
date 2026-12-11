@@ -17,8 +17,14 @@ defmodule Healer.ProbeLink.Server do
       waiting for their Hello at a time; a peer is its certificate's identity
       under TLS, else its address. A stream past that is refused at once.
       After a Hello, `max_sessions_per_sender` applies instead.
+
+  Each message is checked on the wire before it is decoded
+  (`HealProtocol.ProtoCodec`): a message that repeats a singular message
+  field, which the decoder would merge in quadratic time, ends the stream
+  without being decoded. It is the only codec: probes speak protobuf, and the
+  JSON and grpc-web codecs would decode without the check.
   """
-  use GRPC.Server, service: Heals.V1.ProbeLink.Service
+  use GRPC.Server, service: Heals.V1.ProbeLink.Service, codecs: [HealProtocol.ProtoCodec]
 
   require Logger
 

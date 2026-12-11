@@ -157,6 +157,41 @@ defmodule Healer.ProbeLinkTest do
     assert Registry.count(Healer.PendingProbeRegistry) == 2
   end
 
+  # Sends `{:raw, bytes}` as they are, anything else as protobuf.
+  defmodule RawCodec do
+    @moduledoc false
+    alias GRPC.Codec.Proto
+    def name, do: "proto"
+    def encode(msg, opts \\ [])
+    def encode({:raw, bin}, _opts), do: bin
+    def encode(msg, opts), do: Proto.encode(msg, opts)
+    def decode(bin, mod), do: Proto.decode(bin, mod)
+  end
+
+  # The decoder would merge the repeats, each one costing as much as all the
+  # ones before it: quadratic CPU on the shared healer.
+  test "a message that repeats a singular field ends the stream undecoded", %{
+    channel: channel,
+    patient: p
+  } do
+    stream = V1.ProbeLink.Stub.connect(channel, codec: RawCodec)
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: hello(p)})
+
+    one =
+      V1.ProbeMessage.encode(%V1.ProbeMessage{
+        body: {:signals, %V1.SignalBatch{signals: [Convert.signal_to_wire(signal(p))]}}
+      })
+
+    stream = GRPC.Stub.send_request(stream, {:raw, one <> one <> one}, end_stream: true)
+    {:ok, replies} = GRPC.Stub.recv(stream, timeout: 5_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:welcome, _}}}, {:error, %GRPC.RPCError{} = error}] =
+             Enum.to_list(replies)
+
+    assert error.message =~ "repeats a singular field (2)"
+    assert Healer.Incidents.for_patient(p) == []
+  end
+
   test "a stream that doesn't start with Hello is refused", %{channel: channel} do
     assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
              exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])
