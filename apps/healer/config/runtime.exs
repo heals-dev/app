@@ -138,3 +138,40 @@ end
 if expiry = System.get_env("HEALS_APPROVAL_EXPIRY_MS") do
   config :healer, :approvals, expiry_ms: String.to_integer(expiry)
 end
+
+# One OIDC provider for approvers (Healer.Approvals.OIDC); setting the issuer
+# turns the method on next to personal tokens.
+if issuer = System.get_env("HEALS_OIDC_ISSUER") do
+  list = fn name ->
+    case System.get_env(name) do
+      nil -> nil
+      text -> text |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+    end
+  end
+
+  atoms = fn name, allowed ->
+    if names = list.(name) do
+      Enum.map(names, fn n ->
+        Enum.find(allowed, &(Atom.to_string(&1) == n)) ||
+          raise ArgumentError, "#{name}: unknown value #{inspect(n)}"
+      end)
+    end
+  end
+
+  provider =
+    [
+      issuer: issuer,
+      client_id: System.fetch_env!("HEALS_OIDC_CLIENT_ID"),
+      audience: System.get_env("HEALS_OIDC_AUDIENCE"),
+      ca_file: System.get_env("HEALS_OIDC_CA"),
+      map_by: atoms.("HEALS_OIDC_MAP_BY", [:subject, :email]),
+      email_domains: list.("HEALS_OIDC_EMAIL_DOMAINS"),
+      token_types: atoms.("HEALS_OIDC_TOKEN_TYPES", [:id_token, :access_token])
+    ]
+    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+
+  config :healer, :approvals,
+    identities: [Healer.Approvals.Approvers.Token, Healer.Approvals.OIDC],
+    # Config merges keyword lists: the other oidc settings stay.
+    oidc: [providers: [provider]]
+end

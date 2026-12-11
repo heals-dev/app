@@ -187,9 +187,27 @@ config :healer, :approvals,
   # PBKDF2-HMAC-SHA-384 iterations for new personal tokens.
   token_iterations: if(config_env() == :test, do: 1_000, else: 210_000),
   # Channels on at once (Healer.Approvals.Channel); identity methods for
-  # bearer tokens (Healer.Approvals.Approvers).
+  # bearer tokens (Healer.Approvals.Approvers): add Healer.Approvals.OIDC to
+  # accept OIDC tokens (HEALS_OIDC_ISSUER does).
   channels: [Healer.Approvals.Channel.API, Healer.Approvals.Webhook],
   identities: [Healer.Approvals.Approvers.Token],
+  # OIDC sign-in for approvers (Healer.Approvals.OIDC). providers: a list of
+  #   [issuer: "https://idp.example.com", client_id: "heals", audience: nil,
+  #    token_types: [:id_token], algs: nil (every asymmetric one),
+  #    map_by: [:subject] | [:subject, :email], email_domains: [],
+  #    ca_file: nil (system CAs), groups_claim: "groups",
+  #    group_roles: [] (off; e.g. [{"oncall", ["checkout/*=approve"]}])]
+  oidc: [
+    providers: [],
+    skew_s: 60,
+    max_age_s: 3_600,
+    jwks_ttl_ms: 3_600_000,
+    jwks_min_refresh_ms: 60_000,
+    jwks_max_stale_ms: 86_400_000,
+    max_keys: 32,
+    http_timeout_ms: 5_000,
+    max_body: 65_536
+  ],
   # Webhooks (Healer.Approvals.Webhook), inline or from a JSON file
   # (HEALS_APPROVAL_WEBHOOKS_FILE).
   webhooks: [],

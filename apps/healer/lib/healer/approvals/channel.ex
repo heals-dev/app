@@ -41,7 +41,8 @@ defmodule Healer.Approvals.Channel do
           steps_hash: String.t() | nil,
           reason: String.t() | nil,
           channel: String.t(),
-          relayed: boolean()
+          relayed: boolean(),
+          auth: map()
         }
 
   @doc "Name, whether it delivers requests, whether it takes answers, how answers are proven."
@@ -89,9 +90,9 @@ end
 defmodule Healer.Approvals.Channel.API do
   @moduledoc """
   The approvals API (`Healer.Approvals.Router`) and the `heals` CLI. People
-  pull pending requests; nothing is pushed. An answer is proven by the
-  approver's personal token (`Authorization: Bearer`), checked against its
-  stored hash.
+  pull pending requests; nothing is pushed. An answer is proven by a bearer
+  token (`Authorization: Bearer`): the approver's personal token, checked
+  against its stored hash, or an OIDC token (`Healer.Approvals.OIDC`).
   """
   @behaviour Healer.Approvals.Channel
 
@@ -99,28 +100,38 @@ defmodule Healer.Approvals.Channel.API do
 
   @impl true
   def describe,
-    do: %{name: "api", delivers: false, answers: true, proof: "personal token (Bearer)"}
+    do: %{
+      name: "api",
+      delivers: false,
+      answers: true,
+      proof: "personal token or OIDC token (Bearer)"
+    }
 
   @impl true
   def deliver(_event, _request), do: :ok
 
   @doc """
-  An answer from `bearer:` (a personal token), or from an `approver:` the
-  API already authenticated with one.
+  An answer from `bearer:` (a token), or from an `approver:` the API
+  already authenticated, with how (`auth:`).
   """
   @impl true
   def verify(%{request_id: id, decision: decision} = input)
       when decision in [:approve, :deny] do
     case input[:approver] || Approvers.authenticate(input[:bearer] || "") do
-      %Healer.Approvals.Approver{} = approver -> answer(approver, id, decision, input)
-      {:ok, approver, _cred} -> answer(approver, id, decision, input)
-      :error -> {:error, :unauthorized}
+      %Healer.Approvals.Approver{} = approver ->
+        answer(approver, input[:auth], id, decision, input)
+
+      {:ok, approver, auth} ->
+        answer(approver, auth, id, decision, input)
+
+      :error ->
+        {:error, :unauthorized}
     end
   end
 
   def verify(_input), do: {:error, :invalid}
 
-  defp answer(approver, id, decision, input),
+  defp answer(approver, auth, id, decision, input),
     do:
       {:ok,
        %{
@@ -130,8 +141,16 @@ defmodule Healer.Approvals.Channel.API do
          steps_hash: input[:steps_hash],
          reason: input[:reason],
          channel: "api",
-         relayed: false
+         relayed: false,
+         auth: auth_entry(auth)
        }}
+
+  # What the intent log records about how the approver signed in: the
+  # method, and the token's credential id or the OIDC issuer and subject.
+  defp auth_entry(%{method: _} = auth),
+    do: Map.take(auth, [:method, :credential, :issuer, :subject, :via])
+
+  defp auth_entry(_auth), do: %{method: "unknown"}
 end
 
 defmodule Healer.Approvals.Channel.IEx do
@@ -168,7 +187,8 @@ defmodule Healer.Approvals.Channel.IEx do
            steps_hash: input[:steps_hash],
            reason: input[:reason],
            channel: "iex",
-           relayed: false
+           relayed: false,
+           auth: %{method: "shell"}
          }}
     end
   end
