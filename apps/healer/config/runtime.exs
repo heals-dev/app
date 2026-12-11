@@ -96,15 +96,14 @@ if port = System.get_env("HEALS_INGEST_PORT") do
   config :healer, :http_ingest, port: String.to_integer(port)
 end
 
-# Revoked probe certificates: SPIFFE URIs and serial numbers (hex).
+# Revoked probe certificates: SPIFFE URIs and serial numbers (hex). A bad
+# entry stops the healer from starting (Healer.ProbeLink.Identity).
 if ids = System.get_env("HEALS_DENY_IDS") do
-  config :healer, :probe_link, deny_ids: String.split(ids, ",", trim: true)
+  config :healer, :probe_link, deny_ids: Healer.ProbeLink.Identity.deny_ids(ids)
 end
 
 if serials = System.get_env("HEALS_DENY_SERIALS") do
-  config :healer, :probe_link,
-    deny_serials:
-      for(s <- String.split(serials, ",", trim: true), do: String.to_integer(String.trim(s), 16))
+  config :healer, :probe_link, deny_serials: Healer.ProbeLink.Identity.deny_serials(serials)
 end
 
 if port = System.get_env("HEALS_PROBE_LINK_PORT") do

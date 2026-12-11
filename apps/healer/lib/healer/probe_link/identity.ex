@@ -12,8 +12,10 @@ defmodule Healer.ProbeLink.Identity do
   A certificate can be revoked by the healer's own deny list (config
   `:probe_link`, `deny_ids:` SPIFFE URIs and `deny_serials:` certificate
   serial numbers; env `HEALS_DENY_IDS` and `HEALS_DENY_SERIALS`, comma
-  separated, serials in hex). A denied certificate is `:denied` and may
-  report for no one, even while it is still valid for the CA.
+  separated, serials in hex, read by `deny_ids/1` and `deny_serials/1`). A
+  denied certificate is `:denied` and may report for no one, even while it is
+  still valid for the CA. An entry that isn't a SPIFFE URI or a hex serial
+  stops the healer from starting, so a typo can't quietly revoke nothing.
 
   The trust domain is `heals.dev` unless configured. Without TLS (local
   development only, bound to loopback) a probe has no identity and the patient
@@ -82,6 +84,43 @@ defmodule Healer.ProbeLink.Identity do
     otp_cert(tbsCertificate: otp_tbs(serialNumber: serial)) = cert
     Enum.any?(uris, &(&1 in (cfg[:deny_ids] || []))) or serial in (cfg[:deny_serials] || [])
   end
+
+  @doc """
+  The SPIFFE URIs in a comma-separated deny list. Spaces around entries and
+  empty entries are ignored; raises on an entry that isn't a `spiffe://` URI
+  with a trust domain and a path.
+  """
+  @spec deny_ids(String.t()) :: [String.t()]
+  def deny_ids(list) do
+    for id <- entries(list) do
+      case URI.new(id) do
+        {:ok, %URI{scheme: "spiffe", host: host, path: "/" <> path, query: nil, fragment: nil}}
+        when host not in [nil, ""] and path != "" ->
+          id
+
+        _ ->
+          raise ArgumentError, "HEALS_DENY_IDS: #{inspect(id)} is not a spiffe:// URI"
+      end
+    end
+  end
+
+  @doc """
+  The certificate serial numbers in a comma-separated deny list, in hex.
+  Spaces around entries and empty entries are ignored; raises on an entry
+  that isn't hex.
+  """
+  @spec deny_serials(String.t()) :: [non_neg_integer()]
+  def deny_serials(list) do
+    for serial <- entries(list) do
+      case Integer.parse(serial, 16) do
+        {n, ""} when n >= 0 -> n
+        _ -> raise ArgumentError, "HEALS_DENY_SERIALS: #{inspect(serial)} is not a hex serial"
+      end
+    end
+  end
+
+  defp entries(list),
+    do: list |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
 
   @doc "Whether `identity` may report for `patient`."
   @spec allows?(t(), String.t()) :: boolean()

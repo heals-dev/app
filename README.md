@@ -166,7 +166,9 @@ nothing but such signals, or over the request rate, gets `429` with
 `Retry-After`.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
-URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated. A patient has
+URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated (spaces around
+entries are ignored; an entry that isn't a `spiffe://` URI or hex stops the
+healer from starting). A patient has
 at most 100 incidents open, one sender (an ingest token, or a multi-patient
 probe's certificate) at most 500, and
 all patients together at most 5000 (`:triage` `max_open_per_patient`,

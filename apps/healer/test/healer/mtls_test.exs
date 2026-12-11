@@ -90,6 +90,49 @@ defmodule Healer.MTLSTest do
       assert {:patient, "checkout"} = Identity.from_der(other)
     end
 
+    test "the deny lists from the environment: spaces ignored, bad entries refused",
+         %{pki: pki} do
+      der = TestPKI.client(pki, "spaced", "spiffe://heals.dev/patient/b")[:der]
+      ids = "spiffe://heals.dev/patient/a, spiffe://heals.dev/patient/b ,,"
+
+      assert Identity.deny_ids(ids) == [
+               "spiffe://heals.dev/patient/a",
+               "spiffe://heals.dev/patient/b"
+             ]
+
+      with_probe_link(deny_ids: Identity.deny_ids(ids))
+      assert :denied = Identity.from_der(der)
+
+      assert Identity.deny_serials(" 0a, FF ,") == [10, 255]
+
+      for bad <- ["heals.dev/patient/a", "spiffe://", "spiffe://heals.dev", "https://x/y"] do
+        assert_raise ArgumentError, ~r/HEALS_DENY_IDS/, fn -> Identity.deny_ids(bad) end
+      end
+
+      for bad <- ["0x1f", "zz", "-1", "1 2"] do
+        assert_raise ArgumentError, ~r/HEALS_DENY_SERIALS/, fn -> Identity.deny_serials(bad) end
+      end
+
+      # runtime.exs reads them this way.
+      System.put_env("HEALS_DENY_IDS", ids)
+      System.put_env("HEALS_DENY_SERIALS", " 0a, FF")
+
+      try do
+        link = Config.Reader.read!("config/runtime.exs", env: :test)[:healer][:probe_link]
+        assert link[:deny_ids] == Identity.deny_ids(ids)
+        assert link[:deny_serials] == [10, 255]
+
+        System.put_env("HEALS_DENY_IDS", "spiffe://heals.dev/patient/a, not-a-uri")
+
+        assert_raise ArgumentError, fn ->
+          Config.Reader.read!("config/runtime.exs", env: :test)
+        end
+      after
+        System.delete_env("HEALS_DENY_IDS")
+        System.delete_env("HEALS_DENY_SERIALS")
+      end
+    end
+
     test "what each identity may report for" do
       with_probe_link(multi_patient_probes: %{"k8s" => :any, "edge" => ["a", "b"]})
 
