@@ -46,4 +46,25 @@ defmodule Healer.Healing.CoalesceTest do
     _ = :sys.get_state(pid)
     assert Healer.Healing.pending() == 0
   end
+
+  # The lost wakeup: the healer takes the waiting entry after an update has
+  # seen it waiting but before the update has written. The update must not
+  # leave its incident waiting with no message to take it.
+  test "an update that finds its entry taken meanwhile queues a message" do
+    id = Ecto.UUID.generate()
+    first = %Incident{id: id, status: "open", patient: "nobody", signal_count: 1}
+    second = %{first | signal_count: 2}
+
+    Healer.Healing.coalesce(first, self())
+    assert_received {:"$gen_cast", {:incident_id, ^id}}
+
+    taken = fn ->
+      assert [{^id, ^first}] = :ets.take(Healer.Healing.Pending, id)
+      :ok
+    end
+
+    Healer.Healing.coalesce(second, self(), taken)
+    assert_received {:"$gen_cast", {:incident_id, ^id}}
+    assert [{^id, ^second}] = :ets.take(Healer.Healing.Pending, id)
+  end
 end

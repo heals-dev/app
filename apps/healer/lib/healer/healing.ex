@@ -97,13 +97,27 @@ defmodule Healer.Healing do
   # signals queues at most one message per open incident.
   @doc false
   def handle_event(_event, _measurements, %{incident: incident}, server) do
-    if Application.fetch_env!(:healer, :healing)[:enabled] do
-      if :ets.insert_new(@pending, {incident.id, incident}),
-        do: GenServer.cast(server, {:incident_id, incident.id}),
-        else: :ets.insert(@pending, {incident.id, incident})
-    end
+    if Application.fetch_env!(:healer, :healing)[:enabled], do: coalesce(incident, server)
   rescue
     ArgumentError -> :ok
+  end
+
+  # An entry is either inserted with a message for it, or updated in place
+  # while it still waits. The healer may take the entry between the two
+  # (`between` lets a test put that there): the update then finds nothing and
+  # this goes round again, so no entry is ever left without a message.
+  @doc false
+  def coalesce(incident, server, between \\ fn -> :ok end) do
+    cond do
+      :ets.insert_new(@pending, {incident.id, incident}) ->
+        GenServer.cast(server, {:incident_id, incident.id})
+
+      between.() == :ok and :ets.update_element(@pending, incident.id, {2, incident}) ->
+        :ok
+
+      true ->
+        coalesce(incident, server)
+    end
   end
 
   @doc false
