@@ -20,15 +20,19 @@ defmodule Healer.ProbeLink.Server do
 
   Each message is checked on the wire before it is decoded
   (`HealProtocol.ProtoCodec`): a message that repeats a singular message
-  field, which the decoder would merge in quadratic time, ends the stream
-  without being decoded. It is the only codec: probes speak protobuf, and the
-  JSON and grpc-web codecs would decode without the check.
+  field, which the decoder would merge in quadratic time, or holds more
+  elements than a probe message needs, ends the stream without being
+  decoded. What a peer's streams may have decoded at once is bounded too
+  (`Healer.ProbeLink.Codec`, `max_decode_elements_per_sender`), so many
+  streams can't add up to more. It is the only codec: probes speak protobuf,
+  and the JSON and grpc-web codecs would decode without the check.
   """
-  use GRPC.Server, service: Heals.V1.ProbeLink.Service, codecs: [HealProtocol.ProtoCodec]
+  use GRPC.Server, service: Heals.V1.ProbeLink.Service, codecs: [Healer.ProbeLink.Codec]
 
   require Logger
 
   alias Healer.Ingest.Throttle
+  alias Healer.ProbeLink.Codec
   alias Healer.ProbeLink.Identity
   alias Healer.ProbeLink.Session
   alias Heals.V1
@@ -55,10 +59,12 @@ defmodule Healer.ProbeLink.Server do
 
   defp run(requests, stream, identity) do
     watchdog = watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms())
+    Codec.bind(peer(identity, stream))
 
     final =
       Enum.reduce_while(requests, Session.new(stream, identity), fn message, session ->
         {verdict, replies, next} = Session.handle(message, session)
+        Codec.release()
         send(watchdog, :seen)
         if session.state == :awaiting_hello and next.state == :ready, do: ready(watchdog)
         Enum.each(replies, &GRPC.Server.send_reply(stream, &1))

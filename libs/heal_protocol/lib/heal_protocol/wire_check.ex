@@ -30,6 +30,10 @@ defmodule HealProtocol.WireCheck do
 
   @type result :: :ok | {:error, String.t()} | :error
 
+  @doc "The default `:max_elements`."
+  @spec max_elements() :: pos_integer()
+  def max_elements, do: @max_elements
+
   @doc """
   Walks `bin` as a `module` message. `:ok` within the bounds, `{:error, why}`
   past one (`why` starts with `:label`, default "message"), `:error` when it

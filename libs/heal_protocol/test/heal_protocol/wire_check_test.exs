@@ -157,6 +157,95 @@ defmodule HealProtocol.WireCheckTest do
     end
   end
 
+  describe "the ProbeMessage budget" do
+    @budget 262_144
+    # What one message at the budget may cost to decode (ProtoCodec's moduledoc).
+    @max_heap_bytes 64 * 1024 * 1024
+
+    # The shapes that cost the most heap per element, each exactly at the budget.
+    defp worst_shapes do
+      n = @budget
+      empty = fn count, tag -> :binary.copy(<<tag <<< 3 ||| 2, 0>>, count) end
+      batch = fn signals -> ld(2, signals) end
+      in_signal = fn inner -> batch.(ld(1, inner)) end
+      data = fn struct -> in_signal.(ld(6, struct)) end
+
+      entries =
+        for i <- 1..div(n - 3, 2), into: <<>> do
+          key = Integer.to_string(i, 36)
+          ld(1, ld(1, key) <> ld(2, <<>>))
+        end
+
+      %{
+        # n empty Signals: an 11-field struct each.
+        empty_signals: batch.(empty.(n - 1, 1)),
+        # Unknown fields, kept one by one.
+        unknown_fields: in_signal.(:binary.copy(<<15 <<< 3 ||| 0, 0>>, n - 2)),
+        # Empty strings in a repeated field.
+        vitals: ld(1, empty.(n - 1, 6)),
+        # Empty Values in a ListValue in a signal's data.
+        list_values: data.(ld(1, ld(1, "a") <> ld(2, ld(6, empty.(n - 6, 1))))),
+        # Struct entries, each its own key and an empty Value.
+        struct_entries: data.(entries),
+        # Empty remedy descriptors in a Hello.
+        remedies: ld(1, empty.(n - 1, 5))
+      }
+    end
+
+    test "is what a probe message may hold" do
+      assert ProtoCodec.max_elements(V1.ProbeMessage) == @budget
+      over = ld(1, :binary.copy(<<6 <<< 3 ||| 2, 0>>, @budget))
+
+      assert {:ok, %{elements: @budget}} =
+               ProtoCodec.measure(ld(1, :binary.copy(<<50, 0>>, @budget - 1)), V1.ProbeMessage)
+
+      assert {:error, "Heals.V1.ProbeMessage has more than 262144 elements"} =
+               ProtoCodec.check(over, V1.ProbeMessage)
+
+      # More than a probe sends: a full batch of signals with 64 data values each.
+      data = HealProtocol.JSON.to_struct(Map.new(1..64, &{"key-#{&1}", &1}))
+      signal = %V1.Signal{id: "i", time: %Google.Protobuf.Timestamp{seconds: 1}, data: data}
+      full = probe({:signals, %V1.SignalBatch{signals: List.duplicate(signal, 500)}})
+      assert :ok = ProtoCodec.check(full, V1.ProbeMessage)
+    end
+
+    @tag timeout: 120_000
+    test "decodes the worst message at the budget within #{div(@max_heap_bytes, 1024 * 1024)} MiB of heap" do
+      over =
+        for {shape, bin} <- worst_shapes(),
+            reason = decode_within(bin, @max_heap_bytes),
+            reason != :decoded,
+            do: {shape, reason}
+
+      assert over == [], "past the heap bound: #{inspect(over)}"
+    end
+  end
+
+  # Decodes `bin` in a process that is killed past `bytes` of heap.
+  defp decode_within(bin, bytes) do
+    assert {:ok, %{elements: elements}} = ProtoCodec.measure(bin, V1.ProbeMessage)
+    assert elements in (@budget - 2)..@budget
+    assert byte_size(bin) <= 2 * 1024 * 1024
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.flag(:max_heap_size, %{
+          size: div(bytes, :erlang.system_info(:wordsize)),
+          kill: true,
+          error_logger: false
+        })
+
+        _ = ProtoCodec.decode(bin, V1.ProbeMessage)
+        exit(:decoded)
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> reason
+    after
+      60_000 -> :timeout
+    end
+  end
+
   defp varint(n) when n < 128, do: <<n>>
   defp varint(n), do: <<1::1, n &&& 127::7>> <> varint(n >>> 7)
 end

@@ -6,6 +6,7 @@ defmodule Healer.Application do
       ├── Healer.Repo                 incidents and signal events
       ├── Healer.SessionRegistry      connected probes, by patient (duplicate keys: replicas)
       ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
+      ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
@@ -33,6 +34,7 @@ defmodule Healer.Application do
         Healer.Ingest.Throttle,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :duplicate, name: Healer.PendingProbeRegistry},
+        {Registry, keys: :duplicate, name: Healer.DecodeRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},

@@ -57,6 +57,11 @@ config :healer, :probe_link,
   hello_timeout_ms: 10_000,
   idle_timeout_ms: nil,
   max_pending_per_peer: 64,
+  # Elements (as the wire check counts them) of the messages one peer's
+  # streams may be decoding or handling at once; a message past it ends its
+  # stream undecoded (Healer.ProbeLink.Codec). One message holds at most
+  # 262_144 (HealProtocol.ProtoCodec), so this is two at their cap.
+  max_decode_elements_per_sender: 524_288,
   # Messages of any type one sender may send, across all its sessions: a
   # token bucket. Past it a message is dropped unanswered; a session that
   # keeps sending past it (an overdraft of more than a burst) is closed.

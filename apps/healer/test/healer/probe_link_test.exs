@@ -192,6 +192,96 @@ defmodule Healer.ProbeLinkTest do
     assert Healer.Incidents.for_patient(p) == []
   end
 
+  test "a peer's streams decode within its budget of elements", %{channel: channel, patient: p} do
+    with_probe_link(max_decode_elements_per_sender: 50)
+    stream = V1.ProbeLink.Stub.connect(channel)
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: hello(p)})
+    signals = for i <- 1..60, do: Convert.signal_to_wire(signal(p, %{id: "s-#{i}"}))
+
+    stream =
+      GRPC.Stub.send_request(
+        stream,
+        %V1.ProbeMessage{body: {:signals, %V1.SignalBatch{signals: signals, batch_id: 1}}},
+        end_stream: true
+      )
+
+    {:ok, replies} = GRPC.Stub.recv(stream, timeout: 5_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:welcome, _}}}, {:error, %GRPC.RPCError{} = error}] =
+             Enum.to_list(replies)
+
+    assert error.message =~ "decoding more than 50 elements at once"
+    assert Healer.Incidents.for_patient(p) == []
+    eventually(fn -> Registry.count(Healer.DecodeRegistry) == 0 end)
+  end
+
+  describe "the per-sender decode budget" do
+    alias Healer.ProbeLink.Codec
+
+    defp batch(n),
+      do:
+        V1.ProbeMessage.encode(%V1.ProbeMessage{
+          body: {:signals, %V1.SignalBatch{signals: List.duplicate(%V1.Signal{}, n)}}
+        })
+
+    # Decodes `bin` in a process of its own bound to `peer`, which holds what
+    # it took until told to release it.
+    defp holder(peer, bin) do
+      test = self()
+
+      pid =
+        spawn_link(fn ->
+          Codec.bind(peer)
+
+          result =
+            try do
+              Codec.decode(bin, V1.ProbeMessage)
+              :decoded
+            rescue
+              e in GRPC.RPCError -> {:refused, e.status}
+            end
+
+          send(test, {self(), result})
+
+          receive do
+            :release -> Codec.release()
+          end
+
+          send(test, {self(), :released})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {^pid, result}
+      {pid, result}
+    end
+
+    test "is shared by the peer's streams, and given back once a message is handled" do
+      with_probe_link(max_decode_elements_per_sender: 100)
+      peer = {:identity, {:probe, "budget-#{System.unique_integer([:positive])}"}}
+
+      {a, :decoded} = holder(peer, batch(59))
+      assert Codec.held(peer) == 60
+      # A second stream of the same peer: past the budget, not decoded.
+      {_b, {:refused, status}} = holder(peer, batch(59))
+      assert status == GRPC.Status.resource_exhausted()
+      assert Codec.held(peer) == 60
+      # Another peer has its own budget.
+      {_c, :decoded} = holder({:address, {127, 0, 0, 9}}, batch(59))
+
+      send(a, :release)
+      assert_receive {^a, :released}
+      assert Codec.held(peer) == 0
+      {_d, :decoded} = holder(peer, batch(59))
+    end
+
+    test "doesn't apply where no peer is bound" do
+      with_probe_link(max_decode_elements_per_sender: 1)
+      assert %V1.ProbeMessage{} = Codec.decode(batch(5), V1.ProbeMessage)
+      assert Codec.name() == "proto"
+      assert IO.iodata_to_binary(Codec.encode(%V1.ProbeMessage{})) == ""
+    end
+  end
+
   test "a stream that doesn't start with Hello is refused", %{channel: channel} do
     assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
              exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])
