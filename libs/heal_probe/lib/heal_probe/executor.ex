@@ -10,7 +10,13 @@ defmodule HealProbe.Executor do
 
   Only then does the step run: `ACTION_APPLY` runs the remedy and keeps its
   undo data here, behind an opaque `undo_ref`; `ACTION_ROLLBACK` takes an
-  `undo_ref` and undoes that step. Steps run one at a time.
+  `undo_ref` and undoes that step. Steps run one at a time. An undo is used
+  up when its rollback starts, whatever the outcome: a rollback that failed
+  or overran can't be run a second time.
+
+  A remedy's `validate/1` runs like the remedy, in its own process within
+  the same deadline: one that hangs or raises refuses only that step
+  (`invalid_params`).
 
   Undo data is bounded: at most 1000 entries (`:max_undo`), each kept for
   at most 24 hours (`:undo_ttl_ms`). Past either bound the oldest is
@@ -154,10 +160,11 @@ defmodule HealProbe.Executor do
     end
   end
 
-  defp validate(%TreatmentStep{action: :ACTION_APPLY} = step, _s) do
+  defp validate(%TreatmentStep{action: :ACTION_APPLY} = step, s) do
     with {:ok, module} <- module(step.remedy),
-         {:ok, _} <- module.validate(params(step)),
-         do: :ok
+         {{:ok, _}, _ms} <- timed(fn -> module.validate(params(step)) end, s.run_timeout),
+         do: :ok,
+         else: (_ -> {:error, :invalid_params})
   end
 
   defp validate(_step, _s), do: {:error, :unknown_action}
@@ -177,12 +184,13 @@ defmodule HealProbe.Executor do
   end
 
   defp run(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref} = step, s) do
-    {token, _at, _seq} = Map.fetch!(s.undo, ref)
+    # Used up as the rollback starts, whatever its outcome.
+    {{token, _at, _seq}, undo} = Map.pop!(s.undo, ref)
+    s = %{s | undo: undo}
 
     case timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout) do
       {:ok, ms} ->
-        {result(step, :OUTCOME_ROLLED_BACK, ms, undo_ref: ref),
-         %{s | undo: Map.delete(s.undo, ref)}}
+        {result(step, :OUTCOME_ROLLED_BACK, ms, undo_ref: ref), s}
 
       {{:error, reason}, ms} ->
         {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}

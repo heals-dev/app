@@ -1,7 +1,8 @@
 // Package treat runs signed treatment steps from the healer in heal-k8s:
 // the admission checks (protocol/admission, the same order and vectors as
 // the BEAM probe), then the remedy with a deadline. Undo data stays here,
-// behind an opaque undo_ref. One executor serves every patient's link.
+// behind an opaque undo_ref, and is used up when its rollback starts. One
+// executor serves every patient's link.
 //
 // Steps of one patient run one at a time; steps of different patients don't
 // wait for each other. Kubernetes API calls (validation, the remedy) run with
@@ -250,8 +251,11 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 
 	if s.GetAction() == healsv1.Action_ACTION_ROLLBACK {
 		ref := s.GetUndoRef()
+		// The undo is used up as its rollback starts, whatever the outcome:
+		// a rollback that failed or overran can't run a second time.
 		e.mu.Lock()
 		u, ok := e.undo[ref]
+		delete(e.undo, ref)
 		e.mu.Unlock()
 		res.UndoRef = ref
 		var err error
@@ -265,9 +269,6 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		} else {
 			res.Outcome = healsv1.Outcome_OUTCOME_ROLLED_BACK
-			e.mu.Lock()
-			delete(e.undo, ref)
-			e.mu.Unlock()
 		}
 	} else {
 		undo, err := r.Apply(ctx, t)

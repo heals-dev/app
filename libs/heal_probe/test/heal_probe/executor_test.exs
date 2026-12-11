@@ -68,6 +68,27 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Its validate hangs or raises when asked to.
+  defmodule Picky do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :picky,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Validation hangs or raises."
+      }
+
+    def validate(%{"hang" => true}), do: Process.sleep(:infinity)
+    def validate(%{"raise" => true}), do: raise("validate blew up")
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, :token}
+    def rollback(_), do: :ok
+  end
+
   # Turns the kill switch on while it is being validated: the executor must
   # read the switch again before the remedy runs.
   defmodule Flipper do
@@ -98,7 +119,7 @@ defmodule HealProbe.ExecutorTest do
     pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
 
     start_supervised!(
-      {HealProbe.Remedies, [Tally, Stuck, Sleepy, Flipper, HealProbe.Remedy.RestartChild]}
+      {HealProbe.Remedies, [Tally, Stuck, Sleepy, Flipper, Picky, HealProbe.Remedy.RestartChild]}
     )
 
     start_supervised!(
@@ -386,16 +407,33 @@ defmodule HealProbe.ExecutorTest do
            } = Executor.handle(garbage, "sess")
   end
 
-  test "an undo that fails is reported as failed", %{pair: pair} do
+  test "an undo that fails is reported as failed, and is used up", %{pair: pair} do
     %{undo_ref: ref} = send_step(pair, remedy: "stuck", params: nil)
+    undo = [remedy: "stuck", action: :ACTION_ROLLBACK, undo_ref: ref, params: nil]
 
-    assert %{outcome: :OUTCOME_FAILED, detail: ":stuck"} =
-             send_step(pair,
-               remedy: "stuck",
-               action: :ACTION_ROLLBACK,
-               undo_ref: ref,
-               params: nil
-             )
+    assert %{outcome: :OUTCOME_FAILED, detail: ":stuck"} = send_step(pair, undo)
+
+    # A rollback that failed can't be run a second time.
+    assert %{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, undo)
+  end
+
+  test "a validate that hangs or raises refuses only that step", %{pair: pair} do
+    executor = Process.whereis(Executor)
+    started = System.monotonic_time(:millisecond)
+
+    assert %{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, remedy: "picky", params: JSON.to_struct(%{"hang" => true}))
+
+    # Within the deadline (run_timeout_ms: 200), not the call's own timeout.
+    assert System.monotonic_time(:millisecond) - started < 1_000
+
+    assert %{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             send_step(pair, remedy: "picky", params: JSON.to_struct(%{"raise" => true}))
+
+    # The executor (and its nonce store) carried on.
+    assert Process.whereis(Executor) == executor
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair, remedy: "picky", params: nil)
   end
 
   test "keys come from public key files; a bad file stops the probe from starting" do

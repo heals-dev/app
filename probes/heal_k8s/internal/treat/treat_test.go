@@ -189,6 +189,21 @@ func TestFailuresAreReportedNotHidden(t *testing.T) {
 	}
 }
 
+func TestAFailedRollbackIsUsedUp(t *testing.T) {
+	f := setup(t)
+	r := f.send(t, nil)
+	f.c.stuck = true
+	undo := func(s *healsv1.TreatmentStep) { s.Action, s.UndoRef = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef() }
+	if got := f.send(t, undo); got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED {
+		t.Fatalf("undo failure: %v", got)
+	}
+	// A rollback that failed can't run a second time.
+	f.c.stuck = false
+	if got := f.send(t, undo); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS || f.c.n != 1 {
+		t.Fatalf("second undo: %v, count %d", got, f.c.n)
+	}
+}
+
 func TestWithoutKeysNothingRuns(t *testing.T) {
 	f := setup(t)
 	f.e.cfg.Keys = nil
