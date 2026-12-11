@@ -3,7 +3,7 @@ defmodule Healer.Ingest.Router do
   HTTP ingest for tools apps already run:
 
     * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`)
-    * `POST /v1/logs`, `POST /v1/traces`: OTLP/HTTP, protobuf (`application/x-protobuf`,
+    * `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`: OTLP/HTTP, protobuf (`application/x-protobuf`,
       the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
       optionally gzip-compressed (`Healer.Ingest.Body`)
     * `GET /healthz`
@@ -51,6 +51,10 @@ defmodule Healer.Ingest.Router do
 
   post "/v1/traces" do
     otlp(conn, :traces)
+  end
+
+  post "/v1/metrics" do
+    otlp(conn, :metrics)
   end
 
   match _ do

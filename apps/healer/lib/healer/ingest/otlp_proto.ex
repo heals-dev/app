@@ -15,13 +15,19 @@ defmodule Healer.Ingest.OTLPProto do
     ExportLogsServiceResponse
   }
 
+  alias Opentelemetry.Proto.Collector.Metrics.V1.{
+    ExportMetricsPartialSuccess,
+    ExportMetricsServiceRequest,
+    ExportMetricsServiceResponse
+  }
+
   alias Opentelemetry.Proto.Collector.Trace.V1.{
     ExportTracePartialSuccess,
     ExportTraceServiceRequest,
     ExportTraceServiceResponse
   }
 
-  @type kind :: :logs | :traces
+  @type kind :: :logs | :traces | :metrics
 
   @doc "The export request in `body`, as OTLP JSON, or `:error` if it isn't one."
   @spec decode(kind(), binary()) :: {:ok, map()} | :error
@@ -30,6 +36,10 @@ defmodule Healer.Ingest.OTLPProto do
 
   def decode(:traces, body),
     do: to_json(ExportTraceServiceRequest, body, "resourceSpans", "scopeSpans", "spans")
+
+  # Metrics carry no trace or span ids outside exemplars, which are never read.
+  def decode(:metrics, body),
+    do: to_json(ExportMetricsServiceRequest, body, "resourceMetrics", "scopeMetrics", "metrics")
 
   @doc "The export response, with `partial_success` when anything was rejected."
   @spec response(kind(), non_neg_integer()) :: binary()
@@ -50,6 +60,17 @@ defmodule Healer.Ingest.OTLPProto do
         do: %ExportTracePartialSuccess{rejected_spans: rejected, error_message: message(rejected)}
 
     ExportTraceServiceResponse.encode(%ExportTraceServiceResponse{partial_success: partial})
+  end
+
+  def response(:metrics, rejected) do
+    partial =
+      if rejected > 0,
+        do: %ExportMetricsPartialSuccess{
+          rejected_data_points: rejected,
+          error_message: message(rejected)
+        }
+
+    ExportMetricsServiceResponse.encode(%ExportMetricsServiceResponse{partial_success: partial})
   end
 
   defp message(n), do: "#{n} could not be stored"

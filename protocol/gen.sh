@@ -27,7 +27,9 @@ rm -rf ../apps/healer/lib/otlp && mkdir -p ../apps/healer/lib/otlp
   opentelemetry/proto/resource/v1/resource.proto \
   opentelemetry/proto/logs/v1/logs.proto \
   opentelemetry/proto/trace/v1/trace.proto \
+  opentelemetry/proto/metrics/v1/metrics.proto \
   opentelemetry/proto/collector/logs/v1/logs_service.proto \
-  opentelemetry/proto/collector/trace/v1/trace_service.proto)
+  opentelemetry/proto/collector/trace/v1/trace_service.proto \
+  opentelemetry/proto/collector/metrics/v1/metrics_service.proto)
 
 echo "generated: protocol/gen/go, libs/heal_protocol/lib and apps/healer/lib/otlp"
