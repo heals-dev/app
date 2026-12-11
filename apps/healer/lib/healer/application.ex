@@ -1,6 +1,6 @@
 defmodule Healer.Application do
   @moduledoc """
-  The healer's supervision tree (Phase 1):
+  The healer's supervision tree:
 
       Healer.Supervisor
       ├── Healer.Repo                 incidents and signal events
@@ -10,6 +10,10 @@ defmodule Healer.Application do
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
+      ├── Healer.Healing.IntentLog    the hash-chained intent log, one writer
+      ├── Healer.ExecutorSupervisor   one Healer.Healing.Executor per running treatment
+      ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
+      ├── Healer.Healing              incident -> runbook -> policy gate -> treatment
       ├── Task                        closes incidents that went quiet while the healer was down
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
       └── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
@@ -41,6 +45,7 @@ defmodule Healer.Application do
         Healer.Healing.IntentLog,
         {Registry, keys: :unique, name: Healer.TreatmentRegistry},
         {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
+        Healer.Learning.Server,
         Healer.Healing.Pending,
         Healer.Healing,
         # Closes incidents that went quiet while the healer was down; runs once.

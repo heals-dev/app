@@ -233,5 +233,21 @@ It answers `vm`, `top_processes` (by memory, mailbox or reductions),
 `process_info` and `supervision_tree`: counters and names only, never process
 state or messages.
 
+Learning down the ladder (`Healer.Learning`; `heals-dev/docs`: `19-learning.md`):
+
+```sh
+tools/dev/learning-demo.sh        # starts its own healer; stops it at the end
+```
+
+A human proposes a treatment for an incident no runbook treats
+(`Healer.Healing.propose/3`) and approves it (`Healer.Healing.approve/2`);
+kept after verification, it becomes a runbook candidate. Only a human
+promotes it (`mix healer.learning promote <id> --by <name>`) to a learned
+runbook, which starts in `assist`: every run waits for approval. It
+graduates to `auto` only if `config :healer, :learning, auto_after:` allows
+it (default off), and drops back after rollbacks. When an incident closes the
+Scribe writes an immutable report (`mix healer.learning report <incident>`);
+`mix healer.learning similar <incident | text>` lists past incidents like it.
+
 In Phase 1 a human still applies the fixes. Later phases detect, decide and apply those
 same remedies automatically, inside the guardrails in `heals-dev/docs`: `05-safety-and-guardrails.md`.

@@ -34,6 +34,13 @@ defmodule Healer.Healing.Treatment do
     field :decision, :string
     field :reason, :string
     field :session_id, :string
+    # Who proposed it: "runbook" (its runbook matched), or "operator" (a human,
+    # through `Healer.Healing.propose/3`; later also an agent).
+    field :origin, :string, default: "runbook"
+    field :proposed_by, :string
+    # Advisory notes from similar past incidents (`Healer.Learning.advice/1`).
+    # The policy gate never reads them.
+    field :advice, :string
     timestamps()
   end
 end

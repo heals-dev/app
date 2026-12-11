@@ -15,11 +15,12 @@ defmodule Healer.MixProject do
         ignore_modules: [
           Healer.DataCase,
           Healer.TestPKI,
+          Healer.LearningFixtures,
           ~r/^Healer\.TestRemedies/,
           ~r/^Opentelemetry\.Proto\./
         ]
       ],
-      description: "The heals healer: ingest, triage and incidents (Phase 1)."
+      description: "The heals healer: ingest, triage, incidents, healing and learning."
     ]
   end
 

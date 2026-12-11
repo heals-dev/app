@@ -7,6 +7,7 @@ defmodule Healer.DataCase do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias ExUnit.Assertions
+  alias Healer.Learning.Library
 
   using do
     quote do
@@ -18,9 +19,12 @@ defmodule Healer.DataCase do
   setup do
     stop_incidents()
     pid = Sandbox.start_owner!(Healer.Repo, shared: true)
+    # Database runbooks cached by an earlier test are gone with its sandbox.
+    Library.invalidate()
 
     on_exit(fn ->
       stop_incidents()
+      Library.invalidate()
       Sandbox.stop_owner(pid)
     end)
 
@@ -68,7 +72,7 @@ defmodule Healer.DataCase do
       DynamicSupervisor.terminate_child(sup, pid)
     end
 
-    for name <- [Healer.Healing.IntentLog, Healer.Healing],
+    for name <- [Healer.Healing.IntentLog, Healer.Healing, Healer.Learning.Server],
         pid = Process.whereis(name),
         do: :sys.get_state(pid)
   end

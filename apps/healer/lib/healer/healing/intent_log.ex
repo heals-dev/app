@@ -26,7 +26,11 @@ defmodule Healer.Healing.IntentLog do
   chain rewritten with unkeyed entries, or any other algorithm, never
   verifies.
 
-  One process appends, so the chain has a single writer.
+  One process appends, so the chain has a single writer in a healer. Each
+  append also holds a Postgres advisory lock while it reads the head and
+  writes the next entry, so another OS process writing to the same database
+  (`mix healer.learning promote`) waits its turn instead of failing on the
+  same seq.
   """
   use GenServer
 
@@ -142,6 +146,22 @@ defmodule Healer.Healing.IntentLog do
   # One process writes the log for every treatment, so an entry that can't be
   # written is an error for its caller, never a crash of the log.
   defp insert(treatment_id, event, data) do
+    case Repo.transaction(fn -> locked_insert(treatment_id, event, data) end) do
+      {:ok, reply} -> reply
+      {:error, reply} -> reply
+    end
+  rescue
+    e ->
+      Logger.error("intent log: entry not written: #{LogText.quoted(Exception.message(e))}")
+
+      {:error, :not_written}
+  end
+
+  # "heals" as a number: the lock every intent log writer takes.
+  @lock 0x6865616C73
+
+  defp locked_insert(treatment_id, event, data) do
+    Repo.query!("SELECT pg_advisory_xact_lock($1)", [@lock])
     {prev, seq} = last()
 
     entry = %IntentEntry{
@@ -156,16 +176,14 @@ defmodule Healer.Healing.IntentLog do
 
     reply = Repo.insert(%{entry | hash: hash(key!(), prev, entry)})
 
-    with {:ok, e} <- reply,
-         do:
-           Logger.info("intent log head seq=#{e.seq} hash=#{Base.encode16(e.hash, case: :lower)}")
+    case reply do
+      {:ok, e} ->
+        Logger.info("intent log head seq=#{e.seq} hash=#{Base.encode16(e.hash, case: :lower)}")
+        reply
 
-    reply
-  rescue
-    e ->
-      Logger.error("intent log: entry not written: #{LogText.quoted(Exception.message(e))}")
-
-      {:error, :not_written}
+      {:error, _} ->
+        Repo.rollback(reply)
+    end
   end
 
   # Read from the database each time: the log may have been appended to by a

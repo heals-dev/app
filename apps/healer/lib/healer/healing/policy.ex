@@ -66,6 +66,31 @@ defmodule Healer.Healing.Policy do
     end
   end
 
+  @doc """
+  Tightens a decision for who proposed the treatment; it never loosens one.
+  The gate's rules (`decide/2`) stay authoritative; this only turns `:auto`
+  into `:approve`:
+
+    * a treatment a human proposed (`origin: "operator"`) waits for approval
+      (`:operator_proposed`), as an agent's will;
+    * a learned runbook in `assist` never runs without approval
+      (`:learned_assist`);
+    * a learned runbook in `auto` still needs approval for a treatment of
+      level 3 or more, or with a step that can't be undone
+      (`:learned_needs_approval`), whatever its record.
+
+  `:approve`, `:suggest` and `:deny` pass through unchanged.
+  """
+  @spec tighten({decision(), atom() | String.t()}, map()) :: {decision(), atom() | String.t()}
+  def tighten({:auto, _why}, %{origin: "operator"}), do: {:approve, :operator_proposed}
+  def tighten({:auto, _why}, %{state: "assist"}), do: {:approve, :learned_assist}
+
+  def tighten({:auto, _why}, %{state: "auto", level: level, reversible?: rev})
+      when level >= 3 or not rev,
+      do: {:approve, :learned_needs_approval}
+
+  def tighten(decision, _proposal), do: decision
+
   @doc "A treatment's level: its highest step."
   @spec level([map()]) :: 0..4
   def level(descriptors), do: descriptors |> Enum.map(& &1.level) |> Enum.max(fn -> 0 end)

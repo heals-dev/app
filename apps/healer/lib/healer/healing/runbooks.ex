@@ -66,9 +66,22 @@ defmodule Healer.Healing.Runbooks do
         senders: ["probe:k8s"],          # its own reports only
         steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
       }
+  ## Runbooks in the database
+
+  Besides the config runbooks, runbooks can live in the database
+  (`Healer.Learning.Runbook`): learned ones, promoted by a human from a
+  candidate (`Healer.Learning`). `all/0` gives the config runbooks first, in
+  order, then the database ones; a database runbook whose name a config
+  runbook has is ignored. A learned runbook matches its trigger exactly
+  (`exact: true`: patient, kind, source and subject, a missing subject only
+  an incident without one), and its params are used as stored, not filled.
+
+  Every plan says who it came from (`origin`) and, for a database runbook, its
+  `state` (`assist` or `auto`), which `Healer.Healing.Policy.tighten/2` reads.
   """
 
   alias Healer.Incidents.Incident
+  alias Healer.Learning.Library
 
   @type step :: %{remedy: String.t(), params: map()}
   @type principals :: :patient | :probe | :ingest | String.t()
@@ -77,7 +90,9 @@ defmodule Healer.Healing.Runbooks do
           reason: String.t(),
           steps: [step()],
           executor: principals(),
-          senders: [principals()]
+          senders: [principals()],
+          origin: String.t(),
+          state: String.t() | nil
         }
 
   @doc """
@@ -85,11 +100,7 @@ defmodule Healer.Healing.Runbooks do
   its signals in the health window (`senders`).
   """
   @spec match(Incident.t(), [String.t()], [map()]) :: {:ok, plan()} | :none
-  def match(
-        %Incident{} = incident,
-        senders,
-        runbooks \\ Application.get_env(:healer, :runbooks, [])
-      ) do
+  def match(%Incident{} = incident, senders, runbooks \\ all()) do
     case Enum.find(runbooks, &matches?(&1, incident, senders)) do
       nil ->
         :none
@@ -101,18 +112,47 @@ defmodule Healer.Healing.Runbooks do
            reason: rb[:reason] || rb.name,
            executor: executor(rb),
            senders: senders(rb),
-           steps: Enum.map(rb.steps, &%{remedy: &1.remedy, params: fill(&1.params, incident)})
+           origin: "runbook",
+           state: rb[:state],
+           steps:
+             Enum.map(rb.steps, fn st ->
+               %{
+                 remedy: st.remedy,
+                 params: if(rb[:exact], do: st.params, else: fill(st.params, incident))
+               }
+             end)
          }}
     end
   end
 
+  @doc """
+  Every runbook that may match: the config runbooks, in order, then the
+  database ones (`Healer.Learning.Library.active/0`) whose name no config
+  runbook has.
+  """
+  @spec all() :: [map()]
+  def all do
+    config = Application.get_env(:healer, :runbooks, [])
+    names = MapSet.new(config, & &1.name)
+    config ++ Enum.reject(Library.active(), &MapSet.member?(names, &1.name))
+  end
+
   defp matches?(rb, i, senders) do
-    rb[:patient] in [:any, i.patient] and rb.kind == i.kind and
-      rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject] and
+    trigger?(rb, i) and
       Enum.any?(senders, fn sender ->
         Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
       end)
   end
+
+  defp trigger?(%{exact: true} = rb, i),
+    do:
+      rb.patient == i.patient and rb.kind == i.kind and rb.source == i.source and
+        rb.subject == i.subject
+
+  defp trigger?(rb, i),
+    do:
+      rb[:patient] in [:any, i.patient] and rb.kind == i.kind and
+        rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject]
 
   defp executor(rb), do: rb[:executor] || :patient
   defp senders(rb), do: rb[:senders] || [executor(rb)]

@@ -151,6 +151,25 @@ config :healer, :healing,
   cooldown_ms: 60_000,
   limits: %{per_patient: 3, per_fingerprint: 2, window_ms: 10 * 60 * 1000}
 
+# Learning down the ladder (Healer.Learning, docs/19-learning.md): incident
+# reports, runbook candidates from kept, human-approved treatments, learned
+# runbooks (promoted by a human only), similar incidents.
+config :healer, :learning,
+  # Off in tests unless a test turns it on.
+  enabled: config_env() != :test,
+  # A learned runbook graduates from assist to auto after this many kept runs
+  # in a row (all level <= 2 and reversible); nil: never. 5 is a reasonable
+  # value when you enable it.
+  auto_after: nil,
+  # A learned runbook in auto drops back to assist when demote_after of its
+  # last demote_window runs were not kept.
+  demote_window: 5,
+  demote_after: 2,
+  # Database runbooks are cached this long (changes made here clear it).
+  cache_ms: 5_000,
+  max_pending_per_patient: 20,
+  similar: [window_days: 30, scan: 500, min_score: 0.3, timeout_ms: 2_000]
+
 # The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates
 # one on first start; probes pin tools/dev/keys/healer.pub.json.
 config :healer, :signing,

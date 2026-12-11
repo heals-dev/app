@@ -16,7 +16,19 @@ defmodule Healer.Healing do
      steps only to that session; if it is gone, the steps fail;
   4. records the treatment with its decision, writes `proposed` to the intent
      log, and starts the executor when the decision is `:auto`. `:approve` and
-     `:suggest` wait for `approve/1`.
+     `:suggest` wait for `approve/2`.
+
+  A human can also propose a treatment for an open incident no runbook
+  treats (`propose/3`): the same gate, and it always waits for approval. This
+  is where Phase 3's Planner will propose too.
+
+  The runbooks are the config ones and the database ones
+  (`Healer.Healing.Runbooks.all/0`). A learned runbook in `assist` never runs
+  without approval, and the gate's own rules always apply
+  (`Healer.Healing.Policy.tighten/2`). Each proposal carries advice from
+  similar past incidents (`Healer.Learning.advice/1`), which the gate never
+  reads. A treatment that ends (kept, rolled back, frozen) is announced with
+  `[:healer, :treatment, :finished]` telemetry, for `Healer.Learning`.
 
   Config: `config :healer, :healing` (window, settle and step timings,
   `mode`, per-patient `modes`, `kill_switch`, `limits`, `cooldown_ms`).
@@ -29,6 +41,7 @@ defmodule Healer.Healing do
 
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
   alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Learning
   alias Healer.LogText
   alias Healer.ProbeLink.TLS
   alias Healer.Repo
@@ -44,15 +57,46 @@ defmodule Healer.Healing do
   refused with `{:policy, why}` when the patient has another treatment in
   flight (`:busy`), is frozen, is past its budget, or its verdict is no
   longer degraded, whatever held when it was proposed.
+
+  `by:` names who approved it, for the intent log and the incident report
+  (default `"operator"`, capped at 64 bytes).
   """
-  @spec approve(Ecto.UUID.t()) ::
+  @spec approve(Ecto.UUID.t(), keyword()) ::
           :ok
           | {:error,
              :not_found
              | :probe_changed
              | {:not_awaiting, String.t()}
              | {:policy, atom() | String.t()}}
-  def approve(id), do: GenServer.call(__MODULE__, {:approve, id})
+  def approve(id, opts \\ []),
+    do: GenServer.call(__MODULE__, {:approve, id, who(opts[:by] || "operator")})
+
+  @max_steps 8
+  @max_params_bytes 4_096
+  @who_bytes 64
+
+  @doc """
+  A human proposes a treatment for an open incident: `steps` as a runbook
+  gives them (`%{remedy: "name", params: %{}}`, at most #{@max_steps}, params
+  at most #{@max_params_bytes} bytes of JSON each), `by:` who proposes it
+  (required), and optionally `executor:` and `senders:` as in a runbook
+  (default: the patient's own probe, and its signals only).
+
+  The policy gate decides as for a runbook's treatment, except that it never
+  runs on its own: an `:auto` decision becomes `:approve` (`operator_proposed`),
+  so it waits for `approve/2`. Kept after approval, it becomes a runbook
+  candidate (`Healer.Learning`). Phase 3's Planner proposes through here too.
+  """
+  @spec propose(Ecto.UUID.t(), [map()], keyword()) ::
+          {:ok, Treatment.t()}
+          | {:error, :not_found | :incident_closed | :busy | :invalid_steps | :invalid_by}
+          | {:error, :invalid_executor | :not_recorded}
+  def propose(incident_id, steps, opts),
+    do: GenServer.call(__MODULE__, {:propose, incident_id, steps, opts})
+
+  # Who did something, as recorded: a short, clean string.
+  defp who(by) when is_binary(by) and by != "", do: LogText.cap(by, @who_bytes)
+  defp who(_by), do: nil
 
   @doc "A patient's treatments, newest first."
   @spec treatments(String.t()) :: [Treatment.t()]
@@ -65,6 +109,8 @@ defmodule Healer.Healing do
   # longer one would make the update raise mid-treatment.
   @reason_bytes 255
 
+  @finished ~w(kept rolled_back rollback_failed interrupted)
+
   @doc false
   def set_state!(%Treatment{} = t, state, reason \\ nil) do
     changes =
@@ -72,7 +118,12 @@ defmodule Healer.Healing do
         do: %{state: state, reason: LogText.cap(reason, @reason_bytes)},
         else: %{state: state}
 
-    t |> Ecto.Changeset.change(changes) |> Repo.update!()
+    t = t |> Ecto.Changeset.change(changes) |> Repo.update!()
+
+    if state in @finished,
+      do: :telemetry.execute([:healer, :treatment, :finished], %{}, %{treatment: t})
+
+    t
   end
 
   @doc false
@@ -158,7 +209,9 @@ defmodule Healer.Healing do
   def handle_cast({:incident, _closed}, s), do: {:noreply, s}
 
   @impl true
-  def handle_call({:approve, id}, _from, s) do
+  def handle_call({:approve, _id, nil}, _from, s), do: {:reply, {:error, :invalid_by}, s}
+
+  def handle_call({:approve, id, by}, _from, s) do
     case Repo.get(Treatment, id) do
       nil ->
         {:reply, {:error, :not_found}, s}
@@ -167,7 +220,7 @@ defmodule Healer.Healing do
         with {:ok, t} <- rebind(t),
              :ok <- recheck(t) do
           t = set_state!(t, "approved")
-          {:ok, _} = IntentLog.append(t.id, "approved", %{by: "operator"})
+          {:ok, _} = IntentLog.append(t.id, "approved", %{by: by})
           start(t)
           {:reply, :ok, s}
         else
@@ -186,6 +239,103 @@ defmodule Healer.Healing do
         {:reply, {:error, {:not_awaiting, state}}, s}
     end
   end
+
+  # A proposal that can't be recorded is the caller's error, never a crash of
+  # this process (a restart would interrupt every treatment in flight).
+  def handle_call({:propose, incident_id, steps, opts}, _from, s) do
+    {:reply, operator_proposal(incident_id, steps, opts), s}
+  rescue
+    e ->
+      Logger.error("healer: proposal not recorded: #{LogText.quoted(Exception.message(e))}")
+      {:reply, {:error, :not_recorded}, s}
+  end
+
+  defp operator_proposal(incident_id, steps, opts) do
+    with {:ok, by} <- by(opts[:by]),
+         {:ok, steps} <- operator_steps(steps),
+         {:ok, executor, senders} <- scope(opts),
+         {:ok, incident} <- open_incident(incident_id) do
+      if active_for_patient?(incident.patient) do
+        {:error, :busy}
+      else
+        plan = %{
+          name: "(operator)",
+          reason: "proposed by #{by}",
+          steps: steps,
+          executor: executor,
+          senders: senders,
+          origin: "operator",
+          by: by,
+          state: nil
+        }
+
+        {:ok, propose(incident, plan)}
+      end
+    end
+  end
+
+  defp by(by), do: if(who = who(by), do: {:ok, who}, else: {:error, :invalid_by})
+
+  defp open_incident(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} ->
+        case Repo.get(Incident, id) do
+          nil -> {:error, :not_found}
+          %Incident{status: "open"} = i -> {:ok, i}
+          _ -> {:error, :incident_closed}
+        end
+
+      :error ->
+        {:error, :not_found}
+    end
+  end
+
+  defp active_for_patient?(patient),
+    do: Repo.exists?(from t in Treatment, where: t.patient == ^patient and t.state in @active)
+
+  # Steps as a runbook writes them, bounded.
+  defp operator_steps(steps)
+       when is_list(steps) and steps != [] and length(steps) <= @max_steps do
+    steps
+    |> Enum.map(&operator_step/1)
+    |> then(&if(nil in &1, do: {:error, :invalid_steps}, else: {:ok, &1}))
+  end
+
+  defp operator_steps(_steps), do: {:error, :invalid_steps}
+
+  defp operator_step(%{remedy: remedy} = step) when is_binary(remedy) or is_atom(remedy) do
+    remedy = to_string(remedy)
+    params = Map.get(step, :params, %{})
+
+    with true <- remedy != "" and byte_size(remedy) <= @who_bytes and String.valid?(remedy),
+         true <- is_map(params),
+         {:ok, json} <- Jason.encode(params),
+         true <- byte_size(json) <= @max_params_bytes do
+      %{remedy: remedy, params: Jason.decode!(json)}
+    else
+      _ -> nil
+    end
+  end
+
+  defp operator_step(_step), do: nil
+
+  # executor: and senders: as a runbook gives them.
+  defp scope(opts) do
+    executor = Keyword.get(opts, :executor, :patient)
+    senders = Keyword.get(opts, :senders, [executor])
+
+    if principal?(executor) and is_list(senders) and senders != [] and
+         Enum.all?(senders, &principal?/1),
+       do: {:ok, executor, senders},
+       else: {:error, :invalid_executor}
+  end
+
+  defp principal?(p) when p in [:patient, :probe, :ingest], do: true
+
+  defp principal?(p) when is_binary(p),
+    do: p != "" and byte_size(p) <= 255 and String.valid?(p) and String.contains?(p, ":")
+
+  defp principal?(_p), do: false
 
   # Treatments a previous run of the healer left mid-flight: nobody knows what
   # state the probe is in, so they freeze the patient (`interrupted`).
@@ -230,8 +380,19 @@ defmodule Healer.Healing do
     steps = Enum.map(plan.steps, &%{remedy: &1.remedy, params: &1.params})
     session = bind(incident.patient, plan.executor, Enum.map(steps, & &1.remedy))
     descriptors = descriptors(session)
-    {decision, why} = Policy.decide(steps, context(incident, descriptors))
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
+
+    {decision, why} =
+      steps
+      |> Policy.decide(context(incident, descriptors))
+      |> Policy.tighten(%{
+        origin: plan[:origin] || "runbook",
+        state: plan[:state],
+        level: Policy.level(known),
+        reversible?: Enum.all?(known, &(&1.reversibility != :forward_only))
+      })
+
+    advice = advice(incident)
 
     t =
       Repo.insert!(%Treatment{
@@ -255,7 +416,10 @@ defmodule Healer.Healing do
         state: state_for(decision),
         session_id: session && session[:session_id],
         decision: Atom.to_string(decision),
-        reason: "#{plan.reason} (#{why})"
+        reason: LogText.cap("#{plan.reason} (#{why})", @reason_bytes),
+        origin: plan[:origin] || "runbook",
+        proposed_by: plan[:by],
+        advice: advice
       })
 
     {:ok, _} =
@@ -265,14 +429,33 @@ defmodule Healer.Healing do
         decision: decision,
         why: why,
         session: t.session_id,
-        steps: t.steps
+        steps: t.steps,
+        origin: t.origin,
+        by: t.proposed_by,
+        advice: advice
       })
 
     Logger.info(
       "healer: #{LogText.quoted(incident.patient)} #{LogText.quoted(plan.name)}: #{decision} (#{LogText.quoted(why)})"
     )
 
+    if advice,
+      do:
+        Logger.info(
+          "healer: #{LogText.quoted(incident.patient)} advice: #{LogText.quoted(advice)}"
+        )
+
     if decision == :auto, do: start(t)
+    t
+  end
+
+  # Advisory only: a failure to find similar incidents never stops a proposal.
+  defp advice(incident) do
+    Learning.advice(incident)
+  rescue
+    e ->
+      Logger.warning("healer: no advice: #{LogText.quoted(Exception.message(e))}")
+      nil
   end
 
   defp state_for(:auto), do: "approved"

@@ -1,0 +1,394 @@
+defmodule Healer.Learning.Scribe do
+  @moduledoc """
+  The Scribe: when an incident closes, and no treatment of it is still in
+  flight, it writes the post-incident report (`Healer.Learning.Report`). No
+  model: the report is built from what the healer recorded.
+
+    * the incident: patient, fingerprint, kind, source, subject, severity,
+      first and last seen, closed;
+    * signals: how many, by kind and by sender (the #{20} biggest senders);
+    * each treatment (at most #{20}): who proposed it (runbook, operator), the
+      policy decision and why, level, steps with their reversibility and
+      outcome, approvals (who, when), the verification verdict, the outcome
+      (`kept`, `rolled_back`, `frozen`, `denied`, `not_run`), the advice it
+      carried, and its intent log entries (seq, event, hash; at most #{50});
+    * similar past incidents (`Healer.Learning.Similar`) and their outcomes.
+
+  Stored once per incident; the database refuses changes, except `summary`,
+  kept empty for a later agent-written summary, which may be set once.
+  `render/1` turns a report into Markdown. Every string that came from a peer
+  is capped in bytes (`Healer.LogText.cap/2`) and, in Markdown, set in a code
+  span with backticks and control characters replaced, so it can't add
+  headings, links or lines.
+  """
+
+  import Ecto.Query
+
+  alias Healer.Healing.{IntentEntry, Treatment}
+  alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Learning.{Report, Similar}
+  alias Healer.LogText
+  alias Healer.Repo
+
+  @active ~w(approved applying verifying rolling_back)
+  @max_treatments 20
+  @max_senders 20
+  @max_entries 50
+  @field 255
+  @detail 1_024
+
+  @doc """
+  Writes the report of a closed incident, if it has none yet. Returns the
+  stored report (the one already there, if any).
+  """
+  @spec write(Ecto.UUID.t()) ::
+          {:ok, Report.t()} | {:error, :not_found | :incident_open | :in_flight}
+  def write(incident_id) do
+    case Repo.get_by(Report, incident_id: incident_id) do
+      %Report{} = r -> {:ok, r}
+      nil -> write_new(incident_id)
+    end
+  end
+
+  defp write_new(incident_id) do
+    case Repo.get(Incident, incident_id) do
+      nil ->
+        {:error, :not_found}
+
+      %Incident{status: "open"} ->
+        {:error, :incident_open}
+
+      incident ->
+        if in_flight?(incident.id), do: {:error, :in_flight}, else: insert(incident)
+    end
+  end
+
+  defp in_flight?(id),
+    do: Repo.exists?(from t in Treatment, where: t.incident_id == ^id and t.state in @active)
+
+  defp insert(incident) do
+    report = build(incident)
+
+    %Report{
+      incident_id: incident.id,
+      patient: incident.patient,
+      fingerprint: incident.fingerprint,
+      outcome: report["outcome"],
+      report: report,
+      written_at: DateTime.utc_now()
+    }
+    |> Repo.insert!(on_conflict: :nothing, conflict_target: [:incident_id])
+
+    # If another writer got there first, theirs is the report.
+    {:ok, Repo.get_by!(Report, incident_id: incident.id)}
+  end
+
+  @doc "The report's content, as stored (string keys)."
+  @spec build(Incident.t()) :: map()
+  def build(%Incident{} = i) do
+    treatments = treatments(i.id)
+
+    %{
+      "version" => 1,
+      "incident" => %{
+        "id" => i.id,
+        "patient" => cap(i.patient),
+        "fingerprint" => i.fingerprint,
+        "kind" => cap(i.kind),
+        "source" => cap(i.source),
+        "subject" => i.subject && cap(i.subject),
+        "severity" => i.severity,
+        "first_seen_at" => iso(i.first_seen_at),
+        "last_seen_at" => iso(i.last_seen_at),
+        "closed_at" => iso(i.closed_at)
+      },
+      "signals" => signals(i.id),
+      "treatments" => treatments,
+      "outcome" => outcome(treatments),
+      "similar" => similar(i)
+    }
+  end
+
+  defp signals(id) do
+    by_kind =
+      from(s in SignalEvent,
+        where: s.incident_id == ^id,
+        group_by: s.kind,
+        order_by: [desc: count(s.id), asc: s.kind],
+        select: {s.kind, count(s.id)}
+      )
+      |> Repo.all()
+
+    by_sender =
+      from(s in SignalEvent,
+        where: s.incident_id == ^id,
+        group_by: s.sender,
+        order_by: [desc: count(s.id), asc: s.sender],
+        limit: @max_senders,
+        select: {s.sender, count(s.id)}
+      )
+      |> Repo.all()
+
+    %{
+      "total" => Enum.reduce(by_kind, 0, fn {_, n}, acc -> acc + n end),
+      "by_kind" => Enum.map(by_kind, fn {k, n} -> %{"kind" => cap(k), "count" => n} end),
+      "by_sender" =>
+        Enum.map(by_sender, fn {s, n} -> %{"sender" => cap(s || ""), "count" => n} end)
+    }
+  end
+
+  defp treatments(id) do
+    from(t in Treatment,
+      where: t.incident_id == ^id,
+      order_by: [asc: t.inserted_at],
+      limit: @max_treatments
+    )
+    |> Repo.all()
+    |> Enum.map(&treatment/1)
+  end
+
+  defp treatment(%Treatment{} = t) do
+    entries =
+      from(e in IntentEntry,
+        where: e.treatment_id == ^t.id,
+        order_by: [asc: e.seq],
+        limit: @max_entries
+      )
+      |> Repo.all()
+
+    %{
+      "id" => t.id,
+      "runbook" => cap(t.runbook),
+      "origin" => t.origin || "runbook",
+      "proposed_by" => t.proposed_by && cap(t.proposed_by),
+      "decision" => t.decision,
+      "reason" => t.reason && cap(t.reason),
+      "level" => t.level,
+      "state" => t.state,
+      "outcome" => Similar.outcome(t.state),
+      "executor" => cap(t.executor || "patient"),
+      "senders" => Enum.map(t.senders || [], &cap/1),
+      "steps" => Enum.map(t.steps, &step/1),
+      "approvals" =>
+        for(
+          %{event: "approved"} = e <- entries,
+          do: %{"by" => cap(to_string(e.data["by"])), "at" => iso(e.at), "seq" => e.seq}
+        ),
+      "verdict" => verdict(entries),
+      "advice" => t.advice && cap(t.advice, @detail),
+      "proposed_at" => iso(t.inserted_at),
+      "intent" =>
+        Enum.map(entries, fn e ->
+          %{
+            "seq" => e.seq,
+            "event" => cap(e.event),
+            "at" => iso(e.at),
+            "hash" => Base.encode16(e.hash, case: :lower)
+          }
+        end)
+    }
+  end
+
+  defp step(st),
+    do: %{
+      "remedy" => cap(to_string(st["remedy"])),
+      "params" => bounded(st["params"] || %{}),
+      "reversibility" => st["reversibility"],
+      "outcome" => st["outcome"] && cap(st["outcome"], @detail)
+    }
+
+  # The verification verdict: the last kept or not_healthy entry.
+  defp verdict(entries) do
+    entries
+    |> Enum.filter(&(&1.event in ["kept", "not_healthy"]))
+    |> List.last()
+    |> case do
+      nil -> nil
+      e -> cap(to_string(e.data["verdict"]))
+    end
+  end
+
+  # frozen wins; then the latest treatment that ran; then the latest that didn't.
+  defp outcome([]), do: "untreated"
+
+  defp outcome(ts) do
+    outcomes = Enum.map(ts, & &1["outcome"])
+
+    cond do
+      "frozen" in outcomes -> "frozen"
+      ran = Enum.find(Enum.reverse(outcomes), &(&1 in ["kept", "rolled_back"])) -> ran
+      true -> List.last(outcomes)
+    end
+  end
+
+  defp similar(i) do
+    i
+    |> Similar.find(3)
+    |> Enum.map(fn s ->
+      %{
+        "incident_id" => s.incident_id,
+        "match" => Atom.to_string(s.match),
+        "score" => s.score,
+        "outcome" => s.outcome,
+        "first_seen_at" => iso(s.first_seen_at)
+      }
+    end)
+  rescue
+    _ -> []
+  end
+
+  # A step's params, bounded: strings capped, at most 20 entries per level, 4 deep.
+  defp bounded(v, depth \\ 0)
+  defp bounded(_v, depth) when depth > 4, do: nil
+
+  defp bounded(%{} = m, depth),
+    do: m |> Enum.take(20) |> Map.new(fn {k, v} -> {cap(to_string(k)), bounded(v, depth + 1)} end)
+
+  defp bounded(l, depth) when is_list(l),
+    do: l |> Enum.take(20) |> Enum.map(&bounded(&1, depth + 1))
+
+  defp bounded(s, _depth) when is_binary(s), do: cap(s)
+  defp bounded(v, _depth), do: v
+
+  defp cap(s, n \\ @field), do: LogText.cap(s, n)
+
+  defp iso(nil), do: nil
+  defp iso(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+
+  @doc "A stored report as Markdown."
+  @spec render(Report.t()) :: String.t()
+  def render(%Report{report: r} = report) do
+    i = r["incident"]
+
+    [
+      "# Incident report: #{code(i["patient"])} #{code(i["kind"])}",
+      "",
+      "- Incident: #{code(i["id"])}",
+      "- Patient: #{code(i["patient"])}",
+      "- Fingerprint: #{code(i["fingerprint"])}",
+      "- Kind: #{code(i["kind"])}, source: #{code(i["source"])}, subject: #{code(i["subject"] || "-")}",
+      "- Severity: #{i["severity"]}",
+      "- First seen: #{i["first_seen_at"]}; last seen: #{i["last_seen_at"]}; closed: #{i["closed_at"]}",
+      "- Outcome: **#{r["outcome"]}**",
+      "- Written: #{DateTime.to_iso8601(report.written_at)}",
+      "",
+      "## Timeline",
+      "",
+      timeline(r),
+      "",
+      "## Signals",
+      "",
+      "Signals in all: #{r["signals"]["total"]}.",
+      "",
+      "| Kind | Count |",
+      "|------|-------|",
+      Enum.map(r["signals"]["by_kind"], &"| #{code(&1["kind"])} | #{&1["count"]} |"),
+      "",
+      "| Sender | Count |",
+      "|--------|-------|",
+      Enum.map(r["signals"]["by_sender"], &"| #{code(&1["sender"])} | #{&1["count"]} |"),
+      "",
+      "## Treatments",
+      "",
+      treatments_md(r["treatments"]),
+      "## Similar incidents",
+      "",
+      similar_md(r["similar"]),
+      "",
+      "## Summary",
+      "",
+      report.summary || "_None yet: kept for an agent-written summary._"
+    ]
+    |> List.flatten()
+    |> Enum.join("\n")
+    |> Kernel.<>("\n")
+  end
+
+  defp timeline(r) do
+    i = r["incident"]
+
+    events =
+      [{i["first_seen_at"], "first signal"}] ++
+        Enum.flat_map(r["treatments"], fn t ->
+          Enum.map(
+            t["intent"],
+            &{&1["at"], "#{&1["event"]} (treatment #{short(t["id"])}, seq #{&1["seq"]})"}
+          )
+        end) ++
+        [{i["last_seen_at"], "last signal"}, {i["closed_at"], "closed"}]
+
+    events
+    |> Enum.reject(fn {at, _} -> is_nil(at) end)
+    |> Enum.sort_by(fn {at, _} -> at end)
+    |> Enum.map(fn {at, what} -> "- #{at} #{code(what)}" end)
+  end
+
+  defp treatments_md([]), do: ["None.", ""]
+
+  defp treatments_md(ts) do
+    ts
+    |> Enum.with_index(1)
+    |> Enum.map(fn {t, n} ->
+      [
+        "### #{n}. #{code(t["runbook"])}: #{t["outcome"]}",
+        "",
+        "- Treatment: #{code(t["id"])}, proposed #{t["proposed_at"]} by #{proposer(t)}",
+        "- Decision: #{t["decision"]} (#{code(t["reason"] || "")}), level #{t["level"]}, state #{t["state"]}",
+        "- Executor: #{code(t["executor"])}; senders: #{Enum.map_join(t["senders"], ", ", &code/1)}",
+        "- Approvals: #{approvals(t["approvals"])}",
+        "- Verification: #{t["verdict"] || "none"}",
+        if(t["advice"], do: "- Advice: #{code(t["advice"])}", else: []),
+        "",
+        "| Step | Remedy | Params | Reversibility | Outcome |",
+        "|------|--------|--------|---------------|---------|",
+        t["steps"]
+        |> Enum.with_index()
+        |> Enum.map(fn {st, k} ->
+          "| #{k} | #{code(st["remedy"])} | #{code(Jason.encode!(st["params"]))} | #{st["reversibility"] || "-"} | #{code(st["outcome"] || "-")} |"
+        end),
+        "",
+        "Intent log: " <>
+          Enum.map_join(
+            t["intent"],
+            ", ",
+            &"#{&1["seq"]} #{&1["event"]} `#{String.slice(&1["hash"], 0, 16)}`"
+          ),
+        ""
+      ]
+    end)
+  end
+
+  defp proposer(%{"origin" => "operator", "proposed_by" => by}), do: "operator #{code(by || "")}"
+  defp proposer(%{"runbook" => rb}), do: "runbook #{code(rb)}"
+
+  defp approvals([]), do: "none"
+
+  defp approvals(list),
+    do: Enum.map_join(list, ", ", &"#{code(&1["by"])} at #{&1["at"]} (seq #{&1["seq"]})")
+
+  defp similar_md([]), do: "None found."
+
+  defp similar_md(list),
+    do:
+      Enum.map(list, fn s ->
+        "- #{code(s["incident_id"])}: #{s["match"]}, score #{s["score"]}, #{s["outcome"]} (first seen #{s["first_seen_at"]})"
+      end)
+
+  defp short(id), do: String.slice(id, 0, 8)
+
+  @doc false
+  # A value set as Markdown code: no backticks, no control characters, so it
+  # stays one span on one line whatever a peer put in it.
+  @spec code(term()) :: String.t()
+  def code(v) do
+    text =
+      v
+      |> to_string()
+      |> LogText.cap(@detail)
+      |> String.replace(~r/[\p{Cc}\p{Zl}\p{Zp}]/u, " ")
+      |> String.replace("`", "'")
+      |> String.replace("|", "\\|")
+
+    "`" <> text <> "`"
+  end
+end
