@@ -189,18 +189,34 @@ defmodule Healer.Healing.Runbooks do
     end
   end
 
+  @doc """
+  The senders of each runbook that treats a breach of one of `patient`'s
+  contract rules, by rule: `%{rule => [senders]}`. The contract watch
+  evaluates each rule with these, so readings from a principal a runbook
+  leaves out can't hide a breach that runbook would treat.
+  """
+  @spec contract_senders(String.t(), [map()]) :: %{String.t() => [[principals()]]}
+  def contract_senders(patient, runbooks \\ all()) do
+    for rb <- runbooks,
+        rule = contract_rule(rb),
+        rule != nil,
+        contract_patient?(rb, patient),
+        reduce: %{} do
+      acc -> Map.update(acc, rule, [senders(rb)], &Enum.uniq([senders(rb) | &1]))
+    end
+  end
+
   # The contract rule a runbook treats: `contract:`, or (a learned runbook)
   # the trigger of a breach signal, kind vital and source contract/<rule>.
   defp contract_rule(%{contract: rule}) when is_binary(rule), do: rule
   defp contract_rule(%{kind: "vital", source: "contract/" <> rule}), do: rule
   defp contract_rule(_rb), do: nil
 
-  defp contract_trigger?(rb, rule, i) do
-    patient_ok =
-      if rb[:exact], do: rb.patient == i.patient, else: rb[:patient] in [:any, i.patient]
+  defp contract_trigger?(rb, rule, i),
+    do: contract_patient?(rb, i.patient) and i.kind == "vital" and i.source == "contract/" <> rule
 
-    patient_ok and i.kind == "vital" and i.source == "contract/" <> rule
-  end
+  defp contract_patient?(rb, patient),
+    do: if(rb[:exact], do: rb.patient == patient, else: rb[:patient] in [:any, patient])
 
   defp trigger?(%{exact: true} = rb, i),
     do:

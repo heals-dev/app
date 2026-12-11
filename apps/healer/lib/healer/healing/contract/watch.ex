@@ -11,6 +11,13 @@ defmodule Healer.Healing.Contract.Watch do
     * sender `healer:contract`, a principal no probe or ingest token can
       have.
 
+  Each rule is evaluated over every sender's readings, over the patient's
+  own (`:patient`), and over the senders of each runbook that treats it
+  (`Healer.Healing.Runbooks.contract_senders/2`): it is breached if any of
+  these says so. Readings from a principal a runbook leaves out therefore
+  can't hide a breach that runbook would treat (a runbook still matches
+  only while its own senders breach the rule).
+
   So a breach is an incident like any other, and a runbook can treat it
   (`contract: "<rule>"`, `Healer.Healing.Runbooks`). While the rule stays
   breached the signal is repeated every `repeat_ms` (default 30 s), which
@@ -28,7 +35,7 @@ defmodule Healer.Healing.Contract.Watch do
 
   alias HealCore.Signal
   alias Healer.Healing.Contract.Rule
-  alias Healer.Healing.{Contracts, Health}
+  alias Healer.Healing.{Contracts, Health, Runbooks}
   alias Healer.{LogText, Triage}
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -67,9 +74,11 @@ defmodule Healer.Healing.Contract.Watch do
     now = System.monotonic_time(:millisecond)
     repeat = cfg(:repeat_ms, 30_000)
 
+    runbooks = Runbooks.all()
+
     {sent, last} =
       Enum.reduce(patients(), {[], %{}}, fn patient, acc ->
-        patient(patient, now, repeat, s, acc)
+        patient(patient, runbooks, now, repeat, s, acc)
       end)
 
     {Enum.reverse(sent), %{s | last: last}}
@@ -91,15 +100,10 @@ defmodule Healer.Healing.Contract.Watch do
       {[], s}
   end
 
-  defp patient(patient, now, repeat, s, {sent, last}) do
+  defp patient(patient, runbooks, now, repeat, s, {sent, last}) do
     contract = Contracts.for_patient(patient)
     rules = contract.rules |> Enum.reject(& &1.builtin) |> Map.new(&{&1.name, &1})
-
-    breached =
-      patient
-      |> Health.evaluate(only: Map.keys(rules))
-      |> Map.get(:rules, [])
-      |> Enum.filter(&(&1.verdict == :degraded))
+    breached = breached(patient, Map.keys(rules), Runbooks.contract_senders(patient, runbooks))
 
     Enum.reduce(breached, {sent, last}, fn evidence, {sent, last} ->
       key = {patient, evidence.rule}
@@ -112,6 +116,25 @@ defmodule Healer.Healing.Contract.Watch do
         {[key | sent], Map.put(last, key, now)}
       end
     end)
+  end
+
+  # The rules degraded over some sender set (everyone's readings, the
+  # patient's own, each runbook's senders), one evidence each: the first
+  # set that saw the breach.
+  defp breached(patient, names, by_rule) do
+    names
+    |> Enum.flat_map(fn name ->
+      Enum.map([nil, [:patient] | Map.get(by_rule, name, [])], &{&1, name})
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.sort_by(fn {senders, _} -> senders != nil end)
+    |> Enum.flat_map(fn {senders, only} ->
+      patient
+      |> Health.evaluate(only: Enum.uniq(only), senders: senders)
+      |> Map.get(:rules, [])
+      |> Enum.filter(&(&1.verdict == :degraded))
+    end)
+    |> Enum.uniq_by(& &1.rule)
   end
 
   defp signal(patient, rule, evidence) do

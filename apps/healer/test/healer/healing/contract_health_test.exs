@@ -263,6 +263,39 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {p, "lat"} in Watch.check()
     end
 
+    test "readings from a principal a runbook leaves out can't hide a breach", %{patient: p} do
+      runbooks = Application.get_env(:healer, :runbooks)
+      on_exit(fn -> Application.put_env(:healer, :runbooks, runbooks) end)
+
+      contract!(p, [
+        %{name: "lat", vital: "charge", above: 800},
+        %{name: "k8s", vital: "pods", above: 5}
+      ])
+
+      connected(p)
+      before = DateTime.add(DateTime.utc_now(), -2, :second)
+
+      # The patient's own reading breaches; a newer one from an ingest token
+      # looks healthy, so over every sender the rule is not breached.
+      vital(p, "charge", %{"value" => 900}, at: before)
+      vital(p, "charge", %{"value" => 100}, sender: "ingest:token-1")
+      assert Health.verdict(p, only: ["lat"]) == :healthy
+      assert {p, "lat"} in Watch.check()
+
+      # The same for a runbook's own senders.
+      Application.put_env(:healer, :runbooks, [
+        %{name: "k8s", patient: p, contract: "k8s", senders: ["probe:k8s"], steps: []}
+      ])
+
+      vital(p, "pods", %{"value" => 9}, at: before, sender: "probe:k8s")
+      vital(p, "pods", %{"value" => 1}, sender: "ingest:token-1")
+      assert Health.verdict(p, only: ["k8s"]) == :healthy
+      assert {p, "k8s"} in Watch.check()
+
+      i = Repo.one!(from i in Incident, where: i.patient == ^p and i.source == "contract/k8s")
+      assert {:ok, %{name: "k8s"}} = Runbooks.match(i, ["healer:contract"])
+    end
+
     test "patients without rules of their own, and past max_patients, are skipped",
          %{patient: p} do
       connected(p)
