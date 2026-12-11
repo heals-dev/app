@@ -138,3 +138,9 @@ end
 if expiry = System.get_env("HEALS_APPROVAL_EXPIRY_MS") do
   config :healer, :approvals, expiry_ms: String.to_integer(expiry)
 end
+
+# Health contracts from a JSON file, after config :healer, :contracts. A bad
+# contract stops the healer (Healer.Healing.Contracts).
+if file = System.get_env("HEALS_CONTRACTS_FILE") do
+  config :healer, :contracts_file, file
+end

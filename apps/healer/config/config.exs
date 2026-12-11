@@ -151,6 +151,39 @@ config :healer, :healing,
   cooldown_ms: 60_000,
   limits: %{per_patient: 3, per_fingerprint: 2, window_ms: 10 * 60 * 1000}
 
+# Health contracts (Healer.Healing.Contracts, docs/21-health-contracts.md):
+# per patient glob, named rules over recent signals and vitals. A patient no
+# contract covers has the built-in rule only (a crash or a supervisor giving
+# up in the healing window). More from a JSON file: HEALS_CONTRACTS_FILE.
+config :healer, :contracts, [
+  %{
+    patient: "patient_zero",
+    rules: [
+      # PatientZero.Faults :slow_dependency: charges time out at 300 ms.
+      %{
+        name: "charge_latency",
+        vital: "payments.charge",
+        agg: :p95,
+        above: 250,
+        window_ms: 30_000
+      },
+      %{name: "charge_errors", error_rate: "payments.charge", above: 0.5, window_ms: 30_000}
+    ]
+  }
+]
+
+# Evaluating a contract: at most max_samples readings a rule (the newest),
+# and the whole contract within timeout_ms (past it: :unknown).
+config :healer, :contract_eval, max_samples: 1_000, timeout_ms: 5_000
+
+# Healer.Healing.Contract.Watch: how often connected patients' contracts are
+# checked for breaches (nil: never; tests check by hand), how often a breach
+# that lasts is signalled again, and how many patients a round.
+config :healer, :contract_watch,
+  interval_ms: if(config_env() == :test, do: nil, else: 5_000),
+  repeat_ms: 30_000,
+  max_patients: 1_000
+
 # Learning down the ladder (Healer.Learning, docs/19-learning.md): incident
 # reports, runbook candidates from kept, human-approved treatments, learned
 # runbooks (promoted by a human only), similar incidents.
@@ -261,6 +294,14 @@ config :healer, :runbooks, [
         params: %{"supervisor" => "Elixir.PatientZero.Supervisor", "child" => "{{source}}"}
       }
     ]
+  },
+  %{
+    # A breach of patient zero's charge_latency contract rule (not a crash).
+    name: "patient_zero/slow_payments",
+    patient: "patient_zero",
+    contract: "charge_latency",
+    reason: "Charges are slow: open the circuit to the payment gateway.",
+    steps: [%{remedy: "open_circuit", params: %{}}]
   },
   %{
     name: "inventory/stuck_cache",

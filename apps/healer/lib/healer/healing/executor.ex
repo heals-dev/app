@@ -99,14 +99,15 @@ defmodule Healer.Healing.Executor do
     since = DateTime.add(s.applied_at, cfg(:grace_ms) || 0, :millisecond)
 
     senders = Runbooks.verifiers(s.t.senders, s.t.executor)
+    opts = [since: since, senders: senders] ++ required(s.t)
 
-    case Health.verdict(s.t.patient, since: since, senders: senders) do
-      :healthy ->
-        log(s, "kept", %{verdict: "healthy"})
+    case Health.evaluate(s.t.patient, opts) do
+      %{verdict: :healthy} = e ->
+        log(s, "kept", %{verdict: "healthy", rules: evidence(e)})
         {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept")}}
 
-      verdict ->
-        log(s, "not_healthy", %{verdict: Atom.to_string(verdict)})
+      %{verdict: verdict} = e ->
+        log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
         {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
     end
   end
@@ -406,6 +407,28 @@ defmodule Healer.Healing.Executor do
   end
 
   defp log(s, event, data), do: {:ok, _} = IntentLog.append(s.t.id, event, data)
+
+  # A treatment for a contract breach: the breached rule must be seen to be
+  # healthy again, with readings in the settle window.
+  defp required(%Treatment{incident_id: id}) when is_binary(id) do
+    case Healer.Repo.get(Healer.Incidents.Incident, id) do
+      %{kind: "vital", source: "contract/" <> rule} -> [require: rule]
+      _ -> []
+    end
+  end
+
+  defp required(_t), do: []
+
+  # The verdict's evidence for the intent log: each rule's verdict and
+  # numbers (at most the contract's 33 rules).
+  defp evidence(%{rules: rules} = e) do
+    rules
+    |> Enum.map(fn r -> Map.new(r, fn {k, v} -> {Atom.to_string(k), json(v)} end) end)
+    |> then(&if(e[:why], do: [%{"why" => e.why} | &1], else: &1))
+  end
+
+  defp json(v) when is_atom(v) and not is_boolean(v) and not is_nil(v), do: Atom.to_string(v)
+  defp json(v), do: v
 
   defp cfg(key), do: Application.fetch_env!(:healer, :healing)[key]
 end

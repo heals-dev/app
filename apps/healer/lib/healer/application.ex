@@ -16,6 +16,7 @@ defmodule Healer.Application do
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
       ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
+      ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
       ├── Task                        closes incidents that went quiet while the healer was down
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
       ├── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
@@ -26,7 +27,7 @@ defmodule Healer.Application do
   import Bitwise, only: [<<<: 2]
 
   alias Healer.Approvals.Webhook
-  alias Healer.Healing.Signer
+  alias Healer.Healing.{Contracts, Signer}
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
@@ -36,6 +37,8 @@ defmodule Healer.Application do
     :ok = Signer.load()
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
     :ok = check(Webhook.load())
+    # A bad health contract stops the healer here, with the reason.
+    :ok = Contracts.load()
 
     children =
       [
@@ -55,6 +58,7 @@ defmodule Healer.Application do
         {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
         Healer.Approvals.Webhook.Sender,
         Healer.Healing,
+        Healer.Healing.Contract.Watch,
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
       ] ++ probe_link() ++ http_ingest() ++ approvals_api()
