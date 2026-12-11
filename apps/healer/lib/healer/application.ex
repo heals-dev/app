@@ -22,6 +22,7 @@ defmodule Healer.Application do
   def start(_type, _args) do
     :ok = check_otp(HealProtocol.Runtime.check(), System.get_env("HEALS_ALLOW_VULNERABLE_OTP"))
     :ok = Signer.load()
+    :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
 
     children =
       [
@@ -59,6 +60,17 @@ defmodule Healer.Application do
   def check_otp({:vulnerable, version, floor}, _override) do
     raise "Erlang/OTP #{version} lacks security fixes: upgrade to #{floor} or later " <>
             "(or set HEALS_ALLOW_VULNERABLE_OTP=1 to run anyway)"
+  end
+
+  # Probes refuse a step valid for more than 300 s (HealProtocol admission), so
+  # a longer step timeout would only produce steps that every probe refuses.
+  @max_step_ms 300_000
+
+  @doc false
+  def check_step_timeout(ms) when is_integer(ms) and ms > 0 and ms <= @max_step_ms, do: :ok
+
+  def check_step_timeout(ms) do
+    raise "healing step_timeout_ms must be 1..#{@max_step_ms} (probes refuse longer steps), got #{inspect(ms)}"
   end
 
   @doc false
