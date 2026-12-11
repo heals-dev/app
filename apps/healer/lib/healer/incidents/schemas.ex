@@ -24,7 +24,10 @@ defmodule Healer.Incidents.Incident do
 end
 
 defmodule Healer.Incidents.SignalEvent do
-  @moduledoc "A stored signal. Unique per patient and signal id, so redelivery is harmless."
+  @moduledoc """
+  A stored signal. Unique per patient, sender and signal id, so redelivery is
+  harmless and one sender can't claim another's ids.
+  """
   use Ecto.Schema
 
   @primary_key {:id, :binary_id, autogenerate: true}
@@ -34,6 +37,7 @@ defmodule Healer.Incidents.SignalEvent do
   schema "signal_events" do
     belongs_to :incident, Healer.Incidents.Incident, type: :binary_id
     field :signal_id, :string
+    field :sender, :string
     field :patient, :string
     field :kind, :string
     field :source, :string

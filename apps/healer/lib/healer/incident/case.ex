@@ -31,11 +31,15 @@ defmodule Healer.Incident.Case do
 
   def start_link({key, signal}), do: start_link({key, signal, nil})
 
-  @doc "Records a signal. Duplicates (same patient and signal id) are ignored."
-  @spec record(pid(), Signal.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}
-  def record(pid, %Signal{} = signal) do
+  @doc """
+  Records a signal from `sender` (the principal that sent it). Duplicates
+  (same patient, sender and signal id) are ignored; the same id from another
+  sender is another signal.
+  """
+  @spec record(pid(), Signal.t(), String.t()) :: {:ok, Ecto.UUID.t()} | {:error, term()}
+  def record(pid, %Signal{} = signal, sender \\ "") do
     timeout = Application.fetch_env!(:healer, :triage)[:record_timeout_ms]
-    GenServer.call(pid, {:record, signal}, timeout)
+    GenServer.call(pid, {:record, signal, sender}, timeout)
   end
 
   @impl true
@@ -53,8 +57,8 @@ defmodule Healer.Incident.Case do
   end
 
   @impl true
-  def handle_call({:record, signal}, _from, state) do
-    case safe_store(state.incident, signal) do
+  def handle_call({:record, signal, sender}, _from, state) do
+    case safe_store(state.incident, signal, sender) do
       {:ok, :new, incident} ->
         emit(:updated, incident)
         {:reply, {:ok, incident.id}, rearm(%{state | incident: incident})}
@@ -122,8 +126,8 @@ defmodule Healer.Incident.Case do
 
   # One signal the database refuses is that signal's error, never the end of
   # the incident (or, repeated, of the healer).
-  defp safe_store(incident, signal) do
-    store(incident, signal)
+  defp safe_store(incident, signal, sender) do
+    store(incident, signal, sender)
   rescue
     e -> {:error, {:store_failed, e.__struct__}}
   end
@@ -141,13 +145,14 @@ defmodule Healer.Incident.Case do
     at |> usec() |> then(&if(DateTime.compare(&1, latest) == :gt, do: usec(latest), else: &1))
   end
 
-  defp store(incident, s) do
+  defp store(incident, s, sender) do
     now = DateTime.utc_now()
 
     row = %{
       id: Ecto.UUID.generate(),
       incident_id: incident.id,
       signal_id: s.id,
+      sender: sender,
       patient: to_string(s.patient),
       kind: Atom.to_string(s.kind),
       source: to_string(s.source),
@@ -163,7 +168,7 @@ defmodule Healer.Incident.Case do
     # insert_all reports how many rows went in: 0 means this signal was a redelivery.
     case Repo.insert_all(SignalEvent, [row],
            on_conflict: :nothing,
-           conflict_target: [:patient, :signal_id]
+           conflict_target: [:patient, :sender, :signal_id]
          ) do
       {0, _} ->
         {:ok, :duplicate, incident}

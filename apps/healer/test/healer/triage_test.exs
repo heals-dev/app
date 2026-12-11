@@ -39,6 +39,18 @@ defmodule Healer.TriageTest do
     assert length(Enum.uniq([base, subject, source, kind, other])) == 5
   end
 
+  test "one sender can't claim another sender's signal id", %{patient: p} do
+    s = %{signal(p) | id: "am-fingerprint-startsAt"}
+    {:ok, id} = Triage.ingest(%{s | severity: :info}, "ingest:token-1")
+    {:ok, ^id} = Triage.ingest(s, "ingest:token-2")
+    # Each sender's own redelivery is still ignored.
+    {:ok, ^id} = Triage.ingest(s, "ingest:token-2")
+
+    assert Incidents.get(id).signal_count == 2
+    assert Incidents.get(id).severity == "error"
+    assert length(Incidents.signals(id)) == 2
+  end
+
   test "a redelivered signal is stored once", %{patient: p} do
     s = signal(p)
     {:ok, id} = Triage.ingest(s)

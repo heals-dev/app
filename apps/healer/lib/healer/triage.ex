@@ -177,7 +177,7 @@ defmodule Healer.Triage do
   defp ingest(key, signal, principal, attempts) do
     with {:ok, pid} <- incident_for(key, signal, principal) do
       try do
-        Case.record(pid, signal)
+        Case.record(pid, signal, principal)
       catch
         :exit, {reason, _} = exit ->
           if gone?(reason) do
