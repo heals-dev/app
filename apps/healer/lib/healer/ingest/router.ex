@@ -61,10 +61,14 @@ defmodule Healer.Ingest.Router do
   @impl Plug.ErrorHandler
   def handle_errors(conn, _error), do: send_resp(conn, conn.status, "bad request")
 
-  # OTLP reads its own body (protobuf or JSON, maybe gzip); the rest is JSON.
+  # Only the Alertmanager route has a JSON body to parse; OTLP reads its own
+  # (protobuf or JSON, maybe gzip). Nothing else is read: /healthz skips the
+  # token check and the rate limit, so its body must never be read or decoded.
   @doc false
-  def parse(%{path_info: ["v1" | _]} = conn, _opts), do: conn
-  def parse(conn, _opts), do: Plug.Parsers.call(conn, @parsers)
+  def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts),
+    do: Plug.Parsers.call(conn, @parsers)
+
+  def parse(conn, _opts), do: conn
 
   @doc false
   def authorize(%{request_path: "/healthz"} = conn, _opts), do: conn

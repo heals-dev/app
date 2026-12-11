@@ -108,6 +108,21 @@ defmodule Healer.Ingest.RouterTest do
     assert (conn(:get, "/healthz") |> Router.call([])).status == 200
   end
 
+  test "/healthz never reads or decodes a body, without a token or a rate limit" do
+    with_token("s3cret-0123456789abcdef0123456789abcdef")
+
+    for method <- [:get, :post, :put] do
+      # A body that would fail to decode: if it were parsed, this would be 400.
+      conn =
+        conn(method, "/healthz", "{not json")
+        |> put_req_header("content-type", "application/json")
+        |> Router.call(Router.init([]))
+
+      assert conn.status == if(method == :get, do: 200, else: 404)
+      assert %Plug.Conn.Unfetched{} = conn.body_params
+    end
+  end
+
   defp with_ingest(opts) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
     Application.put_env(:healer, :http_ingest, Keyword.merge(cfg, opts))
