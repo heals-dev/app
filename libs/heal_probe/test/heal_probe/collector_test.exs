@@ -183,6 +183,27 @@ defmodule HealProbe.CollectorTest do
       assert :ignore = Signals.from_log_event(%{msg: {:report, :weird}, meta: %{}}, "p")
     end
 
+    test "names and reasons are cut by bytes, not graphemes" do
+      # One grapheme each: a base character and combining marks. An atom holds
+      # at most 255 characters, which is 509 bytes here.
+      atom = String.to_atom("a" <> String.duplicate("\u0301", 254))
+      big = "a" <> String.duplicate("\u0301", 10_000)
+
+      event = %{
+        msg:
+          {:report,
+           %{
+             label: {:supervisor, :child_terminated},
+             report: [supervisor: {:local, S}, reason: atom, offender: [id: {big}]]
+           }},
+        meta: %{}
+      }
+
+      assert {:ok, s} = Signals.from_log_event(event, "p")
+      assert byte_size(s.source) <= 100 and String.valid?(s.source)
+      assert byte_size(s.data.reason) <= 200 and String.valid?(s.data.reason)
+    end
+
     test "a supervisor shutting down for another reason is not a give-up" do
       event = %{
         msg:

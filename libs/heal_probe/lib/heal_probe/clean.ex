@@ -5,12 +5,15 @@ defmodule HealProbe.Clean do
   Protobuf strings must be valid UTF-8: one signal with bad bytes would make
   every batch it sits in fail to encode, and the link would reconnect forever.
   So every string a signal carries (source, subject, data keys and values) is
-  made valid UTF-8, bad bytes becoming U+FFFD, and cut to a bounded length.
+  made valid UTF-8, bad bytes becoming U+FFFD, and cut to a bounded number
+  of bytes.
   Data is cut to a bounded depth and size; what doesn't fit is left out.
   """
 
   alias HealCore.Signal
 
+  # Bytes. Within the healer's own caps (255 for source and subject, 4096
+  # for a data string), so the healer keeps what the probe sends.
   @name_chars 200
   @max_signal_bytes 64 * 1024
   @value_chars 1_000
@@ -28,10 +31,38 @@ defmodule HealProbe.Clean do
     }
   end
 
-  @doc "A string made valid UTF-8 (bad bytes become U+FFFD) and cut to `max` characters."
-  @spec text(binary(), pos_integer()) :: String.t()
-  def text(bin, max) when is_binary(bin),
-    do: bin |> String.replace_invalid("�") |> String.slice(0, max)
+  @doc """
+  A string made valid UTF-8 (bad bytes become U+FFFD) and cut to at most
+  `max` bytes, never splitting a character.
+
+  Bytes, not characters or graphemes: one grapheme can be a base character
+  followed by any number of combining marks, so a cap in graphemes doesn't
+  bound the size. Only a prefix of `4 * max` bytes is looked at, so a huge
+  value costs no more than a short one (cleaning only grows a string). The
+  healer's `Healer.LogText.cap/2` cuts the same way.
+  """
+  @spec text(binary(), non_neg_integer()) :: String.t()
+  def text(bin, max) when is_binary(bin) and is_integer(max) and max >= 0 do
+    bin
+    |> prefix(4 * max)
+    |> String.replace_invalid("�")
+    |> cut(max)
+  end
+
+  defp prefix(bin, n) when byte_size(bin) <= n, do: bin
+  defp prefix(bin, n), do: binary_part(bin, 0, n)
+
+  # At most n bytes of valid UTF-8: back off from n over continuation bytes
+  # (10xxxxxx) to the start of the character that crosses the cut.
+  defp cut(bin, n) when byte_size(bin) <= n, do: bin
+  defp cut(bin, n), do: binary_part(bin, 0, boundary(bin, n))
+
+  defp boundary(bin, n) do
+    case :binary.at(bin, n) do
+      b when Bitwise.band(b, 0xC0) == 0x80 -> boundary(bin, n - 1)
+      _ -> n
+    end
+  end
 
   @doc """
   Whether a (cleaned) signal can go to the healer: it encodes, and is at most
@@ -49,7 +80,8 @@ defmodule HealProbe.Clean do
   @doc """
   A peer-supplied value (from the healer, or whatever answers as it) made
   safe to log: quoted and escaped like `inspect/1`, so CR/LF and other control
-  characters can't forge log lines, and bounded to about #{@name_chars} characters.
+  characters can't forge log lines, and bounded to #{@name_chars} bytes of text
+  (before escaping).
   """
   @spec quoted(term()) :: String.t()
   def quoted(bin) when is_binary(bin), do: bin |> text(@name_chars) |> inspect()
@@ -61,7 +93,7 @@ defmodule HealProbe.Clean do
   # text needs cleaning.
   defp name(a) when is_atom(a) do
     t = Atom.to_string(a)
-    if String.valid?(t) and String.length(t) <= @name_chars, do: a, else: text(t, @name_chars)
+    if String.valid?(t) and byte_size(t) <= @name_chars, do: a, else: text(t, @name_chars)
   end
 
   defp name(b) when is_binary(b), do: text(b, @name_chars)

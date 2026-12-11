@@ -355,6 +355,26 @@ defmodule HealProbe.LinkBoundsTest do
       assert depth(clean.data.deep) <= 8
     end
 
+    test "strings are cut by bytes, not graphemes, and never split a character" do
+      # One grapheme of 20 KB: a base character and combining marks.
+      big = "a" <> String.duplicate("\u0301", 10_000)
+
+      clean =
+        Clean.signal(signal(%{source: big, subject: big, data: %{big => big, "l" => [big]}}))
+
+      assert byte_size(clean.source) <= 200 and byte_size(clean.subject) <= 200
+      [key] = clean.data |> Map.keys() |> Enum.reject(&(&1 == "l"))
+      assert byte_size(key) <= 200 and String.valid?(key)
+      assert byte_size(clean.data[key]) <= 1_000 and String.valid?(clean.data[key])
+      assert Clean.sendable?(clean)
+
+      # "é" is 2 bytes, "€" 3: a cut inside one backs off to its start.
+      assert Clean.text("aé", 2) == "a"
+      assert Clean.text("a€b", 4) == "a€"
+      assert Clean.text(<<"x", 0xFF>>, 10) == "x\uFFFD"
+      assert byte_size(Clean.quoted(big)) < 1_000
+    end
+
     test "keys and values of any term become bounded text" do
       clean =
         Clean.signal(

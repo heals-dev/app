@@ -17,6 +17,7 @@ defmodule HealProbe.Signals do
   """
 
   alias HealCore.Signal
+  alias HealProbe.Clean
 
   @reason_limit 200
 
@@ -112,7 +113,7 @@ defmodule HealProbe.Signals do
   defp name(atom) when is_atom(atom) and not is_nil(atom), do: Atom.to_string(atom)
   defp name(binary) when is_binary(binary) and binary != "", do: binary
   defp name(other) when is_pid(other) or is_reference(other) or is_nil(other), do: "unnamed"
-  defp name(other), do: other |> inspect(limit: 5) |> String.slice(0, 100)
+  defp name(other), do: other |> inspect(limit: 5) |> Clean.text(100)
 
   # Only the type of a reason: data terms and exception messages can quote
   # process state or secrets, so they never leave the app. Nested reasons such
@@ -127,7 +128,7 @@ defmodule HealProbe.Signals do
 
   defp tag(_reason, _depth), do: "other"
 
-  defp limit(s), do: String.slice(s, 0, @reason_limit)
+  defp limit(s), do: Clean.text(s, @reason_limit)
 
   defp event_time(%{meta: %{time: us}}) when is_integer(us),
     do: DateTime.from_unix!(us, :microsecond)

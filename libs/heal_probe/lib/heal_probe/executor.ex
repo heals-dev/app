@@ -391,5 +391,5 @@ defmodule HealProbe.Executor do
   defp keys(%{} = pinned), do: {:ok, pinned}
   defp keys(paths) when is_list(paths), do: Keys.read_pinned(paths)
 
-  defp short(reason), do: reason |> inspect(limit: 5) |> String.slice(0, 200)
+  defp short(reason), do: reason |> inspect(limit: 5) |> HealProbe.Clean.text(200)
 end
