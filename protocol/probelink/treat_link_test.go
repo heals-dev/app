@@ -3,11 +3,14 @@ package probelink
 import (
 	"context"
 	"net"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 // treatHealer welcomes the probe, sends one treatment, and reports the Hello
@@ -77,5 +80,67 @@ func TestWithoutAnExecutorTreatmentsAreRefused(t *testing.T) {
 	l := New(testConfig("unused"))
 	if r := l.treat(context.Background(), &healsv1.SignedEnvelope{}); r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED {
 		t.Fatalf("got %v", r)
+	}
+}
+
+// Past MaxTreatments a step is refused inline (no goroutine per refusal), and
+// steps still running when the session ends never block on a gone reader.
+func TestTreatmentsAreBoundedAndNeverBlockAfterTheSession(t *testing.T) {
+	release := make(chan struct{})
+	var running atomic.Int32
+	var peak atomic.Int32
+	cfg := testConfig("unused")
+	cfg.Treat = func(_ context.Context, _ string, _ *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		n := running.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		<-release
+		running.Add(-1)
+		return &healsv1.TreatmentResult{Outcome: healsv1.Outcome_OUTCOME_APPLIED}
+	}
+	l := New(cfg)
+	sctx, cancel := context.WithCancel(context.Background())
+	results := make(chan *healsv1.TreatmentResult, 8)
+	before := runtime.NumGoroutine()
+
+	step := &healsv1.TreatmentStep{TreatmentId: "t-over", StepIndex: 3}
+	payload, _ := proto.Marshal(step)
+	for range 10 {
+		l.dispatch(sctx, &healsv1.SignedEnvelope{Payload: payload}, results)
+	}
+	if l.running() != MaxTreatments {
+		t.Fatalf("running: got %d, want %d", l.running(), MaxTreatments)
+	}
+	if g := runtime.NumGoroutine() - before; g > MaxTreatments {
+		t.Fatalf("%d goroutines for 10 requests; refusals must not start any", g)
+	}
+	for range 6 {
+		select {
+		case r := <-results:
+			if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED || r.GetTreatmentId() != "t-over" || r.GetStepIndex() != 3 {
+				t.Fatalf("refusal: %v", r)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("refusal not answered")
+		}
+	}
+
+	// The session ends with nobody reading results: the running steps finish
+	// and free their slots instead of blocking forever.
+	cancel()
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for l.running() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("slots never freed: %d running", l.running())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if peak.Load() > MaxTreatments {
+		t.Fatalf("peak %d > %d", peak.Load(), MaxTreatments)
 	}
 }

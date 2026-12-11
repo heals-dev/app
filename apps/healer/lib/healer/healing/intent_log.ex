@@ -21,8 +21,10 @@ defmodule Healer.Healing.IntentLog do
   `verify(anchor: %{seq: seq, hash: hash})`.
 
   Entries written before the key existed carry `alg: "sha384"` (unkeyed) and
-  verify with the old rule, but only as a prefix: an unkeyed entry after a
-  keyed one breaks the chain.
+  verify with the old rule, but only as a prefix, and only up to the seq set
+  in `:intent_log, legacy_unkeyed_until:` (default 0: none). Without it a
+  chain rewritten with unkeyed entries, or any other algorithm, never
+  verifies.
 
   One process appends, so the chain has a single writer.
   """
@@ -61,13 +63,14 @@ defmodule Healer.Healing.IntentLog do
   @spec verify(keyword()) :: :ok | {:error, {:broken_at, integer()} | {:anchor, integer()}}
   def verify(opts \\ []) do
     key = key!()
+    legacy = legacy_unkeyed_until()
     entries = IntentEntry |> order_by(:seq) |> Repo.all()
 
     entries
     |> Enum.reduce_while({@genesis, 0, false}, fn e, {prev, last_seq, keyed?} ->
       ok? =
-        e.seq == last_seq + 1 and e.prev_hash == prev and e.hash == hash(key, prev, e) and
-          not (keyed? and e.alg != @keyed)
+        e.seq == last_seq + 1 and e.prev_hash == prev and allowed_alg?(e, keyed?, legacy) and
+          e.hash == hash(key, prev, e)
 
       if ok?,
         do: {:cont, {e.hash, e.seq, keyed? or e.alg == @keyed}},
@@ -76,6 +79,23 @@ defmodule Healer.Healing.IntentLog do
     |> case do
       {:broken, seq} -> {:error, {:broken_at, seq}}
       _ -> anchored(entries, opts[:anchor])
+    end
+  end
+
+  # A keyed entry is always allowed. An unkeyed (legacy) entry only before
+  # any keyed one and only up to `legacy_unkeyed_until`, so a chain rewritten
+  # without the key never verifies. Any other algorithm is invalid.
+  defp allowed_alg?(%{alg: @keyed}, _keyed?, _legacy), do: true
+
+  defp allowed_alg?(%{alg: "sha384", seq: seq}, keyed?, legacy),
+    do: not keyed? and seq <= legacy
+
+  defp allowed_alg?(_entry, _keyed?, _legacy), do: false
+
+  defp legacy_unkeyed_until do
+    case Application.get_env(:healer, :intent_log, [])[:legacy_unkeyed_until] do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 0
     end
   end
 

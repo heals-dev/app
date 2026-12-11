@@ -69,6 +69,27 @@ defmodule Healer.MTLSTest do
       assert :unknown = Identity.from_der("not a certificate")
     end
 
+    test "a certificate on the deny list is denied, by URI or by serial", %{pki: pki} do
+      der = TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/checkout")[:der]
+      assert {:patient, "checkout"} = Identity.from_der(der)
+
+      with_probe_link(deny_ids: ["spiffe://heals.dev/patient/checkout"])
+      assert :denied = Identity.from_der(der)
+      refute Identity.allows?(:denied, "checkout")
+
+      serial =
+        der
+        |> :public_key.pkix_decode_cert(:plain)
+        |> elem(1)
+        |> elem(2)
+
+      with_probe_link(deny_ids: [], deny_serials: [serial])
+      assert :denied = Identity.from_der(der)
+
+      other = TestPKI.client(pki, "fine", "spiffe://heals.dev/patient/checkout")[:der]
+      assert {:patient, "checkout"} = Identity.from_der(other)
+    end
+
     test "what each identity may report for" do
       with_probe_link(multi_patient_probes: %{"k8s" => :any, "edge" => ["a", "b"]})
 

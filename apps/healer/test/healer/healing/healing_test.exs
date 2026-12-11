@@ -65,6 +65,7 @@ defmodule Healer.HealingTest do
       {HealProbe,
        patient: p,
        healer: "127.0.0.1:#{@port}",
+       insecure_loopback: true,
        healer_keys: [Signer.public_file(key_file)],
        remedies: [TestRemedies.Bump, TestRemedies.Picky, TestRemedies.Risky],
        flush_ms: 20}

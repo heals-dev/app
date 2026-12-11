@@ -115,12 +115,29 @@ or was issued before the probe's nonce store started (a restart), so a
 captured step can't be replayed after a restart. Keep the healer's
 `step_timeout_ms` at 300 s or less (default 15 s).
 
+BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
+development, loopback only); without either the link refuses to start.
+
+HTTP ingest tokens are at least 32 bytes. Without any token, ingest needs
+`HEALS_INGEST_INSECURE_LOOPBACK=1` (on in dev and test, and set by
+`tools/dev/healer.sh`), stays on loopback, and refuses requests whose `Host`
+isn't a loopback name. Ten failed tokens in a minute from one address get
+`429` for the rest of that minute.
+
+Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
+URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated. A patient has
+at most 100 incidents open and all patients together at most 5000
+(`:triage` `max_open_per_patient`, `max_open_total`); past either, signals go
+to an overflow incident that no runbook acts on.
+
 Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
 `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384
 chain), and `HEALS_DB_CA` for a database that isn't on loopback. The intent
 log is append-only in the database too; keep its head (logged on every append
 as `intent log head seq=... hash=...`) somewhere outside Postgres and check it
-with `Healer.Healing.IntentLog.verify(anchor: ...)`.
+with `Healer.Healing.IntentLog.verify(anchor: ...)`. Entries from before the key
+(`alg: "sha384"`) verify only up to `:intent_log, legacy_unkeyed_until:`
+(default 0), so a chain rewritten without the key never verifies.
 
 Ask a running app what's going on (read-only):
 

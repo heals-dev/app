@@ -221,12 +221,63 @@ defmodule Healer.Healing.UnitsTest do
       end
 
       assert seq0 == 0, "the sandboxed log starts empty"
+      put_intent_cfg(legacy_unkeyed_until: 1)
       old = legacy.(1, genesis)
       {:ok, _} = IntentLog.append(nil, "new", %{})
       assert :ok = IntentLog.verify()
       legacy.(old.seq + 2, IntentLog.head().hash)
       assert {:error, {:broken_at, seq}} = IntentLog.verify()
       assert seq == old.seq + 2
+    end
+
+    test "a chain rewritten entirely with unkeyed entries doesn't verify" do
+      genesis = :binary.copy(<<0>>, 48)
+      at = DateTime.utc_now()
+
+      Enum.reduce(1..3, genesis, fn seq, prev ->
+        canonical = Jason.encode!([seq, nil, "forged", [], DateTime.to_iso8601(at)])
+        hash = :crypto.hash(:sha384, prev <> canonical)
+
+        Repo.insert!(%IntentEntry{
+          seq: seq,
+          event: "forged",
+          data: %{},
+          at: at,
+          prev_hash: prev,
+          hash: hash,
+          alg: "sha384"
+        })
+
+        hash
+      end)
+
+      # No legacy prefix is configured: unkeyed entries are never accepted.
+      assert {:error, {:broken_at, 1}} = IntentLog.verify()
+      # Even with one allowed, the entries past it don't verify.
+      put_intent_cfg(legacy_unkeyed_until: 1)
+      assert {:error, {:broken_at, 2}} = IntentLog.verify()
+    end
+
+    test "an entry with an unknown algorithm never verifies" do
+      genesis = :binary.copy(<<0>>, 48)
+
+      Repo.insert!(%IntentEntry{
+        seq: 1,
+        event: "forged",
+        data: %{},
+        at: DateTime.utc_now(),
+        prev_hash: genesis,
+        hash: <<>>,
+        alg: "none"
+      })
+
+      assert {:error, {:broken_at, 1}} = IntentLog.verify()
+    end
+
+    defp put_intent_cfg(extra) do
+      cfg = Application.get_env(:healer, :intent_log)
+      Application.put_env(:healer, :intent_log, Keyword.merge(cfg, extra))
+      on_exit(fn -> Application.put_env(:healer, :intent_log, cfg) end)
     end
 
     test "an anchored head shows entries cut off the end" do

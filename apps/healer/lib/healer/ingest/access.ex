@@ -12,8 +12,12 @@ defmodule Healer.Ingest.Access do
         ]
 
   `token: "..."` is the short form of one token for every patient
-  (`patients: :any`). With no token at all, ingest only starts on loopback
-  (`Healer.Ingest.Transport`) and any local sender may name any patient.
+  (`patients: :any`). Tokens are at least #{32} bytes. Without any token,
+  ingest needs the explicit `insecure_loopback: true`
+  (`HEALS_INGEST_INSECURE_LOOPBACK=1`, for local development): it then only
+  starts on loopback (`Healer.Ingest.Transport`), any local sender may name
+  any patient, and requests must name a loopback host (`Host:`), so a web
+  page can't reach it through DNS rebinding.
 
   The probe-only kinds `crash` and `supervisor_gave_up` are what runbooks
   act on fastest, and a probe reports them for its own patient. Ingest may not
@@ -29,6 +33,7 @@ defmodule Healer.Ingest.Access do
 
   @probe_kinds [:crash, :supervisor_gave_up]
   @default_max_signals 500
+  @min_token_bytes 32
 
   @typedoc "What one sender may do."
   @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean()}
@@ -61,22 +66,42 @@ defmodule Healer.Ingest.Access do
   @spec validate(keyword()) :: :ok | {:error, String.t()}
   def validate(cfg) do
     Enum.reduce_while(tokens(cfg), :ok, fn e, :ok ->
-      cond do
-        not is_binary(e.token) or e.token == "" ->
-          {:halt, {:error, "HTTP ingest token is empty: set a token or remove it"}}
-
-        e.patients != :any and
-            not (is_list(e.patients) and e.patients != [] and
-                     Enum.all?(e.patients, &(is_binary(&1) and &1 != ""))) ->
-          {:halt, {:error, "HTTP ingest token patients must be :any or a list of patient names"}}
-
-        true ->
-          {:cont, :ok}
+      case check(e) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
       end
     end)
   rescue
     e in ArgumentError -> {:error, Exception.message(e)}
   end
+
+  defp check(e) do
+    cond do
+      not is_binary(e.token) or e.token == "" ->
+        {:error, "HTTP ingest token is empty: set a token or remove it"}
+
+      byte_size(e.token) < @min_token_bytes ->
+        {:error,
+         "HTTP ingest token is shorter than #{@min_token_bytes} bytes: use a long random token"}
+
+      not patients?(e.patients) ->
+        {:error, "HTTP ingest token patients must be :any or a list of patient names"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp patients?(:any), do: true
+
+  defp patients?(list) when is_list(list) and list != [],
+    do: Enum.all?(list, &(is_binary(&1) and &1 != ""))
+
+  defp patients?(_), do: false
+
+  @doc "Whether tokenless loopback ingest was explicitly allowed."
+  @spec insecure_loopback?(keyword()) :: boolean()
+  def insecure_loopback?(cfg), do: cfg[:insecure_loopback] == true
 
   @doc "Whether this config has any token."
   @spec tokens?(keyword()) :: boolean()
@@ -90,7 +115,9 @@ defmodule Healer.Ingest.Access do
   def grant(cfg, bearer) do
     case tokens(cfg) do
       [] ->
-        {:ok, %{patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}}
+        if insecure_loopback?(cfg),
+          do: {:ok, %{patients: :any, probe_kinds: cfg[:allow_probe_kinds] == true}},
+          else: :error
 
       _ when bearer == "" ->
         :error

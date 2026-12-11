@@ -27,6 +27,7 @@ defmodule Healer.Application do
     children =
       [
         Healer.Repo,
+        Healer.Ingest.Throttle,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
@@ -34,6 +35,7 @@ defmodule Healer.Application do
         Healer.Healing.IntentLog,
         {Registry, keys: :unique, name: Healer.TreatmentRegistry},
         {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
+        Healer.Healing.Pending,
         Healer.Healing,
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}

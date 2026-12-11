@@ -15,6 +15,13 @@ defmodule Healer.Triage do
   one overflow incident for the patient (source `heals.overflow`, which no
   runbook matches), so a flood of distinct signals can't start unbounded
   processes. The signals keep their own kind, so health still sees them.
+
+  All patients together have at most `max_open_total` incidents open (default
+  5000), so made-up patient names can't start unbounded processes either. Past
+  that, signals go to one global overflow incident (patient `heals.overflow`);
+  each signal is still stored under its own patient. Opening an incident is
+  serialised (count, decide, start under one lock), so concurrent senders
+  can't overrun either cap.
   """
 
   require Logger
@@ -40,17 +47,30 @@ defmodule Healer.Triage do
   end
 
   @overflow "heals-overflow"
+  @global_overflow_patient "heals.overflow"
   @default_max_open 100
+  @default_max_total 5_000
 
-  # The incident a new fingerprint opens: its own, or the overflow one.
+  # The incident a new fingerprint opens: its own, the patient's overflow, or
+  # the global overflow. Called with the open lock held.
   defp route({patient, _fp} = key, signal) do
-    max = Application.fetch_env!(:healer, :triage)[:max_open_per_patient] || @default_max_open
+    cfg = Application.fetch_env!(:healer, :triage)
+    max = cfg[:max_open_per_patient] || @default_max_open
+    total = cfg[:max_open_total] || @default_max_total
+    open_total = Registry.count(Healer.IncidentRegistry)
+    overflowed = %{signal | source: "heals.overflow", subject: nil}
 
-    if open_count(patient) < max do
-      {key, signal}
-    else
-      Logger.warning("triage: #{patient} has #{max} open incidents; signal goes to overflow")
-      {{patient, @overflow}, %{signal | source: "heals.overflow", subject: nil}}
+    cond do
+      open_total >= total ->
+        Logger.warning("triage: #{total} incidents open; signal goes to the global overflow")
+        {{@global_overflow_patient, @overflow}, overflowed}
+
+      open_count(patient) < max ->
+        {key, signal}
+
+      true ->
+        Logger.warning("triage: #{patient} has #{max} open incidents; signal goes to overflow")
+        {{patient, @overflow}, overflowed}
     end
   end
 
@@ -151,12 +171,13 @@ defmodule Healer.Triage do
         {:ok, pid}
 
       [] ->
-        {key, opener} = route(key, signal)
-        open(key, opener)
+        # Count, decide and start under one lock, so concurrent senders can't
+        # each see room under a cap and all start an incident.
+        :global.trans({{__MODULE__, :open}, self()}, fn -> open(route(key, signal)) end, [node()])
     end
   end
 
-  defp open(key, opener) do
+  defp open({key, opener}) do
     case Registry.lookup(Healer.IncidentRegistry, key) do
       [{pid, _}] ->
         {:ok, pid}

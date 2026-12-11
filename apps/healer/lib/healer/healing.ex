@@ -58,20 +58,54 @@ defmodule Healer.Healing do
     t |> Ecto.Changeset.change(steps: steps) |> Repo.update!()
   end
 
+  @pending Healer.Healing.Pending
+
   @impl true
   def init(:ok) do
+    # Entries left by a previous run of this process lost their messages.
+    :ets.delete_all_objects(@pending)
     interrupt_leftovers()
-    :telemetry.attach_many({__MODULE__, self()}, @events, &__MODULE__.handle_event/4, self())
+    # One handler, whatever the number of restarts: a handler left by a dead
+    # process would take an incident's pending slot and cast into the void.
+    :telemetry.detach({__MODULE__, :incidents})
+
+    :telemetry.attach_many(
+      {__MODULE__, :incidents},
+      @events,
+      &__MODULE__.handle_event/4,
+      __MODULE__
+    )
+
     {:ok, %{}}
   end
 
+  # Coalescing: each signal updates its incident, but the healer only needs
+  # the latest state of each. The newest incident waits in @pending, and only
+  # the first update while none is waiting sends a message, so a flood of
+  # signals queues at most one message per open incident.
   @doc false
-  def handle_event(_event, _measurements, %{incident: incident}, pid) do
-    if Application.fetch_env!(:healer, :healing)[:enabled],
-      do: GenServer.cast(pid, {:incident, incident})
+  def handle_event(_event, _measurements, %{incident: incident}, server) do
+    if Application.fetch_env!(:healer, :healing)[:enabled] do
+      if :ets.insert_new(@pending, {incident.id, incident}),
+        do: GenServer.cast(server, {:incident_id, incident.id}),
+        else: :ets.insert(@pending, {incident.id, incident})
+    end
+  rescue
+    ArgumentError -> :ok
   end
 
+  @doc false
+  @spec pending() :: non_neg_integer()
+  def pending, do: :ets.info(@pending, :size)
+
   @impl true
+  def handle_cast({:incident_id, id}, s) do
+    case :ets.take(@pending, id) do
+      [{^id, incident}] -> handle_cast({:incident, incident}, s)
+      [] -> {:noreply, s}
+    end
+  end
+
   def handle_cast({:incident, %Incident{status: "open"} = incident}, s) do
     consider(incident)
     {:noreply, s}

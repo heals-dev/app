@@ -2,12 +2,21 @@ defmodule Healer.Ingest.RouterTest do
   use Healer.DataCase, async: false
 
   import Plug.Conn
-  import Plug.Test
+  import Plug.Test, except: [conn: 2, conn: 3]
 
   alias Healer.Incidents
-  alias Healer.Ingest.Router
+  alias Healer.Ingest.{Router, Throttle}
 
   @moduletag :capture_log
+
+  # Tokenless ingest answers only requests naming a loopback host.
+  defp conn(method, path, body \\ nil),
+    do: %{Plug.Test.conn(method, path, body) | host: "localhost"}
+
+  setup do
+    Throttle.reset()
+    on_exit(&Throttle.reset/0)
+  end
 
   defp alert(patient) do
     %{
@@ -83,7 +92,7 @@ defmodule Healer.Ingest.RouterTest do
   end
 
   test "with a token configured, ingest needs it; health checks don't", %{patient: p} do
-    with_token("s3cret")
+    with_token("s3cret-0123456789abcdef0123456789abcdef")
     body = %{"alerts" => [alert(p)]}
 
     assert post_json("/ingest/alertmanager", body).status == 401
@@ -91,7 +100,9 @@ defmodule Healer.Ingest.RouterTest do
     assert post_json("/ingest/alertmanager", body, [{"authorization", "Bearer wrong"}]).status ==
              401
 
-    assert post_json("/ingest/alertmanager", body, [{"authorization", "Bearer s3cret"}]).status ==
+    assert post_json("/ingest/alertmanager", body, [
+             {"authorization", "Bearer s3cret-0123456789abcdef0123456789abcdef"}
+           ]).status ==
              200
 
     assert (conn(:get, "/healthz") |> Router.call([])).status == 200
@@ -109,17 +120,26 @@ defmodule Healer.Ingest.RouterTest do
     other = p <> "-other"
 
     with_ingest(
-      tokens: [%{token: "for-p", patients: [p]}, %{token: "for-other", patients: [other]}]
+      tokens: [
+        %{token: "for-p-0123456789abcdef0123456789abcdef", patients: [p]},
+        %{token: "for-other-0123456789abcdef0123456789abcdef", patients: [other]}
+      ]
     )
 
     body = %{"alerts" => [alert(p), alert(other)]}
 
-    conn = post_json("/ingest/alertmanager", body, bearer("for-p"))
+    conn =
+      post_json("/ingest/alertmanager", body, bearer("for-p-0123456789abcdef0123456789abcdef"))
+
     assert %{"accepted" => 1, "rejected" => 1} = Jason.decode!(conn.resp_body)
     assert [_] = Incidents.for_patient(p)
     assert [] = Incidents.for_patient(other)
 
-    assert post_json("/ingest/alertmanager", body, bearer("nope")).status == 401
+    assert post_json(
+             "/ingest/alertmanager",
+             body,
+             bearer("nope-0123456789abcdef0123456789abcdef")
+           ).status == 401
   end
 
   test "ingest can't send probe-only kinds unless the token allows them", %{patient: p} do
@@ -129,16 +149,28 @@ defmodule Healer.Ingest.RouterTest do
 
     with_ingest(
       tokens: [
-        %{token: "plain", patients: :any},
-        %{token: "probe", patients: [p], probe_kinds: true}
+        %{token: "plain-0123456789abcdef0123456789abcdef", patients: :any},
+        %{token: "probe-0123456789abcdef0123456789abcdef", patients: [p], probe_kinds: true}
       ]
     )
 
-    conn = post_json("/ingest/alertmanager", %{"alerts" => [crash, gave_up]}, bearer("plain"))
+    conn =
+      post_json(
+        "/ingest/alertmanager",
+        %{"alerts" => [crash, gave_up]},
+        bearer("plain-0123456789abcdef0123456789abcdef")
+      )
+
     assert %{"accepted" => 0, "rejected" => 2} = Jason.decode!(conn.resp_body)
     assert [] = Incidents.for_patient(p)
 
-    conn = post_json("/ingest/alertmanager", %{"alerts" => [crash]}, bearer("probe"))
+    conn =
+      post_json(
+        "/ingest/alertmanager",
+        %{"alerts" => [crash]},
+        bearer("probe-0123456789abcdef0123456789abcdef")
+      )
+
     assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
   end
 
@@ -153,7 +185,7 @@ defmodule Healer.Ingest.RouterTest do
   end
 
   test "an empty bearer never matches", %{patient: p} do
-    with_ingest(tokens: [%{token: "t", patients: :any}])
+    with_ingest(tokens: [%{token: "t-0123456789abcdef0123456789abcdef", patients: :any}])
 
     conn =
       post_json("/ingest/alertmanager", %{"alerts" => [alert(p)]}, [{"authorization", "Bearer "}])
@@ -212,5 +244,50 @@ defmodule Healer.Ingest.RouterTest do
     :sys.resume(pid)
 
     assert Jason.decode!(conn.resp_body) == %{"accepted" => 1, "rejected" => 1, "skipped" => 0}
+  end
+
+  test "tokenless ingest refuses a request naming another host (DNS rebinding)", %{patient: p} do
+    conn =
+      %{
+        Plug.Test.conn(:post, "/ingest/alertmanager", Jason.encode!(%{"alerts" => [alert(p)]}))
+        | host: "evil.example"
+      }
+      |> put_req_header("content-type", "application/json")
+      |> Router.call(Router.init([]))
+
+    assert conn.status == 403
+    assert Incidents.for_patient(p) == []
+
+    for host <- ["localhost", "127.0.0.1", "127.8.8.8", "::1", "[::1]"],
+        do: assert(Router.loopback_host?(host), host)
+
+    for host <- ["evil.example", "localhost.evil", "10.0.0.1", "", nil],
+        do: refute(Router.loopback_host?(host), inspect(host))
+  end
+
+  test "without a token and without the opt-in, ingest refuses every request", %{patient: p} do
+    with_ingest(insecure_loopback: false)
+    assert post_json("/ingest/alertmanager", %{"alerts" => [alert(p)]}).status == 401
+  end
+
+  test "repeated wrong tokens from one address get 429, others are unaffected", %{patient: p} do
+    with_token("right#{String.duplicate("x", 32)}")
+    body = %{"alerts" => [alert(p)]}
+
+    for _ <- 1..10,
+        do: assert(post_json("/ingest/alertmanager", body, bearer("wrong")).status == 401)
+
+    assert post_json("/ingest/alertmanager", body, bearer("wrong")).status == 429
+    # Blocked even with the right token, until the minute is up.
+    assert post_json("/ingest/alertmanager", body, bearer("right#{String.duplicate("x", 32)}")).status ==
+             429
+
+    other =
+      %{conn(:post, "/ingest/alertmanager", Jason.encode!(body)) | remote_ip: {127, 0, 0, 2}}
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("authorization", "Bearer right#{String.duplicate("x", 32)}")
+      |> Router.call(Router.init([]))
+
+    assert other.status == 200
   end
 end

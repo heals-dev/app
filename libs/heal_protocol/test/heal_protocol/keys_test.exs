@@ -24,6 +24,23 @@ defmodule HealProtocol.KeysTest do
     assert {:ok, %TreatmentStep{treatment_id: "t"}} = Envelope.verify(envelope, pinned)
   end
 
+  test "an existing world-readable private file is restricted before the key goes in",
+       %{priv: priv, pub: pub} do
+    File.mkdir_p!(Path.dirname(priv))
+    File.write!(priv, "old")
+    File.chmod!(priv, 0o644)
+    assert :ok = Keys.generate(priv, pub, "healer-2")
+    assert {:ok, %{mode: mode}} = File.stat(priv)
+    assert Bitwise.band(mode, 0o077) == 0
+    assert {:ok, {"healer-2", _}} = Keys.read_private(priv)
+  end
+
+  test "a private file in a directory that can't be written is an error", %{pub: pub} do
+    assert {:error, _} = Keys.generate("/proc/heals-no/healer.key.json", pub, "k")
+  rescue
+    File.Error -> :ok
+  end
+
   test "bad files are errors, not keys", %{pub: pub} do
     File.mkdir_p!(Path.dirname(pub))
     File.write!(pub, ~s({"key_id": "k", "algorithm": "rot13", "public": "AA=="}))

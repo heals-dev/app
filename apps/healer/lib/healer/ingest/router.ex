@@ -21,13 +21,13 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
-  alias Healer.Ingest.{Access, Alertmanager, Body, OTLP, OTLPProto}
+  alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
   @parsers Plug.Parsers.init(
              parsers: [:json],
              pass: ["*/*"],
-             json_decoder: Jason,
+             json_decoder: {Healer.Ingest.Limits, :decode!, []},
              length: 4_000_000
            )
 
@@ -70,11 +70,42 @@ defmodule Healer.Ingest.Router do
   def authorize(%{request_path: "/healthz"} = conn, _opts), do: conn
 
   def authorize(conn, _opts) do
-    case Access.grant(Application.fetch_env!(:healer, :http_ingest), bearer(conn)) do
-      {:ok, grant} -> assign(conn, :ingest_grant, grant)
-      :error -> conn |> send_resp(401, "unauthorized") |> halt()
+    cfg = Application.fetch_env!(:healer, :http_ingest)
+    peer = conn.remote_ip
+
+    cond do
+      Throttle.blocked?(peer) ->
+        conn |> send_resp(429, "too many failed attempts") |> halt()
+
+      not Access.tokens?(cfg) and not loopback_host?(conn.host) ->
+        # Tokenless ingest is for this machine only: a request naming another
+        # host (DNS rebinding from a browser) is refused.
+        conn |> send_resp(403, "forbidden") |> halt()
+
+      true ->
+        case Access.grant(cfg, bearer(conn)) do
+          {:ok, grant} ->
+            assign(conn, :ingest_grant, grant)
+
+          :error ->
+            Throttle.failed(peer)
+            conn |> send_resp(401, "unauthorized") |> halt()
+        end
     end
   end
+
+  @doc false
+  @spec loopback_host?(String.t()) :: boolean()
+  def loopback_host?(host) when host in ["localhost", "::1", "[::1]"], do: true
+
+  def loopback_host?(host) when is_binary(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      _ -> false
+    end
+  end
+
+  def loopback_host?(_), do: false
 
   # Only the signals this sender may send; the rest count as rejected.
   defp record(conn, signals) do
@@ -93,7 +124,7 @@ defmodule Healer.Ingest.Router do
 
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
-         {:ok, body, conn} <- Body.read(conn),
+         {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
          {:ok, export} <- otlp_decode(encoding, kind, body) do
       {signals, skipped} = apply(OTLP, kind, [export])
       {accepted, rejected} = record(conn, signals)
@@ -121,16 +152,25 @@ defmodule Healer.Ingest.Router do
     end
   end
 
+  defp max_inflated,
+    do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000
+
+  # Counted on the wire before anything is built (Healer.Ingest.Limits).
   defp otlp_decode(:protobuf, kind, body) do
-    case OTLPProto.decode(kind, body) do
-      {:ok, export} -> {:ok, export}
+    with :ok <- Limits.check_otlp(body),
+         {:ok, export} <- OTLPProto.decode(kind, body) do
+      {:ok, export}
+    else
+      {:error, why} -> {:error, 413, why}
       :error -> {:error, 400, "not an OTLP export request"}
     end
   end
 
   defp otlp_decode(:json, _kind, body) do
-    case Jason.decode(body) do
+    case Limits.decode_json(body) do
       {:ok, export} when is_map(export) -> {:ok, export}
+      {:error, "invalid JSON"} -> {:error, 400, "invalid JSON"}
+      {:error, why} -> {:error, 413, why}
       _ -> {:error, 400, "invalid JSON"}
     end
   end

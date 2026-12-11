@@ -2,14 +2,15 @@ defmodule Healer.Ingest.Body do
   @moduledoc """
   Reads an ingest request body: at most #{4_000_000} bytes on the wire, and,
   when it's gzip-compressed (`Content-Encoding: gzip`, common for OTLP
-  exporters), at most #{16_000_000} bytes once inflated. Inflating stops at
+  exporters), at most #{4_000_000} bytes once inflated (`:http_ingest`
+  `max_inflated_bytes`). Inflating stops at
   the limit, so a small compressed body can't expand into gigabytes.
   """
 
   import Plug.Conn
 
   @max_wire 4_000_000
-  @max_inflated 16_000_000
+  @max_inflated 4_000_000
 
   @spec read(Plug.Conn.t()) ::
           {:ok, binary(), Plug.Conn.t()} | {:error, 413 | 415 | 400, String.t(), Plug.Conn.t()}

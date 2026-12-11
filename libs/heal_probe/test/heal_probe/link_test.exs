@@ -118,6 +118,7 @@ defmodule HealProbe.LinkTest do
        [
          patient: "link-test",
          healer: "127.0.0.1:#{@port}",
+         insecure_loopback: true,
          remedies: [HealProbe.Remedy.RestartChild],
          flush_ms: 20
        ] ++ extra}
@@ -408,6 +409,24 @@ defmodule HealProbe.LinkTest do
     Process.flag(:trap_exit, true)
 
     assert {:error, {:plaintext_needs_loopback, "healer.example:7443"}} =
-             GenServer.start_link(HealProbe.Link, healer: "healer.example:7443", patient: "p")
+             GenServer.start_link(HealProbe.Link,
+               healer: "healer.example:7443",
+               patient: "p",
+               insecure_loopback: true
+             )
+  end
+
+  test "plaintext to a loopback healer needs the explicit insecure_loopback opt-in" do
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:plaintext_needs_opt_in, "127.0.0.1:7443"}} =
+             GenServer.start_link(HealProbe.Link, healer: "127.0.0.1:7443", patient: "p")
+
+    assert {:error, {:plaintext_needs_opt_in, "127.0.0.1:7443"}} =
+             GenServer.start_link(HealProbe.Link,
+               healer: "127.0.0.1:7443",
+               patient: "p",
+               insecure_loopback: "yes"
+             )
   end
 end

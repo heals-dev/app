@@ -60,7 +60,7 @@ defmodule HealProbe.Supervisor do
         [
           {HealProbe.Link,
            [healer: healer, patient: patient, tls: Keyword.get(opts, :tls)] ++
-             Keyword.take(opts, [:max_pending])}
+             Keyword.take(opts, [:max_pending, :insecure_loopback])}
         ]
     end
   end

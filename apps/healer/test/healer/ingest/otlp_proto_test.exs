@@ -6,7 +6,7 @@ defmodule Healer.Ingest.OTLPProtoTest do
   import Plug.Test
 
   alias Healer.Incidents
-  alias Healer.Ingest.{Body, OTLP, OTLPProto, Router}
+  alias Healer.Ingest.{Body, Limits, OTLP, OTLPProto, Router}
 
   alias Opentelemetry.Proto.Collector.Logs.V1.{
     ExportLogsServiceRequest,
@@ -71,7 +71,9 @@ defmodule Healer.Ingest.OTLPProtoTest do
 
   defp post(path, body, headers) do
     headers
-    |> Enum.reduce(conn(:post, path, body), fn {k, v}, c -> put_req_header(c, k, v) end)
+    |> Enum.reduce(%{conn(:post, path, body) | host: "localhost"}, fn {k, v}, c ->
+      put_req_header(c, k, v)
+    end)
     |> Router.call([])
   end
 
@@ -149,6 +151,79 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert Body.gunzip("not gzip", 100) == :error
     truncated = binary_part(:zlib.gzip("hello world"), 0, 12)
     assert Body.gunzip(truncated, 100) == :error
+  end
+
+  test "the inflate limit is 4 MB: a gzip body just over it is refused" do
+    bomb = :zlib.gzip(:binary.copy(<<0>>, 4_100_000))
+    assert byte_size(bomb) < 50_000
+    conn = proto("/v1/logs", bomb, [{"content-encoding", "gzip"}])
+    assert conn.status == 413
+    assert conn.resp_body =~ "4000000 bytes once inflated"
+  end
+
+  test "an OTLP protobuf with too many records is refused before it is decoded", %{patient: p} do
+    record = %LogRecord{
+      severity_number: :SEVERITY_NUMBER_ERROR,
+      body: %AnyValue{value: {:string_value, "x"}}
+    }
+
+    many = %ExportLogsServiceRequest{
+      resource_logs: [
+        %ResourceLogs{
+          resource: resource(p),
+          scope_logs: [%ScopeLogs{log_records: List.duplicate(record, 10_001)}]
+        }
+      ]
+    }
+
+    body = :zlib.gzip(ExportLogsServiceRequest.encode(many))
+    conn = proto("/v1/logs", body, [{"content-encoding", "gzip"}])
+    assert conn.status == 413
+    assert conn.resp_body =~ "more than 10000 items"
+    assert Incidents.for_patient(p) == []
+
+    assert :ok = Limits.check_otlp(ExportLogsServiceRequest.encode(logs(p)))
+    assert :error = Limits.check_otlp(<<0xFF, 0xFF, 0xFF>>)
+  end
+
+  test "deeply nested or huge JSON is refused before it is decoded" do
+    deep = String.duplicate("[", 33) <> String.duplicate("]", 33)
+
+    conn =
+      post("/v1/logs", :zlib.gzip(~s({"resourceLogs": #{deep}})), [
+        {"content-type", "application/json"},
+        {"content-encoding", "gzip"}
+      ])
+
+    assert conn.status == 413
+    assert conn.resp_body =~ "nested deeper than 32"
+
+    wide = "[" <> Enum.join(List.duplicate("0", 100_001), ",") <> "]"
+
+    conn =
+      post("/v1/traces", ~s({"resourceSpans": #{wide}}), [{"content-type", "application/json"}])
+
+    assert conn.status == 413
+    assert conn.resp_body =~ "more than 100000 values"
+
+    # Brackets inside strings don't count, escapes are skipped.
+    assert :ok = Limits.check_json(~s({"a": "[[[[\\"]]]]"}), 2, 10)
+    assert {:error, _} = Limits.check_json("[[[", 2, 10)
+
+    # Alertmanager (Plug.Parsers) uses the same bounds: a deep body is a 400.
+    alert =
+      conn(:post, "/ingest/alertmanager", ~s({"alerts": #{deep}}))
+      |> Map.put(:host, "localhost")
+      |> put_req_header("content-type", "application/json")
+
+    assert catch_status(alert) == 400
+  end
+
+  # Plug.ErrorHandler answers, then re-raises for the server to log.
+  defp catch_status(conn) do
+    Router.call(conn, []).status
+  rescue
+    e -> Plug.Exception.status(e)
   end
 
   test "bad bodies and encodings are refused" do

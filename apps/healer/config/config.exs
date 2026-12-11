@@ -46,7 +46,12 @@ config :healer, :http_ingest,
   # crash and supervisor_gave_up are probe kinds; ingest may send them only
   # when this (or a token's probe_kinds: true) says so.
   allow_probe_kinds: false,
+  # Without any token, ingest needs this explicit opt-in (loopback only, for
+  # local development; HEALS_INGEST_INSECURE_LOOPBACK=1).
+  insecure_loopback: config_env() in [:dev, :test],
   max_signals: 500,
+  # A gzip body is inflated to at most this many bytes.
+  max_inflated_bytes: 4_000_000,
   start: config_env() != :test
 
 config :healer, :triage,
@@ -55,6 +60,8 @@ config :healer, :triage,
   # Past this many open incidents a patient's new fingerprints share one
   # overflow incident (Healer.Triage).
   max_open_per_patient: 100,
+  # All patients together; past it signals share one global overflow incident.
+  max_open_total: 5_000,
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,

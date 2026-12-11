@@ -24,6 +24,7 @@ defmodule PatientZero.Application do
         {HealProbe,
          patient: "patient_zero",
          healer: Application.get_env(:patient_zero, :healer),
+         insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
          healer_keys: healer_keys(),
          remedies: [HealProbe.Remedy.RestartChild, PatientZero.Remedy.QuarantineMessage],
          telemetry: [

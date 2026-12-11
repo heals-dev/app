@@ -19,7 +19,13 @@ defmodule HealProbe.Link do
 
   With `tls: [certfile:, keyfile:, cacertfile:]` the link uses mutual TLS: the
   certificate names this probe's patient, and the CA pins the healer. Without
-  it the link is plaintext, which the healer only accepts on loopback.
+  TLS nothing proves the healer is the healer, so plaintext needs an explicit
+  `insecure_loopback: true` and a loopback healer address (local development);
+  otherwise the link refuses to start.
+
+  Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
+  at once, at most #{60} queries a minute, and refusals are logged at most
+  #{10} times a minute (the rest are counted in the next log line).
   """
   use GenServer
 
@@ -36,6 +42,9 @@ defmodule HealProbe.Link do
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
+  @max_queries_per_minute 60
+  @max_refusal_logs_per_minute 10
+  @minute_ms 60_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -62,10 +71,11 @@ defmodule HealProbe.Link do
     addr = Keyword.fetch!(opts, :healer)
     tls = Keyword.get(opts, :tls)
 
-    if tls == nil and not loopback?(addr) do
-      {:stop, {:plaintext_needs_loopback, addr}}
-    else
-      start(opts, addr, tls)
+    cond do
+      tls != nil -> start(opts, addr, tls)
+      not loopback?(addr) -> {:stop, {:plaintext_needs_loopback, addr}}
+      Keyword.get(opts, :insecure_loopback) != true -> {:stop, {:plaintext_needs_opt_in, addr}}
+      true -> start(opts, addr, tls)
     end
   end
 
@@ -84,6 +94,12 @@ defmodule HealProbe.Link do
        reader: nil,
        session_id: nil,
        heartbeat_ms: @default_heartbeat_ms,
+       # One heartbeat timer per link: the tag of the current session's chain.
+       heartbeat_tag: nil,
+       heartbeat_timer: nil,
+       query_times: [],
+       refusal_logs: [],
+       refusals_unlogged: 0,
        queries: %{},
        treatments: MapSet.new(),
        backoff: @min_backoff,
@@ -147,10 +163,11 @@ defmodule HealProbe.Link do
 
   def handle_info({:reply, {:welcome, w}}, s) do
     hb = heartbeat_ms(w.heartbeat_seconds)
-    Process.send_after(self(), :heartbeat, hb)
 
     s = %{
-      s
+      (s
+       |> cancel_heartbeat()
+       |> schedule_heartbeat(make_ref(), hb))
       | status: :ready,
         session_id: w.session_id,
         heartbeat_ms: hb,
@@ -191,7 +208,14 @@ defmodule HealProbe.Link do
         {:noreply, answer(s, q.query_id, {:error, "busy"})}
 
       true ->
-        start_query(s, q)
+        now = System.monotonic_time(:millisecond)
+        recent = Enum.filter(s.query_times, &(now - &1 < @minute_ms))
+
+        if length(recent) >= @max_queries_per_minute do
+          {:noreply, answer(%{s | query_times: recent}, q.query_id, {:error, "rate limited"})}
+        else
+          start_query(%{s | query_times: [now | recent]}, q)
+        end
     end
   end
 
@@ -199,10 +223,21 @@ defmodule HealProbe.Link do
   # own process, so the link keeps reading; the result goes back on the stream.
   # At most @max_treatments run at once; past that a step is refused as
   # rate limited, without starting anything.
+  def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s)
+      when not is_struct(envelope, V1.SignedEnvelope) do
+    # No envelope (or not one): nothing to admit. Refused, never crashes.
+    send(
+      self(),
+      {:treatment_done, HealProbe.Executor.refuse(%V1.SignedEnvelope{}, :bad_signature)}
+    )
+
+    {:noreply, log_refusal(s, :bad_signature)}
+  end
+
   def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s) do
     if MapSet.size(s.treatments) >= @max_treatments do
       send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
-      {:noreply, s}
+      {:noreply, log_refusal(s, :rate_limited)}
     else
       link = self()
 
@@ -250,8 +285,8 @@ defmodule HealProbe.Link do
     end
   end
 
-  def handle_info(:heartbeat, %{status: :ready} = s) do
-    Process.send_after(self(), :heartbeat, s.heartbeat_ms)
+  def handle_info({:heartbeat, tag}, %{status: :ready, heartbeat_tag: tag} = s) do
+    s = schedule_heartbeat(s, tag, s.heartbeat_ms)
 
     case transmit(s, {:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}}) do
       {:ok, s} -> {:noreply, resend_retries(s)}
@@ -259,7 +294,8 @@ defmodule HealProbe.Link do
     end
   end
 
-  def handle_info(:heartbeat, s), do: {:noreply, s}
+  # A tick from an older session's timer, or while disconnected: dropped.
+  def handle_info({:heartbeat, _tag}, s), do: {:noreply, s}
 
   def handle_info({:DOWN, _ref, :process, pid, _reason}, %{reader: pid} = s) do
     {:noreply, s |> disconnect() |> retry()}
@@ -275,6 +311,35 @@ defmodule HealProbe.Link do
   def terminate(_reason, s) do
     disconnect(s)
     :ok
+  end
+
+  defp schedule_heartbeat(s, tag, ms),
+    do: %{
+      s
+      | heartbeat_tag: tag,
+        heartbeat_timer: Process.send_after(self(), {:heartbeat, tag}, ms)
+    }
+
+  defp cancel_heartbeat(%{heartbeat_timer: nil} = s), do: s
+
+  defp cancel_heartbeat(s) do
+    Process.cancel_timer(s.heartbeat_timer)
+    %{s | heartbeat_timer: nil, heartbeat_tag: nil}
+  end
+
+  # Refusals are logged at most @max_refusal_logs_per_minute times a minute;
+  # the rest are counted and reported with the next line that is logged.
+  defp log_refusal(s, reason) do
+    now = System.monotonic_time(:millisecond)
+    recent = Enum.filter(s.refusal_logs, &(now - &1 < @minute_ms))
+
+    if length(recent) < @max_refusal_logs_per_minute do
+      more = if s.refusals_unlogged > 0, do: " (#{s.refusals_unlogged} more not logged)", else: ""
+      Logger.warning("heal_probe: treatment refused by the link: #{reason}#{more}")
+      %{s | refusal_logs: [now | recent], refusals_unlogged: 0}
+    else
+      %{s | refusal_logs: recent, refusals_unlogged: s.refusals_unlogged + 1}
+    end
   end
 
   defp start_query(s, q) do
@@ -434,6 +499,7 @@ defmodule HealProbe.Link do
   end
 
   defp disconnect(s) do
+    s = cancel_heartbeat(s)
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
     if s.channel, do: GRPC.Stub.disconnect(s.channel)
     %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}

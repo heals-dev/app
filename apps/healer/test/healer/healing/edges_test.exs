@@ -136,6 +136,8 @@ defmodule Healer.Healing.EdgesTest do
     GenServer.stop(Healing)
     assert_receive {:DOWN, ^ref, _, _, _}
     eventually(fn -> is_pid(Process.whereis(Healing)) end)
+    # The name is registered before init runs; a call waits for init to finish.
+    _ = :sys.get_state(Healing)
 
     assert %{state: "interrupted"} = Repo.get!(Treatment, t.id)
   end

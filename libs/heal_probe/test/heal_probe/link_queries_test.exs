@@ -6,7 +6,16 @@ defmodule HealProbe.LinkQueriesTest do
   alias Heals.V1
 
   # Not connected, so answers are computed but not transmitted.
-  defp state(queries \\ %{}), do: %{status: :connecting, queries: queries}
+  defp state(queries \\ %{}),
+    do: %{
+      status: :connecting,
+      queries: queries,
+      query_times: [],
+      refusal_logs: [],
+      refusals_unlogged: 0,
+      heartbeat_tag: nil,
+      heartbeat_timer: nil
+    }
 
   defp query(id, name, args \\ %{}),
     do:
@@ -44,7 +53,8 @@ defmodule HealProbe.LinkQueriesTest do
 
     test "past four at once, a step is refused as rate limited without starting work" do
       busy = Map.put(state(), :treatments, MapSet.new(1..4))
-      assert {:noreply, ^busy} = Link.handle_info(treat("t-over"), busy)
+      assert {:noreply, after_refusal} = Link.handle_info(treat("t-over"), busy)
+      assert after_refusal.treatments == busy.treatments
 
       assert_receive {:treatment_done,
                       %V1.TreatmentResult{
@@ -61,6 +71,117 @@ defmodule HealProbe.LinkQueriesTest do
       assert_receive {:DOWN, _ref, :process, ^pid, _reason} = down, 5_000
       assert {:noreply, %{treatments: running}} = Link.handle_info(down, s)
       assert MapSet.size(running) == 0
+    end
+  end
+
+  describe "malformed treatment requests" do
+    # Any state, any number in flight: a request without an envelope is refused
+    # with empty ids and the link keeps running.
+    for in_flight <- [0, 3, 4, 10] do
+      test "no envelope with #{in_flight} in flight is refused, never a crash" do
+        s = Map.put(state(), :treatments, MapSet.new(1..unquote(in_flight)//1))
+
+        for req <- [
+              %V1.TreatmentRequest{envelope: nil},
+              %V1.TreatmentRequest{}
+            ] do
+          assert {:noreply, s2} = Link.handle_info({:reply, {:treatment, req}}, s)
+          assert s2.treatments == s.treatments
+
+          assert_receive {:treatment_done,
+                          %V1.TreatmentResult{
+                            treatment_id: "",
+                            outcome: :OUTCOME_REJECTED,
+                            reject_reason: :REJECT_REASON_BAD_SIGNATURE
+                          }}
+        end
+      end
+    end
+
+    test "an envelope whose payload doesn't decode is refused with empty ids when over the cap" do
+      busy = Map.put(state(), :treatments, MapSet.new(1..4))
+      garbage = %V1.SignedEnvelope{payload: <<255, 255, 255>>, key_id: "k", signature: "s"}
+
+      assert {:noreply, _} =
+               Link.handle_info(
+                 {:reply, {:treatment, %V1.TreatmentRequest{envelope: garbage}}},
+                 busy
+               )
+
+      assert_receive {:treatment_done,
+                      %V1.TreatmentResult{treatment_id: "", outcome: :OUTCOME_REJECTED}}
+    end
+  end
+
+  test "queries are rate limited: past 60 a minute they are answered without a worker" do
+    now = System.monotonic_time(:millisecond)
+    full = %{state() | query_times: List.duplicate(now, 60)}
+    assert {:noreply, s} = Link.handle_info(query("q61", "vm"), full)
+    assert s.queries == %{}
+    refute_receive {:query_done, "q61", _}, 200
+
+    # Older than a minute no longer counts.
+    stale = %{state() | query_times: List.duplicate(now - 61_000, 60)}
+    assert {:noreply, s} = Link.handle_info(query("q62", "vm"), stale)
+    assert Map.has_key?(s.queries, "q62")
+    assert length(s.query_times) == 1
+  end
+
+  test "refusals are logged at most 10 times a minute; the rest are counted" do
+    import ExUnit.CaptureLog
+
+    busy = Map.put(state(), :treatments, MapSet.new(1..4))
+
+    log =
+      capture_log(fn ->
+        s =
+          Enum.reduce(1..15, busy, fn i, acc ->
+            {:noreply, acc} =
+              Link.handle_info(
+                {:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope("t#{i}")}}},
+                acc
+              )
+
+            acc
+          end)
+
+        assert length(s.refusal_logs) == 10
+        assert s.refusals_unlogged == 5
+      end)
+
+    assert log |> String.split("treatment refused by the link") |> length() == 11
+  end
+
+  describe "heartbeats" do
+    test "only the current session's timer ticks; a stale chain is dropped" do
+      s = %{state() | heartbeat_tag: make_ref()} |> Map.put(:status, :ready)
+      stale = make_ref()
+      assert {:noreply, ^s} = Link.handle_info({:heartbeat, stale}, s)
+      refute_receive {:heartbeat, _}, 50
+    end
+
+    test "a new Welcome cancels the previous timer, so one chain runs" do
+      old_timer = Process.send_after(self(), {:heartbeat, :old}, 60_000)
+
+      s =
+        Map.merge(state(), %{
+          heartbeat_tag: :old,
+          heartbeat_timer: old_timer,
+          backoff: 500,
+          pending: %{},
+          resend: MapSet.new(),
+          acks?: false,
+          session_id: nil,
+          heartbeat_ms: 15_000,
+          stream: nil
+        })
+
+      w = %V1.Welcome{session_id: "s2", heartbeat_seconds: 60}
+      {:noreply, s2} = Link.handle_info({:reply, {:welcome, w}}, s)
+      assert Process.read_timer(old_timer) == false
+      assert is_integer(Process.read_timer(s2.heartbeat_timer))
+      refute s2.heartbeat_tag == :old
+      Process.cancel_timer(s2.heartbeat_timer)
     end
   end
 
@@ -87,7 +208,7 @@ defmodule HealProbe.LinkQueriesTest do
   test "stray messages for another state are ignored" do
     s = state()
     assert {:noreply, ^s} = Link.handle_info(:connect, s)
-    assert {:noreply, ^s} = Link.handle_info(:heartbeat, s)
+    assert {:noreply, ^s} = Link.handle_info({:heartbeat, make_ref()}, s)
     assert {:noreply, ^s} = Link.handle_info({:reply, {:heartbeat, %V1.Heartbeat{}}}, s)
     assert {:noreply, ^s} = Link.handle_info(:unexpected, s)
   end

@@ -20,6 +20,9 @@ defmodule HealProbe do
     * `:tls`: `[certfile:, keyfile:, cacertfile:]` for mutual TLS with the
       healer. The certificate must name this patient
       (`spiffe://heals.dev/patient/<name>`).
+    * `:insecure_loopback`: `true` to allow a plaintext link to a loopback
+      healer, for local development only. Without `:tls` and without it the
+      link refuses to start: nothing would prove the healer is the healer.
     * `:telemetry`: telemetry rules, see `HealProbe.TelemetryRules`.
     * `:healer_keys`: paths of the healer's public signing keys to pin
       (`HealProtocol.Keys`). Without them no treatment from the healer runs.

@@ -9,7 +9,9 @@ defmodule Healer.Ingest.Transport do
   Without TLS it may only bind to loopback, like the probe link: a token sent
   in plaintext over a network would be worthless. Off loopback it also needs
   at least one token (`Healer.Ingest.Access`): TLS alone doesn't say who
-  sends. An empty token is refused.
+  sends. Tokens shorter than 32 bytes are refused. On loopback without a
+  token it needs the explicit `insecure_loopback: true`
+  (`HEALS_INGEST_INSECURE_LOOPBACK=1`).
   """
 
   alias Healer.Ingest.Access
@@ -31,6 +33,11 @@ defmodule Healer.Ingest.Transport do
       not TLS.loopback?(ip) and not Access.tokens?(cfg) ->
         {:error,
          "HTTP ingest on #{:inet.ntoa(ip)} needs a token (HEALS_INGEST_TOKEN or http_ingest tokens)"}
+
+      not Access.tokens?(cfg) and not Access.insecure_loopback?(cfg) ->
+        {:error,
+         "HTTP ingest needs a token (HEALS_INGEST_TOKEN or HEALS_INGEST_TOKENS), " <>
+           "or HEALS_INGEST_INSECURE_LOOPBACK=1 for local development on loopback"}
 
       true ->
         listen(cfg, ip)

@@ -9,6 +9,12 @@ defmodule Healer.ProbeLink.Identity do
       Kubernetes operator. Which patients it may report for is healer
       configuration (`:multi_patient_probes`), and the default is none.
 
+  A certificate can be revoked by the healer's own deny list (config
+  `:probe_link`, `deny_ids:` SPIFFE URIs and `deny_serials:` certificate
+  serial numbers; env `HEALS_DENY_IDS` and `HEALS_DENY_SERIALS`, comma
+  separated, serials in hex). A denied certificate is `:denied` and may
+  report for no one, even while it is still valid for the CA.
+
   The trust domain is `heals.dev` unless configured. Without TLS (local
   development only, bound to loopback) a probe has no identity and the patient
   in its Hello is trusted.
@@ -36,7 +42,7 @@ defmodule Healer.ProbeLink.Identity do
 
   @san {2, 5, 29, 17}
 
-  @type t :: :none | {:patient, String.t()} | {:probe, String.t()} | :unknown
+  @type t :: :none | {:patient, String.t()} | {:probe, String.t()} | :unknown | :denied
 
   @doc """
   The identity behind a gRPC stream. `:none` (trust the Hello) only when the
@@ -61,12 +67,20 @@ defmodule Healer.ProbeLink.Identity do
   @doc "The identity in a DER certificate; `:unknown` if it names none."
   @spec from_der(binary(), String.t()) :: t()
   def from_der(der, trust_domain \\ trust_domain()) do
-    der
-    |> :public_key.pkix_decode_cert(:otp)
-    |> uris()
-    |> Enum.find_value(:unknown, &parse(&1, trust_domain))
+    cert = :public_key.pkix_decode_cert(der, :otp)
+    uris = uris(cert)
+
+    if denied?(cert, uris),
+      do: :denied,
+      else: Enum.find_value(uris, :unknown, &parse(&1, trust_domain))
   rescue
     _ -> :unknown
+  end
+
+  defp denied?(cert, uris) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    otp_cert(tbsCertificate: otp_tbs(serialNumber: serial)) = cert
+    Enum.any?(uris, &(&1 in (cfg[:deny_ids] || []))) or serial in (cfg[:deny_serials] || [])
   end
 
   @doc "Whether `identity` may report for `patient`."
@@ -83,6 +97,7 @@ defmodule Healer.ProbeLink.Identity do
   end
 
   def allows?(:unknown, _patient), do: false
+  def allows?(:denied, _patient), do: false
 
   defp uris(cert) do
     otp_cert(tbsCertificate: tbs) = cert

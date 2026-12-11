@@ -18,7 +18,10 @@ defmodule Healer.IntrospectTest do
        adapter_opts: [ip: {127, 0, 0, 1}]}
     )
 
-    start_supervised!({HealProbe, patient: p, healer: "127.0.0.1:#{@port}", flush_ms: 20})
+    start_supervised!(
+      {HealProbe, patient: p, healer: "127.0.0.1:#{@port}", insecure_loopback: true, flush_ms: 20}
+    )
+
     eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) != [] end, 5_000)
     :ok
   end

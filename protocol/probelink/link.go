@@ -34,8 +34,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// MaxTreatments is how many treatment steps may be in flight at once. A step
+// past it is answered REJECTED (rate_limited) without starting any work.
+const MaxTreatments = 4
 
 // ProtocolVersion is the probe protocol version this link speaks.
 const ProtocolVersion = "1.2"
@@ -83,6 +88,9 @@ type Link struct {
 	nextBatch uint64
 	pending   map[uint64]*healsv1.SignalBatch
 	resend    map[uint64]bool
+
+	// slots holds one token for each treatment step running (MaxTreatments).
+	slots chan struct{}
 }
 
 var errRefused = errors.New("refused by healer")
@@ -113,7 +121,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full.
@@ -238,7 +246,7 @@ func (l *Link) session(ctx context.Context) error {
 				l.ack(a)
 			}
 			if req := m.GetTreatment(); req != nil {
-				go func() { results <- l.treat(sctx, req.GetEnvelope()) }()
+				l.dispatch(sctx, req.GetEnvelope(), results)
 			}
 		}
 	}()
@@ -319,6 +327,46 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 		l.dropped += uint64(over)
 	}
 }
+
+// dispatch runs a treatment step when a slot is free. Otherwise it answers
+// REJECTED (rate_limited) inline, without a goroutine: if the results queue
+// is full that answer is dropped (the healer times the step out). Results are
+// handed over only while the session lives, so nothing blocks after it ends.
+func (l *Link) dispatch(sctx context.Context, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) {
+	select {
+	case l.slots <- struct{}{}:
+	default:
+		l.cfg.Log.Debug("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments)
+		select {
+		case results <- busy(env):
+		default:
+		}
+		return
+	}
+	go func() {
+		defer func() { <-l.slots }()
+		r := l.treat(sctx, env)
+		select {
+		case results <- r:
+		case <-sctx.Done():
+		}
+	}()
+}
+
+// busy answers a step refused because MaxTreatments are running. The ids
+// come from the unverified payload, as for any rejection: they only label
+// the answer.
+func busy(env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+	step := &healsv1.TreatmentStep{}
+	_ = proto.Unmarshal(env.GetPayload(), step)
+	return &healsv1.TreatmentResult{
+		TreatmentId: step.GetTreatmentId(), StepIndex: step.GetStepIndex(),
+		Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: healsv1.RejectReason_REJECT_REASON_RATE_LIMITED,
+	}
+}
+
+// running reports the treatment steps in flight.
+func (l *Link) running() int { return len(l.slots) }
 
 func (l *Link) treat(ctx context.Context, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	if l.cfg.Treat != nil {

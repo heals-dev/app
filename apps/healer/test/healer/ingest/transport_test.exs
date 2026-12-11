@@ -15,11 +15,33 @@ defmodule Healer.Ingest.TransportTest do
   end
 
   test "plaintext ingest only on loopback" do
-    assert {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1)
+    assert {:ok, opts} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, insecure_loopback: true)
+
     refute Keyword.has_key?(opts, :scheme)
 
     assert {:error, "HTTP ingest without TLS may only bind to loopback" <> _} =
-             Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1)
+             Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1, insecure_loopback: true)
+  end
+
+  test "without a token, ingest needs the explicit loopback opt-in" do
+    assert {:error, "HTTP ingest needs a token" <> _} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1)
+  end
+
+  test "tokens shorter than 32 bytes are refused" do
+    assert {:error, "HTTP ingest token is shorter than 32 bytes" <> _} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, token: "short")
+
+    assert {:error, "HTTP ingest token is shorter than 32 bytes" <> _} =
+             Transport.bandit_opts(
+               ip: {127, 0, 0, 1},
+               port: 1,
+               tokens: [%{token: String.duplicate("a", 31), patients: :any}]
+             )
+
+    assert {:ok, _} =
+             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, token: String.duplicate("a", 32))
   end
 
   test "off loopback, ingest needs a token; an empty token is refused", %{pki: pki} do
@@ -28,14 +50,20 @@ defmodule Healer.Ingest.TransportTest do
     assert {:error, "HTTP ingest on 10.0.0.5 needs a token" <> _} =
              Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1, tls: tls)
 
-    assert {:ok, _} = Transport.bandit_opts(ip: {10, 0, 0, 5}, port: 1, tls: tls, token: "t")
+    assert {:ok, _} =
+             Transport.bandit_opts(
+               ip: {10, 0, 0, 5},
+               port: 1,
+               tls: tls,
+               token: "t-0123456789abcdef0123456789abcdef"
+             )
 
     assert {:ok, _} =
              Transport.bandit_opts(
                ip: {10, 0, 0, 5},
                port: 1,
                tls: tls,
-               tokens: [%{token: "t", patients: ["checkout"]}]
+               tokens: [%{token: "t-0123456789abcdef0123456789abcdef", patients: ["checkout"]}]
              )
 
     assert {:error, "HTTP ingest token is empty" <> _} =
@@ -52,11 +80,15 @@ defmodule Healer.Ingest.TransportTest do
              Transport.bandit_opts(
                ip: {127, 0, 0, 1},
                port: 1,
-               tokens: [%{token: "t", patients: []}]
+               tokens: [%{token: "t-0123456789abcdef0123456789abcdef", patients: []}]
              )
 
     assert {:error, "http_ingest token entry" <> _} =
-             Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, tokens: [%{token: "t"}])
+             Transport.bandit_opts(
+               ip: {127, 0, 0, 1},
+               port: 1,
+               tokens: [%{token: "t-0123456789abcdef0123456789abcdef"}]
+             )
   end
 
   defp https_get(pki, extra) do
@@ -93,7 +125,8 @@ defmodule Healer.Ingest.TransportTest do
       Transport.bandit_opts(
         ip: {127, 0, 0, 1},
         port: @port,
-        tls: Keyword.take(pki.server, [:certfile, :keyfile])
+        tls: Keyword.take(pki.server, [:certfile, :keyfile]),
+        insecure_loopback: true
       )
 
     start_supervised!({Bandit, opts})

@@ -68,6 +68,10 @@ if ip = System.get_env("HEALS_INGEST_IP") do
   config :healer, :http_ingest, ip: parsed
 end
 
+if System.get_env("HEALS_INGEST_INSECURE_LOOPBACK") in ["1", "true"] do
+  config :healer, :http_ingest, insecure_loopback: true
+end
+
 if token = System.get_env("HEALS_INGEST_TOKEN") do
   config :healer, :http_ingest, token: token
 end
@@ -90,6 +94,17 @@ end
 
 if port = System.get_env("HEALS_INGEST_PORT") do
   config :healer, :http_ingest, port: String.to_integer(port)
+end
+
+# Revoked probe certificates: SPIFFE URIs and serial numbers (hex).
+if ids = System.get_env("HEALS_DENY_IDS") do
+  config :healer, :probe_link, deny_ids: String.split(ids, ",", trim: true)
+end
+
+if serials = System.get_env("HEALS_DENY_SERIALS") do
+  config :healer, :probe_link,
+    deny_serials:
+      for(s <- String.split(serials, ",", trim: true), do: String.to_integer(String.trim(s), 16))
 end
 
 if port = System.get_env("HEALS_PROBE_LINK_PORT") do

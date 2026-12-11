@@ -18,13 +18,29 @@ defmodule HealProtocol.Keys do
   def generate(private_path, public_path, key_id, alg \\ :ml_dsa_87) do
     pair = Envelope.generate_keypair(alg)
 
-    with :ok <-
+    with :ok <- restrict(private_path),
+         :ok <-
            write(
              private_path,
              Map.put(public_json(key_id, pair), "private", Base.encode64(pair.private))
-           ),
-         :ok <- File.chmod(private_path, 0o600) do
+           ) do
       write(public_path, public_json(key_id, pair))
+    end
+  end
+
+  # The private file is mode 0600 before the key is written to it: created
+  # empty (or truncated), restricted, and only then filled.
+  defp restrict(path) do
+    File.mkdir_p!(Path.dirname(path))
+
+    case File.open(path, [:write, :exclusive]) do
+      {:ok, io} -> File.close(io)
+      {:error, :eexist} -> File.write(path, "")
+      {:error, _} = e -> e
+    end
+    |> case do
+      :ok -> File.chmod(path, 0o600)
+      e -> e
     end
   end
 

@@ -59,7 +59,10 @@ defmodule Healer.ProbeLinkTest do
   end
 
   test "a real probe's batch is acknowledged only once its signals are stored", %{patient: p} do
-    start_supervised!({HealProbe, patient: p, healer: "127.0.0.1:#{@port}", flush_ms: 20})
+    start_supervised!(
+      {HealProbe, patient: p, healer: "127.0.0.1:#{@port}", insecure_loopback: true, flush_ms: 20}
+    )
+
     eventually(fn -> HealProbe.Link.status().status == :ready end)
     assert HealProbe.Link.status().acks
 

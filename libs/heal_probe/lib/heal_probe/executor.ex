@@ -57,7 +57,9 @@ defmodule HealProbe.Executor do
            # restart (which empties it) can't readmit a step that already ran.
            started_at: Keyword.get(opts, :started_at, DateTime.utc_now()),
            undo: %{},
-           recent: []
+           recent: [],
+           refusal_logs: [],
+           refusals_unlogged: 0
          }}
 
       {:error, reason} ->
@@ -81,8 +83,7 @@ defmodule HealProbe.Executor do
 
       {:reject, reason} ->
         result = rejected(envelope, reason)
-        Logger.warning("heal_probe: treatment refused: #{reason}")
-        {:reply, result, s}
+        {:reply, result, log_refusal(s, reason)}
     end
   end
 
@@ -200,6 +201,22 @@ defmodule HealProbe.Executor do
       },
       extra
     )
+  end
+
+  # At most @max_refusal_logs a minute, so a healer (or anyone on its link)
+  # sending bad envelopes can't flood the patient's logs; the rest are counted.
+  @max_refusal_logs 10
+  defp log_refusal(s, reason) do
+    now = System.monotonic_time(:millisecond)
+    recent = Enum.filter(s.refusal_logs, &(now - &1 < 60_000))
+
+    if length(recent) < @max_refusal_logs do
+      more = if s.refusals_unlogged > 0, do: " (#{s.refusals_unlogged} more not logged)", else: ""
+      Logger.warning("heal_probe: treatment refused: #{reason}#{more}")
+      %{s | refusal_logs: [now | recent], refusals_unlogged: 0}
+    else
+      %{s | refusal_logs: recent, refusals_unlogged: s.refusals_unlogged + 1}
+    end
   end
 
   @doc """

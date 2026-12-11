@@ -299,6 +299,7 @@ defmodule Healer.TriageTest do
           "/ingest/alertmanager",
           Jason.encode!(%{"alerts" => [alert, %{alert | "fingerprint" => "ok"}]})
         )
+        |> Map.put(:host, "localhost")
         |> Plug.Conn.put_req_header("content-type", "application/json")
         |> Router.call([])
 
@@ -321,5 +322,55 @@ defmodule Healer.TriageTest do
 
     # An existing incident still takes its own signals.
     assert {:ok, hd(ids)} == Triage.ingest(signal(p, %{source: "src-1"}))
+  end
+
+  describe "caps under load" do
+    import Ecto.Query
+
+    setup do
+      triage = Application.fetch_env!(:healer, :triage)
+      on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+      %{triage: triage}
+    end
+
+    test "concurrent senders can't overrun the per-patient cap", %{patient: p, triage: triage} do
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_patient, 3))
+
+      1..40
+      |> Task.async_stream(fn i -> Triage.ingest(signal(p, %{source: "race-#{i}"})) end,
+        max_concurrency: 40
+      )
+      |> Enum.each(fn {:ok, {:ok, _}} -> :ok end)
+
+      open =
+        Registry.count_select(Healer.IncidentRegistry, [
+          {{{:"$1", :_}, :_, :_}, [{:==, :"$1", p}], [true]}
+        ])
+
+      # Three of its own plus the one overflow incident.
+      assert open == 4
+    end
+
+    test "made-up patient names can't open unbounded incidents: a global cap", %{
+      patient: p,
+      triage: triage
+    } do
+      open_now = Registry.count(Healer.IncidentRegistry)
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_total, open_now + 3))
+
+      for i <- 1..10, do: {:ok, _} = Triage.ingest(signal("#{p}-made-up-#{i}", %{}))
+
+      # Three new ones, then everything shares the global overflow incident.
+      assert Registry.count(Healer.IncidentRegistry) == open_now + 4
+
+      assert [{_pid, _}] =
+               Registry.lookup(Healer.IncidentRegistry, {"heals.overflow", "heals-overflow"})
+
+      # Each signal is still stored under its own patient.
+      assert [_] =
+               Healer.Repo.all(
+                 from e in Healer.Incidents.SignalEvent, where: e.patient == ^"#{p}-made-up-10"
+               )
+    end
   end
 end
