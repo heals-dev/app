@@ -31,6 +31,12 @@ defmodule Healer.Healing.Executor do
   `interrupted` and the patient is frozen: it is never recorded as rolled
   back while a change may still be in place. A step that was never sent (the
   session was gone) is known not to have run and is an ordinary failure.
+
+  A probe's strings are capped as its result comes in, before they reach the
+  intent log, the treatment or a log line: `detail` at 1024 bytes and
+  `undo_ref` at 256, both cut on a character boundary. A probe's own
+  undo_refs are short ids; one cut to fit no longer names its undo, so its
+  rollback is refused and the treatment ends `rollback_failed`.
   """
   use GenServer, restart: :temporary
 
@@ -43,6 +49,10 @@ defmodule Healer.Healing.Executor do
   alias Heals.V1
 
   @rollback_index 1000
+
+  # Caps on the strings of a probe's TreatmentResult, in bytes.
+  @detail_bytes 1024
+  @ref_bytes 256
 
   def start_link(%Treatment{} = t),
     do:
@@ -101,6 +111,7 @@ defmodule Healer.Healing.Executor do
       when is_binary(session_id) do
     Process.cancel_timer(timer)
     s = %{s | waiting: nil}
+    r = bounded(r)
 
     cond do
       i >= @rollback_index -> {:noreply, rolled_back_step(s, r)}
@@ -117,6 +128,7 @@ defmodule Healer.Healing.Executor do
       )
       when is_binary(session_id) and is_map_key(unknown, i) and
              :erlang.map_get(i, unknown) == :pending do
+    r = bounded(r)
     log(s, "late_result", %{step: i, outcome: outcome(r)})
     s = %{s | unknown: Map.put(unknown, i, r)}
 
@@ -349,6 +361,14 @@ defmodule Healer.Healing.Executor do
   rescue
     _ -> :ok
   end
+
+  # The probe's strings, capped before anything stores or logs them.
+  defp bounded(%V1.TreatmentResult{} = r),
+    do: %{
+      r
+      | detail: LogText.cap(r.detail || "", @detail_bytes),
+        undo_ref: LogText.cap(r.undo_ref || "", @ref_bytes)
+    }
 
   defp outcome(%V1.TreatmentResult{outcome: o, reject_reason: rr, detail: d}) do
     base = o |> Atom.to_string() |> String.replace_prefix("OUTCOME_", "") |> String.downcase()

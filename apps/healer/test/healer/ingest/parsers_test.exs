@@ -88,6 +88,20 @@ defmodule Healer.Ingest.ParsersTest do
       assert String.length(s.data["annotations"]["description"]) == 200
       refute Map.has_key?(s.data["annotations"], "n")
     end
+
+    test "values are cut by bytes, not graphemes" do
+      # One grapheme of 200 KB: a base character and combining marks.
+      a =
+        put_in(
+          @firing,
+          ["annotations", "description"],
+          "a" <> String.duplicate("\u0301", 100_000)
+        )
+
+      {[s], 0} = Alertmanager.to_signals(alerts([a]))
+      assert byte_size(s.data["annotations"]["description"]) <= 200
+      assert String.valid?(s.data["annotations"]["description"])
+    end
   end
 
   defp resource(attrs),
@@ -130,6 +144,14 @@ defmodule Healer.Ingest.ParsersTest do
       assert s.data["body"] == "payment provider timed out"
       assert s.data["exception_message"] == "read timeout"
       refute Map.has_key?(s.data, "http.status_code")
+    end
+
+    test "bodies and messages are cut by bytes, not graphemes" do
+      big = "a" <> String.duplicate("\u0301", 100_000)
+      record = put_in(@error, ["body", "stringValue"], big)
+      {[s], 0} = OTLP.logs(logs(resource([{"service.name", "payments"}]), [record]))
+      assert byte_size(s.data["body"]) <= 200
+      assert String.valid?(s.data["body"])
     end
 
     test "info and warnings are skipped; FATAL is critical; service.name is the fallback patient" do

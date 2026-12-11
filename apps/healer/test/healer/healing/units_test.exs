@@ -228,12 +228,23 @@ defmodule Healer.Healing.UnitsTest do
       stored = Repo.get_by!(IntentEntry, seq: e.seq)
       assert stored.data["detail"] =~ "bad\uFFFDbytes\uFFFD"
       refute stored.data["detail"] =~ <<0>>
-      assert String.length(stored.data["detail"]) == 2_000
+      assert byte_size(stored.data["detail"]) <= 2_000
       assert [%{"k\uFFFD" => "v\uFFFD"}] = stored.data["nested"]
       assert is_binary(stored.data["odd"])
       assert :ok = IntentLog.verify()
       assert Process.whereis(IntentLog) == pid
       assert {:ok, _} = IntentLog.append(nil, "applied", %{step: 0})
+    end
+
+    test "strings are capped by bytes, not graphemes" do
+      # One grapheme of 200 KB: a base character and combining marks.
+      huge = "a" <> String.duplicate("\u0301", 100_000)
+      {:ok, e} = IntentLog.append(nil, "step_result", %{huge => huge, "list" => [huge]})
+
+      stored = Repo.get_by!(IntentEntry, seq: e.seq)
+      assert byte_size(Jason.encode!(stored.data)) < 8_000
+      assert Enum.all?(Map.keys(stored.data), &(byte_size(&1) <= 2_000 and String.valid?(&1)))
+      assert :ok = IntentLog.verify()
     end
 
     test "the database refuses to change or remove entries" do

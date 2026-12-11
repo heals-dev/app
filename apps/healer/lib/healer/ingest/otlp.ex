@@ -10,14 +10,14 @@ defmodule Healer.Ingest.OTLP do
   The patient is the resource attribute `heals.patient`, or else
   `service.name`. The source is the service name. The subject is the
   exception type when one is recorded, else the span name, so one kind of
-  failure becomes one incident. Bodies and messages are cut to 200 characters;
+  failure becomes one incident. Bodies and messages are cut to 200 bytes;
   attributes are not copied, since they often carry request data.
 
   Skipped records are counted, not stored.
   """
 
   alias HealCore.Signal
-  alias Healer.Triage
+  alias Healer.{LogText, Triage}
 
   @limit 200
   @error_severity 17
@@ -168,5 +168,5 @@ defmodule Healer.Ingest.OTLP do
   defp nanos(_), do: DateTime.utc_now()
 
   defp short(nil), do: nil
-  defp short(s) when is_binary(s), do: String.slice(s, 0, @limit)
+  defp short(s) when is_binary(s), do: LogText.cap(s, @limit)
 end

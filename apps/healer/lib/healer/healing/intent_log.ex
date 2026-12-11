@@ -199,7 +199,8 @@ defmodule Healer.Healing.IntentLog do
 
   # Entry data can carry strings a probe sent (a treatment result's detail):
   # every string is made storable (valid UTF-8, no NUL, which Postgres text
-  # refuses) and capped, keys included.
+  # refuses) and capped at @max_string bytes, keys included. The executor caps
+  # what a probe sends tighter still, before it gets here.
   defp stringify(%{} = map),
     do: Map.new(map, fn {k, v} -> {clean(to_string(k)), stringify(v)} end)
 
@@ -212,14 +213,11 @@ defmodule Healer.Healing.IntentLog do
   defp stringify(n) when is_number(n) or is_boolean(n) or is_nil(n), do: n
   defp stringify(other), do: clean(inspect(other, limit: 20))
 
+  # Bytes, not graphemes: one grapheme can be a base character and any
+  # number of combining marks.
   @max_string 2_000
 
   @doc false
   @spec clean(binary()) :: binary()
-  def clean(s) when is_binary(s) do
-    s
-    |> String.replace_invalid("\uFFFD")
-    |> String.replace(<<0>>, "\uFFFD")
-    |> String.slice(0, @max_string)
-  end
+  def clean(s) when is_binary(s), do: LogText.cap(s, @max_string)
 end

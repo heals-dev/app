@@ -177,26 +177,7 @@ defmodule Healer.Triage do
   string, and a character that crosses the prefix end crosses the column).
   """
   @spec field(term()) :: String.t()
-  def field(v), do: v |> to_string() |> prefix(@column * 4) |> clean() |> cut(@column)
-
-  defp prefix(v, n) when byte_size(v) <= n, do: v
-  defp prefix(v, n), do: binary_part(v, 0, n)
-
-  defp clean(v), do: v |> String.replace_invalid("\uFFFD") |> String.replace(<<0>>, "\uFFFD")
-
-  # At most n bytes, never splitting a character.
-  defp cut(v, n) when byte_size(v) <= n, do: v
-
-  defp cut(v, n) do
-    v
-    |> String.graphemes()
-    |> Enum.reduce_while({"", 0}, fn g, {acc, size} ->
-      if size + byte_size(g) > n,
-        do: {:halt, {acc, size}},
-        else: {:cont, {acc <> g, size + byte_size(g)}}
-    end)
-    |> elem(0)
-  end
+  def field(v), do: v |> to_string() |> LogText.cap(@column)
 
   # data/1: the signal's data made safe to store. Strings are cleaned and cut,
   # nesting past @data_depth becomes nil, and the whole map is bounded: at most
@@ -304,7 +285,7 @@ defmodule Healer.Triage do
   end
 
   defp value(v, _depth, _limits, budget, dropped) when is_binary(v),
-    do: v |> clean() |> cut(@data_string) |> fit(budget, dropped)
+    do: v |> LogText.cap(@data_string) |> fit(budget, dropped)
 
   defp value(v, _depth, _limits, budget, dropped), do: fit(v, budget, dropped)
 
@@ -334,7 +315,7 @@ defmodule Healer.Triage do
   defp bump(dropped, _reason, 0), do: dropped
   defp bump(dropped, reason, n), do: Map.update!(dropped, reason, &(&1 + n))
 
-  defp data_key(k) when is_binary(k), do: k |> clean() |> cut(@column)
+  defp data_key(k) when is_binary(k), do: LogText.cap(k, @column)
   defp data_key(k), do: k
 
   # A key's encoded size; JSON writes atom and number keys as strings.

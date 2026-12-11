@@ -12,7 +12,7 @@ defmodule Healer.Ingest.Alertmanager do
   | `heals_subject` label, if any | subject |
   | `heals_kind` label (a signal kind), default `vital` | kind |
   | `severity` label | severity: `critical`/`page` → critical, `error` → error, `warning`, `info`; default warning |
-  | labels and annotations | data (short strings only) |
+  | labels and annotations | data (values cut to 200 bytes) |
 
   Only firing alerts become signals; resolved ones are skipped (an incident
   closes on its own when its signals stop). Alertmanager re-sends a firing
@@ -21,6 +21,7 @@ defmodule Healer.Ingest.Alertmanager do
   """
 
   alias HealCore.Signal
+  alias Healer.LogText
 
   @value_limit 200
 
@@ -100,7 +101,7 @@ defmodule Healer.Ingest.Alertmanager do
     for {k, v} <- map,
         is_binary(k) and is_binary(v),
         into: %{},
-        do: {k, String.slice(v, 0, @value_limit)}
+        do: {k, LogText.cap(v, @value_limit)}
   end
 
   defp short(_), do: %{}

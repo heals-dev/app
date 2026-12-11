@@ -60,9 +60,18 @@ defmodule Healer.Healing do
     do:
       Repo.all(from t in Treatment, where: t.patient == ^patient, order_by: [desc: t.inserted_at])
 
+  # The reason column is varchar(255), counted in characters: a cap in bytes
+  # fits it. A reason can carry a probe's detail ("step 0 failed:..."), and a
+  # longer one would make the update raise mid-treatment.
+  @reason_bytes 255
+
   @doc false
   def set_state!(%Treatment{} = t, state, reason \\ nil) do
-    changes = if reason, do: %{state: state, reason: reason}, else: %{state: state}
+    changes =
+      if reason,
+        do: %{state: state, reason: LogText.cap(reason, @reason_bytes)},
+        else: %{state: state}
+
     t |> Ecto.Changeset.change(changes) |> Repo.update!()
   end
 

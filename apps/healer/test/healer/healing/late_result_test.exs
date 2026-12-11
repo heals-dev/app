@@ -157,4 +157,59 @@ defmodule Healer.Healing.LateResultTest do
     assert "outcome_unknown" in events(t.id)
     refute "rolled_back" in events(t.id)
   end
+
+  # One grapheme of about 200 KB: a base character and combining marks.
+  @huge "a" <> String.duplicate("\u0301", 100_000)
+
+  defp entry_bytes(id),
+    do: id |> IntentLog.for_treatment() |> Enum.map(&byte_size(Jason.encode!(&1.data)))
+
+  test "a probe's detail is capped by bytes before the intent log and the treatment", %{
+    patient: p
+  } do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_FAILED,
+         detail: @huge
+       }}
+    )
+
+    t = wait_state(t.id, "rolled_back")
+    assert "step_failed" in events(t.id)
+    assert Enum.all?(entry_bytes(t.id), &(&1 < 4_096))
+    assert [%{"outcome" => "failed:" <> detail}] = t.steps
+    assert byte_size(detail) <= 1024 and String.valid?(detail)
+    assert byte_size(t.reason) <= 255
+  end
+
+  test "a probe's undo_ref is capped by bytes before the intent log and the treatment", %{
+    patient: p
+  } do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_APPLIED,
+         undo_ref: @huge
+       }}
+    )
+
+    t = wait_state(t.id, "kept")
+    assert "applied" in events(t.id)
+    assert Enum.all?(entry_bytes(t.id), &(&1 < 4_096))
+    assert [%{"undo_ref" => ref}] = t.steps
+    assert byte_size(ref) <= 256 and String.valid?(ref)
+  end
 end
