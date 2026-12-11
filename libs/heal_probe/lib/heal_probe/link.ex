@@ -558,15 +558,16 @@ defmodule HealProbe.Link do
     timeout = Keyword.get(opts, :timeout, @handoff_timeout)
     limit = Keyword.get(opts, :max_per_minute, @max_inbound_per_minute)
 
-    Enum.reduce(replies, {System.monotonic_time(:millisecond), 0}, fn
-      {:ok, %V1.HealerMessage{body: body}}, window ->
-        window = count_inbound(window, limit)
-        hand_over(link, body, timeout)
-        window
+    {_start, _n} =
+      Enum.reduce(replies, {System.monotonic_time(:millisecond), 0}, fn
+        {:ok, %V1.HealerMessage{body: body}}, window ->
+          window = count_inbound(window, limit)
+          hand_over(link, body, timeout)
+          window
 
-      {:error, error}, _window ->
-        exit({:stream_error, error})
-    end)
+        {:error, error}, _window ->
+          exit({:stream_error, error})
+      end)
 
     :ok
   end
