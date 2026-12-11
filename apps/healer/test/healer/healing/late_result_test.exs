@@ -212,4 +212,89 @@ defmodule Healer.Healing.LateResultTest do
     assert [%{"undo_ref" => ref}] = t.steps
     assert byte_size(ref) <= 256 and String.valid?(ref)
   end
+
+  # A TreatmentResult as a probe puts it on the wire, with enum values this
+  # healer doesn't know: protobuf decodes them as integers.
+  defp raw_result(t, step, outcome, reject_reason) do
+    base =
+      V1.TreatmentResult.encode(%V1.TreatmentResult{treatment_id: t.id, step_index: step})
+
+    V1.TreatmentResult.decode(base <> <<24, outcome, 32, reject_reason>>)
+  end
+
+  test "an outcome or reject reason the healer doesn't know is a failure, never a crash", %{
+    patient: p
+  } do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+    r = raw_result(t, 0, 99, 77)
+    assert r.outcome == 99 and r.reject_reason == 77
+
+    send(pid, {:treatment_result, "bound", r})
+
+    t = wait_state(t.id, "rolled_back")
+    assert [%{"outcome" => "unrecognized"}] = t.steps
+    assert "step_failed" in events(t.id)
+    assert :ok = IntentLog.verify()
+  end
+
+  test "a rejection with a reason the healer doesn't know is recorded, never a crash", %{
+    patient: p
+  } do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+    # Outcome 3 is REJECTED; reason 77 is not one this healer knows.
+    send(pid, {:treatment_result, "bound", raw_result(t, 0, 3, 77)})
+
+    t = wait_state(t.id, "rolled_back")
+    assert [%{"outcome" => "rejected:unrecognized"}] = t.steps
+  end
+
+  test "an unknown answer to an undo is a failed undo: the patient is frozen", %{patient: p} do
+    step = %{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}
+
+    t =
+      Repo.insert!(%Treatment{
+        patient: p,
+        runbook: "late",
+        level: 2,
+        steps: [step, step],
+        state: "approved",
+        decision: "auto",
+        session_id: "bound"
+      })
+
+    {:ok, pid} = DynamicSupervisor.start_child(Healer.ExecutorSupervisor, {Executor, t})
+
+    assert_receive {:sent, _}, 1_000
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_APPLIED,
+         undo_ref: "ref"
+       }}
+    )
+
+    # Step 1 fails: step 0 is undone, and the undo gets an outcome the healer
+    # doesn't know.
+    assert_receive {:sent, _}, 1_000
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{treatment_id: t.id, step_index: 1, outcome: :OUTCOME_FAILED}}
+    )
+
+    assert_receive {:sent, undo}, 1_000
+    assert %{step_index: 1000, action: :ACTION_ROLLBACK} = step(undo)
+    send(pid, {:treatment_result, "bound", raw_result(t, 1000, 99, 0)})
+
+    t = wait_state(t.id, "rollback_failed")
+    assert [%{"outcome" => "undo_failed"}, %{"outcome" => "failed"}] = t.steps
+    assert "undo_failed" in events(t.id)
+  end
 end

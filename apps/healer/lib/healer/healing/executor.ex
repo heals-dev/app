@@ -32,6 +32,9 @@ defmodule Healer.Healing.Executor do
   back while a change may still be in place. A step that was never sent (the
   session was gone) is known not to have run and is an ordinary failure.
 
+  An outcome or reject reason this healer doesn't know (a newer probe, or
+  a bad one) is recorded as `unrecognized` and counts as a failure.
+
   A probe's strings are capped as its result comes in, before they reach the
   intent log, the treatment or a log line: `detail` at 1024 bytes and
   `undo_ref` at 256, both cut on a character boundary. A probe's own
@@ -362,13 +365,21 @@ defmodule Healer.Healing.Executor do
     _ -> :ok
   end
 
-  # The probe's strings, capped before anything stores or logs them.
+  # The probe's result made safe to act on: strings capped before anything
+  # stores or logs them, and enum values this healer doesn't know (protobuf
+  # decodes them as integers) named `unrecognized`. An unrecognized outcome
+  # is not APPLIED or ROLLED_BACK, so it counts as a failure.
   defp bounded(%V1.TreatmentResult{} = r),
     do: %{
       r
-      | detail: LogText.cap(r.detail || "", @detail_bytes),
+      | outcome: known(r.outcome, :OUTCOME_UNRECOGNIZED),
+        reject_reason: known(r.reject_reason, :REJECT_REASON_UNRECOGNIZED),
+        detail: LogText.cap(r.detail || "", @detail_bytes),
         undo_ref: LogText.cap(r.undo_ref || "", @ref_bytes)
     }
+
+  defp known(v, _unrecognized) when is_atom(v) and not is_nil(v), do: v
+  defp known(_v, unrecognized), do: unrecognized
 
   defp outcome(%V1.TreatmentResult{outcome: o, reject_reason: rr, detail: d}) do
     base = o |> Atom.to_string() |> String.replace_prefix("OUTCOME_", "") |> String.downcase()

@@ -79,6 +79,11 @@ defmodule HealProtocol.ConvertTest do
     assert {:error, {:invalid, :severity, :SEVERITY_UNSPECIFIED}} =
              Convert.signal_from_wire(%{wire | severity: :SEVERITY_UNSPECIFIED})
 
+    # An enum value this side doesn't know decodes as an integer: refused.
+    unknown = V1.Signal.decode(V1.Signal.encode(wire) <> <<64, 99>>)
+    assert unknown.severity == 99
+    assert {:error, {:invalid, :severity, 99}} = Convert.signal_from_wire(unknown)
+
     assert {:error, {:invalid, :time, nil}} = Convert.signal_from_wire(%{wire | time: nil})
     assert {:error, {:invalid, :patient, ""}} = Convert.signal_from_wire(%{wire | patient: ""})
   end
@@ -112,6 +117,13 @@ defmodule HealProtocol.ConvertTest do
 
     assert {:error, {:invalid, :blast_radius, _}} =
              Convert.descriptor_from_wire(%{wire | blast_radius: :BLAST_RADIUS_UNSPECIFIED})
+
+    # Enum values this side doesn't know decode as integers: refused.
+    for {field, tag} <- [domain: 16, reversibility: 32, blast_radius: 40] do
+      unknown = V1.RemedyDescriptor.decode(V1.RemedyDescriptor.encode(wire) <> <<tag, 99>>)
+      assert Map.fetch!(unknown, field) == 99
+      assert {:error, {:invalid, ^field, 99}} = Convert.descriptor_from_wire(unknown)
+    end
   end
 
   test "JSON structs carry every JSON type" do
