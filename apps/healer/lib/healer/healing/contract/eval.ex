@@ -253,7 +253,7 @@ defmodule Healer.Healing.Contract.Eval do
     extra = if other == [], do: %{}, else: %{mismatched: length(other)}
 
     if total > 0,
-      do: {:ok, quantile(bounds, counts, q * total), Map.put(extra, :events, total)},
+      do: {:ok, quantile(bounds, counts, q * total), Map.put(extra, :events, num(total))},
       else: {:missing, extra}
   end
 
