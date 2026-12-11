@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -95,5 +96,57 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run did not stop")
+	}
+}
+
+// The source of a pod's symptom comes from its controller chain as the API
+// holds it; a pod naming a ReplicaSet the API doesn't have gets its own name.
+func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
+	ctx := context.Background()
+	ctrl := true
+	podLabels := map[string]string{detect.PatientLabel: "checkout", "pod-template-hash": "7f9c"}
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "dep-uid"},
+		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{
+			MatchLabels: map[string]string{detect.PatientLabel: "checkout"},
+		}},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", Namespace: "shop", UID: "rs-uid",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: &ctrl}}},
+		Spec: appsv1.ReplicaSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: podLabels},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}},
+		},
+	}
+	cs := fake.NewClientset(dep, rs)
+	owners := APIOwners{Ctx: ctx, Client: cs}
+
+	crashing := func(rsName, uid string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-x", Namespace: "shop", Labels: podLabels,
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rsName, UID: types.UID(uid), Controller: &ctrl}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+			}},
+		}
+	}
+
+	got := detect.PodSymptoms(nil, crashing("checkout-7f9c", "rs-uid"), owners, time.Now())
+	if len(got) != 1 || got[0].Source != "deployment/checkout" {
+		t.Fatalf("genuine chain: %+v", got)
+	}
+
+	got = detect.PodSymptoms(nil, crashing("payments-1234", "rs-uid"), owners, time.Now())
+	if len(got) != 1 || got[0].Source != "pod/checkout-7f9c-x" {
+		t.Fatalf("spoofed chain: %+v", got)
+	}
+
+	if _, ok := owners.StatefulSet("shop", "none"); ok {
+		t.Error("a missing StatefulSet was found")
+	}
+	if _, ok := owners.DaemonSet("shop", "none"); ok {
+		t.Error("a missing DaemonSet was found")
 	}
 }

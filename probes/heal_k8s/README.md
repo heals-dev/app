@@ -30,8 +30,17 @@ namespace can set `heals.dev/patient` to any value. So:
 - A remedy looks for its target only in the patient's namespaces. A patient in
   more than one namespace must name one in the treatment's `namespace` param,
   and it must be one of the patient's.
+- A symptom's source is the pod's workload only as the API confirms it: the
+  ReplicaSet the pod names must exist with that UID and select the pod, and
+  its controlling Deployment must exist with the UID it names and select the
+  ReplicaSet's pods (likewise for StatefulSets and DaemonSets). Owner
+  references and labels are written by the pod's creator, so anything the API
+  doesn't confirm is reported as `pod/<name>`, a source no rollout remedy
+  targets.
 
-`--namespace` still limits what the operator watches (empty means all).
+`--namespace` still limits what the operator watches (empty means all). The
+operator needs `get` on replicasets, deployments, statefulsets and daemonsets
+in the watched namespaces, besides watching pods and deployments.
 
 ## Flags
 

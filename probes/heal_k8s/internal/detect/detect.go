@@ -5,11 +5,12 @@ package detect
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // PatientLabel opts a workload in: only objects with this label are watched,
@@ -43,32 +44,95 @@ func Patient(labels map[string]string) (string, bool) {
 	return p, ok && p != ""
 }
 
+// Owners looks up the objects a pod's controller chain names, so the chain is
+// checked against what the API holds rather than what the pod's creator
+// wrote: owner references and labels are set by whoever creates the pod.
+// A lookup returns false when the object doesn't exist (or can't be read).
+type Owners interface {
+	ReplicaSet(namespace, name string) (*appsv1.ReplicaSet, bool)
+	Deployment(namespace, name string) (*appsv1.Deployment, bool)
+	StatefulSet(namespace, name string) (*appsv1.StatefulSet, bool)
+	DaemonSet(namespace, name string) (*appsv1.DaemonSet, bool)
+}
+
 // Workload names the stable owner of a pod, so every replica's problem shares
-// one fingerprint: "deployment/x" for a ReplicaSet created by a Deployment,
-// "<kind>/<name>" for other owners, "pod/<name>" for a bare pod.
-func Workload(pod *corev1.Pod) string {
-	for _, ref := range pod.OwnerReferences {
-		if ref.Controller == nil || !*ref.Controller {
-			continue
-		}
-		if ref.Kind == "ReplicaSet" {
-			if hash := pod.Labels["pod-template-hash"]; hash != "" && strings.HasSuffix(ref.Name, "-"+hash) {
-				return "deployment/" + strings.TrimSuffix(ref.Name, "-"+hash)
-			}
-		}
-		return strings.ToLower(ref.Kind) + "/" + ref.Name
+// one fingerprint, but only an owner the API confirms: "deployment/x" when the
+// pod's controller is a ReplicaSet with that UID that selects the pod, itself
+// controlled by Deployment x with the UID it names, selecting the ReplicaSet's
+// pods; "replicaset/x", "statefulset/x" or "daemonset/x" when that controller
+// exists with the UID named and selects the pod. Anything else, a bare pod
+// included, is "pod/<name>": a source no rollout remedy can target, so a pod
+// that names someone else's workload can't get it rolled back.
+func Workload(pod *corev1.Pod, owners Owners) string {
+	self := "pod/" + pod.Name
+	ref := controller(pod.OwnerReferences)
+	if ref == nil || owners == nil {
+		return self
 	}
-	return "pod/" + pod.Name
+	ns := pod.Namespace
+
+	switch ref.Kind {
+	case "ReplicaSet":
+		rs, ok := owners.ReplicaSet(ns, ref.Name)
+		if !ok || rs.UID != ref.UID || !selects(rs.Spec.Selector, pod.Labels) {
+			return self
+		}
+		dref := controller(rs.OwnerReferences)
+		if dref == nil {
+			return "replicaset/" + rs.Name
+		}
+		if dref.Kind != "Deployment" {
+			return self
+		}
+		d, ok := owners.Deployment(ns, dref.Name)
+		if !ok || d.UID != dref.UID || !selects(d.Spec.Selector, rs.Spec.Template.Labels) ||
+			!selects(d.Spec.Selector, pod.Labels) {
+			return self
+		}
+		return "deployment/" + d.Name
+	case "StatefulSet":
+		ss, ok := owners.StatefulSet(ns, ref.Name)
+		if ok && ss.UID == ref.UID && selects(ss.Spec.Selector, pod.Labels) {
+			return "statefulset/" + ss.Name
+		}
+	case "DaemonSet":
+		ds, ok := owners.DaemonSet(ns, ref.Name)
+		if ok && ds.UID == ref.UID && selects(ds.Spec.Selector, pod.Labels) {
+			return "daemonset/" + ds.Name
+		}
+	}
+	return self
+}
+
+func controller(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
+		}
+	}
+	return nil
+}
+
+// selects reports whether a non-empty selector matches the labels. An empty
+// selector matches everything, so it confirms nothing.
+func selects(sel *metav1.LabelSelector, l map[string]string) bool {
+	if sel == nil || (len(sel.MatchLabels) == 0 && len(sel.MatchExpressions) == 0) {
+		return false
+	}
+	s, err := metav1.LabelSelectorAsSelector(sel)
+	return err == nil && s.Matches(labels.Set(l))
 }
 
 // PodSymptoms compares a pod before and after a change. old is nil when the
 // pod is first seen: then only its current state counts, never past restarts.
-func PodSymptoms(old, pod *corev1.Pod, now time.Time) []Symptom {
+// The source is the pod's workload as owners confirms it (Workload), looked up
+// only when there is a symptom.
+func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 	patient, ok := Patient(pod.Labels)
 	if !ok {
 		return nil
 	}
-	base := Symptom{Patient: patient, Namespace: pod.Namespace, Source: Workload(pod), At: now}
+	base := Symptom{Patient: patient, Namespace: pod.Namespace, At: now}
 	var out []Symptom
 
 	before := map[string]corev1.ContainerStatus{}
@@ -104,6 +168,13 @@ func PodSymptoms(old, pod *corev1.Pod, now time.Time) []Symptom {
 		s := base
 		s.Kind, s.Subject, s.Severity, s.Reason = "vital", "readiness", "warning", "NotReady"
 		out = append(out, s)
+	}
+
+	if len(out) > 0 {
+		source := Workload(pod, owners)
+		for i := range out {
+			out[i].Source = source
+		}
 	}
 	return out
 }

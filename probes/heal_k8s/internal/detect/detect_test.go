@@ -21,7 +21,7 @@ func pod(statuses ...corev1.ContainerStatus) *corev1.Pod {
 			Namespace: "shop",
 			Labels:    map[string]string{PatientLabel: "checkout", "pod-template-hash": "7f9c"},
 			OwnerReferences: []metav1.OwnerReference{
-				{Kind: "ReplicaSet", Name: "checkout-7f9c", Controller: ptr(true)},
+				{Kind: "ReplicaSet", Name: "checkout-7f9c", UID: "rs-uid", Controller: ptr(true)},
 			},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: statuses},
@@ -58,34 +58,162 @@ func one(t *testing.T, got []Symptom) Symptom {
 	return got[0]
 }
 
+// fakeOwners is what the API holds: Deployment checkout controls ReplicaSet
+// checkout-7f9c, which selects the pods of pod(); StatefulSet db; and a
+// Deployment "payments" that belongs to someone else.
+type fakeOwners struct {
+	rs  map[string]*appsv1.ReplicaSet
+	dep map[string]*appsv1.Deployment
+	ss  map[string]*appsv1.StatefulSet
+	ds  map[string]*appsv1.DaemonSet
+}
+
+func (f fakeOwners) ReplicaSet(_, n string) (*appsv1.ReplicaSet, bool) {
+	v, ok := f.rs[n]
+	return v, ok
+}
+func (f fakeOwners) Deployment(_, n string) (*appsv1.Deployment, bool) {
+	v, ok := f.dep[n]
+	return v, ok
+}
+func (f fakeOwners) StatefulSet(_, n string) (*appsv1.StatefulSet, bool) {
+	v, ok := f.ss[n]
+	return v, ok
+}
+func (f fakeOwners) DaemonSet(_, n string) (*appsv1.DaemonSet, bool) { v, ok := f.ds[n]; return v, ok }
+
+func sel(l map[string]string) *metav1.LabelSelector { return &metav1.LabelSelector{MatchLabels: l} }
+
+func newOwners() fakeOwners {
+	tmpl := map[string]string{PatientLabel: "checkout", "pod-template-hash": "7f9c"}
+	return fakeOwners{
+		rs: map[string]*appsv1.ReplicaSet{
+			"checkout-7f9c": {
+				ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", UID: "rs-uid", OwnerReferences: []metav1.OwnerReference{
+					{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: ptr(true)},
+				}},
+				Spec: appsv1.ReplicaSetSpec{
+					Selector: sel(tmpl),
+					Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: tmpl}},
+				},
+			},
+		},
+		dep: map[string]*appsv1.Deployment{
+			"checkout": {
+				ObjectMeta: metav1.ObjectMeta{Name: "checkout", UID: "dep-uid"},
+				Spec:       appsv1.DeploymentSpec{Selector: sel(map[string]string{PatientLabel: "checkout"})},
+			},
+			"payments": {
+				ObjectMeta: metav1.ObjectMeta{Name: "payments", UID: "pay-uid"},
+				Spec:       appsv1.DeploymentSpec{Selector: sel(map[string]string{"app": "payments"})},
+			},
+		},
+		ss: map[string]*appsv1.StatefulSet{
+			"db": {
+				ObjectMeta: metav1.ObjectMeta{Name: "db", UID: "ss-uid"},
+				Spec:       appsv1.StatefulSetSpec{Selector: sel(map[string]string{PatientLabel: "checkout"})},
+			},
+		},
+	}
+}
+
+var owners = newOwners()
+
 func TestWorkload(t *testing.T) {
 	p := pod()
-	if got := Workload(p); got != "deployment/checkout" {
+	if got := Workload(p, owners); got != "deployment/checkout" {
 		t.Errorf("deployment pod: got %q", got)
 	}
+	if got := Workload(p, nil); got != "pod/checkout-7f9c-abcde" {
+		t.Errorf("nothing to check against: got %q", got)
+	}
 
-	p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "db", Controller: ptr(true)}}
-	if got := Workload(p); got != "statefulset/db" {
+	p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "db", UID: "ss-uid", Controller: ptr(true)}}
+	if got := Workload(p, owners); got != "statefulset/db" {
 		t.Errorf("statefulset pod: got %q", got)
 	}
 
-	p.Labels["pod-template-hash"] = "zzz" // a ReplicaSet without a matching hash: not a Deployment
-	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "standalone", Controller: ptr(true)}}
-	if got := Workload(p); got != "replicaset/standalone" {
-		t.Errorf("bare replicaset: got %q", got)
-	}
-
-	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "not-controller"}}
-	if got := Workload(p); got != "pod/checkout-7f9c-abcde" {
+	p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "not-controller", UID: "rs-uid"}}
+	if got := Workload(p, owners); got != "pod/checkout-7f9c-abcde" {
 		t.Errorf("no controller: got %q", got)
 	}
+}
+
+// A pod's creator writes its owner references and labels. Naming a workload
+// the API doesn't confirm gets the pod nothing but its own name.
+func TestASpoofedOwnerIsNotTrusted(t *testing.T) {
+	cases := map[string]func(p *corev1.Pod, o *fakeOwners){
+		"a ReplicaSet that doesn't exist": func(p *corev1.Pod, _ *fakeOwners) {
+			p.OwnerReferences[0].Name = "payments-1234"
+			p.Labels["pod-template-hash"] = "1234"
+		},
+		"the right ReplicaSet name with another UID": func(p *corev1.Pod, _ *fakeOwners) {
+			p.OwnerReferences[0].UID = "made-up"
+		},
+		"a ReplicaSet that doesn't select the pod": func(p *corev1.Pod, _ *fakeOwners) {
+			p.Labels["pod-template-hash"] = "other"
+		},
+		"a ReplicaSet whose Deployment is someone else's": func(_ *corev1.Pod, o *fakeOwners) {
+			rs := *o.rs["checkout-7f9c"]
+			rs.OwnerReferences = []metav1.OwnerReference{{Kind: "Deployment", Name: "payments", UID: "pay-uid", Controller: ptr(true)}}
+			o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+		},
+		"a ReplicaSet naming its Deployment with another UID": func(_ *corev1.Pod, o *fakeOwners) {
+			rs := *o.rs["checkout-7f9c"]
+			rs.OwnerReferences = []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "made-up", Controller: ptr(true)}}
+			o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+		},
+		"a StatefulSet that isn't there": func(p *corev1.Pod, _ *fakeOwners) {
+			p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "payments", UID: "x", Controller: ptr(true)}}
+		},
+		"an empty selector, which matches everything": func(_ *corev1.Pod, o *fakeOwners) {
+			rs := *o.rs["checkout-7f9c"]
+			rs.Spec.Selector = &metav1.LabelSelector{}
+			o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+		},
+	}
+	for name, spoof := range cases {
+		p := pod(lastTerminated(running("app", 3), "Error", 1))
+		o := newOwners()
+		spoof(p, &o)
+		if got := Workload(p, o); got != "pod/checkout-7f9c-abcde" {
+			t.Errorf("%s: got %q, want the pod's own name", name, got)
+		}
+		s := one(t, PodSymptoms(pod(running("app", 2)), p, o, now))
+		if s.Source != "pod/checkout-7f9c-abcde" {
+			t.Errorf("%s: symptom source %q", name, s.Source)
+		}
+	}
+}
+
+// Owners are looked up only for a pod that has a symptom.
+func TestNoLookupWithoutASymptom(t *testing.T) {
+	c := &countingOwners{Owners: owners}
+	PodSymptoms(pod(running("app", 1)), pod(running("app", 1)), c, now)
+	if c.n != 0 {
+		t.Errorf("looked up owners %d times for a healthy pod", c.n)
+	}
+	PodSymptoms(pod(running("app", 1)), pod(running("app", 2)), c, now)
+	if c.n == 0 {
+		t.Error("no lookup for a pod with a symptom")
+	}
+}
+
+type countingOwners struct {
+	Owners
+	n int
+}
+
+func (c *countingOwners) ReplicaSet(ns, n string) (*appsv1.ReplicaSet, bool) {
+	c.n++
+	return c.Owners.ReplicaSet(ns, n)
 }
 
 func TestRestartIsACrash(t *testing.T) {
 	old := pod(running("app", 2))
 	cur := pod(lastTerminated(running("app", 3), "Error", 1))
 
-	s := one(t, PodSymptoms(old, cur, now))
+	s := one(t, PodSymptoms(old, cur, owners, now))
 	if s.Kind != "crash" || s.Source != "deployment/checkout" || s.Subject != "container/app" || s.Reason != "Error" {
 		t.Errorf("unexpected symptom: %+v", s)
 	}
@@ -98,14 +226,14 @@ func TestRestartIsACrash(t *testing.T) {
 }
 
 func TestOOMKill(t *testing.T) {
-	s := one(t, PodSymptoms(pod(running("app", 0)), pod(lastTerminated(running("app", 1), "OOMKilled", 137)), now))
+	s := one(t, PodSymptoms(pod(running("app", 0)), pod(lastTerminated(running("app", 1), "OOMKilled", 137)), owners, now))
 	if s.Reason != "OOMKilled" || s.Data["oom"] != true {
 		t.Errorf("want an OOM crash, got %+v", s)
 	}
 }
 
 func TestRestartWithoutTerminationDetails(t *testing.T) {
-	s := one(t, PodSymptoms(pod(running("app", 0)), pod(running("app", 1)), now))
+	s := one(t, PodSymptoms(pod(running("app", 0)), pod(running("app", 1)), owners, now))
 	if s.Reason != "Restarted" {
 		t.Errorf("got %+v", s)
 	}
@@ -113,13 +241,13 @@ func TestRestartWithoutTerminationDetails(t *testing.T) {
 
 func TestFirstSightingIgnoresPastRestarts(t *testing.T) {
 	// The operator starts and sees a pod that restarted long ago: not a symptom now.
-	if got := PodSymptoms(nil, pod(running("app", 12)), now); len(got) != 0 {
+	if got := PodSymptoms(nil, pod(running("app", 12)), owners, now); len(got) != 0 {
 		t.Errorf("want nothing, got %v", got)
 	}
 }
 
 func TestFirstSightingReportsACurrentCrashLoop(t *testing.T) {
-	s := one(t, PodSymptoms(nil, pod(waitingFor("app", "CrashLoopBackOff", 5)), now))
+	s := one(t, PodSymptoms(nil, pod(waitingFor("app", "CrashLoopBackOff", 5)), owners, now))
 	if s.Kind != "crash" || s.Reason != "CrashLoopBackOff" {
 		t.Errorf("got %+v", s)
 	}
@@ -129,31 +257,31 @@ func TestStartFailuresAreReportedOnceOnEntry(t *testing.T) {
 	old := pod(running("app", 0))
 	cur := pod(waitingFor("app", "ImagePullBackOff", 0))
 
-	s := one(t, PodSymptoms(old, cur, now))
+	s := one(t, PodSymptoms(old, cur, owners, now))
 	if s.Kind != "vital" || s.Reason != "ImagePullBackOff" || s.Data["image"] != "shop/checkout:2" {
 		t.Errorf("got %+v", s)
 	}
 	// Still failing for the same reason on the next update: not reported again.
-	if got := PodSymptoms(cur, pod(waitingFor("app", "ImagePullBackOff", 0)), now); len(got) != 0 {
+	if got := PodSymptoms(cur, pod(waitingFor("app", "ImagePullBackOff", 0)), owners, now); len(got) != 0 {
 		t.Errorf("want nothing on repeat, got %v", got)
 	}
 	// A new container that can't start is reported on first sight.
-	one(t, PodSymptoms(nil, pod(waitingFor("app", "ErrImagePull", 0)), now))
+	one(t, PodSymptoms(nil, pod(waitingFor("app", "ErrImagePull", 0)), owners, now))
 }
 
 func TestReadinessLost(t *testing.T) {
 	old := withReady(pod(running("app", 0)), true)
 	cur := withReady(pod(running("app", 0)), false)
 
-	s := one(t, PodSymptoms(old, cur, now))
+	s := one(t, PodSymptoms(old, cur, owners, now))
 	if s.Kind != "vital" || s.Subject != "readiness" || s.Severity != "warning" {
 		t.Errorf("got %+v", s)
 	}
 	// Becoming ready, or staying not ready, is not a symptom.
-	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), true), now); len(got) != 0 {
+	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), true), owners, now); len(got) != 0 {
 		t.Errorf("recovery should be quiet, got %v", got)
 	}
-	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), false), now); len(got) != 0 {
+	if got := PodSymptoms(cur, withReady(pod(running("app", 0)), false), owners, now); len(got) != 0 {
 		t.Errorf("still not ready should be quiet, got %v", got)
 	}
 }
@@ -161,7 +289,7 @@ func TestReadinessLost(t *testing.T) {
 func TestUnlabelledPodsAreIgnored(t *testing.T) {
 	p := pod(waitingFor("app", "CrashLoopBackOff", 9))
 	delete(p.Labels, PatientLabel)
-	if got := PodSymptoms(nil, p, now); got != nil {
+	if got := PodSymptoms(nil, p, owners, now); got != nil {
 		t.Errorf("want nil, got %v", got)
 	}
 }
@@ -169,10 +297,10 @@ func TestUnlabelledPodsAreIgnored(t *testing.T) {
 func TestEveryReplicaSharesOneSource(t *testing.T) {
 	a, b := pod(running("app", 0)), pod(running("app", 0))
 	b.Name = "checkout-7f9c-zzzzz"
-	sa := one(t, PodSymptoms(a, pod(running("app", 1)), now))
+	sa := one(t, PodSymptoms(a, pod(running("app", 1)), owners, now))
 	nb := pod(running("app", 1))
 	nb.Name = b.Name
-	sb := one(t, PodSymptoms(b, nb, now))
+	sb := one(t, PodSymptoms(b, nb, owners, now))
 	if sa.Source != sb.Source || sa.Subject != sb.Subject {
 		t.Errorf("replicas differ: %q/%q vs %q/%q", sa.Source, sa.Subject, sb.Source, sb.Subject)
 	}
