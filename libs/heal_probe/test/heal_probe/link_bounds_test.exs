@@ -37,6 +37,60 @@ defmodule HealProbe.LinkBoundsTest do
     )
   end
 
+  describe "the reader hands the healer's messages over one at a time" do
+    defp ack(n), do: {:ok, %V1.HealerMessage{body: {:batch_ack, %V1.BatchAck{batch_id: n}}}}
+
+    # The test process plays the link: it sees each handoff as a call.
+    defp reader(replies, opts \\ []) do
+      link = self()
+      {pid, ref} = spawn_monitor(fn -> Link.forward(replies, link, opts) end)
+      {pid, ref}
+    end
+
+    test "the next message waits until the link has taken the last one" do
+      {_pid, ref} = reader(Enum.map(1..3, &ack/1))
+
+      for n <- 1..3 do
+        assert_receive {:"$gen_call", from, {:healer_message, {:batch_ack, %{batch_id: ^n}}}}
+        # Nothing more is handed over until this one is answered.
+        refute_receive {:"$gen_call", _, _}, 50
+        GenServer.reply(from, :ok)
+      end
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}
+    end
+
+    test "a link that doesn't take a message in time ends the reader as a misbehaving peer" do
+      {_pid, ref} = reader([ack(1), ack(2)], timeout: 100)
+      assert_receive {:"$gen_call", _from, {:healer_message, _}}
+      assert_receive {:DOWN, ^ref, :process, _, {:misbehaving_peer, :link_stalled}}, 1_000
+      refute_received {:"$gen_call", _, {:healer_message, {:batch_ack, %{batch_id: 2}}}}
+    end
+
+    test "more messages a minute than the limit end the reader" do
+      {_pid, ref} = reader(Enum.map(1..5, &ack/1), max_per_minute: 3)
+
+      for _ <- 1..3 do
+        assert_receive {:"$gen_call", from, {:healer_message, _}}
+        GenServer.reply(from, :ok)
+      end
+
+      assert_receive {:DOWN, ^ref, :process, _, {:misbehaving_peer, :too_many_messages}}
+      refute_received {:"$gen_call", _, _}
+    end
+
+    test "only the current connection's reader is heard" do
+      s = connecting(%{reader: self(), pending: %{1 => :batch}})
+      msg = {:healer_message, {:batch_ack, %V1.BatchAck{batch_id: 1}}}
+
+      assert {:reply, :ok, %{pending: %{1 => :batch}}} =
+               Link.handle_call(msg, {spawn(fn -> :ok end), make_ref()}, s)
+
+      assert {:reply, :ok, %{pending: pending}} = Link.handle_call(msg, {self(), make_ref()}, s)
+      assert pending == %{}
+    end
+  end
+
   describe "the session belongs to this connection" do
     test "a session id must start with the hex of this connection's nonce and a dot" do
       prefix = Base.encode16(@nonce, case: :lower)

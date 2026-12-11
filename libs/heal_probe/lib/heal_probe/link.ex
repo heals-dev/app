@@ -37,6 +37,14 @@ defmodule HealProbe.Link do
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
   at once, at most #{60} queries a minute, and refusals are logged at most
   #{10} times a minute (the rest are counted in the next log line).
+
+  **Inbound messages** are handed from the reader to the link one at a time:
+  the reader waits until the link has taken each one (at most #{30} s), so the
+  link's mailbox holds at most one of the healer's messages, and a link that
+  stops consuming (a send the healer gives no window) makes the reader stop
+  reading too. A link that takes longer than that, or a healer that sends more
+  than #{1200} messages a minute, is a misbehaving peer: the connection is
+  closed and reconnected, which drops whatever it had buffered.
   """
   use GenServer
 
@@ -63,6 +71,8 @@ defmodule HealProbe.Link do
   @max_signal_bytes 64 * 1024
   @max_batch_bytes 1024 * 1024
   @send_timeout 15_000
+  @handoff_timeout 30_000
+  @max_inbound_per_minute 1200
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -185,6 +195,16 @@ defmodule HealProbe.Link do
   end
 
   def handle_call({:send, _, _}, _from, s), do: {:reply, {:error, :not_connected}, s}
+
+  # A message from the healer, from the reader of the current connection (the
+  # reader waits for this reply: backpressure). A late one from an older
+  # connection's reader is dropped.
+  def handle_call({:healer_message, body}, {pid, _tag}, %{reader: pid} = s) do
+    {:noreply, s} = handle_info({:reply, body}, s)
+    {:reply, :ok, s}
+  end
+
+  def handle_call({:healer_message, _body}, _from, s), do: {:reply, :ok, s}
 
   def handle_call(:status, _from, s),
     do:
@@ -520,18 +540,51 @@ defmodule HealProbe.Link do
     :exit, _ -> []
   end
 
-  # Runs in its own process: blocks on the healer's replies and forwards them.
+  # Runs in its own process: blocks on the healer's replies and hands them over.
   defp read(stream, link) do
     case GRPC.Stub.recv(stream, timeout: :infinity) do
-      {:ok, replies} ->
-        Enum.each(replies, fn
-          {:ok, %V1.HealerMessage{body: body}} -> send(link, {:reply, body})
-          {:error, error} -> exit({:stream_error, error})
-        end)
-
-      {:error, error} ->
-        exit({:stream_error, error})
+      {:ok, replies} -> forward(replies, link)
+      {:error, error} -> exit({:stream_error, error})
     end
+  end
+
+  @doc false
+  # Hands each reply to the link and waits until the link has taken it, so
+  # nothing piles up in the link's mailbox and a stalled link stops the
+  # reading. A link that doesn't take a message within the handoff timeout,
+  # or more than the inbound limit in a minute, ends the reader: the link
+  # sees it go down and reconnects.
+  def forward(replies, link, opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @handoff_timeout)
+    limit = Keyword.get(opts, :max_per_minute, @max_inbound_per_minute)
+
+    Enum.reduce(replies, {System.monotonic_time(:millisecond), 0}, fn
+      {:ok, %V1.HealerMessage{body: body}}, window ->
+        window = count_inbound(window, limit)
+        hand_over(link, body, timeout)
+        window
+
+      {:error, error}, _window ->
+        exit({:stream_error, error})
+    end)
+
+    :ok
+  end
+
+  defp count_inbound({start, n}, limit) do
+    now = System.monotonic_time(:millisecond)
+
+    cond do
+      now - start >= @minute_ms -> {now, 1}
+      n < limit -> {start, n + 1}
+      true -> exit({:misbehaving_peer, :too_many_messages})
+    end
+  end
+
+  defp hand_over(link, body, timeout) do
+    GenServer.call(link, {:healer_message, body}, timeout)
+  catch
+    :exit, _ -> exit({:misbehaving_peer, :link_stalled})
   end
 
   defp run_query(name, args) do
