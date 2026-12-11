@@ -411,6 +411,37 @@ defmodule Healer.Healing.UnitsTest do
       Registry.unregister(Healer.SessionRegistry, p)
     end
 
+    test "with senders, only failures from those principals count", %{patient: p} do
+      {:ok, _} = Registry.register(Healer.SessionRegistry, p, %{})
+      {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}), "patient:" <> p)
+
+      assert Health.verdict(p, senders: ["probe:k8s"]) == :healthy
+      assert Health.verdict(p, senders: [:probe, :ingest]) == :healthy
+      assert Health.verdict(p, senders: ["probe:k8s", :patient]) == :degraded
+      assert Health.verdict(p, senders: []) == :healthy
+      assert Health.verdict(p) == :degraded
+
+      {:ok, _} = Healer.Triage.ingest(signal(p, %{id: "k-1", kind: :crash}), "probe:k8s")
+      assert Health.verdict(p, senders: ["probe:k8s"]) == :degraded
+      Registry.unregister(Healer.SessionRegistry, p)
+    end
+
+    test "a treatment is verified with its runbook's senders and its executor" do
+      assert Runbooks.verifiers(["probe:k8s"], "probe:k8s") == ["probe:k8s"]
+
+      assert Runbooks.verifiers(["ingest", "probe:k8s"], "probe") == [
+               :ingest,
+               "probe:k8s",
+               :probe
+             ]
+
+      # A treatment from before senders were stored: its executor only.
+      assert Runbooks.verifiers(nil, nil) == [:patient]
+      crash = %Incident{patient: "pz", kind: "crash", source: "s"}
+      rb = %{name: "a", patient: "pz", kind: "crash", steps: []}
+      assert {:ok, %{senders: [:patient]}} = Runbooks.match(crash, ["patient:pz"], [rb])
+    end
+
     test "a future-dated failure is clamped to its arrival, so it can't hold a patient degraded",
          %{patient: p} do
       {:ok, _} = Registry.register(Healer.SessionRegistry, p, %{})

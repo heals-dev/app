@@ -25,6 +25,9 @@ defmodule Healer.Healing.Treatment do
     field :runbook, :string
     # Which kind of probe may run it (`Healer.Healing.Runbooks`, `executor:`).
     field :executor, :string
+    # Whose signals may trigger it (`senders:`); with the executor, whose
+    # failures count when it is verified. nil (older rows): the executor only.
+    field :senders, {:array, :string}
     field :level, :integer
     field :steps, {:array, :map}
     field :state, :string

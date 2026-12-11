@@ -15,8 +15,10 @@ defmodule Healer.Healing.Executor do
      may still apply it), and the treatment rolls back what it knows of.
   4. After the last step, wait a short grace (the change taking effect, e.g. a
      rollout replacing pods) and then the settle window, and take the verdict
-     over failures after the grace: `:healthy` keeps the treatment; anything
-     else rolls it back.
+     over failures after the grace, counting only those from the runbook's
+     senders and its executor (`Healer.Healing.Runbooks.verifiers/2`): a
+     principal the runbook leaves out can't have the treatment undone.
+     `:healthy` keeps the treatment; anything else rolls it back.
 
   Rolling back undoes the applied steps that can be undone, newest first.
   Forward-only steps (a restart) can't be undone and are noted. If an undo
@@ -46,7 +48,7 @@ defmodule Healer.Healing.Executor do
   require Logger
 
   alias Healer.Healing
-  alias Healer.Healing.{Health, IntentLog, Signer, Treatment}
+  alias Healer.Healing.{Health, IntentLog, Runbooks, Signer, Treatment}
   alias Healer.LogText
   alias HealProtocol.{Convert, JSON}
   alias Heals.V1
@@ -96,7 +98,9 @@ defmodule Healer.Healing.Executor do
   def handle_info(:verify, s) do
     since = DateTime.add(s.applied_at, cfg(:grace_ms) || 0, :millisecond)
 
-    case Health.verdict(s.t.patient, since: since) do
+    senders = Runbooks.verifiers(s.t.senders, s.t.executor)
+
+    case Health.verdict(s.t.patient, since: since, senders: senders) do
       :healthy ->
         log(s, "kept", %{verdict: "healthy"})
         {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept")}}

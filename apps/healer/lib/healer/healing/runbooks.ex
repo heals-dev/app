@@ -39,7 +39,10 @@ defmodule Healer.Healing.Runbooks do
       the failure. A runbook matches only an incident with a signal from one
       of them in the health window (`config :healer, :healing, window_ms:`),
       so a patient's own app can't make the operator roll back its
-      deployment by reporting a crash for `deployment/<name>`.
+      deployment by reporting a crash for `deployment/<name>`. The same
+      principals, with the executor, are the only ones whose failures count
+      when the treatment is verified (`Healer.Healing.Health`), so a sender
+      the runbook leaves out can't have a kept treatment undone either.
 
   A runbook that drives an infrastructure remedy (a rollout, a flag, a
   scale) names the exact principal of the operator that carries it, as
@@ -69,7 +72,13 @@ defmodule Healer.Healing.Runbooks do
 
   @type step :: %{remedy: String.t(), params: map()}
   @type principals :: :patient | :probe | :ingest | String.t()
-  @type plan :: %{name: String.t(), reason: String.t(), steps: [step()], executor: principals()}
+  @type plan :: %{
+          name: String.t(),
+          reason: String.t(),
+          steps: [step()],
+          executor: principals(),
+          senders: [principals()]
+        }
 
   @doc """
   The first runbook that matches the incident, given the principals that sent
@@ -91,6 +100,7 @@ defmodule Healer.Healing.Runbooks do
            name: rb.name,
            reason: rb[:reason] || rb.name,
            executor: executor(rb),
+           senders: senders(rb),
            steps: Enum.map(rb.steps, &%{remedy: &1.remedy, params: fill(&1.params, incident)})
          }}
     end
@@ -100,11 +110,21 @@ defmodule Healer.Healing.Runbooks do
     rb[:patient] in [:any, i.patient] and rb.kind == i.kind and
       rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject] and
       Enum.any?(senders, fn sender ->
-        Enum.any?(rb[:senders] || [executor(rb)], &allows?(&1, sender, i.patient))
+        Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
       end)
   end
 
   defp executor(rb), do: rb[:executor] || :patient
+  defp senders(rb), do: rb[:senders] || [executor(rb)]
+
+  @doc """
+  Whose failures count when a treatment is verified: its runbook's senders
+  (stored as `dump_executor/1` gives them; nil for a treatment from before
+  they were stored) and its executor.
+  """
+  @spec verifiers([String.t()] | nil, String.t() | nil) :: [principals()]
+  def verifiers(senders, executor),
+    do: Enum.uniq(Enum.map(senders || [], &load_executor/1) ++ [load_executor(executor)])
 
   @doc """
   Whether `principal` is one of `who` (`:patient`, `:probe`, `:ingest` or an
@@ -126,7 +146,7 @@ defmodule Healer.Healing.Runbooks do
   def allows?(who, principal, _patient) when is_binary(who), do: who == principal
   def allows?(_who, _principal, _patient), do: false
 
-  @doc "An executor as the treatment stores it, and back."
+  @doc "An executor (or a sender) as the treatment stores it, and back."
   @spec dump_executor(principals()) :: String.t()
   def dump_executor(who) when who in [:patient, :probe, :ingest], do: Atom.to_string(who)
   def dump_executor(who) when is_binary(who), do: who

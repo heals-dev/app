@@ -239,6 +239,25 @@ defmodule Healer.HealingTest do
     assert Enum.count(events(t), &(&1 == "undone")) == 2
   end
 
+  test "a failure from a principal the runbook's senders leave out doesn't undo the treatment",
+       %{patient: p} do
+    settle(2_000)
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    connect(p)
+    crash(p)
+
+    treatment(p, ["verifying"])
+    # An ingest token may report for the patient, but the runbook (senders:
+    # its executor, the patient's own probe) doesn't count it.
+    {:ok, _} =
+      Healer.Triage.ingest(signal(p, %{id: "other-1", kind: :crash, source: "e2e"}), "ingest:t")
+
+    t = treatment(p, ["kept", "rolled_back"])
+    assert t.state == "kept"
+    assert t.senders == ["patient"]
+    assert TestRemedies.count() == 1
+  end
+
   test "a step the probe refuses rolls back the steps before it", %{patient: p} do
     runbook(p, [%{remedy: "bump", params: %{}}, %{remedy: "picky", params: %{}}])
     connect(p)

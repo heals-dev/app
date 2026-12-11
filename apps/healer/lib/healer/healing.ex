@@ -240,6 +240,7 @@ defmodule Healer.Healing do
         fingerprint: incident.fingerprint,
         runbook: plan.name,
         executor: Runbooks.dump_executor(plan.executor),
+        senders: Enum.map(plan.senders, &Runbooks.dump_executor/1),
         level: Policy.level(known),
         steps:
           Enum.map(steps, fn st ->
