@@ -2,7 +2,7 @@
 # heal_probe and the pinned healer key), as a named node next to the healer.
 #
 # A demo patient, oidc_demo, with one level 3 reversible remedy that needs
-# one approver. Every answer goes through the heals CLI, signed in with OIDC
+# one approver; bob approves it with the role his provider group gives him. Every answer goes through the heals CLI, signed in with OIDC
 # (the session files `heals login` saved), never IEx.
 #
 # DEV ONLY: it sets runbooks on the healer over distributed Erlang.
@@ -144,14 +144,18 @@ t =
 
 Demo.say("treatment #{t.id}: #{t.state} (#{t.reason})")
 
-Demo.say("mallory signed in at the provider too, but no approver is linked to her identity")
+Demo.say("mallory signed in at the provider too, but she is no approver")
 Demo.heals("mallory", ["whoami"])
 
+Demo.say("alice: linked by her subject at the provider")
 Demo.heals("alice", ["whoami"])
-Demo.heals("alice", ["approvals"])
-{out, 0} = Demo.heals("alice", ["approvals", "--json"], true)
+
+Demo.say("bob: mapped by his verified email; stored role *=deny, the group oncall adds oidc_demo=approve")
+Demo.heals("bob", ["whoami"])
+Demo.heals("bob", ["approvals"])
+{out, 0} = Demo.heals("bob", ["approvals", "--json"], true)
 [r] = JSON.decode!(out)["approvals"] |> Enum.filter(&(&1["treatment_id"] == t.id))
-Demo.heals("alice", ["approve", r["id"], "--reason", "replica is healthy, failing over"])
+Demo.heals("bob", ["approve", r["id"], "--reason", "replica is healthy, failing over"])
 
 final = ~w(kept rolled_back rollback_failed interrupted)
 
