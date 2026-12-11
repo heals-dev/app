@@ -10,7 +10,8 @@ defmodule Healer.Ingest.Limits do
       (`decode!/1` is the `Plug.Parsers` JSON decoder).
     * **OTLP protobuf:** at most #{10_000} resources, scopes and records
       together, at most #{100_000} message elements of any kind (attributes,
-      events, links, nested array and kvlist values included) and #{32}
+      events, links, nested array and kvlist values included, and every field
+      the schema doesn't know, which the decoder keeps one by one) and #{32}
       levels of nesting, all counted on the wire before the request is
       decoded.
 
@@ -97,6 +98,34 @@ defmodule Healer.Ingest.Limits do
     kvlist_value: %{1 => :key_value}
   }
 
+  # The field numbers each message knows, from the generated modules. Any other
+  # field, of any wire type, is kept by the decoder (`__unknown_fields__`), one
+  # entry each, so it counts as an element.
+  @modules %{
+    logs: Opentelemetry.Proto.Collector.Logs.V1.ExportLogsServiceRequest,
+    traces: Opentelemetry.Proto.Collector.Trace.V1.ExportTraceServiceRequest,
+    resource_logs: Opentelemetry.Proto.Logs.V1.ResourceLogs,
+    resource_spans: Opentelemetry.Proto.Trace.V1.ResourceSpans,
+    resource: Opentelemetry.Proto.Resource.V1.Resource,
+    entity_ref: Opentelemetry.Proto.Common.V1.EntityRef,
+    scope_logs: Opentelemetry.Proto.Logs.V1.ScopeLogs,
+    scope_spans: Opentelemetry.Proto.Trace.V1.ScopeSpans,
+    scope: Opentelemetry.Proto.Common.V1.InstrumentationScope,
+    log_record: Opentelemetry.Proto.Logs.V1.LogRecord,
+    span: Opentelemetry.Proto.Trace.V1.Span,
+    event: Opentelemetry.Proto.Trace.V1.Span.Event,
+    link: Opentelemetry.Proto.Trace.V1.Span.Link,
+    status: Opentelemetry.Proto.Trace.V1.Status,
+    key_value: Opentelemetry.Proto.Common.V1.KeyValue,
+    any_value: Opentelemetry.Proto.Common.V1.AnyValue,
+    array_value: Opentelemetry.Proto.Common.V1.ArrayValue,
+    kvlist_value: Opentelemetry.Proto.Common.V1.KeyValueList
+  }
+
+  @known Map.new(@modules, fn {type, mod} ->
+           {type, mod.__message_props__().field_props |> Map.keys() |> MapSet.new()}
+         end)
+
   # Resources, scopes and records: the request's top-level items.
   @items [:resource_logs, :resource_spans, :scope_logs, :scope_spans, :log_record, :span]
 
@@ -128,24 +157,46 @@ defmodule Healer.Ingest.Limits do
     with {key, bin} <- varint(bin),
          {:ok, inner, bin} <- skip(key &&& 7, bin),
          {:ok, counts} <-
-           field(Map.get(@schema[type], key >>> 3), key &&& 7, inner, depth, counts, lim) do
+           field(child(type, key >>> 3), key &&& 7, inner, depth, counts, lim) do
       walk(bin, type, depth, counts, lim)
     end
   end
 
-  defp field(nil, _wire, _inner, _depth, counts, _lim), do: {:ok, counts}
-  defp field(_child, wire, _inner, _depth, counts, _lim) when wire != 2, do: {:ok, counts}
+  # What a field holds: a message to walk (or a :leaf), a known scalar, or a
+  # field this message doesn't know.
+  defp child(type, number) do
+    case @schema[type] do
+      %{^number => child} -> child
+      _ -> if MapSet.member?(@known[type], number), do: :scalar, else: :unknown
+    end
+  end
 
-  defp field(child, 2, inner, depth, {items, elements}, lim) do
+  # A known scalar replaces the last one; it doesn't add up.
+  defp field(:scalar, _wire, _inner, _depth, counts, _lim), do: {:ok, counts}
+
+  # An unknown field, or a message field sent with another wire type: one
+  # element, not walked.
+  defp field(child, wire, _inner, _depth, counts, lim) when child == :unknown or wire != 2,
+    do: count(:unknown, counts, lim)
+
+  defp field(child, 2, inner, depth, counts, lim) do
+    with {:ok, counts} <- count(child, counts, lim) do
+      cond do
+        child == :leaf -> {:ok, counts}
+        depth + 1 > lim.depth -> {:error, "OTLP request nested deeper than #{lim.depth}"}
+        true -> walk(inner, child, depth + 1, counts, lim)
+      end
+    end
+  end
+
+  defp count(child, {items, elements}, lim) do
     items = if child in @items, do: items + 1, else: items
     elements = elements + 1
 
     cond do
       items > lim.items -> {:error, "OTLP request has more than #{lim.items} items"}
       elements > lim.elements -> {:error, "OTLP request has more than #{lim.elements} elements"}
-      child == :leaf -> {:ok, {items, elements}}
-      depth + 1 > lim.depth -> {:error, "OTLP request nested deeper than #{lim.depth}"}
-      true -> walk(inner, child, depth + 1, {items, elements}, lim)
+      true -> {:ok, {items, elements}}
     end
   end
 

@@ -97,6 +97,34 @@ defmodule Healer.Ingest.LimitsTest do
                Limits.check_otlp(:logs, record(ld(5, nest.(5))), max_elements: 20, max_depth: 100)
     end
 
+    test "fields the schema doesn't know count as elements, at any depth and wire type" do
+      # Field 2 of the request, fields 4, 13, 14 and 15 of a record: unknown,
+      # kept by the decoder.
+      top = String.duplicate(<<2 <<< 3 ||| 0, 0>>, 40)
+      unknown = <<13 <<< 3 ||| 0, 0, 14 <<< 3 ||| 5, 0::32, 15 <<< 3 ||| 1, 0::64>> <> ld(4, "x")
+      # A known scalar (time_unix_nano) replaces the last one: not counted.
+      known = String.duplicate(<<1 <<< 3 ||| 1, 0::64>>, 100)
+      body = top <> record(String.duplicate(unknown, 10) <> known)
+
+      # 40 + 3 items + 40 in the record = 83 elements.
+      assert :ok = Limits.check_otlp(:logs, body, max_elements: 83)
+
+      assert {:error, "OTLP request has more than 82 elements"} =
+               Limits.check_otlp(:logs, body, max_elements: 82)
+
+      # A small gzip of unknown varints can't get past the default budget.
+      flood = String.duplicate(<<2 <<< 3 ||| 0, 0>>, 100_001)
+
+      assert {:error, "OTLP request has more than 100000 elements"} =
+               Limits.check_otlp(:logs, flood)
+
+      # In an attribute's value (field 9 of AnyValue), and a message field (the
+      # value) sent as a varint: 3 items, the attribute, its value, and those 2.
+      kv = ld(1, "k") <> ld(2, <<9 <<< 3 ||| 0, 1>>) <> <<2 <<< 3 ||| 0, 1>>
+      assert :ok = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 7)
+      assert {:error, _} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
+    end
+
     test "span attributes, events and links count" do
       kv = ld(1, "k") <> ld(2, ld(1, "v"))
       event = ld(3, kv)
