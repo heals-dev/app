@@ -3,7 +3,8 @@
 The heals probe for Kubernetes. It watches pods and deployments labelled
 `heals.dev/patient=<name>`, streams their symptoms to the healer (crash loops,
 OOM kills, start failures, readiness, stuck rollouts), and runs the remedies
-the healer signs: `rollback_rollout`, `scale`, `restart_rollout`, `set_flag`.
+the healer signs: `rollback_rollout`, `scale`, `restart_rollout`, `set_flag`,
+`isolate_workload`.
 
 ```sh
 heal-k8s --healer healer.heals:7443 \
@@ -77,6 +78,44 @@ budget.
 `--namespace` still limits what the operator watches (empty means all). The
 operator needs `get` on replicasets, deployments, statefulsets and daemonsets
 in the watched namespaces, besides watching pods and deployments.
+`deploy/rbac.yaml` has the roles: seeing, bound cluster-wide (or in the
+`--namespace`), and acting, bound only in each patient namespace.
+
+## Isolation
+
+`isolate_workload` (level 3, reversible) cuts a deployment's or a pod's
+traffic with a NetworkPolicy in its namespace, and leaves it running for
+inspection. In `assist` mode it waits for approval.
+
+```json
+{"workload": "deployment/checkout",
+ "dns": true,
+ "allow_ingress": [{"namespace": "monitoring", "pods": {"app": "prometheus"}, "ports": [{"port": 9090}]}],
+ "allow_egress":  [{"cidr": "10.1.0.0/16", "ports": [{"port": 5432, "protocol": "TCP"}]}]}
+```
+
+- **What it selects.** For `deployment/<name>`: the deployment's selector plus
+  `heals.dev/patient=<patient>`; its pod template must carry that label. For
+  `pod/<name>`: the pod gets `heals.dev/isolation=<id>` and the policy
+  selects that and the patient label. Host-network pods are refused: a
+  NetworkPolicy doesn't apply to them.
+- **What stays open.** Nothing, except DNS to kube-dns in kube-system (unless
+  `dns: false`), each `--isolation-keep-egress` entry (such as the healer's
+  address, so the patient's own probe keeps reporting), and the params' allow
+  rules: at most 8 a direction, each one peer (`cidr`, or `namespace` and/or
+  `pods`) and at most 8 ports. A CIDR wider than /8 (IPv4) or /16 (IPv6), an
+  empty pod selector, a rule without a peer and unknown fields are refused.
+- **Its own, and only its own.** The policy is named `heals-isolate-<id>`,
+  labelled `app.kubernetes.io/managed-by=heal-k8s` and the patient, annotated
+  with the workload and the id, and owned by the workload (it goes when the
+  workload goes). A workload already isolated is refused. The undo deletes
+  the policy only if its UID and id are the ones it made (and with a UID and
+  resourceVersion precondition), then takes the pod's label off if it is still
+  the isolation's. It never changes or deletes another policy.
+- **Enforcement.** A NetworkPolicy does nothing without a network plugin that
+  enforces it (Calico, Cilium, kind's kindnet: checked on kind 0.30), and the API
+  accepts one either way. heal-k8s can't tell, so every isolation is refused
+  until it runs with `--networkpolicy-enforced`.
 
 ## Flags
 
@@ -89,6 +128,8 @@ in the watched namespaces, besides watching pods and deployments.
 | `--healer-id` | the identity the healer's certificate must carry as a URI SAN (default `spiffe://heals.dev/healer`) |
 | `--healer-key` | healer public keys to pin; without one, no treatment runs |
 | `--kill-switch` | refuse every treatment; signals still flow |
+| `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` refuses |
+| `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--kubeconfig`, `--namespace`, `-v` | cluster access, watch scope, debug logs |
 
 Local demo: `tools/dev/kind.sh`, then `tools/dev/k8s-probe.sh` (it passes

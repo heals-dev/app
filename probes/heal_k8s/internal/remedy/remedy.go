@@ -47,8 +47,12 @@ var ErrForwardOnly = errors.New("forward_only")
 
 // Catalogue returns every remedy heal-k8s offers, by name. Each acts only in
 // the namespaces ps configures for the treatment's patient.
-func Catalogue(cs kubernetes.Interface, ps patients.Set) map[string]Remedy {
-	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps}}
+func Catalogue(cs kubernetes.Interface, ps patients.Set, opts ...Option) map[string]Remedy {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps}, &IsolateWorkload{cs, ps, o.isolation}}
 	out := make(map[string]Remedy, len(all))
 	for _, r := range all {
 		out[r.Describe().GetName()] = r

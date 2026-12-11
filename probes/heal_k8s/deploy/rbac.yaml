@@ -1,0 +1,84 @@
+# RBAC for heal-k8s: what it reads to see, and the least it needs to act.
+#
+# Seeing (heal-k8s-watch) is bound cluster-wide here, for an operator started
+# without --namespace. With --namespace, bind it with a RoleBinding in that
+# namespace instead.
+#
+# Acting (heal-k8s-remedies) is a ClusterRole only so it can be reused: bind it
+# with one RoleBinding per patient namespace (the namespaces in --patients),
+# never with a ClusterRoleBinding. The example binds it in "shop".
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: heal-k8s
+  namespace: heals
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: heal-k8s-watch
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+  # Confirming a pod's owner chain.
+  - apiGroups: [apps]
+    resources: [replicasets, statefulsets, daemonsets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: heal-k8s-watch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: heal-k8s-watch
+subjects:
+  - kind: ServiceAccount
+    name: heal-k8s
+    namespace: heals
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: heal-k8s-remedies
+rules:
+  # rollback_rollout, scale, restart_rollout
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, update]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  # set_flag
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, update]
+  # isolate_workload: the pod it isolates on its own gets a label, and the
+  # policy it makes is listed (to refuse a second isolation), read and deleted
+  # again on rollback. Never update or patch: a policy heals didn't make is
+  # never changed.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, patch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list, get, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: heal-k8s-remedies
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: heal-k8s-remedies
+subjects:
+  - kind: ServiceAccount
+    name: heal-k8s
+    namespace: heals

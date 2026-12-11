@@ -13,12 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
 	"github.com/heals-dev/app/protocol/admission"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // counter is a reversible test remedy; fail makes Apply fail, stuck makes
@@ -545,4 +550,54 @@ func TestHealerStringsAreLoggedQuotedAndBounded(t *testing.T) {
 		return
 	}
 	t.Fatal("no treatment step logged")
+}
+
+// isolate_workload through the executor, on a fake cluster: a signed step
+// isolates checkout, a step for another patient's pod is refused and its
+// nonce spent, and the undo deletes the policy once.
+func TestIsolateThroughTheExecutor(t *testing.T) {
+	f := setup(t)
+	d := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "d-1", Labels: map[string]string{remedy.PatientLabel: "checkout"}},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "checkout"}},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "checkout", remedy.PatientLabel: "checkout"}}},
+		},
+	}
+	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "payments-1", Namespace: "shop", Labels: map[string]string{remedy.PatientLabel: "payments"}}}
+	cs := fake.NewClientset(d, other)
+	ps := patients.Set{"checkout": {"shop"}, "payments": {"shop"}}
+	f.e.cfg.Remedies = remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: true}))
+	count := func() int {
+		list, _ := cs.NetworkingV1().NetworkPolicies("shop").List(context.Background(), metav1.ListOptions{})
+		return len(list.Items)
+	}
+	isolate := func(workload string) func(*healsv1.TreatmentStep) {
+		return func(s *healsv1.TreatmentStep) {
+			s.Remedy = "isolate_workload"
+			s.Params, _ = structpb.NewStruct(map[string]any{"workload": workload})
+		}
+	}
+
+	foreign := f.step(t, isolate("pod/payments-1"))
+	if got := f.e.Handle(context.Background(), "checkout", "s1", foreign); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS || count() != 0 {
+		t.Fatalf("another patient's pod: %v, %d policies", got, count())
+	}
+	if got := f.e.Handle(context.Background(), "checkout", "s1", foreign); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("refused step sent again: %v", got)
+	}
+
+	r := f.send(t, isolate("deployment/checkout"))
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || count() != 1 {
+		t.Fatalf("apply: %v, %d policies", r, count())
+	}
+	undo := func(s *healsv1.TreatmentStep) {
+		s.Remedy, s.Action, s.UndoRef, s.StepIndex = "isolate_workload", healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000
+	}
+	if got := f.send(t, undo); got.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK || count() != 0 {
+		t.Fatalf("undo: %v, %d policies", got, count())
+	}
+	if got := f.send(t, undo); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
+		t.Fatalf("second undo: %v", got)
+	}
 }
