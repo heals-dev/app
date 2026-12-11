@@ -177,7 +177,8 @@ defmodule Healer.Healing.ContractHealthTest do
         %{name: "ok", adapter: __MODULE__.Adapter, args: %{"answer" => "degraded"}},
         %{name: "err", adapter: __MODULE__.Adapter, args: %{"answer" => "error"}},
         %{name: "raise", adapter: __MODULE__.Adapter, args: %{"answer" => "raise"}},
-        %{name: "odd", adapter: __MODULE__.Adapter, args: %{"answer" => "odd"}}
+        %{name: "odd", adapter: __MODULE__.Adapter, args: %{"answer" => "odd"}},
+        %{name: "exit", adapter: __MODULE__.Adapter, args: %{"answer" => "exit"}}
       ])
 
       connected(p)
@@ -188,6 +189,7 @@ defmodule Healer.Healing.ContractHealthTest do
       assert %{verdict: :unknown, error: _} = e["err"]
       assert %{verdict: :unknown, error: "evaluation failed"} = e["raise"]
       assert %{verdict: :unknown} = e["odd"]
+      assert %{verdict: :unknown, error: "evaluation failed"} = e["exit"]
     end
 
     test "an evaluation past its deadline is unknown", %{patient: p} do
@@ -227,6 +229,7 @@ defmodule Healer.Healing.ContractHealthTest do
     def evaluate(%{"answer" => "error"}, _ctx), do: {:error, :opa_down}
     def evaluate(%{"answer" => "raise"}, _ctx), do: raise("boom")
     def evaluate(%{"answer" => "odd"}, _ctx), do: :yes
+    def evaluate(%{"answer" => "exit"}, _ctx), do: exit(:db_gone)
 
     def evaluate(%{"answer" => "slow"}, _ctx) do
       Process.sleep(1_000)

@@ -110,7 +110,8 @@ defmodule Healer.Healing.Health do
     do: Enum.filter(rules(patient, nil), &(&1.name in only))
 
   # One rule's evidence. A failure here (a bad reading the checks missed, a
-  # database error) is the rule's `:unknown`, never a crash of the caller.
+  # database error or exit) is the rule's `:unknown`, never a crash of the
+  # evaluation task, which is linked to the caller.
   defp rule(%Rule{} = r, patient, timeout, opts) do
     now = DateTime.utc_now()
     window = r.window_ms || healing_cfg(:window_ms)
@@ -134,6 +135,8 @@ defmodule Healer.Healing.Health do
       )
 
       %{rule: r.name, verdict: :unknown, error: "evaluation failed"}
+  catch
+    :exit, _reason -> %{rule: r.name, verdict: :unknown, error: "evaluation failed"}
   end
 
   defp later(a, b), do: if(DateTime.compare(a, b) == :gt, do: a, else: b)
