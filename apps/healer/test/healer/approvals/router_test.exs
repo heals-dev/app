@@ -63,6 +63,35 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 200} = call(:get, "/v1/whoami", t)
   end
 
+  test "wrong tokens cost no key derivation for unknown ids, nor past the lockout" do
+    approvals = Application.get_env(:healer, :approvals, [])
+    on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+    # A derivation slow enough to see (about a second).
+    Application.put_env(:healer, :approvals, Keyword.put(approvals, :token_iterations, 5_000_000))
+    t = token("alice")
+    ["heals", cred, secret] = String.split(t, "_", parts: 3)
+    wrong = "heals_#{cred}_" <> String.duplicate("A", String.length(secret))
+    unknown = "heals_" <> String.duplicate("0", 24) <> "_" <> secret
+
+    timed = fn token ->
+      {us, conn} = :timer.tc(fn -> call(:get, "/v1/whoami", token) end)
+      {div(us, 1000), conn.status}
+    end
+
+    # An id that names no credential: refused without deriving.
+    assert {ms, 401} = timed.(unknown)
+    assert ms < 300, "unknown id took #{ms} ms"
+
+    # Locked out: further guesses at an active id are refused before any
+    # derivation once its bucket is spent.
+    for _ <- 1..10, do: Throttle.failed({:approvals, {127, 0, 0, 1}})
+    _ = Throttle.take({:approvals_token, cred}, 100, 0.001, 20)
+    assert {ms, 429} = timed.(wrong)
+    assert ms < 300, "locked-out guess took #{ms} ms"
+    assert {ms, 429} = timed.(unknown)
+    assert ms < 300, "locked-out unknown id took #{ms} ms"
+  end
+
   test "a revoked token stops working at once" do
     t = token("alice")
     assert %{status: 200} = call(:get, "/v1/whoami", t)

@@ -21,7 +21,9 @@ defmodule Healer.Approvals.Router do
 
   Limits: a token bucket per remote address for every request, and one per
   token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
-  past 10 in a minute, further wrong tokens get `429`. Bodies are at most
+  past 10 in a minute, further wrong tokens get `429`, before any key
+  derivation. A personal token naming no active credential costs no key
+  derivation at all. Bodies are at most
   #{16_384} bytes of JSON.
   """
   use Plug.Router
@@ -95,18 +97,11 @@ defmodule Healer.Approvals.Router do
     end)
   end
 
+  # Before the signature is checked, a callback spends only its remote
+  # address's bucket (`limit_address/2`), so unsigned requests can't drain
+  # a webhook's; the webhook's own bucket is spent once the signature holds.
   post "/v1/webhooks/:webhook/callback" do
-    if Throttle.take(
-         {:approvals_hook, webhook},
-         1,
-         rate(:per_token_per_second),
-         rate(:per_token_burst)
-       ) ==
-         1 do
-      callback(conn, webhook)
-    else
-      too_many(conn)
-    end
+    callback(conn, webhook)
   end
 
   match _ do
@@ -123,9 +118,11 @@ defmodule Healer.Approvals.Router do
     with {:ok, %{} = params, conn} <- body(conn),
          {:ok, answer} <-
            Webhook.verify(%{webhook: webhook, signature: signature, params: params}),
+         1 <- take_rate({:approvals_hook, webhook}, :principal),
          {:ok, result} <- Healing.decide(answer) do
       json(conn, 200, result)
     else
+      0 -> too_many(conn)
       {:ok, _, conn} -> error(conn, :invalid)
       {:error, why, conn} -> error(conn, why)
       {:error, why} -> error(conn, why)
@@ -140,7 +137,7 @@ defmodule Healer.Approvals.Router do
   def limit_address(conn, _opts) do
     key = {:approvals_addr, conn.remote_ip}
 
-    if Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst)) == 1,
+    if Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst), :open) == 1,
       do: conn,
       else: too_many(conn) |> halt()
   end
@@ -186,19 +183,40 @@ defmodule Healer.Approvals.Router do
   # The approver behind the bearer token (a personal token or an OIDC
   # token), within its credential's bucket; 401 for a wrong token (counted
   # per address, 429 past the limit).
+  #
+  # The lockout is checked before any key derivation: from a locked-out
+  # address, a personal token naming no active credential is refused
+  # without deriving anything, and one naming an active credential spends
+  # that credential's bucket first, so guesses there cost at most the
+  # bucket's derivations (a valid token still gets through).
   defp authed(conn, fun) do
     peer = {:approvals, conn.remote_ip}
+    bearer = bearer(conn)
 
-    case Approvers.authenticate(bearer(conn)) do
+    if Throttle.blocked?(peer) and not may_try?(bearer),
+      do: send_resp(conn, 429, "too many failed attempts"),
+      else: authed(conn, peer, bearer, fun)
+  end
+
+  defp may_try?(bearer) do
+    case Approvers.token_credential(bearer) do
+      :not_token -> true
+      :unknown -> false
+      {:ok, cred} -> take_token(cred) == 1
+    end
+  end
+
+  defp take_token(cred), do: take_rate({:approvals_token, cred}, :principal)
+
+  defp take_rate(key, class),
+    do: Throttle.take(key, 1, rate(:per_token_per_second), rate(:per_token_burst), class)
+
+  defp authed(conn, peer, bearer, fun) do
+    case Approvers.authenticate(bearer) do
       {:ok, a, auth} ->
-        if Throttle.take(
-             {:approvals_token, auth.credential},
-             1,
-             rate(:per_token_per_second),
-             rate(:per_token_burst)
-           ) == 1,
-           do: fun.(conn, a, auth),
-           else: too_many(conn)
+        if take_token(auth.credential) == 1,
+          do: fun.(conn, a, auth),
+          else: too_many(conn)
 
       :error ->
         if Throttle.blocked?(peer) do

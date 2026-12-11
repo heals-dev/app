@@ -203,9 +203,14 @@ defmodule Healer.ProbeLink.Session do
     cfg = Application.fetch_env!(:healer, :probe_link)
     rate = Keyword.get(cfg, :log_lines_per_second, 1)
     burst = Keyword.get(cfg, :log_lines_burst, 10)
-    key = {:probe_log, s.principal || {:stream, self()}}
+    # Before hello there is no principal: a per-stream key, in the class of
+    # keys anyone can make.
+    {key, class} =
+      if s.principal,
+        do: {{:probe_log, s.principal}, :principal},
+        else: {{:probe_log, {:stream, self()}}, :open}
 
-    if Throttle.take(key, 1, rate, burst) == 1 do
+    if Throttle.take(key, 1, rate, burst, class) == 1 do
       dropped =
         if s.logs_dropped > 0, do: " (#{s.logs_dropped} earlier warnings dropped)", else: ""
 

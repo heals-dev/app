@@ -410,9 +410,29 @@ defmodule Healer.Approvals.WebhookTest do
         rate_limit: [per_token_per_second: 0.001, per_token_burst: 1]
       )
 
-      {_t, r} = waiting(p, TestRemedies.Risky)
-      _ = callback(params(r, "carol"))
-      assert %{status: 429} = callback(params(r, "carol"))
+      approver!("carol", ["*=approve"], ["oncall"])
+      approver!("dave", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Purge)
+
+      # Unsigned requests and unknown webhook ids spend nothing of the
+      # webhook's bucket (only the address's), and make no bucket.
+      for _ <- 1..3 do
+        assert %{status: 401} = callback(params(r, "carol"), sig: "v1=00")
+        assert %{status: 403} = callback(params(r, "carol"), hook: "nope")
+      end
+
+      assert [] =
+               :ets.match(Healer.Ingest.Throttle.Buckets, {{:approvals_hook, :_}, :_, :_, :_, :_})
+
+      assert [] =
+               :ets.match(
+                 Healer.Ingest.Throttle.OpenBuckets,
+                 {{:approvals_hook, :_}, :_, :_, :_, :_}
+               )
+
+      assert %{status: 200} = callback(params(r, "carol"))
+      assert %{status: 429} = callback(params(r, "dave"))
     end
   end
 

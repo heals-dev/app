@@ -216,5 +216,36 @@ defmodule Healer.Ingest.LimitsTest do
       Throttle.failed(peer)
       assert [{^peer, 1, _}] = :ets.lookup(Throttle, peer)
     end
+
+    test "a full bucket table evicts the least recently used, never every bucket" do
+      # 9,999 drained buckets, then a sender's, drained last.
+      for i <- 1..9_999, do: 1 = Throttle.take({:k, i}, 1, 0.001, 1)
+      assert 5 = Throttle.take({:signals, "sender"}, 5, 0.001, 5)
+      # New keys past the bound push out the oldest, not the sender's.
+      for i <- 1..2_000, do: Throttle.take({:new, i}, 1, 0.001, 1)
+      assert 0 = Throttle.take({:signals, "sender"}, 1, 0.001, 5)
+      assert 0 = Throttle.take({:new, 2_000}, 1, 0.001, 1)
+      assert 1 = Throttle.take({:k, 1}, 1, 0.001, 1)
+    end
+
+    test "buckets that have refilled go first" do
+      for i <- 1..9_999, do: 1 = Throttle.take({:k, i}, 1, 0.001, 1)
+      # The newest ten refill at once: evicting them loses nothing.
+      for i <- 9_990..9_999, do: Throttle.take({:k, i}, 0, 1_000_000_000, 1)
+      Process.sleep(2)
+      assert 1 = Throttle.take({:new, 1}, 1, 0.001, 1)
+      assert 1 = Throttle.take({:new, 2}, 1, 0.001, 1)
+      buckets = Throttle.Buckets
+      refute :ets.member(buckets, {:k, 9_999})
+      assert :ets.member(buckets, {:k, 9_000})
+      refute :ets.member(buckets, {:k, 1})
+      assert :ets.member(buckets, {:new, 2})
+    end
+
+    test "keys anyone can make never push out a sender's bucket" do
+      assert 5 = Throttle.take({:requests, "sender"}, 5, 0.001, 5)
+      for i <- 1..10_001, do: Throttle.take({:addr, i}, 1, 0.001, 1, :open)
+      assert 0 = Throttle.take({:requests, "sender"}, 1, 0.001, 5)
+    end
   end
 end

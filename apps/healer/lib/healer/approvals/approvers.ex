@@ -18,7 +18,9 @@ defmodule Healer.Approvals.Approvers do
   A personal token is `heals_<credential id>_<secret>`: a 24-hex-character
   id to find the credential, and 32 random bytes. Only a PBKDF2-HMAC-SHA-384
   hash of the secret is stored (16-byte salt, `token_iterations`, default
-  #{210_000}), and the derived hashes are compared in constant time. A token
+  #{210_000}), and the derived hashes are compared in constant time. The
+  credential id is looked up first and is not secret: a token naming no
+  active credential is refused without deriving anything. A token
   is printed once, when it is made (`issue_token/2`); issuing a new one
   revokes the approver's old tokens (not its OIDC links; `revoke/2` revokes
   both). The healer reads the credential on
@@ -411,13 +413,43 @@ defmodule Healer.Approvals.Approvers do
           do: {:ok, a, %{credential: c.id, method: "token"}},
           else: :error
 
+      # No key derivation for a credential id that doesn't exist (or was
+      # revoked): a wrong token costs at most one derivation, and only for
+      # an active id. The time does say whether an id is active, but the id
+      # is not the secret: 96 random bits, and knowing one gets nobody
+      # closer to the token's 256-bit secret.
       nil ->
-        # The same work as a real check, so the time doesn't say whether the
-        # credential exists.
-        _ = derive(secret, <<0::128>>, iterations())
         :error
     end
   end
+
+  @doc """
+  What a bearer says before any key derivation: `{:ok, credential_id}` for a
+  personal token naming an active credential of an enabled approver,
+  `:unknown` for a personal token naming none, `:not_token` for anything
+  else. The approvals API uses it to spend no derivation on a locked-out
+  address's guesses.
+  """
+  @spec token_credential(String.t()) :: {:ok, String.t()} | :unknown | :not_token
+  def token_credential(bearer) when is_binary(bearer) do
+    with [_, cred, _secret] <- Regex.run(@token_re, bearer) || :not_token,
+         true <- active_token?(cred) || :unknown do
+      {:ok, cred}
+    end
+  end
+
+  def token_credential(_bearer), do: :not_token
+
+  defp active_token?(cred),
+    do:
+      Repo.exists?(
+        from c in Credential,
+          join: a in Approver,
+          on: a.id == c.approver_id,
+          where:
+            c.id == ^cred and c.method == "token" and is_nil(c.revoked_at) and
+              is_nil(a.disabled_at)
+      )
 
   defp derive(secret, salt, iterations),
     do: :crypto.pbkdf2_hmac(:sha384, secret, salt, iterations, 48)

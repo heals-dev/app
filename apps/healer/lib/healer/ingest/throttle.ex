@@ -7,13 +7,22 @@ defmodule Healer.Ingest.Throttle do
   (#{10_000} addresses): when full, it is cleared, which only ever lets an
   attacker start counting again, never in.
 
-  It also holds the senders' token buckets (`take/4`): HTTP ingest's, and the
-  probe link's signal rate, which every session of a sender shares.
+  It also holds the senders' token buckets (`take/5`): HTTP ingest's, and the
+  probe link's signal rate, which every session of a sender shares. Buckets
+  come in two classes, each in its own bounded table (#{10_000} keys):
+  `:principal` for keys only an authenticated sender makes (its principal,
+  its credential), and `:open` for keys anyone can make before
+  authenticating (a remote address). Keys an unauthenticated client makes
+  therefore never push out a sender's bucket. When a table is full, a new
+  key first evicts the buckets that have refilled (forgetting them loses
+  nothing), then the least recently used ones, a tenth of the table at a
+  time; it is never cleared, so filling it never resets every bucket.
   """
   use GenServer
 
   @table __MODULE__
   @buckets Module.concat(__MODULE__, Buckets)
+  @open_buckets Module.concat(__MODULE__, OpenBuckets)
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
@@ -55,11 +64,18 @@ defmodule Healer.Ingest.Throttle do
   @doc """
   Takes up to `n` from the token bucket `key` (refilled at `rate` a second,
   holding at most `burst`), and returns how many it got. Serialised through
-  this process, so concurrent requests can't overdraw a bucket. Buckets are
-  bounded like the failure table (#{10_000}; cleared when full).
+  this process, so concurrent requests can't overdraw a bucket. `class` is
+  `:principal` (the default: a key only an authenticated sender makes) or
+  `:open` (a key anyone can make, such as a remote address); each class has
+  its own bounded table (see the module doc).
   """
-  @spec take(term(), non_neg_integer(), number(), pos_integer()) :: non_neg_integer()
-  def take(key, n, rate, burst), do: GenServer.call(__MODULE__, {:take, key, n, rate, burst})
+  @spec take(term(), non_neg_integer(), number(), pos_integer(), :principal | :open) ::
+          non_neg_integer()
+  def take(key, n, rate, burst, class \\ :principal) when class in [:principal, :open],
+    do: GenServer.call(__MODULE__, {:take, table(class), key, n, rate, burst})
+
+  defp table(:principal), do: @buckets
+  defp table(:open), do: @open_buckets
 
   @doc false
   def reset, do: GenServer.call(__MODULE__, :reset)
@@ -68,28 +84,59 @@ defmodule Healer.Ingest.Throttle do
   def handle_call(:reset, _from, state) do
     :ets.delete_all_objects(@table)
     :ets.delete_all_objects(@buckets)
+    :ets.delete_all_objects(@open_buckets)
     {:reply, true, state}
   end
 
-  def handle_call({:take, key, n, rate, burst}, _from, state) do
+  def handle_call({:take, table, key, n, rate, burst}, _from, state) do
     now = now()
-    if :ets.info(@buckets, :size) >= @max_entries, do: :ets.delete_all_objects(@buckets)
 
     level =
-      case :ets.lookup(@buckets, key) do
-        [{^key, level, at}] -> min(burst, level + (now - at) * rate / 1000)
-        [] -> burst
+      case :ets.lookup(table, key) do
+        [{^key, level, at, _rate, _burst}] ->
+          min(burst, level + (now - at) * rate / 1000)
+
+        [] ->
+          if :ets.info(table, :size) >= @max_entries, do: evict(table, now)
+          burst
       end
 
     got = min(n, trunc(level))
-    :ets.insert(@buckets, {key, level - got, now})
+    :ets.insert(table, {key, level - got, now, rate, burst})
     {:reply, got, state}
+  end
+
+  # Room for new keys: first the buckets that have refilled (a missing key
+  # is a full bucket, so forgetting them changes nothing), then, if that
+  # frees less than a tenth of the table, the least recently used.
+  defp evict(table, now) do
+    want = div(@max_entries, 10)
+
+    full =
+      :ets.foldl(
+        fn {key, level, at, rate, burst}, acc ->
+          if level + (now - at) * rate / 1000 >= burst, do: [key | acc], else: acc
+        end,
+        [],
+        table
+      )
+
+    Enum.each(full, &:ets.delete(table, &1))
+
+    if length(full) < want do
+      table
+      |> :ets.select([{{:"$1", :_, :"$2", :_, :_}, [], [{{:"$2", :"$1"}}]}])
+      |> Enum.sort()
+      |> Enum.take(want - length(full))
+      |> Enum.each(fn {_at, key} -> :ets.delete(table, key) end)
+    end
   end
 
   @impl true
   def init(:ok) do
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
     :ets.new(@buckets, [:named_table, :protected, :set])
+    :ets.new(@open_buckets, [:named_table, :protected, :set])
     {:ok, nil}
   end
 
