@@ -1,12 +1,15 @@
 package link
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,5 +185,72 @@ func TestALinkRefusedForIdentityStops(t *testing.T) {
 	}
 	if hellos != 1 {
 		t.Errorf("hellos after refusal: %d, want exactly the first", hellos)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) lines(msg string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range strings.Split(l.b.String(), "\n") {
+		if strings.Contains(line, "msg="+msg+" ") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// Symptoms are logged only once admitted, with their namespace, quoted, and
+// within the namespace's log limit; a namespace not configured for the
+// patient gets one warning, however many symptoms it makes.
+func TestSymptomLogsAreAdmittedLimitedAndQuoted(t *testing.T) {
+	_, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	buf := &lockedBuffer{}
+	m := NewManager(ctx, Config{Addr: addr, ProbeVersion: "test", FlushEvery: 20 * time.Millisecond,
+		MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(buf, nil))}, shop)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	for range 50 {
+		m.Emit(sym("checkout", "elsewhere"))
+	}
+	if got := buf.lines("symptom"); len(got) != 0 {
+		t.Errorf("symptoms of a foreign namespace logged: %q", got)
+	}
+
+	forged := sym("checkout", "shop")
+	forged.Reason = "OOMKilled\nlevel=INFO msg=symptom patient=payments"
+	for range 50 {
+		m.Emit(forged)
+	}
+	got := buf.lines("symptom")
+	if len(got) != SymptomLogBurst {
+		t.Fatalf("want %d symptom lines, got %d: %q", SymptomLogBurst, len(got), got)
+	}
+	for _, line := range got {
+		if !strings.Contains(line, `namespace="\"shop\""`) || !strings.Contains(line, `OOMKilled\\n`) {
+			t.Errorf("line without namespace or with a raw newline: %q", line)
+		}
+	}
+
+	clock = clock.Add(symptomLogEvery)
+	m.Emit(forged)
+	got = buf.lines("symptom")
+	if len(got) != SymptomLogBurst+1 || !strings.Contains(got[len(got)-1], "suppressed_before=40") {
+		t.Errorf("after a refill: %q", got[len(got)-1])
 	}
 }

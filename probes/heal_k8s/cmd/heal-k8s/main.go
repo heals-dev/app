@@ -106,10 +106,9 @@ func main() {
 	go report(ctx, links, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
-	if err := watch.Run(ctx, cs, lookups, *namespace, ps.Allows, func(s detect.Symptom) {
-		log.Info("symptom", "patient", s.Patient, "source", s.Source, "subject", s.Subject, "kind", s.Kind, "reason", s.Reason)
-		links.Emit(s)
-	}); err != nil {
+	// links.Emit logs a symptom only once admitted, within its namespace's
+	// log limit: anyone who can create pods in a watched namespace makes them.
+	if err := watch.Run(ctx, cs, lookups, *namespace, ps.Allows, links.Emit); err != nil {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
