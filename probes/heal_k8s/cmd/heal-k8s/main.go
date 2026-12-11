@@ -43,6 +43,10 @@ func main() {
 	healerID := flag.String("healer-id", link.HealerID, "identity the healer's certificate must carry, as a URI SAN")
 	healerKeys := flag.String("healer-key", "", "comma-separated public key files of the healer to pin; without them no treatment runs")
 	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
+	netpolEnforced := flag.Bool("networkpolicy-enforced", false,
+		"the cluster's network plugin enforces NetworkPolicy; without it isolate_workload refuses to run")
+	keepEgress := flag.String("isolation-keep-egress", "",
+		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
 	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
 		"patients and their namespaces, 'patient=ns[,ns...];...' (default $HEALS_PATIENTS); required")
 	flag.Parse()
@@ -56,6 +60,11 @@ func main() {
 	ps, err := patients.Parse(*patientSpec)
 	if err != nil {
 		log.Error("--patients", "err", err)
+		os.Exit(2)
+	}
+	keep, err := remedy.ParseKeepEgress(*keepEgress)
+	if err != nil {
+		log.Error("--isolation-keep-egress", "err", err)
 		os.Exit(2)
 	}
 
@@ -96,7 +105,7 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs, ps)
+	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, KeepEgress: keep}))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{
