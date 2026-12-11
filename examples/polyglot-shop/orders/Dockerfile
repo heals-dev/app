@@ -12,7 +12,7 @@ WORKDIR /src/app/examples/polyglot-shop/orders
 RUN mix deps.get --only prod && mix release
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 libncurses6 libstdc++6 locales \
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 libncurses6 libstdc++6 locales ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 ENV LANG=C.UTF-8 HOME=/tmp
 COPY --from=build --chown=65532:65532 /src/app/examples/polyglot-shop/orders/_build/prod/rel/orders /srv/orders

@@ -19,7 +19,7 @@ defmodule Orders.MixProject do
     # patient_zero is included, never started on its own: its processes run
     # under this app's supervision tree, with this app's probe settings.
     [
-      extra_applications: [:logger, :ssl],
+      extra_applications: [:logger, :ssl, :inets],
       included_applications: [:patient_zero],
       mod: {Orders.Application, []}
     ]

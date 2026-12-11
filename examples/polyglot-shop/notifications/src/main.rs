@@ -1,15 +1,22 @@
 //! notifications: the polyglot shop's Rust service, on the heals Rust SDK.
 //!
-//! It sends order e-mails through an SMTP relay named in its config.
-//! Background traffic queues one e-mail every 500 ms and a sender drains the
-//! queue. A bad config push (a relay that doesn't exist) makes every send
-//! fail and the queue grow; each failure is reported to the healer as a
-//! crash signal (source "notifications-sender").
+//! It sends order confirmations through an SMTP relay named in its config.
+//! `POST /notify {"order_id": "..."}` queues one (202), or answers 503 when
+//! the queue holds 8 already: checkout then leaves the confirmation pending,
+//! and the order still succeeds. A sender drains the queue every 100 ms.
+//!
+//! A bad config push (a relay that doesn't resolve) makes every send fail.
+//! The sender retries the head every 500 ms; once sends have failed for 3 s
+//! in a row, each failure is reported to the healer as a crash signal (source
+//! "notifications-sender"). Until then nothing is reported, as a real sender
+//! rides out a short relay blip.
 //!
 //! Remedy: `revert_config` (level 2, reversible) puts the last known-good
 //! config back; its undo re-applies the config it replaced.
 //!
-//! Fault switches:
+//! Modes: notifications has no downstream. In the shop flow checkout sends it
+//! confirmations (`TRAFFIC=off`); standalone (`TRAFFIC` unset) it queues one
+//! of its own every 500 ms.
 //!
 //! ```text
 //! POST /fault/bad_config   push a config whose relay doesn't resolve
@@ -25,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -38,14 +45,20 @@ struct Config {
 
 const GOOD_RELAY: &str = "smtp-relay.mail.svc:2525";
 const BAD_RELAY: &str = "smtp-relay.mail.svc.invalid:2525";
+const QUEUE_CAP: usize = 8;
+const REPORT_AFTER: Duration = Duration::from_secs(3);
+const RETRY_EVERY: Duration = Duration::from_millis(500);
 
 struct State {
     config: Config,
     known_good: Config,
-    queue: VecDeque<u64>,
+    queue: VecDeque<String>,
     next: u64,
     sent: u64,
     failed: u64,
+    refused: u64,
+    failing_since: Option<Instant>,
+    last_try: Option<Instant>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -54,21 +67,33 @@ fn lock(s: &Shared) -> std::sync::MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Sends the e-mail at the head of the queue through the configured relay.
-fn send_one(s: &Shared) -> Result<(), String> {
+/// Sends what it can from the head of the queue. An error once sends have
+/// been failing for `REPORT_AFTER`.
+fn send_some(s: &Shared) -> Result<(), String> {
     let mut st = lock(s);
-    if st.queue.is_empty() {
+    let now = Instant::now();
+    if st.failing_since.is_some() && st.last_try.is_some_and(|t| now - t < RETRY_EVERY) {
         return Ok(());
     }
-    if st.config.relay != GOOD_RELAY {
-        st.failed += 1;
-        return Err(format!(
-            "relay {}: name does not resolve (config v{})",
-            st.config.relay, st.config.version
-        ));
+    while !st.queue.is_empty() {
+        st.last_try = Some(now);
+        if st.config.relay != GOOD_RELAY {
+            st.failed += 1;
+            let since = *st.failing_since.get_or_insert(now);
+            if now - since < REPORT_AFTER {
+                return Ok(());
+            }
+            return Err(format!(
+                "relay {}: name does not resolve (config v{}, failing for {} s)",
+                st.config.relay,
+                st.config.version,
+                (now - since).as_secs()
+            ));
+        }
+        st.queue.pop_front();
+        st.sent += 1;
+        st.failing_since = None;
     }
-    st.queue.pop_front();
-    st.sent += 1;
     Ok(())
 }
 
@@ -82,7 +107,18 @@ fn push_bad_config(s: &Shared) {
     println!("fault: config v{version} pushed with relay {BAD_RELAY}");
 }
 
-fn status(s: &Shared, probe: &Option<Arc<heals::Probe>>) -> String {
+/// Queues a confirmation; false when the queue is full.
+fn enqueue(s: &Shared, id: String) -> bool {
+    let mut st = lock(s);
+    if st.queue.len() >= QUEUE_CAP {
+        st.refused += 1;
+        return false;
+    }
+    st.queue.push_back(id);
+    true
+}
+
+fn status(s: &Shared, probe: &Option<Arc<heals::Probe>>, standalone: bool) -> String {
     let st = lock(s);
     let link = probe
         .as_ref()
@@ -90,12 +126,14 @@ fn status(s: &Shared, probe: &Option<Arc<heals::Probe>>) -> String {
     let tls = probe.is_some() && std::env::var("HEALS_TLS_CERT").is_ok();
     serde_json::json!({
         "service": "notifications",
+        "mode": if standalone { "standalone" } else { "flow" },
         "config_version": st.config.version,
         "relay": st.config.relay,
         "known_good_version": st.known_good.version,
         "queued": st.queue.len(),
         "sent": st.sent,
-        "failed": st.failed,
+        "failed_sends": st.failed,
+        "refused_full": st.refused,
         "heals_link": link,
         "tls": tls,
     })
@@ -152,6 +190,12 @@ fn start_probe(s: &Shared) -> Option<Arc<heals::Probe>> {
     Some(Arc::new(probe))
 }
 
+fn order_id(req: &str) -> Option<String> {
+    let body = req.split("\r\n\r\n").nth(1)?;
+    let v: serde_json::Value = serde_json::from_str(body.trim_end_matches('\0')).ok()?;
+    v.get("order_id")?.as_str().map(str::to_string)
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let good = Config {
@@ -165,51 +209,72 @@ async fn main() -> std::io::Result<()> {
         next: 0,
         sent: 0,
         failed: 0,
+        refused: 0,
+        failing_since: None,
+        last_try: None,
     }));
     let probe = start_probe(&s);
+    let standalone = std::env::var("TRAFFIC").as_deref() != Ok("off");
 
-    // Traffic: one order e-mail every 500 ms; the sender tries the head of
-    // the queue every 500 ms and reports each failure.
+    // The sender: every 100 ms; failures past REPORT_AFTER are reported.
     {
         let (s, probe) = (s.clone(), probe.clone());
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tick.tick().await;
+                if let Err(e) = send_some(&s)
+                    && let Some(p) = &probe
                 {
-                    let mut st = lock(&s);
-                    st.next += 1;
-                    let id = st.next;
-                    st.queue.push_back(id);
-                }
-                for _ in 0..4 {
-                    if let Err(e) = send_one(&s) {
-                        if let Some(p) = &probe {
-                            let _ = p.crash("notifications-sender", "notifications", &e);
-                        }
-                        break;
-                    }
+                    let _ = p.crash("notifications-sender", "notifications", &e);
                 }
             }
         });
     }
+    // Standalone traffic: one confirmation of its own every 500 ms.
+    if standalone {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tick.tick().await;
+                let id = {
+                    let mut st = lock(&s);
+                    st.next += 1;
+                    format!("nt_{}", st.next)
+                };
+                enqueue(&s, id);
+            }
+        });
+    }
 
-    let listener = TcpListener::bind("0.0.0.0:8080").await?;
-    println!("notifications on :8080");
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    println!("notifications on :{port}");
     loop {
         let (mut sock, _) = listener.accept().await?;
         let (s, probe) = (s.clone(), probe.clone());
         tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let line = req.lines().next().unwrap_or("");
             let (code, body) = match line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
                 ["GET", "/healthz"] => ("200 OK", "\"ok\"".to_string()),
-                ["GET", "/status"] => ("200 OK", status(&s, &probe)),
+                ["GET", "/status"] => ("200 OK", status(&s, &probe, standalone)),
+                ["POST", "/notify"] => match order_id(&req) {
+                    Some(id) if enqueue(&s, id.clone()) => {
+                        ("202 Accepted", "{\"status\":\"queued\"}".into())
+                    }
+                    Some(_) => (
+                        "503 Service Unavailable",
+                        "{\"error\":\"confirmation queue full\"}".into(),
+                    ),
+                    None => ("400 Bad Request", "{\"error\":\"need order_id\"}".into()),
+                },
                 ["POST", "/fault/bad_config"] => {
                     push_bad_config(&s);
-                    ("200 OK", status(&s, &probe))
+                    ("200 OK", status(&s, &probe, standalone))
                 }
                 ["POST", "/fault/clear"] => {
                     {
@@ -217,7 +282,7 @@ async fn main() -> std::io::Result<()> {
                         st.config = st.known_good.clone();
                     }
                     println!("fault: cleared");
-                    ("200 OK", status(&s, &probe))
+                    ("200 OK", status(&s, &probe, standalone))
                 }
                 _ => ("404 Not Found", "\"not found\"".to_string()),
             };

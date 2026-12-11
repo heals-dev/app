@@ -71,7 +71,20 @@ runbooks = [
   }
 ]
 
+# Dependency symptoms (a "vital" signal, source "dependency_degraded",
+# subject the dependency) are context, and no runbook here matches them: the
+# dependency's own probe reports the root cause, and its runbook heals it.
+# Once it is healed the symptoms stop and their incidents close untreated.
 Application.put_env(:healer, :runbooks, runbooks)
+
+# Incidents close after 45 s without signals (default 5 min), so a fault's
+# incidents close, and the Scribe writes their reports, within the demo. 45 s
+# is past the 10 s grace and 30 s settle window of a treatment.
+Application.put_env(
+  :healer,
+  :triage,
+  Keyword.put(Application.fetch_env!(:healer, :triage), :quiet_after_ms, 45_000)
+)
 {:ok, _} = Application.ensure_all_started(:healer)
 
 link = Application.get_env(:healer, :probe_link)

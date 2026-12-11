@@ -1,4 +1,6 @@
-# The polyglot shop: four services, each its own patient. Applied by
+# The polyglot shop: four services, each its own patient, wired into one
+# flow (orders -> checkout -> payments, then notifications) by their
+# *_URL variables and TRAFFIC=off; loadgen.yaml places the orders. Applied by
 # tools/dev/playground.sh after namespaces.yaml and the per-namespace
 # Secret heals-probe and ConfigMap heals-healer.
 ---
@@ -16,6 +18,13 @@ metadata:
     heals.dev/patient: checkout
 spec:
   replicas: 1
+  # No surge: the old pod goes before the new one starts, so a bad deploy
+  # takes checkout down and orders fail at the checkout hop.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   progressDeadlineSeconds: 60
   revisionHistoryLimit: 5
   selector:
@@ -56,6 +65,12 @@ spec:
               value: /etc/heals/tls/tls.key
             - name: HEALS_TLS_CA
               value: /etc/heals/tls/ca.crt
+            - name: PAYMENTS_URL
+              value: http://payments.shop-payments.svc
+            - name: NOTIFICATIONS_URL
+              value: http://notifications.shop-notifications.svc
+            - name: TRAFFIC
+              value: "off"
             - name: RELEASE
               value: v1
             - name: FAULT
@@ -163,6 +178,8 @@ spec:
               value: /etc/heals/tls/tls.key
             - name: HEALS_TLS_CA
               value: /etc/heals/tls/ca.crt
+            - name: TRAFFIC
+              value: "off"
           readinessProbe:
             httpGet:
               path: /healthz
@@ -266,6 +283,8 @@ spec:
               value: /etc/heals/tls/tls.key
             - name: HEALS_TLS_CA
               value: /etc/heals/tls/ca.crt
+            - name: TRAFFIC
+              value: "off"
           readinessProbe:
             httpGet:
               path: /healthz
@@ -369,6 +388,8 @@ spec:
               value: /etc/heals/tls/tls.key
             - name: HEALS_TLS_CA
               value: /etc/heals/tls/ca.crt
+            - name: CHECKOUT_URL
+              value: http://checkout.shop-checkout.svc
             - name: RELEASE_TMP
               value: /tmp
             - name: RELEASE_COOKIE

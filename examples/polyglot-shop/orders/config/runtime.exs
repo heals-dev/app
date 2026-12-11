@@ -13,4 +13,5 @@ config :orders,
        ]
      end),
   healer_keys: System.get_env("HEALS_HEALER_KEY", "") |> String.split(",", trim: true),
+  checkout_url: System.get_env("CHECKOUT_URL"),
   port: String.to_integer(System.get_env("PORT", "8080"))

@@ -1,43 +1,116 @@
 # polyglot-shop
 
 A small shop in four languages on a local kind cluster, for breaking things
-and watching heals fix them. The end-to-end demo for design partners.
+and watching heals fix them at the root. The end-to-end demo for design
+partners.
 
 ```sh
-tools/dev/playground.sh up                 # build, cluster, deploy, wait until every probe is linked
-tools/dev/playground.sh fault gateway       # break checkout, follow the heal
-tools/dev/playground.sh watch              # every incident and treatment event, live
+tools/dev/playground.sh up                 # build, cluster, deploy, wait until orders flow end to end
+tools/dev/playground.sh fault poison        # break payments: the cascade, the root-cause heal, the recovery
+tools/dev/playground.sh watch              # every incident and treatment event, and end-to-end numbers
+tools/dev/playground.sh status             # pods, probe sessions, each service, end-to-end numbers
 tools/dev/playground.sh down               # delete the cluster, stop the healer
 ```
 
-Needs Docker Desktop, kind, kubectl, openssl, rsync, and mise with this
-repository's Erlang and Elixir (`mise install`) for the healer. The SDK
+Needs Docker Desktop, kind, kubectl, openssl, rsync, python3, and mise with
+this repository's Erlang and Elixir (`mise install`) for the healer. The SDK
 repositories must sit next to this one (`../sdk-go`, `../sdk-py`,
 `../sdk-rs`) or be named with `HEALS_SDK_DIR` (or `HEALS_SDK_GO`, `_PY`,
 `_RS`).
 
-## The services
+## The flow
 
-| Service | Language, probe | Remedies it registers | Fault switch | Heal |
+```
+ loadgen ──POST /orders──► orders ──POST /checkout──► checkout ──POST /charge──► payments
+ (4/s, /stats)             Elixir, patient zero       Go, sdk-go   ╲              Python, sdk-py
+                           BEAM probe                               ╲─POST /notify──► notifications
+                                                                                      Rust, sdk-rs
+```
+
+An order goes through patient zero's pipeline in `orders` (its queue and
+worker), then to `checkout`, which charges it through `payments` (the
+consumer settles charges in order; a charge waits up to 450 ms) and hands a
+confirmation to `notifications` (a bounded queue, drained by a sender). Plain
+HTTP between Kubernetes Services, with short timeouts and retries with
+backoff:
+
+| Hop | Timeout | Retries | A failure means |
+|---|---|---|---|
+| loadgen → orders | 4 s | none | the order failed (`client`) |
+| orders → checkout | 2.5 s | 1 after 200 ms, on connection errors only | the order failed at checkout |
+| checkout → payments | 600 ms | 2 (100, 200 ms); payments dedups by order id | the order failed at payments |
+| checkout → notifications | 400 ms | 1 | the order succeeds; its confirmation is pending |
+
+`loadgen` places 4 orders a second and serves `GET /stats`: the last 10 s
+and everything since start (placed, succeeded, failed, success rate, p50 and
+p95 latency, confirmations pending, failures by hop). `playground.sh` prints
+it as one line.
+
+## Two modes
+
+Every service also works on its own, so the per-service examples and fault
+switches still work alone:
+
+- **flow**: its downstream URL is set (`orders`: `CHECKOUT_URL`;
+  `checkout`: `PAYMENTS_URL`, `NOTIFICATIONS_URL`) and the downstream has
+  answered `/healthz`. `TRAFFIC=off` turns off a service's own background
+  load; `loadgen` drives the flow.
+- **standalone**: a downstream URL that isn't set, or that hasn't answered
+  yet, is simulated and succeeds at once; each service makes its own
+  background traffic (orders: patient zero's, the others: one every 500 ms).
+  A service checks its downstream every 2 s and switches to flow when it
+  first answers; readiness waits up to 10 s for that first answer. Once in
+  flow, a failing downstream is a dependency failure, never simulated away.
+
+`GET /status` on each service says which mode each hop is in. Run one
+standalone, for example (against a dev healer, or with `HEALS_HEALER` unset
+for no probe):
+
+```sh
+cd examples/polyglot-shop/payments && PORT=18091 python main.py       # with the SDK installed
+curl -XPOST localhost:18091/fault/poison; curl localhost:18091/status
+```
+
+## Faults, the cascade, and the root cause
+
+| Fault | Root service | What cascades | Dependency symptoms | Heal (on the root only) |
 |---|---|---|---|---|
-| `checkout` | Go, `heals-dev/sdk-go` | `open_circuit` (L2, reversible) | `gateway`: the payment gateway goes down, every charge fails | `open_circuit`: charges go to the fallback queue |
-| `checkout` | Go, heal-k8s | `rollback_rollout` (heal-k8s) | `bad_deploy`: a new revision that panics 3 s after start | `rollback_rollout` to the previous revision |
-| `payments` | Python, `heals-dev/sdk-py` | `quarantine_message` (L2, reversible) | `poison`: a message the consumer can't decode blocks the queue | `quarantine_message`: to the dead-letter list |
-| `notifications` | Rust, `heals-dev/sdk-rs` | `revert_config` (L2, reversible) | `bad_config`: a config push names a relay that doesn't exist; every send fails, the queue grows | `revert_config`: back to the last known-good config |
-| `orders` | Elixir, BEAM probe (`libs/heal_probe`) | `quarantine_message` (L2, reversible), `restart_child` (L1) | `crash_loop`: a poison order; the worker crashes until its supervisor gives up | quarantine the order, restart the orders subtree |
+| `poison` | payments: a poison message at the head of the queue; reported after 3 failed deliveries (about 2.5 s) | charges stall, checkout's charges time out, orders fail at payments or checkout | checkout: `payments`; orders: `checkout` | `quarantine_message` |
+| `bad_config` | notifications: a config push names a relay that doesn't exist; reported after 3 s of failed sends | the confirmation queue fills; checkout can't hand confirmations over; orders still succeed (degraded, not down) | checkout: `notifications` | `revert_config` |
+| `gateway` | checkout: its payment gateway client fails; reported on the first failed charge | orders fail at checkout | orders: `checkout` | `open_circuit` (charges queued for later settlement) |
+| `crash_loop` | orders: a poison order; the worker crashes until its supervisor gives up | intake stops: orders fail at orders | none (nothing calls orders but loadgen, which isn't a patient) | `quarantine_message` + `restart_child` |
+| `bad_deploy` | checkout: a new revision that panics 3 s after start (no surge, so the old pod goes first) | orders fail at checkout | orders: `checkout` | heal-k8s `rollback_rollout` |
 
-The roadmap had notifications in TypeScript. There is no TypeScript SDK yet,
-so notifications is Rust.
+A service hurt by another's fault reports a **dependency symptom**: a signal
+of kind `vital`, source `dependency_degraded`, subject the dependency (the
+probe protocol's signal kinds are a fixed list; a `dependency` kind of its
+own would be a protocol change). No runbook matches it, and the health
+contract counts only crashes and supervisors giving up, so these symptoms
+never start, block or undo a treatment. They are context: their incidents
+open, show in `watch` and in the Scribe's reports, stop getting signals once
+the root is healed, and close on their own (after 45 s without signals in the
+playground, `healer/playground.exs`) with the outcome `untreated`.
 
-`orders` is patient zero's order pipeline (`patients/patient_zero`) run as
-the patient `orders`: the app here depends on patient zero, loads it without
-starting it, and starts the same processes under its own supervisor with the
-BEAM probe over mutual TLS and a small HTTP endpoint.
+The runbook that acts is the root service's own, triggered only by that
+service's own probe (exact principals: `patient:<name>`, or `probe:k8s` for
+the rollback). checkout's circuit breaker is not used for a payments
+failure: opening it would change a healthy service and defer every charge to
+hide a fault that payments' own runbook fixes in under a second, and its
+verification would be confounded by that fix. The circuit stays the remedy
+for checkout's own gateway client.
 
-Each service has background traffic, reports each failure as a signal, and
-serves `GET /healthz`, `GET /status` and `POST /fault/<name>`,
-`POST /fault/clear` on port 8080. `playground.sh fault` reaches them through
-the Kubernetes API server's service proxy, so nothing is port-forwarded.
+Each service reports its own fault after its normal retry budget, as a real
+service would (payments after three deliveries, notifications after 3 s of
+failures); that is the window in which the cascade shows. The heal then
+takes well under a second, and each treatment is kept after the 10 s grace
+and 30 s settle window.
+
+`fault <name>` prints, as it happens: the end-to-end line every 2 s, each
+incident as it opens (which service signalled what), the root treatment's
+intent log, the recovery, a table of the fault's incidents (signals, status,
+treatment), and the Scribe's reports (`mix healer.learning report`): the root
+incident's in full, the dependency incidents' header and treatments
+(`None.`). `HEALS_PLAYGROUND_REPORTS=0` skips the reports.
 
 ## How it fits together
 
@@ -78,6 +151,8 @@ the Kubernetes API server's service proxy, so nothing is port-forwarded.
   `patient:<name>` for the service's own probe, `probe:k8s` for heal-k8s. So
   checkout's SDK can't make heal-k8s roll back the deployment, and heal-k8s's
   reports can't open checkout's circuit.
+- **One more namespace**, `shop-loadgen`, for the load generator; it isn't a
+  patient and has no probe.
 - **Autonomy:** the healer's default, `assist`. Every remedy here is level 1
   or 2, which `assist` runs without approval; the healer still checks the
   verdict, the offered remedies, budgets and flapping first, then verifies
@@ -110,10 +185,11 @@ Images are tagged with their content id and loaded into kind
 | Path | What |
 |---|---|
 | `checkout/`, `payments/`, `notifications/`, `orders/` | The services and their Dockerfiles |
+| `loadgen/` | The load generator (Go, standard library) |
 | `heal-k8s/Dockerfile` | heal-k8s (`probes/heal_k8s`) as an image for the cluster |
-| `deploy/namespaces.yaml`, `deploy/shop.yaml`, `deploy/heal-k8s.yaml` | Namespaces, the four Deployments and Services, heal-k8s with its RBAC |
-| `healer/playground.exs` | The shop's runbooks; starts the healer and logs each probe session with its principal |
+| `deploy/namespaces.yaml`, `deploy/shop.yaml`, `deploy/heal-k8s.yaml`, `deploy/loadgen.yaml` | Namespaces, the four Deployments and Services in flow mode, heal-k8s with its RBAC, the load generator |
+| `healer/playground.exs` | The shop's runbooks (none for dependency symptoms), a 45 s quiet period; starts the healer and logs each probe session with its principal |
 | `k8s/checkout.yaml` | The single-service setup used by `tools/dev/kind.sh` (checkout from `heals-dev/sdk-go`) |
 
-The run recorded on 12 Dec 2026, and what each fault shows:
+The runs recorded on 12 Dec 2026, and what each fault shows:
 `heals-dev/docs`: `20-playground.md` and `17-testing.md`.

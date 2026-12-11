@@ -25,3 +25,9 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: shop-orders
+---
+# The load generator: not a patient.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop-loadgen

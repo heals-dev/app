@@ -2,20 +2,25 @@
 # The heals polyglot playground: examples/polyglot-shop on a local kind
 # cluster, healed live by a healer on this machine.
 #
-#   tools/dev/playground.sh up             build, create the cluster, deploy, wait until every probe is linked
-#   tools/dev/playground.sh fault <name>   break something, then follow it until the heal is kept (or not)
-#   tools/dev/playground.sh watch          stream incident and treatment events (Ctrl-C to stop)
-#   tools/dev/playground.sh status         pods, probe sessions, each service's /status
+#   tools/dev/playground.sh up             build, create the cluster, deploy, wait until every probe is
+#                                          linked and orders flow end to end
+#   tools/dev/playground.sh fault <name>   break something; print the cascade, the root-cause heal,
+#                                          the recovery, and the Scribe's incident reports
+#   tools/dev/playground.sh watch          stream incident and treatment events and end-to-end numbers
+#   tools/dev/playground.sh status         pods, probe sessions, each service's /status, end-to-end numbers
 #   tools/dev/playground.sh tls            check the healer's TLS profile from this machine
 #   tools/dev/playground.sh down           delete the cluster, stop the healer (and Postgres if up started it)
 #
-# Faults:
-#   gateway     checkout (Go)        payment gateway down        -> open_circuit (SDK)
-#   poison      payments (Python)    poison message              -> quarantine_message (SDK)
-#   bad_config  notifications (Rust) bad config push             -> revert_config (SDK)
-#   crash_loop  orders (Elixir)      supervisor gives up         -> quarantine_message + restart_child (BEAM probe)
-#   bad_deploy  checkout             a crashing new revision     -> rollback_rollout (heal-k8s)
-#   clear       every service back to normal
+# The flow: loadgen -> orders (Elixir) -> checkout (Go) -> payments (Python),
+# then notifications (Rust) for the confirmation. Faults (root service, heal):
+#   gateway     checkout's gateway client fails       -> open_circuit (SDK)
+#   poison      payments: poison message stalls charges -> quarantine_message (SDK)
+#   bad_config  notifications: bad config push         -> revert_config (SDK)
+#   crash_loop  orders: supervisor gives up            -> quarantine_message + restart_child (BEAM probe)
+#   bad_deploy  checkout: a crashing new revision      -> rollback_rollout (heal-k8s)
+#   clear       every fault switch off
+# Services that suffer from another's fault report it as a dependency
+# symptom (vital dependency_degraded <dependency>); no runbook treats those.
 #
 # What it runs: the healer from apps/healer (mise, mix) on 127.0.0.1:17443
 # with mutual TLS and its own database (heals_playground) in the dev Postgres
@@ -210,6 +215,7 @@ images() {
   say "images (first build takes several minutes: Rust and the Elixir release)"
   for s in "${services[@]}"; do build "$s" "$state/context/app/examples/polyglot-shop/$s/Dockerfile"; done
   build heal-k8s "$state/context/app/examples/polyglot-shop/heal-k8s/Dockerfile"
+  build loadgen "$state/context/app/examples/polyglot-shop/loadgen/Dockerfile"
 }
 
 # --------------------------------------------------------------------- cluster
@@ -227,7 +233,7 @@ create_cluster() {
 tagged() { # manifest: the :dev tags replaced by the built ones
   local m
   m="$(cat "$1")"
-  for s in "${services[@]}" heal-k8s; do
+  for s in "${services[@]}" heal-k8s loadgen; do
     m="${m//heals-playground\/$s:dev/heals-playground/$s:$(cat "$state/tag-$s")}"
   done
   printf '%s\n' "$m"
@@ -251,8 +257,46 @@ deploy() {
   tagged "$shop/deploy/heal-k8s.yaml" | kubectl apply -f - >/dev/null
   for s in "${services[@]}"; do kubectl -n "shop-$s" rollout status "deployment/$s" --timeout=180s >/dev/null; done
   kubectl -n heals rollout status deployment/heal-k8s --timeout=120s >/dev/null
+  tagged "$shop/deploy/loadgen.yaml" | kubectl apply -f - >/dev/null
+  kubectl -n shop-loadgen rollout status deployment/loadgen --timeout=120s >/dev/null
   kubectl get pods -A -l 'heals.dev/patient' -o wide --no-headers | awk '{printf "    %-20s %-32s %s\n", $1, $2, $4}'
   kubectl -n heals get pods --no-headers | awk '{printf "    %-20s %-32s %s\n", "heals", $1, $3}'
+  kubectl -n shop-loadgen get pods --no-headers | awk '{printf "    %-20s %-32s %s\n", "shop-loadgen", $1, $3}'
+}
+
+# One line of end-to-end numbers from the load generator's /stats.
+e2e() {
+  kubectl get --raw /api/v1/namespaces/shop-loadgen/services/loadgen:http/proxy/stats 2>/dev/null |
+    python3 -c '
+import json, sys
+try:
+    w = json.load(sys.stdin)["window"]
+except Exception:
+    print("e2e: loadgen not answering")
+    sys.exit()
+hops = ", ".join("%s %d" % kv for kv in sorted(w["failed_by_hop"].items()))
+print("e2e 10 s: %3d placed, %3d ok (%3.0f%%), %3d failed%s, %d confirmations pending, p50 %d ms, p95 %d ms" % (
+    w["placed"], w["succeeded"], 100 * w["success_rate"], w["failed"],
+    " (at " + hops + ")" if hops else "", w["confirmations_pending"], w["p50_ms"], w["p95_ms"]))'
+}
+
+# Waits until every service runs in flow mode and orders succeed end to end.
+wait_flow() {
+  say "waiting for the flow: loadgen -> orders -> checkout -> payments, notifications"
+  local ok=""
+  for _ in $(seq 1 90); do
+    local st=""
+    for s in "${services[@]}"; do st="$st $(svc_call GET "$s" /status 2>/dev/null)"; done
+    if ! grep -q standalone <<<"$st" && [ "$(grep -o '"[a-z]*": *"flow"' <<<"$st" | wc -l)" -ge 5 ] &&
+      e2e | grep -q '( *100%)'; then
+      ok=1
+      break
+    fi
+    sleep 2
+  done
+  [ -n "$ok" ] || die "the flow didn't come up: tools/dev/playground.sh status"
+  note "every hop in flow mode"
+  note "$(e2e)"
 }
 
 # The newest session of the patient's own probe (principal patient:<name>,
@@ -328,8 +372,13 @@ watch_events() {
   marks
   last_inc=0
   last_seq=0
+  local last=0
   while true; do
     events
+    if [ $((SECONDS - last)) -ge 5 ]; then
+      printf '%s      %s\n' "$(ts)" "$(e2e)"
+      last=$SECONDS
+    fi
     sleep 1
   done
 }
@@ -345,15 +394,23 @@ svc_call() { # method service path
   fi
 }
 
-follow() { # patient timeout-seconds
-  local deadline=$((SECONDS + $2))
-  last_terminal=""
-  while [ $SECONDS -lt $deadline ]; do
-    events "$1"
-    case "$last_terminal" in kept | rolled_back | interrupted | rollback_failed | undo_failed) return 0 ;; esac
-    sleep 1
-  done
-  note "no kept or rolled-back treatment within $2 s; tools/dev/playground.sh watch keeps following"
+# The fault's incidents (opened since inc0), with their treatments.
+summary() { # inc0
+  psql_q "select substr(i.id::text, 1, 8), i.patient, i.kind || ' ' || i.source || coalesce(' ' || i.subject, ''),
+      i.signal_count, i.status,
+      coalesce((select string_agg(t.runbook || ' ' || t.state, ', ') from treatments t where t.incident_id = i.id), 'none')
+    from incidents i where floor(extract(epoch from i.inserted_at)*1000000) > $1 order by i.inserted_at"
+}
+
+open_since() { # inc0
+  psql_q "select count(*) from incidents where status = 'open' and floor(extract(epoch from inserted_at)*1000000) > $1"
+}
+
+report() { # incident-id full|short (short: the header and the treatments)
+  (cd "$root/apps/healer" && MIX_ENV=dev DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/$db" \
+    mix healer.learning report "$1" 2>/dev/null) |
+    if [ "$2" = full ]; then cat; else awk '/^## Timeline/ { skip = 1 } /^## Treatments/ { skip = 0 } /^## Similar/ { skip = 1 } !skip'; fi |
+    grep -v '^$' | sed 's/^/    /'
 }
 
 fault() {
@@ -371,6 +428,9 @@ fault() {
     *) die "fault: gateway | poison | bad_config | crash_loop | bad_deploy | clear" ;;
   esac
   marks
+  local inc0="$last_inc"
+  say "$(ts) before"
+  note "$(e2e)"
   say "$(ts) fault $name on $svc"
   if [ "$name" = bad_deploy ]; then
     note "before: $(kubectl -n shop-checkout get deploy checkout -o jsonpath='revision {.metadata.annotations.deployment\.kubernetes\.io/revision}, RELEASE={.spec.template.spec.containers[0].env[?(@.name=="RELEASE")].value}')"
@@ -379,15 +439,53 @@ fault() {
   else
     note "status: $(svc_call POST "$svc" "$path")"
   fi
-  say "following $svc until the treatment ends (times UTC)"
-  follow "$svc" "${HEALS_PLAYGROUND_FOLLOW:-240}"
+  say "the cascade, the heal and the recovery (times UTC; e2e = the load generator's last 10 s)"
+  local deadline=$((SECONDS + ${HEALS_PLAYGROUND_FOLLOW:-300})) last=0 every=2 phase=heal
+  last_terminal=""
+  while [ $SECONDS -lt $deadline ]; do
+    events
+    if [ "$phase" = heal ] && [ -n "$last_terminal" ]; then
+      phase=recover
+      every=5
+      printf '%s      treatment %s; waiting for every incident to close (45 s without signals)\n' "$(ts)" "$last_terminal"
+    fi
+    if [ $((SECONDS - last)) -ge $every ]; then
+      printf '%s      %s\n' "$(ts)" "$(e2e)"
+      last=$SECONDS
+    fi
+    if [ "$phase" = recover ] && [ "$(open_since "$inc0")" = 0 ]; then
+      printf '%s      every incident closed\n' "$(ts)"
+      break
+    fi
+    sleep 1
+  done
   say "$(ts) after"
   if [ "$name" = bad_deploy ]; then
-    kubectl -n shop-checkout rollout status deployment/checkout --timeout=60s >/dev/null || true
     note "now: $(kubectl -n shop-checkout get deploy checkout -o jsonpath='revision {.metadata.annotations.deployment\.kubernetes\.io/revision}, RELEASE={.spec.template.spec.containers[0].env[?(@.name=="RELEASE")].value} FAULT={.spec.template.spec.containers[0].env[?(@.name=="FAULT")].value}')"
-    kubectl -n shop-checkout get pods --no-headers | awk '{printf "    %s %s %s restarts %s\n", $1, $2, $3, $4}'
   fi
-  note "status: $(svc_call GET "$svc" /status)"
+  note "$svc: $(svc_call GET "$svc" /status)"
+  note "$(e2e)"
+  say "incidents of this fault: who signalled what, and what treated it"
+  printf '    %-8s  %-13s %-62s %7s  %-6s  %s\n' incident patient "kind source subject" signals status treatment
+  local rows
+  rows="$(summary "$inc0")"
+  while IFS='|' read -r id patient what n status treated; do
+    [ -n "$id" ] || continue
+    printf '    %-8s  %-13s %-62s %7s  %-6s  %s\n' "$id" "$patient" "$what" "$n" "$status" "$treated"
+  done <<<"$rows"
+  if [ "${HEALS_PLAYGROUND_REPORTS:-1}" = 1 ]; then
+    mise_env
+    say "the Scribe's reports (mix healer.learning report)"
+    local rows
+    rows="$(psql_q "select i.id, (select count(*) from treatments t where t.incident_id = i.id) from incidents i
+      where status = 'closed' and floor(extract(epoch from i.inserted_at)*1000000) > $inc0
+      order by 2 desc, i.inserted_at")"
+    while IFS='|' read -r id treated; do
+      [ -n "$id" ] || continue
+      echo
+      if [ "$treated" -gt 0 ]; then report "$id" full; else report "$id" short; fi
+    done <<<"$rows"
+  fi
 }
 
 # ---------------------------------------------------------------- status, tls
@@ -401,6 +499,10 @@ status() {
   grep -h "playground: session" "$state/healer.log" 2>/dev/null | sed 's/.*playground: /    /' | tail -12
   say "services"
   for s in "${services[@]}"; do printf '    %-13s %s\n' "$s" "$(svc_call GET "$s" /status 2>/dev/null || echo unreachable)"; done
+  say "end to end (loadgen)"
+  note "$(e2e)"
+  note "since start: $(kubectl get --raw /api/v1/namespaces/shop-loadgen/services/loadgen:http/proxy/stats 2>/dev/null |
+    python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["total"], sort_keys=True))' 2>/dev/null || echo '?')"
 }
 
 tls_check() {
@@ -453,6 +555,7 @@ case "$cmd" in
     images
     deploy
     wait_linked
+    wait_flow
     tls_check
     say "up. Try: tools/dev/playground.sh fault gateway   (or poison, bad_config, crash_loop, bad_deploy)"
     ;;
@@ -472,7 +575,7 @@ case "$cmd" in
       rm -f "$state/started-postgres"
       note "dev Postgres stopped (its data is kept)"
     fi
-    for s in "${services[@]}" heal-k8s; do
+    for s in "${services[@]}" heal-k8s loadgen; do
       docker images -q "heals-playground/$s" | sort -u | xargs docker rmi -f >/dev/null 2>&1 || true
     done
     note "images removed; the $db database is kept for inspection (drop it: docker exec $pg dropdb -U heals $db)"
