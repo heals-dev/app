@@ -9,13 +9,8 @@ defmodule Healer.ProbeLinkTest do
   @port 17_443
 
   setup do
-    start_supervised!(
-      {GRPC.Server.Supervisor,
-       servers: [Healer.ProbeLink.Server],
-       port: @port,
-       start_server: true,
-       adapter_opts: [ip: {127, 0, 0, 1}]}
-    )
+    # The endpoint as the healer starts it.
+    start_supervised!(Healer.Application.probe_link_server(@port, ip: {127, 0, 0, 1}))
 
     {:ok, channel} = GRPC.Stub.connect("127.0.0.1:#{@port}", adapter: GRPC.Client.Adapters.Mint)
     on_exit(fn -> GRPC.Stub.disconnect(channel) end)
@@ -29,6 +24,39 @@ defmodule Healer.ProbeLinkTest do
     stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: last}, end_stream: true)
     {:ok, replies} = GRPC.Stub.recv(stream, timeout: 5_000)
     Enum.map(replies, fn {:ok, %V1.HealerMessage{body: body}} -> body end)
+  end
+
+  test "a probe stream carries on past 4 MiB in total (grpc's default body cap)", %{
+    channel: channel,
+    patient: p
+  } do
+    # Six batches of about 1 MiB each: every message is under the 2 MiB cap,
+    # the stream as a whole is well past 4 MiB.
+    pad = String.duplicate("x", 1_000_000)
+
+    batches =
+      for i <- 1..6 do
+        s = signal(p, %{subject: "big-#{i}", data: %{"pad" => pad}})
+        {:signals, %V1.SignalBatch{signals: [Convert.signal_to_wire(s)], batch_id: i}}
+      end
+
+    replies =
+      exchange(
+        channel,
+        [
+          {:hello,
+           %V1.Hello{
+             probe_nonce: :crypto.strong_rand_bytes(16),
+             patient: p,
+             probe_kind: "beam",
+             protocol_version: HealProtocol.version()
+           }}
+        ] ++ batches ++ [{:heartbeat, %V1.Heartbeat{}}]
+      )
+
+    assert [{:welcome, _} | rest] = replies
+    assert length(Enum.filter(rest, &match?({:batch_ack, _}, &1))) == 6
+    assert {:heartbeat, _} = List.last(rest)
   end
 
   test "a probe says hello, sends signals, and an incident appears", %{

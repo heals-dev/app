@@ -14,6 +14,8 @@ defmodule Healer.Application do
   """
   use Application
 
+  import Bitwise, only: [<<<: 2]
+
   alias Healer.Healing.Signer
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
@@ -97,19 +99,31 @@ defmodule Healer.Application do
     end
   end
 
+  # grpc_server's max_body_size counts every byte of a stream for its whole
+  # life (default 4 MiB), so it would cut a healthy probe link after 4 MiB of
+  # traffic. Probe streams live for days: it is made effectively unlimited.
+  # One message is bounded by :grpc max_message_length (2 MiB, config.exs), and
+  # volume by the per-sender signal bucket (Healer.ProbeLink.Session).
+  @probe_link_body_bytes 1 <<< 62
+
+  @doc false
+  # The ProbeLink endpoint's child spec (tests start it the same way).
+  def probe_link_server(port, adapter_opts) do
+    {GRPC.Server.Supervisor,
+     servers: [Healer.ProbeLink.Server],
+     port: port,
+     start_server: true,
+     max_body_size: @probe_link_body_bytes,
+     adapter_opts: adapter_opts}
+  end
+
   defp probe_link do
     cfg = Application.fetch_env!(:healer, :probe_link)
 
     if cfg[:start] do
       case TLS.adapter_opts(cfg) do
         {:ok, adapter_opts} ->
-          [
-            {GRPC.Server.Supervisor,
-             servers: [Healer.ProbeLink.Server],
-             port: cfg[:port],
-             start_server: true,
-             adapter_opts: adapter_opts}
-          ]
+          [probe_link_server(cfg[:port], adapter_opts)]
 
         {:error, reason} ->
           raise ArgumentError, reason
