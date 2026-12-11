@@ -73,24 +73,28 @@ defmodule Healer.Ingest.Router do
     cfg = Application.fetch_env!(:healer, :http_ingest)
     peer = conn.remote_ip
 
-    cond do
-      Throttle.blocked?(peer) ->
-        conn |> send_resp(429, "too many failed attempts") |> halt()
+    if not Access.tokens?(cfg) and not loopback_host?(conn.host) do
+      # Tokenless ingest is for this machine only: a request naming another
+      # host (DNS rebinding from a browser) is refused.
+      conn |> send_resp(403, "forbidden") |> halt()
+    else
+      # The token is always checked (in constant time), even for an address
+      # that has used up its failed attempts: a valid token gets through, so
+      # someone guessing from a shared address can't lock its real senders
+      # out. Tokens are at least 32 bytes, so guessing is hopeless anyway; the
+      # throttle only caps the work and the noise of a guesser.
+      case Access.grant(cfg, bearer(conn)) do
+        {:ok, grant} ->
+          assign(conn, :ingest_grant, grant)
 
-      not Access.tokens?(cfg) and not loopback_host?(conn.host) ->
-        # Tokenless ingest is for this machine only: a request naming another
-        # host (DNS rebinding from a browser) is refused.
-        conn |> send_resp(403, "forbidden") |> halt()
-
-      true ->
-        case Access.grant(cfg, bearer(conn)) do
-          {:ok, grant} ->
-            assign(conn, :ingest_grant, grant)
-
-          :error ->
+        :error ->
+          if Throttle.blocked?(peer) do
+            conn |> send_resp(429, "too many failed attempts") |> halt()
+          else
             Throttle.failed(peer)
             conn |> send_resp(401, "unauthorized") |> halt()
-        end
+          end
+      end
     end
   end
 

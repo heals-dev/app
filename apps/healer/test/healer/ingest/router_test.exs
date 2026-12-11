@@ -278,9 +278,12 @@ defmodule Healer.Ingest.RouterTest do
         do: assert(post_json("/ingest/alertmanager", body, bearer("wrong")).status == 401)
 
     assert post_json("/ingest/alertmanager", body, bearer("wrong")).status == 429
-    # Blocked even with the right token, until the minute is up.
+    # A sender with the right token on the same address is not locked out.
     assert post_json("/ingest/alertmanager", body, bearer("right#{String.duplicate("x", 32)}")).status ==
-             429
+             200
+
+    # Wrong tokens from that address still get 429.
+    assert post_json("/ingest/alertmanager", body, bearer("wrong")).status == 429
 
     other =
       %{conn(:post, "/ingest/alertmanager", Jason.encode!(body)) | remote_ip: {127, 0, 0, 2}}

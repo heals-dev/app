@@ -133,8 +133,9 @@ development, loopback only); without either the link refuses to start.
 HTTP ingest tokens are at least 32 bytes. Without any token, ingest needs
 `HEALS_INGEST_INSECURE_LOOPBACK=1` (on in dev and test, and set by
 `tools/dev/healer.sh`), stays on loopback, and refuses requests whose `Host`
-isn't a loopback name. Ten failed tokens in a minute from one address get
-`429` for the rest of that minute.
+isn't a loopback name. After ten failed tokens in a minute from one address,
+further wrong tokens from it get `429` for the rest of that minute; a valid
+token still gets through.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated. A patient has

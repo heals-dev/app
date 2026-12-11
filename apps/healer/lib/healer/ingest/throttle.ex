@@ -1,8 +1,9 @@
 defmodule Healer.Ingest.Throttle do
   @moduledoc """
   Failed bearer-token attempts on HTTP ingest, per remote address: past
-  #{10} failures in a minute the address gets `429` until the minute is up,
-  so a token can't be guessed by brute force. The table is bounded
+  #{10} failures in a minute, further wrong tokens from the address get `429`
+  until the minute is up (a valid token still gets through: see
+  `Healer.Ingest.Router.authorize/2`). The table is bounded
   (#{10_000} addresses): when full, it is cleared, which only ever lets an
   attacker start counting again, never in.
   """
