@@ -40,13 +40,20 @@ defmodule Healer.ProbeLinkTest do
     replies =
       exchange(channel, [
         {:hello,
-         %V1.Hello{patient: p, probe_kind: "beam", protocol_version: HealProtocol.version()}},
+         %V1.Hello{
+           probe_nonce: :crypto.strong_rand_bytes(16),
+           patient: p,
+           probe_kind: "beam",
+           protocol_version: HealProtocol.version()
+         }},
         {:signals, %V1.SignalBatch{signals: Enum.map(signals, &Convert.signal_to_wire/1)}},
         {:heartbeat, %V1.Heartbeat{}}
       ])
 
     assert [{:welcome, %V1.Welcome{session_id: id}}, {:heartbeat, _}] = replies
-    assert byte_size(id) == 36
+    # The hex of the probe's nonce, ".", and 16 random bytes in hex.
+    assert [nonce_hex, rand_hex] = String.split(id, ".")
+    assert byte_size(nonce_hex) == 32 and byte_size(rand_hex) == 32
 
     eventually(fn -> length(Healer.Incidents.for_patient(p)) == 2 end)
     by_kind = Healer.Incidents.for_patient(p) |> Map.new(&{&1.kind, &1})

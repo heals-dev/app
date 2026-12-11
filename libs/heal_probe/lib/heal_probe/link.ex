@@ -23,6 +23,17 @@ defmodule HealProbe.Link do
   `insecure_loopback: true` and a loopback healer address (local development);
   otherwise the link refuses to start.
 
+  **Session.** Each connection's `Hello` carries 16 fresh random bytes
+  (`probe_nonce`); a `Welcome` whose session id doesn't start with their hex
+  and a "." is not for this connection, and the link drops it and reconnects.
+  So a session id, and every step signed for it, belongs to one connection,
+  whoever answers as the healer. Connecting (TCP and TLS) and waiting for the
+  `Welcome` each have a deadline (#{10} s); past it the link reconnects.
+
+  **Batches** are bounded in size too: a signal over 64 KiB once encoded, or
+  one that can't be encoded, is dropped and counted; a batch is cut into
+  batches of at most 1 MiB.
+
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
   at once, at most #{60} queries a minute, and refusals are logged at most
   #{10} times a minute (the rest are counted in the next log line).
@@ -45,6 +56,11 @@ defmodule HealProbe.Link do
   @max_queries_per_minute 60
   @max_refusal_logs_per_minute 10
   @minute_ms 60_000
+  @connect_timeout 10_000
+  @max_receive_bytes 4 * 1024 * 1024
+  @welcome_timeout 10_000
+  @max_signal_bytes 64 * 1024
+  @max_batch_bytes 1024 * 1024
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -72,15 +88,31 @@ defmodule HealProbe.Link do
     tls = Keyword.get(opts, :tls)
 
     cond do
-      tls != nil -> start(opts, addr, tls)
-      not loopback?(addr) -> {:stop, {:plaintext_needs_loopback, addr}}
-      Keyword.get(opts, :insecure_loopback) != true -> {:stop, {:plaintext_needs_opt_in, addr}}
-      true -> start(opts, addr, tls)
+      tls != nil ->
+        start(opts, addr, tls)
+
+      Keyword.get(opts, :insecure_loopback) != true and
+          plaintext_target(addr, Keyword.get(opts, :resolver, &resolve/1)) != :error ->
+        {:stop, {:plaintext_needs_opt_in, addr}}
+
+      true ->
+        # A name is resolved once, every address it gives must be loopback,
+        # and the link dials that address, never the name again.
+        case plaintext_target(addr, Keyword.get(opts, :resolver, &resolve/1)) do
+          {:ok, dial} -> start(opts, dial, nil)
+          :error -> {:stop, {:plaintext_needs_loopback, addr}}
+        end
     end
   end
 
   defp start(opts, addr, tls) do
     Process.flag(:trap_exit, true)
+
+    # The largest message the healer may send: grpc's own default is 2 GiB.
+    # It is an application-wide grpc setting, so an app that set its own keeps it.
+    if Application.get_env(:grpc, :max_message_length) == nil,
+      do: Application.put_env(:grpc, :max_message_length, @max_receive_bytes)
+
     send(self(), :connect)
 
     {:ok,
@@ -93,6 +125,8 @@ defmodule HealProbe.Link do
        stream: nil,
        reader: nil,
        session_id: nil,
+       probe_nonce: nil,
+       welcome_tag: nil,
        heartbeat_ms: @default_heartbeat_ms,
        # One heartbeat timer per link: the tag of the current session's chain.
        heartbeat_tag: nil,
@@ -115,25 +149,25 @@ defmodule HealProbe.Link do
 
   @impl true
   def handle_call({:send, signals, dropped}, _from, %{status: :ready} = s) do
-    batch = %V1.SignalBatch{
-      signals: Enum.map(signals, &Convert.signal_to_wire/1),
-      dropped: dropped + s.lost
-    }
+    {wire, unsendable} = wire_signals(signals)
+
+    if unsendable > 0,
+      do: Logger.warning("heal_probe: #{unsendable} signals too large or unencodable; dropped")
+
+    [first | rest] = wire |> chunk() |> Enum.map(&%V1.SignalBatch{signals: &1, dropped: 0})
+    batches = [%{first | dropped: dropped + s.lost + unsendable} | rest]
 
     if s.acks? do
-      # From here the link owns the batch: it is sent again until acknowledged.
-      batch = %{batch | batch_id: s.next_batch}
-      s = %{s | next_batch: s.next_batch + 1, lost: 0} |> keep(batch)
+      # From here the link owns the batches: each is sent again until acknowledged.
+      {s, kept} =
+        Enum.reduce(batches, {%{s | lost: 0}, []}, fn b, {acc, kept} ->
+          b = %{b | batch_id: acc.next_batch}
+          {%{acc | next_batch: acc.next_batch + 1} |> keep(b), [b | kept]}
+        end)
 
-      case transmit(s, {:signals, batch}) do
-        {:ok, s} -> {:reply, :ok, s}
-        {:error, _reason, s} -> {:reply, :ok, s}
-      end
+      {:reply, :ok, send_all(s, Enum.reverse(kept))}
     else
-      case transmit(%{s | lost: 0}, {:signals, batch}) do
-        {:ok, s} -> {:reply, :ok, s}
-        {:error, reason, s} -> {:reply, {:error, reason}, %{s | lost: s.lost + batch.dropped}}
-      end
+      send_unacked(%{s | lost: 0}, batches)
     end
   end
 
@@ -147,11 +181,25 @@ defmodule HealProbe.Link do
 
   @impl true
   def handle_info(:connect, %{status: :disconnected} = s) do
+    nonce = :crypto.strong_rand_bytes(16)
+
     with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
-         {:ok, stream} <- open_stream(channel, s) do
+         {:ok, stream} <- open_stream(channel, s, nonce) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
-      {:noreply, %{s | status: :connecting, channel: channel, stream: stream, reader: reader}}
+      tag = make_ref()
+      Process.send_after(self(), {:welcome_deadline, tag}, @welcome_timeout)
+
+      {:noreply,
+       %{
+         s
+         | status: :connecting,
+           channel: channel,
+           stream: stream,
+           reader: reader,
+           probe_nonce: nonce,
+           welcome_tag: tag
+       }}
     else
       error ->
         Logger.debug("heal_probe: healer #{s.addr} unreachable: #{inspect(error)}")
@@ -161,21 +209,21 @@ defmodule HealProbe.Link do
 
   def handle_info(:connect, s), do: {:noreply, s}
 
+  # No Welcome in time: the healer (or whatever answered) is stalled.
+  def handle_info({:welcome_deadline, tag}, %{status: :connecting, welcome_tag: tag} = s) do
+    Logger.warning(
+      "heal_probe: no Welcome from #{s.addr} within #{@welcome_timeout} ms; reconnecting"
+    )
+
+    {:noreply, s |> disconnect() |> retry()}
+  end
+
+  def handle_info({:welcome_deadline, _tag}, s), do: {:noreply, s}
+
   def handle_info({:reply, {:welcome, w}}, s) do
-    hb = heartbeat_ms(w.heartbeat_seconds)
-
-    s = %{
-      (s
-       |> cancel_heartbeat()
-       |> schedule_heartbeat(make_ref(), hb))
-      | status: :ready,
-        session_id: w.session_id,
-        heartbeat_ms: hb,
-        backoff: @min_backoff,
-        acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
-    }
-
-    {:noreply, resend_pending(s)}
+    if own_session?(w.session_id, s.probe_nonce),
+      do: welcome(w, s),
+      else: foreign_welcome(w, s)
   end
 
   def handle_info({:reply, {:batch_ack, ack}}, s) do
@@ -362,7 +410,42 @@ defmodule HealProbe.Link do
   def heartbeat_ms(seconds),
     do: seconds |> max(1) |> min(@max_heartbeat_seconds) |> Kernel.*(1000)
 
-  defp connect_opts(nil), do: [adapter: GRPC.Client.Adapters.Mint]
+  defp welcome(w, s) do
+    hb = heartbeat_ms(w.heartbeat_seconds)
+
+    s = %{
+      (s
+       |> cancel_heartbeat()
+       |> schedule_heartbeat(make_ref(), hb))
+      | status: :ready,
+        session_id: w.session_id,
+        heartbeat_ms: hb,
+        backoff: @min_backoff,
+        acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
+    }
+
+    {:noreply, resend_pending(s)}
+  end
+
+  defp foreign_welcome(w, s) do
+    Logger.warning(
+      "heal_probe: Welcome session #{inspect(w.session_id)} isn't for this connection; reconnecting"
+    )
+
+    {:noreply, s |> disconnect() |> retry()}
+  end
+
+  @doc false
+  # A session id belongs to this connection when it starts with the hex of
+  # the nonce this connection's Hello carried, and a ".".
+  def own_session?(id, <<_::binary-size(16)>> = nonce) when is_binary(id),
+    do: String.starts_with?(id, Base.encode16(nonce, case: :lower) <> ".")
+
+  def own_session?(_id, _nonce), do: false
+
+  # The connect timeout bounds TCP and the TLS handshake (Mint's transport
+  # :timeout; grpc's default is :infinity).
+  defp connect_opts(nil), do: [adapter: GRPC.Client.Adapters.Mint, adapter_opts: adapter_opts()]
 
   # mTLS: our client certificate proves who we are; the CA, the host name and
   # the healer's identity (a URI SAN, `spiffe://heals.dev/healer` unless
@@ -378,11 +461,18 @@ defmodule HealProbe.Link do
         verify: :verify_peer
       ] ++ HealProtocol.TLS.probe_ssl_opts() ++ HealProtocol.TLS.verify_healer(healer_id)
 
-    [adapter: GRPC.Client.Adapters.Mint, cred: GRPC.Credential.new(ssl: ssl)]
+    [
+      adapter: GRPC.Client.Adapters.Mint,
+      adapter_opts: adapter_opts(),
+      cred: GRPC.Credential.new(ssl: ssl)
+    ]
   end
 
-  defp open_stream(channel, s) do
+  defp adapter_opts, do: [transport_opts: [timeout: @connect_timeout, nodelay: true]]
+
+  defp open_stream(channel, s, nonce) do
     hello = %V1.Hello{
+      probe_nonce: nonce,
       patient: s.patient,
       probe_kind: "beam",
       probe_version: to_string(Application.spec(:heal_probe, :vsn) || "dev"),
@@ -500,6 +590,64 @@ defmodule HealProbe.Link do
     e -> {:error, e, s |> disconnect() |> retry()}
   end
 
+  # Each signal on the wire, with its encoded size. A signal that can't be
+  # encoded (it would fail every batch it is in) or is over the size bound is
+  # dropped and counted, never sent.
+  defp wire_signals(signals) do
+    {kept, bad} =
+      Enum.reduce(signals, {[], 0}, fn signal, {kept, bad} ->
+        case encoded(signal) do
+          {:ok, w, size} when size <= @max_signal_bytes -> {[{w, size} | kept], bad}
+          _ -> {kept, bad + 1}
+        end
+      end)
+
+    {Enum.reverse(kept), bad}
+  end
+
+  defp encoded(signal) do
+    w = Convert.signal_to_wire(signal)
+    {:ok, w, w |> Protobuf.encode() |> byte_size()}
+  rescue
+    _ -> :error
+  end
+
+  @doc false
+  # Batches of at most @max_batch_bytes; always at least one, maybe empty, so
+  # a count of dropped signals still goes out.
+  def chunk([]), do: [[]]
+
+  def chunk(wire) do
+    {chunks, last, _size} =
+      Enum.reduce(wire, {[], [], 0}, fn {w, size}, {chunks, cur, total} ->
+        if cur != [] and total + size > @max_batch_bytes,
+          do: {[Enum.reverse(cur) | chunks], [w], size},
+          else: {chunks, [w | cur], total + size}
+      end)
+
+    Enum.reverse([Enum.reverse(last) | chunks])
+  end
+
+  # Without acks: sent in order; at the first failure the unsent batches are
+  # counted as lost and reported in the next batch.
+  defp send_unacked(s, batches) do
+    Enum.reduce_while(batches, {:ok, s}, fn b, {:ok, acc} ->
+      case transmit(acc, {:signals, b}) do
+        {:ok, acc} -> {:cont, {:ok, acc}}
+        {:error, reason, acc} -> {:halt, {:error, reason, acc, b}}
+      end
+    end)
+    |> case do
+      {:ok, s} ->
+        {:reply, :ok, s}
+
+      {:error, reason, s, failed} ->
+        unsent = Enum.drop_while(batches, &(&1 != failed))
+        lost = Enum.reduce(unsent, 0, &(&2 + &1.dropped + length(&1.signals)))
+        {:reply, {:error, reason}, %{s | lost: s.lost + lost}}
+    end
+  end
+
   defp disconnect(s) do
     s = cancel_heartbeat(s)
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
@@ -515,24 +663,73 @@ defmodule HealProbe.Link do
     %{s | status: :disconnected, backoff: min(wait * 2, @max_backoff)}
   end
 
-  # Plaintext is only for a healer on this machine: localhost, 127.0.0.0/8
-  # or ::1. Anything else needs `tls:`.
+  # Plaintext is only for a healer on this machine: 127.0.0.0/8 or ::1, or a
+  # name whose every address is one of those. Anything else needs `tls:`.
   @doc false
   @spec loopback?(String.t()) :: boolean()
-  def loopback?(addr) when is_binary(addr) do
-    host =
-      case Regex.run(~r/^\[([^\]]+)\](?::\d+)?$/, addr) do
-        [_, v6] -> v6
-        nil -> if addr =~ "::", do: addr, else: addr |> String.split(":") |> hd()
-      end
+  def loopback?(addr), do: plaintext_target(addr, &resolve/1) != :error
 
-    host == "localhost" or
-      case :inet.parse_address(to_charlist(host)) do
-        {:ok, {127, _, _, _}} -> true
-        {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-        _ -> false
-      end
+  @doc false
+  # The address to dial for a plaintext healer: a loopback IP as given, or
+  # the loopback address a name resolves to (all of its addresses must be
+  # loopback). `:error` for anything else.
+  @spec plaintext_target(term(), (String.t() -> [:inet.ip_address()])) ::
+          {:ok, String.t()} | :error
+  def plaintext_target(addr, resolve) when is_binary(addr) do
+    {host, port} = split_host(addr)
+
+    case :inet.parse_address(to_charlist(host)) do
+      {:ok, ip} ->
+        if loopback_ip?(ip), do: {:ok, addr}, else: :error
+
+      _ when host == "" ->
+        :error
+
+      _ ->
+        host |> resolve.() |> all_loopback(port)
+    end
   end
 
-  def loopback?(_), do: false
+  def plaintext_target(_addr, _resolve), do: :error
+
+  defp all_loopback([first | _] = ips, port) do
+    if Enum.all?(ips, &loopback_ip?/1), do: {:ok, join_host(first, port)}, else: :error
+  end
+
+  defp all_loopback(_ips, _port), do: :error
+
+  defp split_host(addr) do
+    case Regex.run(~r/^\[([^\]]+)\](?::(\d+))?$/, addr) do
+      [_, v6, port] -> {v6, port}
+      [_, v6] -> {v6, nil}
+      nil -> if addr =~ "::", do: {addr, nil}, else: split_port(addr)
+    end
+  end
+
+  defp split_port(addr) do
+    case String.split(addr, ":") do
+      [host, port] -> {host, port}
+      [host] -> {host, nil}
+      _ -> {"", nil}
+    end
+  end
+
+  defp join_host(ip, port) do
+    text = ip |> :inet.ntoa() |> to_string()
+    text = if tuple_size(ip) == 8, do: "[" <> text <> "]", else: text
+    if port, do: text <> ":" <> port, else: text
+  end
+
+  defp loopback_ip?({127, _, _, _}), do: true
+  defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  defp loopback_ip?(_), do: false
+
+  defp resolve(host) do
+    name = to_charlist(host)
+
+    for family <- [:inet, :inet6],
+        {:ok, ips} <- [:inet.getaddrs(name, family)],
+        ip <- ips,
+        do: ip
+  end
 end

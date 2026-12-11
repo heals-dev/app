@@ -23,12 +23,16 @@ import (
 type counter struct {
 	n                 int
 	fail, stuck, slow bool
+	onValidate        func()
 }
 
 func (c *counter) Describe() *healsv1.RemedyDescriptor {
 	return &healsv1.RemedyDescriptor{Name: "count", Level: 2}
 }
 func (c *counter) Validate(_ context.Context, patient string, p map[string]any) (remedy.Target, error) {
+	if c.onValidate != nil {
+		c.onValidate()
+	}
 	if p["bad"] == true {
 		return remedy.Target{}, errors.New("bad params")
 	}
@@ -253,5 +257,36 @@ func TestStepsAreBoundToTheirSession(t *testing.T) {
 	restarted := New(f.e.cfg)
 	if r := restarted.Handle(context.Background(), "checkout", "s2", ahead); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
 		t.Fatalf("after a restart: got %v, want a replay", r)
+	}
+}
+
+func TestTheKillSwitchIsReadAgainBeforeTheRemedyRuns(t *testing.T) {
+	f := setup(t)
+	f.c.onValidate = func() { f.e.SetKillSwitch(true) }
+	res := f.send(t, nil)
+	if res.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED || res.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Fatalf("result: %v", res)
+	}
+	if f.c.n != 0 {
+		t.Fatal("the remedy ran with the kill switch on")
+	}
+}
+
+func TestTurningTheKillSwitchOnNeverWaitsForARunningStep(t *testing.T) {
+	f := setup(t)
+	f.c.slow = true
+	done := make(chan *healsv1.TreatmentResult, 1)
+	go func() { done <- f.send(t, nil) }()
+	time.Sleep(20 * time.Millisecond)
+
+	start := time.Now()
+	f.e.SetKillSwitch(true)
+	if d := time.Since(start); d > 10*time.Millisecond {
+		t.Fatalf("SetKillSwitch waited %s for the running step", d)
+	}
+	<-done
+	f.c.slow = false
+	if res := f.send(t, nil); res.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Fatalf("result: %v", res)
 	}
 }

@@ -68,11 +68,38 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Turns the kill switch on while it is being validated: the executor must
+  # read the switch again before the remedy runs.
+  defmodule Flipper do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :flipper,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Turns the kill switch on during validation."
+      }
+
+    def validate(_) do
+      :ok = HealProbe.Executor.kill_switch(true)
+      {:ok, %{}}
+    end
+
+    def apply(_), do: raise("must not run with the kill switch on")
+    def rollback(_), do: :ok
+  end
+
   setup do
     start_supervised!(%{id: Tally, start: {Agent, :start_link, [fn -> 0 end, [name: Tally]]}})
     pair = Envelope.generate_keypair(:ml_dsa_87)
     pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
-    start_supervised!({HealProbe.Remedies, [Tally, Stuck, Sleepy, HealProbe.Remedy.RestartChild]})
+
+    start_supervised!(
+      {HealProbe.Remedies, [Tally, Stuck, Sleepy, Flipper, HealProbe.Remedy.RestartChild]}
+    )
 
     start_supervised!(
       {Executor,
@@ -370,5 +397,24 @@ defmodule HealProbe.ExecutorTest do
              send_step(pair, remedy: "sleepy", params: nil)
 
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "the kill switch is read again right before the remedy runs", %{pair: pair} do
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_KILL_SWITCH} =
+             send_step(pair, remedy: "flipper", params: JSON.to_struct(%{}))
+
+    :ok = Executor.kill_switch(false)
+  end
+
+  test "turning the kill switch on never waits for a running step", %{pair: pair} do
+    task = Task.async(fn -> send_step(pair, remedy: "sleepy", params: JSON.to_struct(%{})) end)
+    Process.sleep(50)
+
+    {micros, :ok} = :timer.tc(fn -> Executor.kill_switch(true) end)
+    assert micros < 50_000
+
+    assert %TreatmentResult{outcome: :OUTCOME_FAILED} = Task.await(task)
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+    :ok = Executor.kill_switch(false)
   end
 end

@@ -122,6 +122,21 @@ healer serves only probes that speak 1.3 or later and refuses older ones with
 `unsupported_protocol_version`; update the healer and every probe and SDK
 together.
 
+The session id belongs to one connection, whoever answers as the healer: each
+`Hello` carries 16 fresh random bytes (`probe_nonce`), the healer's session id
+is their hex, a ".", and 16 random bytes in hex, and a probe drops any
+`Welcome` whose session id doesn't start with its own nonce. The healer
+refuses a `Hello` without a 16-byte nonce (`missing_probe_nonce`).
+
+Every probe bounds its link the same way: connecting (TCP and TLS) and the
+`Welcome` each have a 10 s deadline; a signal over 64 KiB encoded is dropped
+and counted, and batches carry at most 1 MiB; a message from the healer may be
+at most 4 MiB; the kill switch never waits for a running step and is read
+again right before a remedy runs. A plaintext healer name must resolve only
+to loopback addresses, and the probe dials that address. The healer takes at
+most `signals_per_second` (200) signals from one session, in bursts up to
+`signals_burst` (1000); the rest are rejected in the `BatchAck`, never stored.
+
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was
 issued before the probe's nonce store started. Keep the healer's

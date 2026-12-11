@@ -15,12 +15,15 @@ defmodule HealProbe.Collector do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Queues a signal. A no-op when the probe isn't running."
+  @doc """
+  Queues a signal, made safe to send first (`HealProbe.Clean`: valid UTF-8,
+  bounded). A no-op when the probe isn't running.
+  """
   @spec push(Signal.t()) :: :ok
   def push(%Signal{} = signal) do
     case Process.whereis(__MODULE__) do
       nil -> :ok
-      pid -> GenServer.cast(pid, {:push, signal})
+      pid -> GenServer.cast(pid, {:push, HealProbe.Clean.signal(signal)})
     end
   end
 

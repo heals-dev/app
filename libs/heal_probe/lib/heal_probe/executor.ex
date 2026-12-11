@@ -42,19 +42,35 @@ defmodule HealProbe.Executor do
   def handle(%SignedEnvelope{} = envelope, session_id),
     do: GenServer.call(__MODULE__, {:handle, envelope, session_id}, @run_timeout + 1_000)
 
-  @doc "Turns the local kill switch on or off. With it on, no treatment runs."
+  @doc """
+  Turns the local kill switch on or off. With it on, no treatment runs.
+
+  It never waits for a running step: the switch is an atomic the executor
+  reads at admission and again right before the remedy (or rollback) runs.
+  """
   @spec kill_switch(boolean()) :: :ok
-  def kill_switch(on?) when is_boolean(on?), do: GenServer.call(__MODULE__, {:kill_switch, on?})
+  def kill_switch(on?) when is_boolean(on?) do
+    case :persistent_term.get({__MODULE__, :kill_switch}, nil) do
+      nil -> :ok
+      ref -> :atomics.put(ref, 1, if(on?, do: 1, else: 0))
+    end
+
+    :ok
+  end
 
   @impl true
   def init(opts) do
     case keys(Keyword.get(opts, :healer_keys, [])) do
       {:ok, keys} ->
+        switch = :atomics.new(1, [])
+        :atomics.put(switch, 1, if(Keyword.get(opts, :kill_switch, false), do: 1, else: 0))
+        :persistent_term.put({__MODULE__, :kill_switch}, switch)
+
         {:ok,
          %{
            patient: Keyword.fetch!(opts, :patient),
            keys: keys,
-           kill_switch: Keyword.get(opts, :kill_switch, false),
+           kill_switch: switch,
            max_per_minute: Keyword.get(opts, :max_treatments_per_minute, @default_rate),
            run_timeout: Keyword.get(opts, :run_timeout_ms, @run_timeout),
            nonces: %{},
@@ -73,8 +89,6 @@ defmodule HealProbe.Executor do
   end
 
   @impl true
-  def handle_call({:kill_switch, on?}, _from, s), do: {:reply, :ok, %{s | kill_switch: on?}}
-
   def handle_call({:handle, envelope, session_id}, _from, s) do
     now = DateTime.utc_now()
     s = prune(s, now)
@@ -82,9 +96,16 @@ defmodule HealProbe.Executor do
     case Admission.admit(envelope, Map.put(context(s, now), :session_id, session_id)) do
       {:ok, step} ->
         s = %{s | nonces: Map.put(s.nonces, step.nonce, expiry(step)), recent: [now | s.recent]}
-        {result, s} = run(step, s)
-        audit(step, result)
-        {:reply, result, s}
+
+        # Checked again right before the remedy runs: validation may have
+        # taken a while, and the switch may have been turned on meanwhile.
+        if killed?(s) do
+          {:reply, rejected(envelope, :kill_switch), log_refusal(s, :kill_switch)}
+        else
+          {result, s} = run(step, s)
+          audit(step, result)
+          {:reply, result, s}
+        end
 
       {:reject, reason} ->
         result = rejected(envelope, reason)
@@ -100,11 +121,13 @@ defmodule HealProbe.Executor do
       store_started_at: s.started_at,
       seen_nonce?: &Map.has_key?(s.nonces, &1),
       registered?: &registered?/1,
-      kill_switch?: s.kill_switch,
+      kill_switch?: killed?(s),
       within_limits?: fn _step -> length(s.recent) < s.max_per_minute end,
       validate: &validate(&1, s)
     }
   end
+
+  defp killed?(s), do: :atomics.get(s.kill_switch, 1) == 1
 
   defp registered?(name),
     do: Enum.any?(HealProbe.Remedies.list(), &(Atom.to_string(&1.name) == name))

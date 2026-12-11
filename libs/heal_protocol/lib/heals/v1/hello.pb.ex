@@ -10,4 +10,5 @@ defmodule Heals.V1.Hello do
   field :remedies, 5, repeated: true, type: Heals.V1.RemedyDescriptor
   field :vitals, 6, repeated: true, type: :string
   field :queries, 7, repeated: true, type: :string
+  field :probe_nonce, 8, type: :bytes, json_name: "probeNonce"
 end

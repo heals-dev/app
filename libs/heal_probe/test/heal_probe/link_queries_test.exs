@@ -173,11 +173,16 @@ defmodule HealProbe.LinkQueriesTest do
           resend: MapSet.new(),
           acks?: false,
           session_id: nil,
+          probe_nonce: <<1::128>>,
           heartbeat_ms: 15_000,
           stream: nil
         })
 
-      w = %V1.Welcome{session_id: "s2", heartbeat_seconds: 60}
+      w = %V1.Welcome{
+        session_id: Base.encode16(<<1::128>>, case: :lower) <> ".s2",
+        heartbeat_seconds: 60
+      }
+
       {:noreply, s2} = Link.handle_info({:reply, {:welcome, w}}, s)
       assert Process.read_timer(old_timer) == false
       assert is_integer(Process.read_timer(s2.heartbeat_timer))

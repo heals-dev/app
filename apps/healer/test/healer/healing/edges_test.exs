@@ -83,6 +83,7 @@ defmodule Healer.Healing.EdgesTest do
     {:ok, d} = HealCore.Remedy.descriptor(remedy)
 
     hello = %V1.Hello{
+      probe_nonce: :crypto.strong_rand_bytes(16),
       patient: p,
       probe_kind: "fake",
       protocol_version: HealProtocol.version(),

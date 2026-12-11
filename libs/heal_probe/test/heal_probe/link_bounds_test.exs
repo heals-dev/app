@@ -1,0 +1,279 @@
+defmodule HealProbe.LinkBoundsTest do
+  @moduledoc """
+  The link's bounds and checks, driven directly: the session prefix, the
+  Welcome deadline, plaintext name resolution, batch sizes and signal cleaning.
+  """
+  use ExUnit.Case, async: false
+
+  alias HealCore.Signal
+  alias HealProbe.{Clean, Link}
+  alias HealProtocol.Convert
+  alias Heals.V1
+
+  @moduletag :capture_log
+
+  @nonce <<7::128>>
+
+  defp connecting(extra \\ %{}) do
+    Map.merge(
+      %{
+        addr: "127.0.0.1:1",
+        status: :connecting,
+        channel: nil,
+        stream: nil,
+        reader: nil,
+        session_id: nil,
+        probe_nonce: @nonce,
+        welcome_tag: nil,
+        heartbeat_tag: nil,
+        heartbeat_timer: nil,
+        heartbeat_ms: 15_000,
+        backoff: 10,
+        pending: %{},
+        resend: MapSet.new(),
+        acks?: false
+      },
+      extra
+    )
+  end
+
+  describe "the session belongs to this connection" do
+    test "a session id must start with the hex of this connection's nonce and a dot" do
+      prefix = Base.encode16(@nonce, case: :lower)
+      assert Link.own_session?(prefix <> ".abc", @nonce)
+      refute Link.own_session?(prefix <> "abc", @nonce)
+      refute Link.own_session?(Base.encode16(<<8::128>>, case: :lower) <> ".abc", @nonce)
+      refute Link.own_session?("s-1", @nonce)
+      refute Link.own_session?(prefix <> ".abc", nil)
+      refute Link.own_session?(nil, @nonce)
+    end
+
+    test "a Welcome for another session drops the connection and reconnects" do
+      w = %V1.Welcome{session_id: Base.encode16(<<8::128>>, case: :lower) <> ".x"}
+      {:noreply, s} = Link.handle_info({:reply, {:welcome, w}}, connecting())
+
+      assert s.status == :disconnected
+      assert s.session_id == nil
+      assert_receive :connect, 1_000
+    end
+
+    test "with no Welcome before the deadline the link reconnects; an old deadline is ignored" do
+      tag = make_ref()
+      s = connecting(%{welcome_tag: tag})
+
+      assert {:noreply, ^s} = Link.handle_info({:welcome_deadline, make_ref()}, s)
+
+      {:noreply, s2} = Link.handle_info({:welcome_deadline, tag}, s)
+      assert s2.status == :disconnected
+      assert_receive :connect, 1_000
+
+      ready = %{s | status: :ready}
+      assert {:noreply, ^ready} = Link.handle_info({:welcome_deadline, tag}, ready)
+    end
+  end
+
+  describe "plaintext only to loopback, after resolving" do
+    test "a name is dialled at the loopback address it resolves to" do
+      to = fn ips -> fn _host -> ips end end
+
+      assert {:ok, "127.0.0.1:7443"} =
+               Link.plaintext_target("healer.test:7443", to.([{127, 0, 0, 1}]))
+
+      assert {:ok, "[::1]:7443"} =
+               Link.plaintext_target("healer.test:7443", to.([{0, 0, 0, 0, 0, 0, 0, 1}]))
+
+      assert :error = Link.plaintext_target("healer.test:7443", to.([{10, 0, 0, 1}]))
+
+      assert :error =
+               Link.plaintext_target("healer.test:7443", to.([{127, 0, 0, 1}, {10, 0, 0, 1}]))
+
+      assert :error = Link.plaintext_target("healer.test:7443", to.([]))
+      assert {:ok, "127.0.0.2:1"} = Link.plaintext_target("127.0.0.2:1", to.([{10, 0, 0, 1}]))
+      assert :error = Link.plaintext_target("10.0.0.1:1", to.([{127, 0, 0, 1}]))
+    end
+
+    test "a name resolving off loopback is refused at start" do
+      Process.flag(:trap_exit, true)
+
+      assert {:stop, {:plaintext_needs_loopback, "localhost:7443"}} =
+               Link.init(
+                 patient: "p",
+                 healer: "localhost:7443",
+                 insecure_loopback: true,
+                 resolver: fn _ -> [{10, 0, 0, 1}] end
+               )
+
+      assert {:ok, s} =
+               Link.init(
+                 patient: "p",
+                 healer: "localhost:7443",
+                 insecure_loopback: true,
+                 resolver: fn _ -> [{127, 0, 0, 1}] end
+               )
+
+      assert s.addr == "127.0.0.1:7443"
+      assert_receive :connect, 1_000
+    end
+
+    test "the largest message the healer may send is 4 MiB unless the app set its own" do
+      previous = Application.get_env(:grpc, :max_message_length)
+      Application.delete_env(:grpc, :max_message_length)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:grpc, :max_message_length, previous),
+          else: Application.delete_env(:grpc, :max_message_length)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, _} = Link.init(patient: "p", healer: "127.0.0.1:1", insecure_loopback: true)
+      assert Application.get_env(:grpc, :max_message_length) == 4 * 1024 * 1024
+
+      Application.put_env(:grpc, :max_message_length, 1234)
+      {:ok, _} = Link.init(patient: "p", healer: "127.0.0.1:1", insecure_loopback: true)
+      assert Application.get_env(:grpc, :max_message_length) == 1234
+    end
+  end
+
+  describe "batch sizes" do
+    test "batches are cut at 1 MiB, and there is always one batch" do
+      mib = 1024 * 1024
+      assert Link.chunk([]) == [[]]
+      assert Link.chunk([{:a, 10}, {:b, 10}]) == [[:a, :b]]
+      assert Link.chunk([{:a, 600_000}, {:b, 600_000}, {:c, 10}]) == [[:a], [:b, :c]]
+      assert Link.chunk([{:a, mib}, {:b, 1}]) == [[:a], [:b]]
+    end
+  end
+
+  describe "sending" do
+    defp sendable(extra) do
+      Map.merge(
+        connecting(%{
+          status: :ready,
+          stream: :broken,
+          lost: 0,
+          next_batch: 1,
+          max_pending: 4
+        }),
+        extra
+      )
+    end
+
+    defp raw(id, data) do
+      {:ok, s} =
+        Signal.new(%{
+          id: id,
+          patient: "p",
+          kind: :telemetry,
+          source: "s",
+          at: DateTime.utc_now(),
+          data: data
+        })
+
+      s
+    end
+
+    test "signals too large or unencodable are dropped and counted; the batch is kept for an ack" do
+      ok = raw("ok", %{"n" => 1})
+      huge = raw("huge", %{"blob" => String.duplicate("x", 70 * 1024)})
+      bad = raw("bad", %{"b" => <<0xFF>>})
+
+      {:reply, :ok, s} =
+        Link.handle_call({:send, [ok, huge, bad], 3}, self(), sendable(%{acks?: true}))
+
+      # The broken stream disconnected the link; the batch waits for a resend.
+      assert s.status == :disconnected
+
+      assert [%V1.SignalBatch{batch_id: 1, dropped: 5, signals: [%{id: "ok"}]}] =
+               Map.values(s.pending)
+
+      assert_receive :connect, 1_000
+    end
+
+    test "without acks a failed send counts its signals as lost, for the next batch" do
+      ok = raw("ok", %{"n" => 1})
+      {:reply, {:error, _}, s} = Link.handle_call({:send, [ok], 2}, self(), sendable(%{}))
+
+      assert s.lost == 3
+      assert_receive :connect, 1_000
+    end
+  end
+
+  describe "signals are made safe to send" do
+    defp signal(attrs) do
+      {:ok, s} =
+        Signal.new(
+          Map.merge(
+            %{
+              id: "sig-1",
+              patient: "p",
+              kind: :telemetry,
+              source: "src",
+              at: DateTime.utc_now()
+            },
+            attrs
+          )
+        )
+
+      s
+    end
+
+    test "invalid UTF-8 becomes U+FFFD, and the signal encodes" do
+      bad = <<"ok", 0xFF, 0xFE, "x">>
+      raw = signal(%{source: bad, subject: bad, data: %{"k" => bad, bad => [bad, %{"n" => bad}]}})
+
+      assert_raise Protobuf.EncodeError, fn ->
+        raw |> Convert.signal_to_wire() |> Protobuf.encode()
+      end
+
+      clean = Clean.signal(raw)
+      assert String.valid?(clean.source) and String.valid?(clean.subject)
+      assert clean.source == "ok��x"
+      assert is_binary(clean |> Convert.signal_to_wire() |> Protobuf.encode())
+    end
+
+    test "strings, depth and entries are bounded; atoms stay atoms" do
+      long = String.duplicate("a", 5_000)
+      deep = Enum.reduce(1..20, %{"leaf" => 1}, fn i, acc -> %{"l#{i}" => acc} end)
+      wide = Map.new(1..200, &{"k#{&1}", &1})
+
+      clean =
+        Clean.signal(
+          signal(%{source: :"Elixir.Mod", data: %{reason: long, deep: deep, wide: wide}})
+        )
+
+      assert clean.source == :"Elixir.Mod"
+      assert String.length(clean.data.reason) == 1_000
+      assert map_size(clean.data.wide) == 64
+      assert depth(clean.data.deep) <= 8
+    end
+
+    test "keys and values of any term become bounded text" do
+      clean =
+        Clean.signal(
+          signal(%{
+            subject: :sub,
+            data: %{
+              1 => {:a, :tuple},
+              "atom" => :value,
+              "pid" => self(),
+              "list" => Enum.reduce(1..12, [1], fn _, acc -> [acc] end),
+              "deep" => Enum.reduce(1..12, %{}, fn i, acc -> %{"d#{i}" => acc} end)
+            }
+          })
+        )
+
+      assert clean.subject == :sub
+      assert clean.data["1"] == "{:a, :tuple}"
+      assert clean.data["atom"] == "value"
+      assert clean.data["pid"] =~ "#PID<"
+      assert is_list(clean.data["list"])
+      assert is_binary(clean |> Convert.signal_to_wire() |> Protobuf.encode())
+    end
+
+    defp depth(m) when is_map(m) and map_size(m) > 0,
+      do: 1 + (m |> Map.values() |> Enum.map(&depth/1) |> Enum.max())
+
+    defp depth(_), do: 0
+  end
+end

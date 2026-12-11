@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
@@ -40,7 +41,10 @@ type Executor struct {
 	nonces  map[string]time.Time
 	recent  map[string][]time.Time
 	undo    map[string]undoEntry
-	killing bool
+	// killing is the local kill switch. It is atomic so turning it on never
+	// waits for a running step; Handle reads it at admission and again right
+	// before the remedy runs.
+	killing atomic.Bool
 }
 
 type undoEntry struct {
@@ -62,15 +66,14 @@ func New(cfg Config) *Executor {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Executor{cfg: cfg, started: cfg.Now(), nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, undo: map[string]undoEntry{}, killing: cfg.KillSwitch}
+	e := &Executor{cfg: cfg, started: cfg.Now(), nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, undo: map[string]undoEntry{}}
+	e.killing.Store(cfg.KillSwitch)
+	return e
 }
 
-// SetKillSwitch turns the local kill switch on or off.
-func (e *Executor) SetKillSwitch(on bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.killing = on
-}
+// SetKillSwitch turns the local kill switch on or off. It never waits for a
+// running step.
+func (e *Executor) SetKillSwitch(on bool) { e.killing.Store(on) }
 
 // Handle admits and runs one step for patient, which arrived on the link
 // session `session` (a step issued for any other session is a replay). It
@@ -90,7 +93,7 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		SessionID:      session,
 		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
 		Registered:     func(name string) bool { _, ok := e.cfg.Remedies[name]; return ok },
-		KillSwitch:     e.killing,
+		KillSwitch:     e.killing.Load(),
 		WithinLimits:   func(*healsv1.TreatmentStep) bool { return len(e.recent[patient]) < e.cfg.MaxPerMinute },
 		Validate: func(s *healsv1.TreatmentStep) error {
 			var err error
@@ -105,6 +108,12 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 
 	e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
 	e.recent[patient] = append(e.recent[patient], now)
+	// Validation may have taken a while: the switch is read again right
+	// before the remedy (or rollback) runs.
+	if e.killing.Load() {
+		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", admission.KillSwitch)
+		return rejected(env, step, admission.KillSwitch)
+	}
 	result := e.run(ctx, patient, step, target)
 	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", step.GetTreatmentId(), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", step.GetRemedy(), "outcome", result.GetOutcome(), "detail", result.GetDetail())

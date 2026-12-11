@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,7 +37,7 @@ func (h *healer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, h
 			return nil
 		}
 		if msg.GetHello() != nil {
-			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 10, HeartbeatSeconds: 60}
+			w := &healsv1.Welcome{SessionId: hex.EncodeToString(msg.GetHello().GetProbeNonce()) + ".s", MaxBatchSize: 10, HeartbeatSeconds: 60}
 			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
 		}
 	}

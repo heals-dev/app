@@ -19,6 +19,7 @@ defmodule Healer.ProbeLink.SessionTest do
       {:hello,
        struct!(
          %V1.Hello{
+           probe_nonce: :crypto.strong_rand_bytes(16),
            patient: patient,
            probe_kind: "beam",
            probe_version: "0.1.0",
@@ -62,6 +63,60 @@ defmodule Healer.ProbeLink.SessionTest do
 
     assert :ok = Session.close(s)
     assert Registry.lookup(Healer.SessionRegistry, p) == []
+  end
+
+  test "the session id starts with the hex of the probe's nonce and is fresh each time",
+       %{patient: p} do
+    nonce = :crypto.strong_rand_bytes(16)
+    prefix = Base.encode16(nonce, case: :lower) <> "."
+
+    {:cont, [%V1.HealerMessage{body: {:welcome, w}}], s} =
+      Session.handle(hello(p, %{probe_nonce: nonce}), Session.new())
+
+    assert String.starts_with?(w.session_id, prefix)
+    assert byte_size(w.session_id) == 32 + 1 + 32
+    Session.close(s)
+
+    {:cont, [%V1.HealerMessage{body: {:welcome, w2}}], s2} =
+      Session.handle(hello(p, %{probe_nonce: nonce}), Session.new())
+
+    assert String.starts_with?(w2.session_id, prefix)
+    assert w2.session_id != w.session_id
+    Session.close(s2)
+  end
+
+  test "a Hello without a 16-byte probe nonce is refused", %{patient: p} do
+    for nonce <- ["", "short", :crypto.strong_rand_bytes(17)] do
+      assert {:halt, [%{body: {:refusal, %{reason: "missing_probe_nonce"}}}], _} =
+               Session.handle(hello(p, %{probe_nonce: nonce}), Session.new())
+    end
+  end
+
+  test "signals past the session's rate are rejected in the ack and never stored",
+       %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.merge(cfg, signals_per_second: 1, signals_burst: 3)
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    s = ready(p)
+    signals = for i <- 1..5, do: signal(p, %{subject: "rate#{i}"})
+    {:cont, [%{body: {:batch_ack, ack}}], s} = Session.handle(batch(signals, 0, 9), s)
+
+    assert %V1.BatchAck{batch_id: 9, accepted: 3, rejected: 2, retry: false} = ack
+    assert s.rate_limited == 2
+    assert length(Incidents.for_patient(p)) == 3
+
+    # The bucket is empty: the next batch at once is rejected whole.
+    {:cont, [%{body: {:batch_ack, ack2}}], _} =
+      Session.handle(batch([signal(p, %{subject: "rate6"})], 0, 10), s)
+
+    assert %V1.BatchAck{accepted: 0, rejected: 1} = ack2
   end
 
   test "anything before Hello is refused and closes the stream" do

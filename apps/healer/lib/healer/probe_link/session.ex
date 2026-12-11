@@ -11,6 +11,13 @@ defmodule Healer.ProbeLink.Session do
     * A probe reports only for its own patient. A signal naming another
       patient is dropped and counted; it never reaches triage.
     * Batches larger than the advertised maximum are cut to the maximum.
+    * A session may send `signals_per_second` signals, with bursts up to
+      `signals_burst` (config `:probe_link`). Signals past that are rejected
+      in the `BatchAck` and never stored.
+    * The Hello carries a 16-byte `probe_nonce`, fresh for each connection.
+      The session id is its lowercase hex, a ".", and 16 random bytes in hex,
+      so a session id, and every step signed for it, belongs to this one
+      connection: the probe checks the prefix before it trusts the Welcome.
     * A signal that fails in triage is counted as rejected; the rest of the
       batch and the session carry on.
     * A batch with a `batch_id` is acknowledged (`BatchAck`) once every signal
@@ -39,7 +46,10 @@ defmodule Healer.ProbeLink.Session do
             remedies: [],
             accepted: 0,
             rejected: 0,
-            reported_dropped: 0
+            reported_dropped: 0,
+            tokens: nil,
+            rate_limited: 0,
+            refilled_at: nil
 
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
@@ -62,7 +72,10 @@ defmodule Healer.ProbeLink.Session do
     do: refuse(s, "duplicate_hello", "Hello was already received")
 
   def handle(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
+    {batch, over, s} = admit(batch, refill(s))
     {s, tally} = signals(batch, s)
+    s = %{s | rejected: s.rejected + over}
+    tally = %{tally | rejected: tally.rejected + over}
     {:cont, ack(batch.batch_id, tally), s}
   end
 
@@ -116,13 +129,19 @@ defmodule Healer.ProbeLink.Session do
          :ok <- check(h.patient != "", "missing_patient", "Hello must name the patient"),
          :ok <-
            check(
+             byte_size(h.probe_nonce) == 16,
+             "missing_probe_nonce",
+             "Hello must carry a 16-byte probe_nonce, fresh for each connection"
+           ),
+         :ok <-
+           check(
              Identity.allows?(s.identity, h.patient),
              "not_authorized",
              "this probe's certificate does not allow patient #{inspect(h.patient)}"
            ),
          {:ok, remedies} <- remedies(h.remedies) do
       cfg = Application.fetch_env!(:healer, :triage)
-      id = Ecto.UUID.generate()
+      id = session_id(h.probe_nonce)
 
       {:ok, _} =
         Registry.register(Healer.SessionRegistry, h.patient, %{
@@ -155,6 +174,49 @@ defmodule Healer.ProbeLink.Session do
        }}
     else
       {:refuse, reason, detail} -> refuse(s, reason, detail)
+    end
+  end
+
+  @doc """
+  The session id for a probe nonce: its lowercase hex, ".", and 16 random
+  bytes in hex. A probe accepts a Welcome only when the id starts with the hex
+  of the nonce it sent.
+  """
+  @spec session_id(binary()) :: String.t()
+  def session_id(<<_::binary-size(16)>> = nonce),
+    do:
+      Base.encode16(nonce, case: :lower) <>
+        "." <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+  # The token bucket: refilled by the time since the last batch.
+  defp refill(s) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    rate = Keyword.get(cfg, :signals_per_second, 200)
+    burst = Keyword.get(cfg, :signals_burst, 1000)
+    now = System.monotonic_time(:millisecond)
+
+    case s.refilled_at do
+      nil ->
+        %{s | tokens: burst, refilled_at: now}
+
+      at ->
+        %{s | tokens: min(burst, s.tokens + div((now - at) * rate, 1000)), refilled_at: now}
+    end
+  end
+
+  # Takes as many signals as there are tokens; the rest are rejected without
+  # being looked at (counted in the ack, never stored).
+  defp admit(%V1.SignalBatch{signals: wire} = batch, s) do
+    n = length(wire)
+
+    if n <= s.tokens do
+      {batch, 0, %{s | tokens: s.tokens - n}}
+    else
+      {kept, over} = Enum.split(wire, s.tokens)
+      Logger.warning("probe #{s.patient}: over the signal rate, #{length(over)} signals rejected")
+
+      {%{batch | signals: kept}, length(over),
+       %{s | tokens: 0, rate_limited: s.rate_limited + length(over)}}
     end
   end
 

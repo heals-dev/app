@@ -26,17 +26,17 @@ defmodule HealProbe.LinkTest do
 
             {:halt, nil}
 
-          {{:hello, _}, :query} ->
-            w = %V1.Welcome{session_id: "s-q", max_batch_size: 500, heartbeat_seconds: 60}
+          {{:hello, h}, :query} ->
+            w = %V1.Welcome{session_id: sid(h, "q"), max_batch_size: 500, heartbeat_seconds: 60}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
 
             ask_queries(stream)
 
             {:cont, nil}
 
-          {{:hello, _}, ack_mode} when ack_mode in [:ack, :silent, :retry_once] ->
+          {{:hello, h}, ack_mode} when ack_mode in [:ack, :silent, :retry_once] ->
             w = %V1.Welcome{
-              session_id: "s-a",
+              session_id: sid(h, "a"),
               max_batch_size: 500,
               heartbeat_seconds: 1,
               protocol_version: "1.2"
@@ -45,19 +45,19 @@ defmodule HealProbe.LinkTest do
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
             {:cont, nil}
 
-          {{:hello, _}, :treat} ->
-            w = %V1.Welcome{session_id: "s-t", max_batch_size: 500, heartbeat_seconds: 60}
+          {{:hello, h}, :treat} ->
+            w = %V1.Welcome{session_id: sid(h, "t"), max_batch_size: 500, heartbeat_seconds: 60}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
 
-            send_treatments(stream)
+            send_treatments(stream, w.session_id)
             {:cont, nil}
 
           {{:signals, batch}, ack_mode} when ack_mode in [:ack, :retry_once] ->
             ack(stream, batch, ack_mode)
             {:cont, nil}
 
-          {{:hello, _}, :welcome} ->
-            w = %V1.Welcome{session_id: "s-1", max_batch_size: 500, heartbeat_seconds: 1}
+          {{:hello, h}, :welcome} ->
+            w = %V1.Welcome{session_id: sid(h, "1"), max_batch_size: 500, heartbeat_seconds: 1}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
             {:cont, nil}
 
@@ -67,9 +67,14 @@ defmodule HealProbe.LinkTest do
       end)
     end
 
-    defp send_treatments(stream) do
-      for envelope <- :persistent_term.get({__MODULE__, :envelopes}) do
-        request = %V1.TreatmentRequest{envelope: envelope}
+    # The healer's session id: the hex of the probe's nonce, ".", a suffix.
+    defp sid(%V1.Hello{probe_nonce: nonce}, suffix),
+      do: Base.encode16(nonce, case: :lower) <> "." <> suffix
+
+    # Steps are signed for the session the healer just opened.
+    defp send_treatments(stream, session) do
+      for sign <- :persistent_term.get({__MODULE__, :envelopes}) do
+        request = %V1.TreatmentRequest{envelope: sign.(session)}
         GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:treatment, request}})
       end
     end
@@ -144,7 +149,11 @@ defmodule HealProbe.LinkTest do
     assert [%V1.RemedyDescriptor{name: "restart_child", domain: :DOMAIN_APP}] = hello.remedies
 
     wait_until(fn -> HealProbe.Link.status().status == :ready end)
-    assert HealProbe.Link.status().session_id == "s-1"
+    # The session id starts with the hex of the nonce this connection's Hello carried.
+    assert byte_size(hello.probe_nonce) == 16
+
+    assert HealProbe.Link.status().session_id ==
+             Base.encode16(hello.probe_nonce, case: :lower) <> ".1"
 
     HealProbe.Collector.push(signal())
     refute HealProbe.Link.status().acks
@@ -266,22 +275,24 @@ defmodule HealProbe.LinkTest do
     # before the probe's nonce store started is refused (no replay after a
     # restart), and up to 30 s in the future is allowed.
     step = fn index, remedy, params ->
-      now = DateTime.add(DateTime.utc_now(), 5)
+      fn session ->
+        now = DateTime.add(DateTime.utc_now(), 5)
 
-      %V1.TreatmentStep{
-        treatment_id: "t-link",
-        step_index: index,
-        patient: "link-test",
-        action: :ACTION_APPLY,
-        remedy: remedy,
-        params: HealProtocol.JSON.to_struct(params),
-        issued_at: HealProtocol.Convert.timestamp(now),
-        expires_at: HealProtocol.Convert.timestamp(DateTime.add(now, 60)),
-        nonce: :crypto.strong_rand_bytes(16),
-        # The fake healer's Welcome in :treat mode names session "s-t".
-        session_id: "s-t"
-      }
-      |> HealProtocol.Envelope.sign("healer-1", pair)
+        %V1.TreatmentStep{
+          treatment_id: "t-link",
+          step_index: index,
+          patient: "link-test",
+          action: :ACTION_APPLY,
+          remedy: remedy,
+          params: HealProtocol.JSON.to_struct(params),
+          issued_at: HealProtocol.Convert.timestamp(now),
+          expires_at: HealProtocol.Convert.timestamp(DateTime.add(now, 60)),
+          nonce: :crypto.strong_rand_bytes(16),
+          # Signed for the session the fake healer's Welcome opened.
+          session_id: session
+        }
+        |> HealProtocol.Envelope.sign("healer-1", pair)
+      end
     end
 
     :persistent_term.put({FakeHealer, :envelopes}, [
