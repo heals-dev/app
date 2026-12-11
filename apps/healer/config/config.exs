@@ -55,6 +55,14 @@ config :healer, :http_ingest,
   # local development; HEALS_INGEST_INSECURE_LOOPBACK=1).
   insecure_loopback: config_env() in [:dev, :test],
   max_signals: 500,
+  # Per sender (each token; tokenless loopback ingest is one sender): token
+  # buckets for requests and for signals. Past them: 429 with Retry-After.
+  rate_limit: [
+    requests_per_second: 50,
+    request_burst: 200,
+    signals_per_second: 200,
+    signal_burst: 2_000
+  ],
   # A gzip body is inflated to at most this many bytes.
   max_inflated_bytes: 4_000_000,
   start: config_env() != :test

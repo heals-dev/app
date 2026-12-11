@@ -135,7 +135,11 @@ HTTP ingest tokens are at least 32 bytes. Without any token, ingest needs
 `tools/dev/healer.sh`), stays on loopback, and refuses requests whose `Host`
 isn't a loopback name. After ten failed tokens in a minute from one address,
 further wrong tokens from it get `429` for the rest of that minute; a valid
-token still gets through.
+token still gets through. Each sender (a token, or tokenless loopback ingest) has its own
+rate: 50 requests and 200 signals a second, with bursts of 200 and 2000
+(`:http_ingest` `rate_limit`). Signals over it are rejected; a request with
+nothing but such signals, or over the request rate, gets `429` with
+`Retry-After`.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated. A patient has

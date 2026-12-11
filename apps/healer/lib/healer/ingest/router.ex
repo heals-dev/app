@@ -85,7 +85,19 @@ defmodule Healer.Ingest.Router do
       # throttle only caps the work and the noise of a guesser.
       case Access.grant(cfg, bearer(conn)) do
         {:ok, grant} ->
-          assign(conn, :ingest_grant, grant)
+          if Throttle.take(
+               {:requests, grant.principal},
+               1,
+               rate(:requests_per_second),
+               rate(:request_burst)
+             ) == 1 do
+            assign(conn, :ingest_grant, grant)
+          else
+            conn
+            |> put_resp_header("retry-after", "1")
+            |> send_resp(429, "too many requests")
+            |> halt()
+          end
 
         :error ->
           if Throttle.blocked?(peer) do
@@ -111,12 +123,52 @@ defmodule Healer.Ingest.Router do
 
   def loopback_host?(_), do: false
 
-  # Only the signals this sender may send; the rest count as rejected.
+  # Only the signals this sender may send, within its rate; the rest count as
+  # rejected. Returns {accepted, rejected, limited}: limited is how many of the
+  # rejected were over the sender's signal rate.
   defp record(conn, signals) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
+    principal = conn.assigns.ingest_grant.principal
     {allowed, refused} = Access.admit(signals, conn.assigns.ingest_grant, cfg)
-    {accepted, rejected} = Healer.Ingest.record(allowed, conn.assigns.ingest_grant[:principal])
-    {accepted, rejected + refused}
+
+    got =
+      if allowed == [],
+        do: 0,
+        else:
+          Throttle.take(
+            {:signals, principal},
+            length(allowed),
+            rate(:signals_per_second),
+            rate(:signal_burst)
+          )
+
+    {within, over} = Enum.split(allowed, got)
+    {accepted, rejected} = Healer.Ingest.record(within, principal)
+    {accepted, rejected + refused + length(over), length(over)}
+  end
+
+  @rate_defaults [
+    requests_per_second: 50,
+    request_burst: 200,
+    signals_per_second: 200,
+    signal_burst: 2_000
+  ]
+
+  defp rate(key) do
+    rates = Application.fetch_env!(:healer, :http_ingest)[:rate_limit] || []
+    Keyword.get(rates, key, @rate_defaults[key])
+  end
+
+  # Every signal over the sender's rate: 429, so the sender retries later. When
+  # only some were, the request was partly accepted: 200, with them counted as
+  # rejected (OTLP's partial_success), so nothing accepted is sent twice.
+  defp limited?(accepted, rejected, limited), do: limited > 0 and limited == accepted + rejected
+
+  defp too_many(conn, rejected) do
+    conn
+    |> put_resp_header("retry-after", "1")
+    |> put_resp_content_type("application/json")
+    |> send_resp(429, Jason.encode!(%{accepted: 0, rejected: rejected, error: "rate limited"}))
   end
 
   defp bearer(conn) do
@@ -131,9 +183,12 @@ defmodule Healer.Ingest.Router do
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
          {:ok, export} <- otlp_decode(encoding, kind, body) do
       {signals, skipped} = apply(OTLP, kind, [export])
-      {accepted, rejected} = record(conn, signals)
+      {accepted, rejected, limited} = record(conn, signals)
 
       case encoding do
+        _ when limited > 0 and accepted == 0 and rejected == limited ->
+          too_many(conn, rejected)
+
         :protobuf ->
           conn
           |> put_resp_content_type("application/x-protobuf", nil)
@@ -196,10 +251,17 @@ defmodule Healer.Ingest.Router do
   end
 
   defp respond(conn, {signals, skipped}) do
-    {accepted, rejected} = record(conn, signals)
+    {accepted, rejected, limited} = record(conn, signals)
 
-    conn
-    |> put_resp_content_type("application/json")
-    |> send_resp(200, Jason.encode!(%{accepted: accepted, rejected: rejected, skipped: skipped}))
+    if limited?(accepted, rejected, limited) do
+      too_many(conn, rejected)
+    else
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(
+        200,
+        Jason.encode!(%{accepted: accepted, rejected: rejected, skipped: skipped})
+      )
+    end
   end
 end

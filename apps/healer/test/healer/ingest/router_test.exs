@@ -293,4 +293,68 @@ defmodule Healer.Ingest.RouterTest do
 
     assert other.status == 200
   end
+
+  describe "rates per sender" do
+    setup %{patient: p} do
+      ingest = Application.fetch_env!(:healer, :http_ingest)
+      on_exit(fn -> Application.put_env(:healer, :http_ingest, ingest) end)
+      a = String.duplicate("a", 40)
+      b = String.duplicate("b", 40)
+
+      Application.put_env(
+        :healer,
+        :http_ingest,
+        ingest
+        |> Keyword.put(:tokens, [%{token: a, patients: :any}, %{token: b, patients: :any}])
+        |> Keyword.put(:rate_limit,
+          requests_per_second: 0.001,
+          request_burst: 3,
+          signals_per_second: 0.001,
+          signal_burst: 4
+        )
+      )
+
+      alerts = fn n ->
+        %{
+          "alerts" =>
+            for(i <- 1..n, do: %{alert(p) | "fingerprint" => "r#{System.unique_integer()}-#{i}"})
+        }
+      end
+
+      %{a: a, b: b, alerts: alerts}
+    end
+
+    test "signals over a sender's rate are rejected; all over it is 429", c do
+      first = post_json("/ingest/alertmanager", c.alerts.(3), bearer(c.a))
+      assert first.status == 200
+      assert %{"accepted" => 3, "rejected" => 0} = Jason.decode!(first.resp_body)
+
+      # One left in the bucket: one accepted, two rejected, still 200.
+      second = post_json("/ingest/alertmanager", c.alerts.(3), bearer(c.a))
+      assert second.status == 200
+      assert %{"accepted" => 1, "rejected" => 2} = Jason.decode!(second.resp_body)
+
+      # Empty: every signal over the rate.
+      third = post_json("/ingest/alertmanager", c.alerts.(2), bearer(c.a))
+      assert third.status == 429
+      assert get_resp_header(third, "retry-after") == ["1"]
+      assert %{"accepted" => 0, "rejected" => 2} = Jason.decode!(third.resp_body)
+
+      # Another sender has its own bucket.
+      other = post_json("/ingest/alertmanager", c.alerts.(2), bearer(c.b))
+      assert other.status == 200
+    end
+
+    test "requests over a sender's rate get 429 before anything is read", c do
+      for _ <- 1..3,
+          do:
+            assert(
+              post_json("/ingest/alertmanager", c.alerts.(1), bearer(c.b)).status in [200, 429]
+            )
+
+      conn = post_json("/ingest/alertmanager", c.alerts.(1), bearer(c.b))
+      assert conn.status == 429
+      assert conn.resp_body == "too many requests"
+    end
+  end
 end

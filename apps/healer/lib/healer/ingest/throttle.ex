@@ -10,6 +10,7 @@ defmodule Healer.Ingest.Throttle do
   use GenServer
 
   @table __MODULE__
+  @buckets Module.concat(__MODULE__, Buckets)
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
@@ -48,12 +49,44 @@ defmodule Healer.Ingest.Throttle do
     ArgumentError -> :ok
   end
 
+  @doc """
+  Takes up to `n` from the token bucket `key` (refilled at `rate` a second,
+  holding at most `burst`), and returns how many it got. Serialised through
+  this process, so concurrent requests can't overdraw a bucket. Buckets are
+  bounded like the failure table (#{10_000}; cleared when full).
+  """
+  @spec take(term(), non_neg_integer(), number(), pos_integer()) :: non_neg_integer()
+  def take(key, n, rate, burst), do: GenServer.call(__MODULE__, {:take, key, n, rate, burst})
+
   @doc false
-  def reset, do: :ets.delete_all_objects(@table)
+  def reset, do: GenServer.call(__MODULE__, :reset)
+
+  @impl true
+  def handle_call(:reset, _from, state) do
+    :ets.delete_all_objects(@table)
+    :ets.delete_all_objects(@buckets)
+    {:reply, true, state}
+  end
+
+  def handle_call({:take, key, n, rate, burst}, _from, state) do
+    now = now()
+    if :ets.info(@buckets, :size) >= @max_entries, do: :ets.delete_all_objects(@buckets)
+
+    level =
+      case :ets.lookup(@buckets, key) do
+        [{^key, level, at}] -> min(burst, level + (now - at) * rate / 1000)
+        [] -> burst
+      end
+
+    got = min(n, trunc(level))
+    :ets.insert(@buckets, {key, level - got, now})
+    {:reply, got, state}
+  end
 
   @impl true
   def init(:ok) do
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
+    :ets.new(@buckets, [:named_table, :protected, :set])
     {:ok, nil}
   end
 
