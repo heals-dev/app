@@ -84,29 +84,36 @@ defmodule Healer.Ingest.Router do
       # out. Tokens are at least 32 bytes, so guessing is hopeless anyway; the
       # throttle only caps the work and the noise of a guesser.
       case Access.grant(cfg, bearer(conn)) do
-        {:ok, grant} ->
-          if Throttle.take(
-               {:requests, grant.principal},
-               1,
-               rate(:requests_per_second),
-               rate(:request_burst)
-             ) == 1 do
-            assign(conn, :ingest_grant, grant)
-          else
-            conn
-            |> put_resp_header("retry-after", "1")
-            |> send_resp(429, "too many requests")
-            |> halt()
-          end
-
-        :error ->
-          if Throttle.blocked?(peer) do
-            conn |> send_resp(429, "too many failed attempts") |> halt()
-          else
-            Throttle.failed(peer)
-            conn |> send_resp(401, "unauthorized") |> halt()
-          end
+        {:ok, grant} -> admit(conn, grant)
+        :error -> refuse(conn, peer)
       end
+    end
+  end
+
+  # Within the sender's request rate, or 429.
+  defp admit(conn, grant) do
+    got =
+      Throttle.take(
+        {:requests, grant.principal},
+        1,
+        rate(:requests_per_second),
+        rate(:request_burst)
+      )
+
+    if got == 1 do
+      assign(conn, :ingest_grant, grant)
+    else
+      conn |> put_resp_header("retry-after", "1") |> send_resp(429, "too many requests") |> halt()
+    end
+  end
+
+  # A wrong token: 401, counted; 429 once the address has used up its failures.
+  defp refuse(conn, peer) do
+    if Throttle.blocked?(peer) do
+      conn |> send_resp(429, "too many failed attempts") |> halt()
+    else
+      Throttle.failed(peer)
+      conn |> send_resp(401, "unauthorized") |> halt()
     end
   end
 

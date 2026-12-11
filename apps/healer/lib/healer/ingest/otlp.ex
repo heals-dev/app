@@ -42,22 +42,23 @@ defmodule Healer.Ingest.OTLP do
   # converting them per record would cost attributes × records.
   defp collect(resources, scopes_key, items_key, fun) do
     {signals, skipped} =
-      Enum.reduce(resources, {[], 0}, fn resource, acc ->
-        resource_attrs = attrs(resource_attributes(resource))
-
-        for scope <- List.wrap(map_get(resource, scopes_key)),
-            item <- List.wrap(map_get(scope, items_key)),
-            reduce: acc do
-          {acc, skipped} ->
-            case fun.(item, resource_attrs) do
-              {:ok, s} -> {[s | acc], skipped}
-              _ -> {acc, skipped + 1}
-            end
-        end
-      end)
+      Enum.reduce(resources, {[], 0}, &collect_resource(&1, &2, scopes_key, items_key, fun))
 
     {Enum.reverse(signals), skipped}
   end
+
+  defp collect_resource(resource, acc, scopes_key, items_key, fun) do
+    resource_attrs = attrs(resource_attributes(resource))
+
+    for scope <- List.wrap(map_get(resource, scopes_key)),
+        item <- List.wrap(map_get(scope, items_key)),
+        reduce: acc do
+      acc -> add(fun.(item, resource_attrs), acc)
+    end
+  end
+
+  defp add({:ok, s}, {acc, skipped}), do: {[s | acc], skipped}
+  defp add(_, {acc, skipped}), do: {acc, skipped + 1}
 
   defp resource_attributes(%{"resource" => %{"attributes" => list}}), do: list
   defp resource_attributes(_), do: nil

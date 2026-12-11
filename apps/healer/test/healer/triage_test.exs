@@ -3,7 +3,7 @@ defmodule Healer.TriageTest do
 
   alias Healer.{Incidents, Triage}
   alias Healer.Incidents.Incident
-  alias Healer.Ingest.Router
+  alias Healer.Ingest.{Router, Throttle}
 
   @moduletag :capture_log
 
@@ -404,7 +404,7 @@ defmodule Healer.TriageTest do
       )
 
       on_exit(fn -> Application.put_env(:healer, :http_ingest, ingest) end)
-      Healer.Ingest.Throttle.reset()
+      Throttle.reset()
 
       alerts =
         for i <- 1..3,
