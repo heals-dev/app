@@ -94,7 +94,7 @@ defmodule Healer.HealingTest do
   defp events(t), do: t.id |> IntentLog.for_treatment() |> Enum.map(& &1.event)
 
   # Another session of the patient, registered from the test process (no stream).
-  defp fake_session(p, remedy) do
+  defp fake_session(p, remedy, identity \\ :none) do
     {:ok, d} = HealCore.Remedy.descriptor(remedy)
 
     hello = %V1.Hello{
@@ -108,7 +108,7 @@ defmodule Healer.HealingTest do
     {:cont, [%{body: {:welcome, w}}], _s} =
       Session.handle(
         %V1.ProbeMessage{body: {:hello, hello}},
-        Session.new()
+        Session.new(nil, identity)
       )
 
     w.session_id
@@ -158,6 +158,54 @@ defmodule Healer.HealingTest do
     assert t.session_id == fake
     assert "not_sent" in events(t)
     assert TestRemedies.count() == 0
+  end
+
+  test "an operator's runbook binds only to the operator's session, and only its signals trigger it",
+       %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => [p]})
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+    Application.put_env(:healer, :runbooks, [
+      %{
+        name: "test/operator",
+        patient: p,
+        kind: "crash",
+        source: "deployment/x",
+        executor: :probe,
+        steps: [%{remedy: "bump", params: %{"by" => 1}}]
+      }
+    ])
+
+    # The patient's own probe, by its certificate, offers the operator's
+    # remedy and connected first; the operator connects later.
+    _app = fake_session(p, TestRemedies.Bump, {:patient, p})
+    operator = fake_session(p, TestRemedies.Bump, {:probe, "k8s"})
+
+    # The patient's probe reports the crash: no runbook matches.
+    {:ok, _} =
+      Healer.Triage.ingest(signal(p, %{kind: :crash, source: "deployment/x"}), "patient:" <> p)
+
+    Process.sleep(300)
+    assert Healing.treatments(p) == []
+
+    # The operator reports it: the treatment goes to the operator's session.
+    {:ok, _} =
+      Healer.Triage.ingest(
+        signal(p, %{id: "op-1", kind: :crash, source: "deployment/x"}),
+        "probe:k8s"
+      )
+
+    # It has no stream: the step isn't sent, and the treatment ends there.
+    t = treatment(p, ["rolled_back"])
+    assert t.session_id == operator
+    assert t.executor == "probe"
   end
 
   test "a degraded patient is treated, verified healthy, and the treatment is kept", %{patient: p} do

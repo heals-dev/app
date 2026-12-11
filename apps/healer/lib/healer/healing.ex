@@ -5,10 +5,12 @@ defmodule Healer.Healing do
 
   1. skips the incident if a treatment for it is running or was proposed
      within the cooldown, or if the patient already has one running;
-  2. asks the runbooks for a plan (`Healer.Healing.Runbooks`); no plan, no
+  2. asks the runbooks for a plan (`Healer.Healing.Runbooks`), given who
+     sent the incident's signals in the health window; no plan, no
      treatment;
-  3. binds the treatment to one connected probe session of the patient (the
-     first that offers every step's remedy) and asks the policy gate
+  3. binds the treatment to one connected probe session of the patient whose
+     certificate is of the runbook's `executor` kind (the first that offers
+     every step's remedy) and asks the policy gate
      (`Healer.Healing.Policy`) with the current verdict, *that session's*
      remedy descriptors, budgets and autonomy mode. The executor sends the
      steps only to that session; if it is gone, the steps fail;
@@ -26,7 +28,7 @@ defmodule Healer.Healing do
   import Ecto.Query
 
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
-  alias Healer.Incidents.Incident
+  alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.LogText
   alias Healer.ProbeLink.TLS
   alias Healer.Repo
@@ -187,7 +189,7 @@ defmodule Healer.Healing do
 
   defp consider(incident) do
     with false <- busy?(incident),
-         {:ok, plan} <- Runbooks.match(incident) do
+         {:ok, plan} <- Runbooks.match(incident, senders(incident)) do
       propose(incident, plan)
     end
   end
@@ -203,9 +205,21 @@ defmodule Healer.Healing do
     )
   end
 
+  # The principals that sent the incident's signals in the health window.
+  defp senders(incident) do
+    since = DateTime.add(DateTime.utc_now(), -cfg(:window_ms), :millisecond)
+
+    Repo.all(
+      from e in SignalEvent,
+        where: e.incident_id == ^incident.id and e.received_at > ^since,
+        distinct: true,
+        select: e.sender
+    )
+  end
+
   defp propose(incident, plan) do
     steps = Enum.map(plan.steps, &%{remedy: &1.remedy, params: &1.params})
-    session = bind(incident.patient, Enum.map(steps, & &1.remedy))
+    session = bind(incident.patient, plan.executor, Enum.map(steps, & &1.remedy))
     descriptors = descriptors(session)
     {decision, why} = Policy.decide(steps, context(incident, descriptors))
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
@@ -216,6 +230,7 @@ defmodule Healer.Healing do
         incident_id: incident.id,
         fingerprint: incident.fingerprint,
         runbook: plan.name,
+        executor: Runbooks.dump_executor(plan.executor),
         level: Policy.level(known),
         steps:
           Enum.map(steps, fn st ->
@@ -314,11 +329,16 @@ defmodule Healer.Healing do
   defp connected_at(%{connected_at: %DateTime{} = at}), do: DateTime.to_unix(at, :microsecond)
   defp connected_at(_meta), do: 0
 
-  # The session that offers the most of these remedies (all of them, if one
-  # does), oldest first on a tie; nil without a session.
-  defp bind(patient, remedies) do
+  # The patient's sessions whose certificate is of the executor's kind: what a
+  # Hello declares (its remedies, its probe kind) never decides this.
+  defp sessions(patient, executor),
+    do: Enum.filter(sessions(patient), &Runbooks.allows?(executor, &1[:principal], patient))
+
+  # Of those, the session that offers the most of these remedies (all of
+  # them, if one does), oldest first on a tie; nil without a session.
+  defp bind(patient, executor, remedies) do
     patient
-    |> sessions()
+    |> sessions(executor)
     |> Enum.max_by(
       &Enum.count(Enum.uniq(remedies), fn r -> Map.has_key?(descriptors(&1), r) end),
       fn -> nil end
@@ -330,10 +350,11 @@ defmodule Healer.Healing do
   defp descriptors(meta), do: Map.new(meta[:descriptors] || [], &{to_string(&1.name), &1})
 
   # At approval the bound session may be gone (the probe reconnected). Another
-  # session of the patient may take over only if it offers every step with the
+  # session of the patient, of the runbook's executor kind, may take over only
+  # if it offers every step with the
   # reversibility the policy saw and no higher level.
   defp rebind(%Treatment{} = t) do
-    sessions = sessions(t.patient)
+    sessions = sessions(t.patient, Runbooks.load_executor(t.executor))
 
     if t.session_id && Enum.any?(sessions, &(&1[:session_id] == t.session_id)) do
       {:ok, t}

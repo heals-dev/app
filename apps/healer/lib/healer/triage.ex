@@ -30,7 +30,8 @@ defmodule Healer.Triage do
   Each incident also counts against the principal whose signal opened it: an
   HTTP ingest token (`ingest:token-N`), tokenless loopback ingest
   (`ingest:loopback`), a multi-patient probe's certificate (`probe:<id>`),
-  or for any other probe the patient it reports for (`patient:<name>`). A principal has at most `max_open_per_principal`
+  a single-patient probe's certificate (`patient:<name>`), or a plaintext
+  loopback probe (`loopback:<name>`). A principal has at most `max_open_per_principal`
   incidents open (default 500); past that its new fingerprints go to an
   overflow incident of its own (patient `heals.overflow`). So one sender that
   may report for many patients can't fill the global cap and stop new

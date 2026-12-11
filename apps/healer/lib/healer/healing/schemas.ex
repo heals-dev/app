@@ -23,6 +23,8 @@ defmodule Healer.Healing.Treatment do
     field :incident_id, :binary_id
     field :fingerprint, :string
     field :runbook, :string
+    # Which kind of probe may run it (`Healer.Healing.Runbooks`, `executor:`).
+    field :executor, :string
     field :level, :integer
     field :steps, {:array, :map}
     field :state, :string

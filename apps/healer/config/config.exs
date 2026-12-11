@@ -151,7 +151,11 @@ if config_env() in [:dev, :test] do
   config :healer, :intent_log, key: "heals-dev-only-intent-log-key-not-for-production"
 end
 
-# Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks).
+# Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks). Each
+# names the kind of probe that runs it (`executor:`, default :patient: the
+# patient's own in-app or SDK probe; :probe: a multi-patient probe such as
+# heal-k8s) and is triggered only by signals from `senders:` (default: the
+# executor's kind).
 config :healer, :runbooks, [
   %{
     name: "patient_zero/orders_gave_up",
@@ -196,6 +200,8 @@ config :healer, :runbooks, [
     patient: "checkout",
     kind: "crash",
     source: "deployment/checkout",
+    # Run by heal-k8s, and triggered only by its own reports.
+    executor: :probe,
     reason: "checkout is crash-looping: return the deployment to its previous revision.",
     steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
   }
@@ -206,6 +212,7 @@ config :healer, :runbooks, [
   #   patient: "checkout",
   #   kind: "crash",
   #   source: "deployment/checkout",
+  #   executor: :probe,
   #   steps: [%{remedy: "set_flag",
   #             params: %{"configmap" => "checkout-flags", "flag" => "new-checkout", "variant" => "off"}}]
   # }

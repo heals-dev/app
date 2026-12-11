@@ -123,7 +123,7 @@ defmodule Healer.Healing.UnitsTest do
       ]
 
       assert {:ok, %{name: "restart", steps: [%{remedy: "restart_child", params: params}]}} =
-               Runbooks.match(incident(%{}), rbs)
+               Runbooks.match(incident(%{}), ["patient:pz"], rbs)
 
       assert params == %{
                "child" => "Elixir.Orders.Sup",
@@ -134,9 +134,58 @@ defmodule Healer.Healing.UnitsTest do
 
     test "kind, source and subject must match" do
       rbs = [%{name: "x", patient: :any, kind: "crash", source: "a", steps: []}]
-      assert :none = Runbooks.match(incident(%{}), rbs)
-      assert :none = Runbooks.match(incident(%{kind: "crash", source: "b"}), rbs)
-      assert {:ok, _} = Runbooks.match(incident(%{kind: "crash", source: "a"}), rbs)
+      assert :none = Runbooks.match(incident(%{}), ["patient:pz"], rbs)
+      assert :none = Runbooks.match(incident(%{kind: "crash", source: "b"}), ["patient:pz"], rbs)
+
+      assert {:ok, _} =
+               Runbooks.match(incident(%{kind: "crash", source: "a"}), ["patient:pz"], rbs)
+    end
+
+    test "a runbook matches only signals from its senders, by default its executor's kind" do
+      crash = incident(%{kind: "crash", source: "deployment/x"})
+      operator = %{name: "k8s", patient: "pz", kind: "crash", executor: :probe, steps: []}
+      in_app = %{name: "app", patient: "pz", kind: "crash", steps: []}
+
+      # The patient's own probe can't trigger the operator's runbook, and the
+      # operator (or an ingest token) can't trigger the patient's.
+      assert :none = Runbooks.match(crash, ["patient:pz"], [operator])
+      assert :none = Runbooks.match(crash, ["patient:pz", "ingest:token-1"], [operator])
+
+      assert {:ok, %{executor: :probe}} =
+               Runbooks.match(crash, ["patient:pz", "probe:k8s"], [operator])
+
+      assert :none =
+               Runbooks.match(crash, ["probe:k8s", "ingest:token-1", "patient:other"], [in_app])
+
+      assert {:ok, %{executor: :patient}} = Runbooks.match(crash, ["patient:pz"], [in_app])
+      assert :none = Runbooks.match(crash, [], [in_app])
+
+      # Senders named explicitly, kinds or exact principals.
+      assert {:ok, _} =
+               Runbooks.match(crash, ["ingest:token-1"], [Map.put(in_app, :senders, [:ingest])])
+
+      exact = Map.merge(operator, %{executor: "probe:k8s", senders: ["probe:k8s"]})
+      assert :none = Runbooks.match(crash, ["probe:other"], [exact])
+      assert {:ok, %{executor: "probe:k8s"}} = Runbooks.match(crash, ["probe:k8s"], [exact])
+
+      # A plaintext loopback probe proves nothing: it is any kind, for its patient only.
+      assert {:ok, _} = Runbooks.match(crash, ["loopback:pz"], [operator])
+      assert :none = Runbooks.match(crash, ["loopback:other"], [in_app])
+    end
+
+    test "allows? goes by the principal, and allows no one for an unknown kind" do
+      assert Runbooks.allows?(:patient, "patient:pz", "pz")
+      refute Runbooks.allows?(:patient, "patient:pz", "other")
+      refute Runbooks.allows?(:patient, "probe:k8s", "pz")
+      assert Runbooks.allows?(:probe, "probe:k8s", "pz")
+      refute Runbooks.allows?(:probe, "patient:pz", "pz")
+      refute Runbooks.allows?(:operator, "probe:k8s", "pz")
+      refute Runbooks.allows?(:probe, nil, "pz")
+
+      for who <- [:patient, :probe, "probe:k8s"],
+          do: assert(Runbooks.load_executor(Runbooks.dump_executor(who)) == who)
+
+      assert Runbooks.load_executor(nil) == :patient
     end
   end
 

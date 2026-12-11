@@ -188,6 +188,19 @@ all patients together at most 5000 (`:triage` `max_open_per_patient`,
 an overflow incident that no runbook acts on. A sender that fills its own
 share goes to its own overflow incident, so it can't use up the global one.
 
+Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
+which kind of probe runs their treatment, by its certificate, not by the
+remedies its `Hello` lists: `executor: :patient` (the default; the patient's
+own in-app or SDK probe), `:probe` (a multi-patient probe such as heal-k8s),
+or one probe's principal, `"probe:<id>"`. A treatment binds only to a session
+of that kind. A runbook matches only an incident with a signal in the health
+window from its `senders:` (`:patient`, `:probe`, `:ingest` or exact
+principals; default `[executor]`), so a patient's own app can't make heal-k8s
+roll back its deployment by reporting a crash for `deployment/<name>`. The
+shipped `checkout/crash_loop_after_deploy` runbook is `executor: :probe`. On a
+plaintext loopback link a probe proves nothing and counts as either kind for
+its patient (principal `loopback:<patient>`).
+
 Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
 `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384
 chain), and `HEALS_DB_CA` for a database that isn't on loopback. The intent

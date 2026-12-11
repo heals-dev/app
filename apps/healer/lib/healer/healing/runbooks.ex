@@ -18,16 +18,61 @@ defmodule Healer.Healing.Runbooks do
 
   Params may use `{{patient}}`, `{{kind}}`, `{{source}}` and `{{subject}}`
   from the incident. The first runbook that matches wins.
+
+  ## Who carries it, and who may trigger it
+
+  A remedy name is only what a probe declares in its Hello, so a runbook
+  also says which kind of probe may run its treatment, by the principal its
+  certificate proves (`Healer.ProbeLink.Session.principal/2`), never by what
+  the Hello says:
+
+    * `executor:` the probe that runs the steps. `:patient` (the default) is
+      the patient's own probe, in-app or SDK, with a certificate for
+      `spiffe://<domain>/patient/<patient>`; `:probe` is a multi-patient
+      probe allowed to report for the patient, such as the heal-k8s operator
+      (`spiffe://<domain>/probe/<id>`); `"probe:<id>"` is that one probe.
+      The treatment binds only to a session of that kind.
+    * `senders:` whose signals may trigger it: a list of `:patient`, `:probe`,
+      `:ingest` (any HTTP ingest token or tokenless loopback ingest) or exact
+      principals such as `"probe:k8s"` or `"ingest:token-1"`. The default is
+      `[executor]`: the kind of probe that will act must itself have reported
+      the failure. A runbook matches only an incident with a signal from one
+      of them in the health window (`config :healer, :healing, window_ms:`),
+      so a patient's own app can't make the operator roll back its
+      deployment by reporting a crash for `deployment/<name>`.
+
+  A probe on a plaintext loopback link (`insecure_loopback`, development
+  only) has no certificate: its principal is `loopback:<patient>`, and it
+  counts as both `:patient` and `:probe` for its patient, as the Hello is all
+  there is to go by.
+
+      %{
+        name: "checkout/crash_loop_after_deploy",
+        patient: "checkout",
+        kind: "crash",
+        source: "deployment/checkout",
+        executor: :probe,                # heal-k8s; senders default to [:probe]
+        steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
+      }
   """
 
   alias Healer.Incidents.Incident
 
   @type step :: %{remedy: String.t(), params: map()}
-  @type plan :: %{name: String.t(), reason: String.t(), steps: [step()]}
+  @type principals :: :patient | :probe | :ingest | String.t()
+  @type plan :: %{name: String.t(), reason: String.t(), steps: [step()], executor: principals()}
 
-  @spec match(Incident.t(), [map()]) :: {:ok, plan()} | :none
-  def match(%Incident{} = incident, runbooks \\ Application.get_env(:healer, :runbooks, [])) do
-    case Enum.find(runbooks, &matches?(&1, incident)) do
+  @doc """
+  The first runbook that matches the incident, given the principals that sent
+  its signals in the health window (`senders`).
+  """
+  @spec match(Incident.t(), [String.t()], [map()]) :: {:ok, plan()} | :none
+  def match(
+        %Incident{} = incident,
+        senders,
+        runbooks \\ Application.get_env(:healer, :runbooks, [])
+      ) do
+    case Enum.find(runbooks, &matches?(&1, incident, senders)) do
       nil ->
         :none
 
@@ -36,15 +81,49 @@ defmodule Healer.Healing.Runbooks do
          %{
            name: rb.name,
            reason: rb[:reason] || rb.name,
+           executor: executor(rb),
            steps: Enum.map(rb.steps, &%{remedy: &1.remedy, params: fill(&1.params, incident)})
          }}
     end
   end
 
-  defp matches?(rb, i) do
+  defp matches?(rb, i, senders) do
     rb[:patient] in [:any, i.patient] and rb.kind == i.kind and
-      rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject]
+      rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject] and
+      Enum.any?(senders, fn sender ->
+        Enum.any?(rb[:senders] || [executor(rb)], &allows?(&1, sender, i.patient))
+      end)
   end
+
+  defp executor(rb), do: rb[:executor] || :patient
+
+  @doc """
+  Whether `principal` is one of `who` (`:patient`, `:probe`, `:ingest` or an
+  exact principal) for `patient`. Anything else allows no one.
+  """
+  @spec allows?(principals(), String.t() | nil, String.t()) :: boolean()
+  def allows?(who, principal, patient)
+  def allows?(_who, nil, _patient), do: false
+
+  def allows?(who, "loopback:" <> p, patient) when who in [:patient, :probe], do: p == patient
+  def allows?(:patient, principal, patient), do: principal == "patient:" <> patient
+  def allows?(:probe, "probe:" <> id, _patient), do: id != ""
+  def allows?(:ingest, "ingest:" <> id, _patient), do: id != ""
+  def allows?(who, principal, _patient) when is_binary(who), do: who == principal
+  def allows?(_who, _principal, _patient), do: false
+
+  @doc "An executor as the treatment stores it, and back."
+  @spec dump_executor(principals()) :: String.t()
+  def dump_executor(who) when who in [:patient, :probe, :ingest], do: Atom.to_string(who)
+  def dump_executor(who) when is_binary(who), do: who
+
+  @spec load_executor(String.t() | nil) :: principals()
+  def load_executor(nil), do: :patient
+
+  def load_executor(who) when who in ["patient", "probe", "ingest"],
+    do: String.to_existing_atom(who)
+
+  def load_executor(who), do: who
 
   defp fill(%{} = params, i), do: Map.new(params, fn {k, v} -> {to_string(k), fill(v, i)} end)
 

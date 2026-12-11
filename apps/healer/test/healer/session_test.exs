@@ -353,7 +353,8 @@ defmodule Healer.ProbeLink.SessionTest do
 
     # A single-patient probe is its patient.
     assert Session.principal({:patient, p}, p) == "patient:" <> p
-    assert Session.principal(:none, p) == "patient:" <> p
+    # Without TLS nothing is proven: the Hello's patient, marked as such.
+    assert Session.principal(:none, p) == "loopback:" <> p
   end
 
   test "anything before Hello is refused and closes the stream" do

@@ -11,8 +11,8 @@ defmodule Healer.ProbeLink.Session do
     * A probe reports only for its own patient. A signal naming another
       patient is dropped and counted; it never reaches triage.
     * Batches larger than the advertised maximum are cut to the maximum.
-    * A sender (`principal/2`: a multi-patient probe's certificate, or the
-      patient) may send `signals_per_second` signals, with bursts up to
+    * A sender (`principal/2`: a multi-patient probe's certificate, the
+      patient, or a plaintext loopback probe's patient) may send `signals_per_second` signals, with bursts up to
       `signals_burst` (config `:probe_link`), across all its sessions; a new
       or reconnected stream doesn't get a fresh burst. Signals past that are
       rejected in the `BatchAck` and never stored.
@@ -272,13 +272,17 @@ defmodule Healer.ProbeLink.Session do
   end
 
   @doc """
-  Who sends this session's signals, for triage's per-sender cap: a
+  Who sends this session's signals, for triage's per-sender cap, and which
+  runbooks the session may carry and trigger (`Healer.Healing.Runbooks`): a
   multi-patient probe is one sender (`probe:<id>`) whatever patients it names;
-  a single-patient probe, or one without TLS, is its patient (`patient:<name>`).
+  a single-patient probe is its patient (`patient:<name>`). A probe without
+  TLS (plaintext loopback, development only) proves nothing, and is
+  `loopback:<name>` for the patient its Hello names.
   """
   @spec principal(Identity.t(), String.t()) :: String.t()
   def principal({:probe, id}, _patient), do: "probe:" <> id
-  def principal(_identity, patient), do: "patient:" <> patient
+  def principal({:patient, p}, _patient), do: "patient:" <> p
+  def principal(_identity, patient), do: "loopback:" <> patient
 
   # Registers the session, within the sender's session cap and Hello byte
   # budget. Register first, then count, and take it back if over: a check
