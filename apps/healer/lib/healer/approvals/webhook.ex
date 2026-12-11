@@ -261,6 +261,7 @@ defmodule Healer.Approvals.Webhook do
          reason: p["reason"],
          channel: "webhook:#{id}",
          relayed: true,
+         auth: %{method: "webhook_signature"},
          scopes: h.patients
        }}
     else

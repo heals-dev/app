@@ -118,7 +118,9 @@ defmodule Healer.Approvals.ApproversTest do
       refute String.contains?(token, Base.encode16(cred.hash, case: :lower))
       refute inspect(cred) =~ Base.encode64(cred.hash)
 
-      assert {:ok, %Approver{id: "alice"}, cred_id} = Approvers.authenticate(token)
+      assert {:ok, %Approver{id: "alice"}, %{credential: cred_id, method: "token"}} =
+               Approvers.authenticate(token)
+
       assert cred_id == cred.id
 
       # A wrong secret, an unknown credential, junk.
@@ -167,12 +169,20 @@ defmodule Healer.Approvals.ApproversTest do
       on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
 
       defmodule Fixed do
-        def authenticate("let-me-in"), do: {:ok, %Approver{id: "oidc-user"}, "oidc:1"}
+        def authenticate("let-me-in"),
+          do: {:ok, %Approver{id: "sso-user"}, %{credential: "sso:1", method: "sso"}}
+
+        # A method that doesn't say how is not taken.
+        def authenticate("no-method"), do: {:ok, %Approver{id: "x"}, "x:1"}
         def authenticate(_), do: :error
       end
 
       Application.put_env(:healer, :approvals, Keyword.put(approvals, :identities, [Fixed]))
-      assert {:ok, %Approver{id: "oidc-user"}, "oidc:1"} = Approvers.authenticate("let-me-in")
+
+      assert {:ok, %Approver{id: "sso-user"}, %{credential: "sso:1"}} =
+               Approvers.authenticate("let-me-in")
+
+      assert :error = Approvers.authenticate("no-method")
       assert :error = Approvers.authenticate("other")
     end
   end
@@ -195,7 +205,9 @@ defmodule Healer.Approvals.ApproversTest do
       assert {:ok, _, _} = Approvers.authenticate(token)
       assert {:error, "No token: not_found."} = CLI.run(~w(token bob --by root))
 
-      assert {:ok, "Revoked every token of alice."} = CLI.run(~w(revoke alice --by root))
+      assert {:ok, "Revoked every token and OIDC link of alice."} =
+               CLI.run(~w(revoke alice --by root))
+
       assert {:error, "Not revoked: invalid_by."} = CLI.run(~w(revoke alice))
       assert {:ok, "Disabled: alice."} = CLI.run(~w(disable alice --by root))
       assert {:error, "Not disabled: not_found."} = CLI.run(~w(disable bob --by root))

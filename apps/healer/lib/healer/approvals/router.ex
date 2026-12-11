@@ -14,8 +14,9 @@ defmodule Healer.Approvals.Router do
     * `POST /v1/webhooks/<id>/callback`: a webhook relaying a named approver's
       answer, signed (`Healer.Approvals.Webhook`); no bearer token
 
-  Everything else needs `Authorization: Bearer <personal token>`
-  (`Healer.Approvals.Approvers`). A request the approver has no role for is
+  Everything else needs `Authorization: Bearer <token>`: a personal token,
+  or an OIDC ID token when `Healer.Approvals.OIDC` is among the identity
+  methods (`Healer.Approvals.Approvers`). A request the approver has no role for is
   answered `404`, as if it did not exist.
 
   Limits: a token bucket per remote address for every request, and one per
@@ -41,19 +42,20 @@ defmodule Healer.Approvals.Router do
   end
 
   get "/v1/whoami" do
-    authed(conn, fn conn, a ->
+    authed(conn, fn conn, a, auth ->
       json(conn, 200, %{
         id: a.id,
         name: a.name,
         roles: a.roles,
         relays: a.relays,
+        auth: Map.take(auth, [:method, :issuer, :subject, :via]),
         kill_switch: Application.fetch_env!(:healer, :healing)[:kill_switch] == true
       })
     end)
   end
 
   get "/v1/approvals" do
-    authed(conn, fn conn, a ->
+    authed(conn, fn conn, a, _auth ->
       conn = fetch_query_params(conn)
       patient = conn.query_params["patient"]
       patient = if is_binary(patient) and patient != "", do: patient
@@ -63,7 +65,7 @@ defmodule Healer.Approvals.Router do
   end
 
   get "/v1/approvals/:id" do
-    authed(conn, fn conn, a ->
+    authed(conn, fn conn, a, _auth ->
       case visible(id, a) do
         nil -> error(conn, :not_found)
         r -> json(conn, 200, Approvals.present(r))
@@ -80,7 +82,7 @@ defmodule Healer.Approvals.Router do
   end
 
   post "/v1/kill-switch" do
-    authed(conn, fn conn, a ->
+    authed(conn, fn conn, a, _auth ->
       with {:ok, %{"on" => on?}, conn} when is_boolean(on?) <- body(conn),
            true <- Approvers.kill_switch?(a) || {:error, :forbidden},
            :ok <- Healing.kill_switch(on?, by: a.id, channel: "api") do
@@ -144,13 +146,14 @@ defmodule Healer.Approvals.Router do
   end
 
   defp answer(conn, id, decision) do
-    authed(conn, fn conn, a ->
+    authed(conn, fn conn, a, auth ->
       with %{} <- visible(id, a) || {:error, :not_found},
            {:ok, %{} = p, conn} <- body(conn),
            :ok <- needs_hash(decision, p),
            {:ok, answer} <-
              Channel.API.verify(%{
                approver: a,
+               auth: auth,
                request_id: id,
                decision: decision,
                steps_hash: str(p["steps_hash"]),
@@ -180,20 +183,21 @@ defmodule Healer.Approvals.Router do
     end
   end
 
-  # The approver behind the bearer token, within the token's bucket; 401 for
-  # a wrong token (counted per address, 429 past the limit).
+  # The approver behind the bearer token (a personal token or an OIDC
+  # token), within its credential's bucket; 401 for a wrong token (counted
+  # per address, 429 past the limit).
   defp authed(conn, fun) do
     peer = {:approvals, conn.remote_ip}
 
     case Approvers.authenticate(bearer(conn)) do
-      {:ok, a, cred} ->
+      {:ok, a, auth} ->
         if Throttle.take(
-             {:approvals_token, cred},
+             {:approvals_token, auth.credential},
              1,
              rate(:per_token_per_second),
              rate(:per_token_burst)
            ) == 1,
-           do: fun.(conn, a),
+           do: fun.(conn, a, auth),
            else: too_many(conn)
 
       :error ->

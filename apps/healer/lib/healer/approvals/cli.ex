@@ -6,7 +6,9 @@ defmodule Healer.Approvals.CLI do
       list
       add <id> --by <you> [--name <name>] --role <glob=role> ... [--relay <webhook>] ...
       token <id> --by <you>          a new personal token, printed once; older ones are revoked
-      revoke <id> --by <you>         revoke every token of the approver
+      oidc <id> --issuer <url> --subject <sub> --by <you>
+                                     sign in with this OIDC identity (Healer.Approvals.OIDC)
+      revoke <id> --by <you>         revoke every token and OIDC link of the approver
       disable <id> --by <you>        the approver can no longer answer anything
 
   Roles: `approve`, `deny`, `kill_switch` (scope `*` only), each for a
@@ -22,7 +24,9 @@ defmodule Healer.Approvals.CLI do
     list
     add <id> --by <you> [--name <name>] --role <glob=role> ... [--relay <webhook-id>] ...
     token <id> --by <you>       print a new personal token (once); older ones are revoked
-    revoke <id> --by <you>      revoke every token of the approver
+    oidc <id> --issuer <url> --subject <sub> --by <you>
+                                link an OIDC identity (the issuer exactly as configured, the sub claim)
+    revoke <id> --by <you>      revoke every token and OIDC link of the approver
     disable <id> --by <you>     the approver can no longer answer
 
   roles: approve | deny | kill_switch (scope * only), e.g. --role 'checkout/*=approve'
@@ -32,7 +36,14 @@ defmodule Healer.Approvals.CLI do
   def run(argv) do
     {opts, args, bad} =
       OptionParser.parse(argv,
-        strict: [by: :string, name: :string, role: :keep, relay: :keep]
+        strict: [
+          by: :string,
+          name: :string,
+          role: :keep,
+          relay: :keep,
+          issuer: :string,
+          subject: :string
+        ]
       )
 
     if bad == [], do: command(args, opts), else: {:error, @usage}
@@ -47,11 +58,14 @@ defmodule Healer.Approvals.CLI do
         {:ok,
          Enum.map_join(list, "\n", fn a ->
            roles = Enum.map_join(a.roles, " ", &"#{&1["scope"]}=#{&1["role"]}")
-           tokens = length(Approvers.credentials(a.id))
+           creds = Approvers.credentials(a.id)
+           tokens = Enum.count(creds, &(&1.method == "token"))
+           oidc = for c <- creds, c.method == "oidc", do: c.subject
            state = if a.disabled_at, do: "disabled", else: "enabled"
 
            "#{a.id}  #{inspect(a.name)}  #{state}  roles: #{roles}  " <>
-             "relays: #{Enum.join(a.relays, ",")}  active tokens: #{tokens}"
+             "relays: #{Enum.join(a.relays, ",")}  active tokens: #{tokens}" <>
+             if(oidc == [], do: "", else: "  oidc: #{Enum.join(oidc, " ")}")
          end)}
     end
   end
@@ -83,9 +97,16 @@ defmodule Healer.Approvals.CLI do
     end
   end
 
+  defp command(["oidc", id], opts) do
+    case Approvers.link_oidc(id, by: opts[:by], issuer: opts[:issuer], subject: opts[:subject]) do
+      {:ok, _cred} -> {:ok, "Linked: #{id} signs in as #{opts[:subject]} at #{opts[:issuer]}."}
+      {:error, why} -> {:error, "Not linked: #{why}."}
+    end
+  end
+
   defp command(["revoke", id], opts) do
     case Approvers.revoke(id, by: opts[:by]) do
-      :ok -> {:ok, "Revoked every token of #{id}."}
+      :ok -> {:ok, "Revoked every token and OIDC link of #{id}."}
       {:error, why} -> {:error, "Not revoked: #{why}."}
     end
   end

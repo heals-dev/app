@@ -17,6 +17,8 @@ defmodule Healer.MixProject do
           Healer.TestPKI,
           Healer.LearningFixtures,
           Healer.ApprovalFixtures,
+          Healer.FakeIdP,
+          Healer.FakeIdP.Endpoint,
           ~r/^Healer\.TestRemedies/,
           ~r/^Opentelemetry\.Proto\./
         ]

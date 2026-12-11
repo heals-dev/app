@@ -15,6 +15,7 @@ defmodule Healer.Application do
       ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
       ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
+      ├── Healer.Approvals.OIDC.Keys  OIDC issuers' signing keys, cached
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
       ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
       ├── Task                        closes incidents that went quiet while the healer was down
@@ -26,7 +27,7 @@ defmodule Healer.Application do
 
   import Bitwise, only: [<<<: 2]
 
-  alias Healer.Approvals.Webhook
+  alias Healer.Approvals.{OIDC, Webhook}
   alias Healer.Healing.{Contracts, Signer}
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
@@ -37,6 +38,7 @@ defmodule Healer.Application do
     :ok = Signer.load()
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
     :ok = check(Webhook.load())
+    :ok = check(OIDC.check())
     # A bad health contract stops the healer here, with the reason.
     :ok = Contracts.load()
 
@@ -57,6 +59,7 @@ defmodule Healer.Application do
         Healer.Healing.Pending,
         {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
         Healer.Approvals.Webhook.Sender,
+        OIDC.Keys,
         Healer.Healing,
         Healer.Healing.Contract.Watch,
         # Closes incidents that went quiet while the healer was down; runs once.

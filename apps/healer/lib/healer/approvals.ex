@@ -437,6 +437,7 @@ defmodule Healer.Approvals do
         by: answer.approver.id,
         channel: answer.channel,
         relayed: answer.relayed,
+        auth: auth(answer),
         steps_hash: r.steps_hash,
         reason: reason
       })
@@ -451,6 +452,12 @@ defmodule Healer.Approvals do
       at: DateTime.utc_now()
     })
   end
+
+  # How the approver signed in (Healer.Approvals.Channel.answer/0), capped.
+  defp auth(%{auth: %{} = auth}),
+    do: Map.new(auth, fn {k, v} -> {k, if(is_binary(v), do: LogText.cap(v, 255), else: v)} end)
+
+  defp auth(_answer), do: nil
 
   defp reason(text) when is_binary(text), do: LogText.cap(String.trim(text), @reason_bytes)
   defp reason(_), do: nil

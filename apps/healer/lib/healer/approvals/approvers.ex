@@ -20,16 +20,19 @@ defmodule Healer.Approvals.Approvers do
   hash of the secret is stored (16-byte salt, `token_iterations`, default
   #{210_000}), and the derived hashes are compared in constant time. A token
   is printed once, when it is made (`issue_token/2`); issuing a new one
-  revokes the approver's old tokens. The healer reads the credential on
+  revokes the approver's old tokens (not its OIDC links; `revoke/2` revokes
+  both). The healer reads the credential on
   every request, so a revoked token stops working at once.
 
   ## Identity methods
 
   `authenticate/1` tries each configured method (`:approvals`, `identities:`,
-  default `[#{inspect(__MODULE__)}]`), each a module with
-  `authenticate(bearer) :: {:ok, Approver.t(), credential_id} | :error`.
-  An OIDC method maps a verified ID token's issuer and subject to an approver
-  through a credential with `method: "oidc"` and `subject:`.
+  default `[#{inspect(__MODULE__)}.Token]`), each a module with
+  `authenticate(bearer) :: {:ok, Approver.t(), auth} | :error`, where `auth`
+  is a map with at least `credential:` (the rate limit key) and `method:`
+  (what the intent log records). `Healer.Approvals.OIDC` maps a verified
+  OIDC token's issuer and subject to an approver through a credential with
+  `method: "oidc"` and `subject: "<issuer>|<sub>"` (`link_oidc/2`).
 
   Every change is written to the intent log first.
   """
@@ -37,6 +40,7 @@ defmodule Healer.Approvals.Approvers do
   import Ecto.Query
 
   alias Healer.Approvals.{Approver, Credential}
+  alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
   alias Healer.Repo
@@ -187,7 +191,7 @@ defmodule Healer.Approvals.Approvers do
         IntentLog.append(nil, "approver_token_issued", %{approver: id, credential: cred, by: by})
 
       Repo.transaction(fn ->
-        revoke_all(id, DateTime.utc_now())
+        revoke_all(id, DateTime.utc_now(), "token")
 
         Repo.insert!(%Credential{
           id: cred,
@@ -203,7 +207,91 @@ defmodule Healer.Approvals.Approvers do
     end
   end
 
-  @doc "Revokes every credential of an approver."
+  @doc """
+  Links an OIDC identity to an enabled approver: `issuer:` (exactly as the
+  provider is configured) and `subject:` (the `sub` claim). One identity
+  belongs to one approver; an approver may have several.
+  """
+  @spec link_oidc(String.t(), keyword()) :: {:ok, String.t()} | {:error, atom()}
+  def link_oidc(id, opts) do
+    with :ok <- check_id(id),
+         {:ok, by} <- by(opts[:by]),
+         {:ok, subject} <- oidc_subject(opts[:issuer], opts[:subject]),
+         %Approver{} <- get(id) || {:error, :not_found} do
+      existing =
+        Repo.one(from c in Credential, where: c.method == "oidc" and c.subject == ^subject)
+
+      link(existing, id, subject, by)
+    end
+  end
+
+  defp link(%Credential{approver_id: id, revoked_at: nil} = c, id, _subject, _by), do: {:ok, c.id}
+  defp link(%Credential{revoked_at: nil}, _id, _subject, _by), do: {:error, :subject_taken}
+
+  # New, or a revoked link given (back) to this approver.
+  defp link(existing, id, subject, by) do
+    cred = existing_or_new(existing)
+
+    {:ok, _} =
+      IntentLog.append(nil, "approver_oidc_linked", %{
+        approver: id,
+        credential: cred,
+        subject: subject,
+        by: by
+      })
+
+    if existing,
+      do: existing |> Ecto.Changeset.change(approver_id: id, revoked_at: nil) |> Repo.update!(),
+      else: Repo.insert!(%Credential{id: cred, approver_id: id, method: "oidc", subject: subject})
+
+    {:ok, cred}
+  end
+
+  defp existing_or_new(%Credential{id: id}), do: id
+  defp existing_or_new(nil), do: :crypto.strong_rand_bytes(12) |> Base.encode16(case: :lower)
+
+  # "<issuer>|<sub>", at most 255 bytes (the column), printable.
+  defp oidc_subject(issuer, sub) when is_binary(issuer) and is_binary(sub) do
+    subject = issuer <> "|" <> sub
+
+    cond do
+      match?({:error, _}, HTTP.allowed(issuer)) -> {:error, :invalid_issuer}
+      sub == "" or not String.printable?(sub) -> {:error, :invalid_subject}
+      byte_size(subject) > 255 -> {:error, :too_long}
+      true -> {:ok, subject}
+    end
+  end
+
+  defp oidc_subject(_issuer, _sub), do: {:error, :invalid_subject}
+
+  @doc """
+  The enabled approver an OIDC identity is linked to:
+  `{:ok, approver, credential_id}` or `:error`.
+  """
+  @spec oidc_approver(String.t(), term()) :: {:ok, Approver.t(), String.t()} | :error
+  def oidc_approver(issuer, sub) when is_binary(issuer) and is_binary(sub) do
+    subject = issuer <> "|" <> sub
+
+    found =
+      Repo.one(
+        from c in Credential,
+          join: a in Approver,
+          on: a.id == c.approver_id,
+          where:
+            c.method == "oidc" and c.subject == ^subject and is_nil(c.revoked_at) and
+              is_nil(a.disabled_at),
+          select: {c, a}
+      )
+
+    case found do
+      {c, a} -> {:ok, a, c.id}
+      nil -> :error
+    end
+  end
+
+  def oidc_approver(_issuer, _sub), do: :error
+
+  @doc "Revokes every credential of an approver: personal tokens and OIDC links."
   @spec revoke(String.t(), keyword()) :: :ok | {:error, atom()}
   def revoke(id, opts) do
     with :ok <- check_id(id),
@@ -221,6 +309,15 @@ defmodule Healer.Approvals.Approvers do
         set: [revoked_at: now]
       )
 
+  defp revoke_all(id, now, method),
+    do:
+      Repo.update_all(
+        from(c in Credential,
+          where: c.approver_id == ^id and c.method == ^method and is_nil(c.revoked_at)
+        ),
+        set: [revoked_at: now]
+      )
+
   @doc "Active credentials of an approver (no secrets)."
   @spec credentials(String.t()) :: [Credential.t()]
   def credentials(id),
@@ -233,16 +330,20 @@ defmodule Healer.Approvals.Approvers do
 
   @doc """
   The approver a bearer token belongs to, by every configured identity
-  method in turn: `{:ok, approver, credential_id}` or `:error`.
+  method in turn: `{:ok, approver, auth}` (`auth`: `credential:`,
+  `method:`, and what else the method says, such as `issuer:`) or `:error`.
   """
-  @spec authenticate(String.t()) :: {:ok, Approver.t(), String.t()} | :error
+  @spec authenticate(String.t()) :: {:ok, Approver.t(), map()} | :error
   def authenticate(bearer) when is_binary(bearer) and bearer != "" do
     methods = Application.get_env(:healer, :approvals, [])[:identities] || [__MODULE__.Token]
 
     Enum.reduce_while(methods, :error, fn m, :error ->
       case m.authenticate(bearer) do
-        {:ok, _a, _cred} = ok -> {:halt, ok}
-        _ -> {:cont, :error}
+        {:ok, _a, %{credential: c, method: m}} = ok when is_binary(c) and is_binary(m) ->
+          {:halt, ok}
+
+        _ ->
+          {:cont, :error}
       end
     end)
   end
@@ -273,7 +374,7 @@ defmodule Healer.Approvals.Approvers do
     case found do
       {c, a} ->
         if Plug.Crypto.secure_compare(derive(secret, c.salt, c.iterations), c.hash),
-          do: {:ok, a, c.id},
+          do: {:ok, a, %{credential: c.id, method: "token"}},
           else: :error
 
       nil ->
@@ -335,7 +436,6 @@ end
 defmodule Healer.Approvals.Approvers.Token do
   @moduledoc "Identity method: personal tokens (`Healer.Approvals.Approvers`)."
 
-  @spec authenticate(String.t()) ::
-          {:ok, Healer.Approvals.Approver.t(), String.t()} | :error
+  @spec authenticate(String.t()) :: {:ok, Healer.Approvals.Approver.t(), map()} | :error
   defdelegate authenticate(bearer), to: Healer.Approvals.Approvers, as: :token_authenticate
 end

@@ -144,3 +144,56 @@ end
 if file = System.get_env("HEALS_CONTRACTS_FILE") do
   config :healer, :contracts_file, file
 end
+
+# One OIDC provider for approvers (Healer.Approvals.OIDC); setting the issuer
+# turns the method on next to personal tokens.
+if issuer = System.get_env("HEALS_OIDC_ISSUER") do
+  list = fn name ->
+    case System.get_env(name) do
+      nil -> nil
+      text -> text |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+    end
+  end
+
+  atoms = fn name, allowed ->
+    if names = list.(name) do
+      Enum.map(names, fn n ->
+        Enum.find(allowed, &(Atom.to_string(&1) == n)) ||
+          raise ArgumentError, "#{name}: unknown value #{inspect(n)}"
+      end)
+    end
+  end
+
+  provider =
+    [
+      issuer: issuer,
+      client_id: System.fetch_env!("HEALS_OIDC_CLIENT_ID"),
+      audience: System.get_env("HEALS_OIDC_AUDIENCE"),
+      ca_file: System.get_env("HEALS_OIDC_CA"),
+      map_by: atoms.("HEALS_OIDC_MAP_BY", [:subject, :email]),
+      email_domains: list.("HEALS_OIDC_EMAIL_DOMAINS"),
+      token_types: atoms.("HEALS_OIDC_TOKEN_TYPES", [:id_token, :access_token]),
+      groups_claim: System.get_env("HEALS_OIDC_GROUPS_CLAIM"),
+      # "oncall:checkout/*=approve,*=deny;admins:*=kill_switch" (a group name
+      # without ":"); off unless set.
+      group_roles:
+        if text = System.get_env("HEALS_OIDC_GROUP_ROLES") do
+          for entry <- String.split(text, ";", trim: true) do
+            case String.split(entry, ":", parts: 2) do
+              [group, roles] ->
+                {String.trim(group), String.split(roles, ",", trim: true)}
+
+              _ ->
+                raise ArgumentError,
+                      "HEALS_OIDC_GROUP_ROLES: #{inspect(entry)} is not group:glob=role,..."
+            end
+          end
+        end
+    ]
+    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+
+  config :healer, :approvals,
+    identities: [Healer.Approvals.Approvers.Token, Healer.Approvals.OIDC],
+    # Config merges keyword lists: the other oidc settings stay.
+    oidc: [providers: [provider]]
+end

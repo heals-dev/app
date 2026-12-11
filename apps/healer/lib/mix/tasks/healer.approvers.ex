@@ -1,5 +1,5 @@
 defmodule Mix.Tasks.Healer.Approvers do
-  @shortdoc "Approvers: add, list, personal tokens, revoke, disable"
+  @shortdoc "Approvers: add, list, personal tokens, OIDC links, revoke, disable"
   @moduledoc """
   The operator's approver commands (`Healer.Approvals.CLI`), against the
   healer's database:
@@ -7,6 +7,7 @@ defmodule Mix.Tasks.Healer.Approvers do
       mix healer.approvers list
       mix healer.approvers add alice --by root --name "Alice" --role 'checkout/*=approve' --role '*=deny'
       mix healer.approvers token alice --by root     # prints the token once
+      mix healer.approvers oidc alice --by root --issuer https://idp.example.com --subject 248289761001
       mix healer.approvers revoke alice --by root
       mix healer.approvers disable alice --by root
 
