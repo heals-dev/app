@@ -198,6 +198,13 @@ defmodule HealProbe.Executor do
     )
   end
 
+  @doc """
+  The result for an envelope refused before admission, such as one over the
+  link's limit of treatments in flight. Runs nothing.
+  """
+  @spec refuse(SignedEnvelope.t(), HealProtocol.Admission.reason()) :: TreatmentResult.t()
+  def refuse(%SignedEnvelope{} = envelope, reason), do: rejected(envelope, reason)
+
   # A refused envelope may not even decode; answer with what can be read.
   defp rejected(%SignedEnvelope{payload: payload}, reason) do
     step =
