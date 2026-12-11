@@ -62,7 +62,7 @@ defmodule HealProbe.CollectionTest do
     assert Enum.all?(crashes, &(&1.source == "Elixir.HealProbe.CollectionTest.Crashy"))
     assert Enum.all?(crashes, &(&1.subject == "Elixir.HealProbe.CollectionTest.Tree"))
     assert Enum.all?(crashes, &(&1.patient == "probe-test" and &1.severity == :error))
-    assert hd(crashes).data.reason =~ "RuntimeError"
+    assert hd(crashes).data.reason == "RuntimeError"
 
     # Every crash of the same child shares one fingerprint: one incident.
     assert crashes |> Enum.map(&Signal.fingerprint/1) |> Enum.uniq() |> length() == 1

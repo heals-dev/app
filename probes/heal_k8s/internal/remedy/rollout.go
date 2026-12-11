@@ -19,6 +19,11 @@ import (
 
 const revisionAnnotation = "deployment.kubernetes.io/revision"
 
+// maxReplicaSets bounds the ReplicaSets listed to find a previous revision.
+// A deployment keeps revisionHistoryLimit (10 by default) of them; more that
+// match its selector means something else made them, and nothing is guessed.
+const maxReplicaSets = 100
+
 // RollbackRollout returns a deployment to its previous revision, like
 // `kubectl rollout undo`. The usual fix for a crash loop after a bad deploy.
 // Reversible: the undo puts the template it replaced back.
@@ -80,11 +85,21 @@ type templateUndo struct {
 }
 
 // previous is the pod template of the newest revision older than the one the
-// deployment runs now.
+// deployment runs now. Only the ReplicaSets the deployment's selector matches
+// are listed, at most maxReplicaSets of them.
 func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment) (corev1.PodTemplateSpec, error) {
-	sets, err := cs.AppsV1().ReplicaSets(d.Namespace).List(ctx, metav1.ListOptions{})
+	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil || d.Spec.Selector == nil || selector.Empty() {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no usable selector", d.Namespace, d.Name)
+	}
+	sets, err := cs.AppsV1().ReplicaSets(d.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector.String(), Limit: maxReplicaSets,
+	})
 	if err != nil {
 		return corev1.PodTemplateSpec{}, err
+	}
+	if sets.Continue != "" || len(sets.Items) > maxReplicaSets {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: more than %d ReplicaSets match its selector", d.Namespace, d.Name, maxReplicaSets)
 	}
 	current := revision(d.Annotations)
 	type rev struct {

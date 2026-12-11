@@ -160,8 +160,7 @@ defmodule HealProbe.CollectorTest do
           "p"
         )
 
-      assert String.length(s.data.reason) <= 200
-      assert s.data.reason =~ "..."
+      assert s.data.reason == "other"
       assert s.source == "unnamed"
       assert s.subject == "g"
 
@@ -183,7 +182,38 @@ defmodule HealProbe.CollectorTest do
           "p"
         )
 
-      assert s.data.reason == "RuntimeError: m"
+      assert s.data.reason == "RuntimeError"
+    end
+
+    test "a crash reason leaves the app as its type only, never its data" do
+      secret = "s3cret-token"
+
+      reasons = [
+        {{:bad_return_value, %{password: secret}}, "bad_return_value"},
+        {{%KeyError{key: :token, term: %{token: secret}}, []}, "KeyError"},
+        {%MatchError{term: {:ok, secret}}, "MatchError"},
+        {{{:badmatch, secret}, [{M, :f, 1, []}]}, "badmatch"},
+        {{:shutdown, {:token, secret}}, "shutdown"},
+        {secret, "other"},
+        {[secret], "other"},
+        {{secret, :x}, "other"}
+      ]
+
+      for {reason, expected} <- reasons do
+        report = [supervisor: {:local, S}, reason: reason, offender: [id: :c]]
+
+        {:ok, s} =
+          Signals.from_log_event(
+            %{
+              msg: {:report, %{label: {:supervisor, :child_terminated}, report: report}},
+              meta: %{}
+            },
+            "p"
+          )
+
+        assert s.data.reason == expected
+        refute inspect(s) =~ secret
+      end
     end
   end
 

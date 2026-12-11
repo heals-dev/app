@@ -147,7 +147,9 @@ defmodule HealProbe.Queries do
     |> Enum.map(fn {id, child, type, _modules} ->
       node = %{"id" => inspect(id), "type" => Atom.to_string(type), "running" => is_pid(child)}
 
-      if type == :supervisor and is_pid(child) and depth > 1,
+      # Only a real supervisor answers :which_children; a worker declared
+      # with type :supervisor would crash on it (as in RestartChild).
+      if type == :supervisor and is_pid(child) and depth > 1 and supervisor?(child),
         do: Map.put(node, "children", children(child, depth - 1)),
         else: node
     end)

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,5 +290,151 @@ func TestTurningTheKillSwitchOnNeverWaitsForARunningStep(t *testing.T) {
 	f.c.slow = false
 	if res := f.send(t, nil); res.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
 		t.Fatalf("result: %v", res)
+	}
+}
+
+// gate is a remedy whose Validate, for patient "a", waits until open is
+// closed or its ctx ends. It counts applies, so it is safe across patients.
+type gate struct {
+	open    chan struct{}
+	entered chan struct{}
+	applied atomic.Int32
+}
+
+func (g *gate) Describe() *healsv1.RemedyDescriptor {
+	return &healsv1.RemedyDescriptor{Name: "gate", Level: 2}
+}
+func (g *gate) Validate(ctx context.Context, patient string, _ map[string]any) (remedy.Target, error) {
+	if patient == "a" {
+		g.entered <- struct{}{}
+		select {
+		case <-g.open:
+		case <-ctx.Done():
+			return remedy.Target{}, ctx.Err()
+		}
+	}
+	return remedy.Target{Name: patient}, nil
+}
+func (g *gate) Apply(context.Context, remedy.Target) (remedy.Undo, error) {
+	g.applied.Add(1)
+	return nil, nil
+}
+func (g *gate) Rollback(context.Context, remedy.Undo) error { return nil }
+
+func gated(t *testing.T, runTimeout time.Duration) (*fixture, *gate) {
+	t.Helper()
+	f := setup(t)
+	g := &gate{open: make(chan struct{}), entered: make(chan struct{}, 4)}
+	f.e = New(Config{
+		Keys: f.e.cfg.Keys, Remedies: map[string]remedy.Remedy{"gate": g},
+		RunTimeout: runTimeout, Log: f.e.cfg.Log,
+	})
+	return f, g
+}
+
+func (f *fixture) sendFor(t *testing.T, ctx context.Context, patient string) *healsv1.TreatmentResult {
+	t.Helper()
+	return f.e.Handle(ctx, patient, "s1", f.step(t, func(s *healsv1.TreatmentStep) { s.Patient, s.Remedy = patient, "gate" }))
+}
+
+func TestOnePatientsSlowStepNeverHoldsAnothers(t *testing.T) {
+	f, g := gated(t, time.Minute)
+	slow := make(chan *healsv1.TreatmentResult, 1)
+	go func() { slow <- f.sendFor(t, context.Background(), "a") }()
+	<-g.entered
+
+	done := make(chan *healsv1.TreatmentResult, 1)
+	go func() { done <- f.sendFor(t, context.Background(), "b") }()
+	select {
+	case r := <-done:
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+			t.Fatalf("patient b: %v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("patient b waited for patient a's validation")
+	}
+
+	// Another step for a waits its turn; one whose session ends gives up.
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting := make(chan *healsv1.TreatmentResult, 1)
+	go func() { waiting <- f.sendFor(t, ctx, "a") }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if r := <-waiting; r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("a step that gave up waiting: %v", r)
+	}
+
+	close(g.open)
+	if r := <-slow; r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("patient a: %v", r)
+	}
+	if n := g.applied.Load(); n != 2 {
+		t.Fatalf("applied %d times, want 2", n)
+	}
+	f.e.mu.Lock()
+	defer f.e.mu.Unlock()
+	if len(f.e.turns) != 0 {
+		t.Fatalf("idle patients keep turns: %v", f.e.turns)
+	}
+}
+
+func TestValidationHasADeadline(t *testing.T) {
+	f, g := gated(t, 50*time.Millisecond)
+	done := make(chan *healsv1.TreatmentResult, 1)
+	go func() { done <- f.sendFor(t, context.Background(), "a") }()
+	<-g.entered
+	select {
+	case r := <-done:
+		if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
+			t.Fatalf("result: %v", r)
+		}
+	case <-time.After(2 * time.Second):
+		close(g.open)
+		t.Fatal("validation ran past RunTimeout")
+	}
+}
+
+func TestUndoValuesAreBoundedByCountAndAge(t *testing.T) {
+	f := setup(t)
+	var mu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	f.e = New(Config{
+		Keys: f.e.cfg.Keys, Remedies: f.e.cfg.Remedies, MaxPerMinute: 50, RunTimeout: time.Second,
+		Log: f.e.cfg.Log, Now: now, MaxUndo: 2, UndoTTL: time.Hour,
+	})
+	at := func(s *healsv1.TreatmentStep) {
+		s.IssuedAt, s.ExpiresAt = timestamppb.New(now()), timestamppb.New(now().Add(time.Minute))
+	}
+	rollback := func(ref string) *healsv1.TreatmentResult {
+		return f.send(t, func(s *healsv1.TreatmentStep) {
+			at(s)
+			s.Action, s.UndoRef, s.StepIndex = healsv1.Action_ACTION_ROLLBACK, ref, 1000
+		})
+	}
+	var refs []string
+	for range 3 {
+		refs = append(refs, f.send(t, at).GetUndoRef())
+	}
+	if len(f.e.undo) != 2 {
+		t.Fatalf("undo entries: %d, want 2", len(f.e.undo))
+	}
+	// The oldest was forgotten: its rollback is refused, nothing runs.
+	if r := rollback(refs[0]); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS || f.c.n != 3 {
+		t.Fatalf("rollback of a forgotten ref: %v, count %d", r, f.c.n)
+	}
+	if r := rollback(refs[2]); r.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK || f.c.n != 2 {
+		t.Fatalf("rollback of a kept ref: %v, count %d", r, f.c.n)
+	}
+
+	// Past UndoTTL the rest is forgotten too.
+	mu.Lock()
+	clock = clock.Add(time.Hour)
+	mu.Unlock()
+	if r := rollback(refs[1]); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS || f.c.n != 2 {
+		t.Fatalf("rollback past its age: %v, count %d", r, f.c.n)
+	}
+	if len(f.e.undo) != 0 {
+		t.Fatalf("undo entries left: %d", len(f.e.undo))
 	}
 }

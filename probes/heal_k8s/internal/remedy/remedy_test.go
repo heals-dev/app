@@ -9,8 +9,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
@@ -35,14 +37,17 @@ func cluster() *fake.Clientset {
 			Labels:      map[string]string{PatientLabel: "checkout"},
 			Annotations: map[string]string{revisionAnnotation: "2"},
 		},
-		Spec: appsv1.DeploymentSpec{Replicas: &replicas, Template: image("checkout:v2")},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas, Template: image("checkout:v2"),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "checkout"}},
+		},
 	}
 	owner := []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
 	rs := func(name, rev, img string) *appsv1.ReplicaSet {
 		t := image(img)
 		t.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = name
 		return &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Annotations: map[string]string{revisionAnnotation: rev}},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Labels: t.Labels, Annotations: map[string]string{revisionAnnotation: rev}},
 			Spec:       appsv1.ReplicaSetSpec{Template: t},
 		}
 	}
@@ -115,6 +120,44 @@ func TestTargetsMustBelongToThePatient(t *testing.T) {
 		if _, err := Catalogue(cs, testPatients)["restart_rollout"].Validate(ctx, "checkout", map[string]any{"workload": w}); err == nil {
 			t.Errorf("workload %v: want an error", w)
 		}
+	}
+}
+
+func TestRollbackListsOnlyTheDeploymentsReplicaSetsBounded(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	var lists []metav1.ListOptions
+	cs.PrependReactor("list", "replicasets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		lists = append(lists, a.(k8stesting.ListActionImpl).GetListOptions())
+		return false, nil, nil
+	})
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
+	params := map[string]any{"workload": "deployment/checkout"}
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Fatal(err)
+	}
+	if len(lists) != 1 || lists[0].LabelSelector != "app=checkout" || lists[0].Limit != maxReplicaSets {
+		t.Fatalf("ReplicaSet lists: %+v", lists)
+	}
+
+	// More than the bound: refused, not guessed from a partial list.
+	cs.PrependReactor("list", "replicasets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &appsv1.ReplicaSetList{ListMeta: metav1.ListMeta{Continue: "more"}}, nil
+	})
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("a truncated list must be refused, got %v", err)
+	}
+}
+
+func TestRollbackNeedsASelector(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	d := get(t, cs, "checkout")
+	d.Spec.Selector = nil
+	if _, err := cs.AppsV1().Deployments("shop").Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Catalogue(cs, testPatients)["rollback_rollout"].Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"})
+	if err == nil || !strings.Contains(err.Error(), "selector") {
+		t.Fatalf("a deployment without a selector must be refused, got %v", err)
 	}
 }
 

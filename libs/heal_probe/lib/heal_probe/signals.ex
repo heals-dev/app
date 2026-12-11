@@ -8,9 +8,12 @@ defmodule HealProbe.Signals do
   | `{:supervisor, :child_terminated}` | `:crash`, source = the child id, subject = the supervisor; not for a temporary child shut down or killed on purpose |
   | `{:supervisor, :shutdown}`, reason `:reached_max_restart_intensity` | `:supervisor_gave_up`, source = the supervisor, severity `:critical` |
 
-  Everything else is ignored. Only a short form of the reason leaves the
-  app: crash reports also carry process state and the last message, which can
-  hold secrets, and those are never read here.
+  Everything else is ignored. Of a crash reason only its type leaves the app:
+  the exception module (`"RuntimeError"`) or the leading atom tag
+  (`"badarg"`, `"bad_return_value"`), never the rest of the term or an
+  exception message, which can quote process state, arguments or returned
+  values. Crash reports also carry process state and the last message, which
+  can hold secrets, and those are never read here.
   """
 
   alias HealCore.Signal
@@ -111,13 +114,18 @@ defmodule HealProbe.Signals do
   defp name(other) when is_pid(other) or is_reference(other) or is_nil(other), do: "unnamed"
   defp name(other), do: other |> inspect(limit: 5) |> String.slice(0, 100)
 
-  defp short(%{__exception__: true} = e),
-    do: limit(inspect(e.__struct__) <> ": " <> Exception.message(e))
+  # Only the type of a reason: data terms and exception messages can quote
+  # process state or secrets, so they never leave the app. Nested reasons such
+  # as {{:badmatch, value}, stacktrace} are unwrapped to their leading tag.
+  defp short(reason), do: reason |> tag(3) |> limit()
 
-  defp short({%{__exception__: true} = e, _stacktrace}), do: short(e)
-  defp short(reason) when is_atom(reason), do: Atom.to_string(reason)
-  defp short({reason, _stacktrace}) when is_atom(reason), do: Atom.to_string(reason)
-  defp short(reason), do: limit(inspect(reason, limit: 5, printable_limit: 100))
+  defp tag(%{__exception__: true, __struct__: module}, _depth), do: inspect(module)
+  defp tag(reason, _depth) when is_atom(reason) and not is_nil(reason), do: Atom.to_string(reason)
+
+  defp tag(reason, depth) when is_tuple(reason) and tuple_size(reason) > 0 and depth > 0,
+    do: tag(elem(reason, 0), depth - 1)
+
+  defp tag(_reason, _depth), do: "other"
 
   defp limit(s), do: String.slice(s, 0, @reason_limit)
 

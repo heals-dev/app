@@ -199,6 +199,43 @@ defmodule HealProbe.ExecutorTest do
              send_step(pair, action: :ACTION_ROLLBACK, undo_ref: ref, params: nil)
   end
 
+  test "undo data is bounded by count and age; a forgotten ref is refused", %{pair: pair} do
+    pinned = :sys.get_state(Executor).keys
+    stop_supervised!(Executor)
+
+    start_supervised!(
+      {Executor,
+       patient: "p",
+       healer_keys: pinned,
+       max_treatments_per_minute: 50,
+       max_undo: 2,
+       undo_ttl_ms: 300}
+    )
+
+    refs = for _ <- 1..3, do: send_step(pair).undo_ref
+    assert map_size(:sys.get_state(Executor).undo) == 2
+    rollback = &send_step(pair, action: :ACTION_ROLLBACK, undo_ref: &1, params: nil)
+
+    # The oldest was forgotten: its rollback is refused and nothing runs.
+    assert %TreatmentResult{
+             outcome: :OUTCOME_REJECTED,
+             reject_reason: :REJECT_REASON_INVALID_PARAMS
+           } = rollback.(Enum.at(refs, 0))
+
+    assert tally() == 6
+    assert %TreatmentResult{outcome: :OUTCOME_ROLLED_BACK} = rollback.(Enum.at(refs, 2))
+    assert tally() == 4
+
+    # Past its age the rest is forgotten too.
+    Process.sleep(350)
+
+    assert %TreatmentResult{reject_reason: :REJECT_REASON_INVALID_PARAMS} =
+             rollback.(Enum.at(refs, 1))
+
+    assert :sys.get_state(Executor).undo == %{}
+    assert tally() == 4
+  end
+
   test "a step that ran before a restart is refused after it (expired)", %{pair: pair} do
     pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
     now = DateTime.utc_now()

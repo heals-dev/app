@@ -130,6 +130,34 @@ defmodule HealProbe.QueriesTest do
              })
   end
 
+  test "supervision_tree does not call a worker declared as a supervisor" do
+    worker = :"heals_fake_sup_#{System.unique_integer([:positive])}"
+
+    {:ok, sup} =
+      Supervisor.start_link(
+        [%{id: :fake, start: {Holder, :start_link, [worker]}, type: :supervisor}],
+        strategy: :one_for_one,
+        name: HealsQueriesFakeSup
+      )
+
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+    before = Process.whereis(worker)
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{
+        "supervisor" => "Elixir.HealsQueriesFakeSup",
+        "depth" => 2
+      })
+
+    assert [%{"id" => ":fake", "type" => "supervisor", "running" => true} = node] =
+             tree["children"]
+
+    refute Map.has_key?(node, "children")
+    # The worker got no :which_children call, so it did not crash and restart.
+    assert Process.whereis(worker) == before
+    assert Process.alive?(before)
+  end
+
   test "supervision_tree refuses a process that isn't a supervisor" do
     name = :"heals_not_sup_#{System.unique_integer([:positive])}"
     {:ok, _} = start_supervised({Holder, name})

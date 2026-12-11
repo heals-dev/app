@@ -12,6 +12,11 @@ defmodule HealProbe.Executor do
   undo data here, behind an opaque `undo_ref`; `ACTION_ROLLBACK` takes an
   `undo_ref` and undoes that step. Steps run one at a time.
 
+  Undo data is bounded: at most 1000 entries (`:max_undo`), each kept for
+  at most 24 hours (`:undo_ttl_ms`). Past either bound the oldest is
+  forgotten, and a rollback of a forgotten `undo_ref` is refused as
+  `invalid_params`, like any unknown one.
+
   The healer's public keys are pinned in the probe's config
   (`healer_keys: ["path/to/healer.pub.json"]`, see `HealProtocol.Keys`).
   Without pinned keys every treatment is refused as `bad_signature`.
@@ -30,6 +35,8 @@ defmodule HealProbe.Executor do
   @window_ms 60_000
   @run_timeout 10_000
   @skew_seconds 30
+  @max_undo 1_000
+  @undo_ttl_ms 24 * 60 * 60 * 1_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -77,7 +84,10 @@ defmodule HealProbe.Executor do
            # Steps issued before the nonce store started are refused, so a
            # restart (which empties it) can't readmit a step that already ran.
            started_at: Keyword.get(opts, :started_at, DateTime.utc_now()),
+           # ref => {token, kept_at (monotonic ms), seq}; bounded by count and age.
            undo: %{},
+           max_undo: Keyword.get(opts, :max_undo, @max_undo),
+           undo_ttl_ms: Keyword.get(opts, :undo_ttl_ms, @undo_ttl_ms),
            recent: [],
            refusal_logs: [],
            refusals_unlogged: 0
@@ -136,7 +146,7 @@ defmodule HealProbe.Executor do
   # remedy's own validation.
   defp validate(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref, remedy: remedy}, s) do
     case Map.fetch(s.undo, ref) do
-      {:ok, {name, _}} ->
+      {:ok, {{name, _}, _at, _seq}} ->
         if(Atom.to_string(name) == remedy, do: :ok, else: {:error, :wrong_remedy})
 
       :error ->
@@ -159,8 +169,7 @@ defmodule HealProbe.Executor do
       {{:ok, token}, ms} ->
         ref = 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
-        {result(step, :OUTCOME_APPLIED, ms, undo_ref: ref),
-         %{s | undo: Map.put(s.undo, ref, token)}}
+        {result(step, :OUTCOME_APPLIED, ms, undo_ref: ref), keep_undo(s, ref, token)}
 
       {{:error, reason}, ms} ->
         {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
@@ -168,7 +177,7 @@ defmodule HealProbe.Executor do
   end
 
   defp run(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref} = step, s) do
-    token = Map.fetch!(s.undo, ref)
+    {token, _at, _seq} = Map.fetch!(s.undo, ref)
 
     case timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout) do
       {:ok, ms} ->
@@ -178,6 +187,22 @@ defmodule HealProbe.Executor do
       {{:error, reason}, ms} ->
         {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
     end
+  end
+
+  # The oldest entries go first, so at most max_undo are ever kept.
+  defp keep_undo(s, ref, token) do
+    undo =
+      if map_size(s.undo) >= s.max_undo do
+        s.undo
+        |> Enum.sort_by(fn {_ref, {_token, _at, seq}} -> seq end)
+        |> Enum.drop(map_size(s.undo) - s.max_undo + 1)
+        |> Map.new()
+      else
+        s.undo
+      end
+
+    entry = {token, System.monotonic_time(:millisecond), System.unique_integer([:monotonic])}
+    %{s | undo: Map.put(undo, ref, entry)}
   end
 
   # The remedy runs in its own process with a deadline, so a stuck remedy
@@ -278,14 +303,17 @@ defmodule HealProbe.Executor do
     end
   end
 
-  # Forget nonces once their step can no longer be admitted anyway.
+  # Forget nonces once their step can no longer be admitted anyway, and undo
+  # data past its age.
   defp prune(s, now) do
     cutoff = DateTime.add(now, -@window_ms, :millisecond)
+    kept_since = System.monotonic_time(:millisecond) - s.undo_ttl_ms
 
     %{
       s
       | nonces: Map.reject(s.nonces, fn {_, until} -> DateTime.compare(until, now) == :lt end),
-        recent: Enum.filter(s.recent, &(DateTime.compare(&1, cutoff) == :gt))
+        recent: Enum.filter(s.recent, &(DateTime.compare(&1, cutoff) == :gt)),
+        undo: Map.filter(s.undo, fn {_, {_, at, _}} -> at > kept_since end)
     }
   end
 
