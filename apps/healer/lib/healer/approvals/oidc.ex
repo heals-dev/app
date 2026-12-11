@@ -322,6 +322,8 @@ defmodule Healer.Approvals.OIDC do
     end
   end
 
+  defp provider_config(_p), do: {:error, "a provider must be a keyword list"}
+
   defp issuer(issuer) do
     with :ok <- need(is_binary(issuer) and byte_size(issuer) <= 255, "issuer"),
          {:ok, uri} <- issuer_uri(issuer),
@@ -363,8 +365,6 @@ defmodule Healer.Approvals.OIDC do
        }}
     end
   end
-
-  defp provider_config(_p), do: {:error, "a provider must be a keyword list"}
 
   defp issuer_uri(issuer) do
     case HTTP.allowed(issuer) do
