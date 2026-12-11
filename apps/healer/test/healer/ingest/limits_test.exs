@@ -87,6 +87,23 @@ defmodule Healer.Ingest.LimitsTest do
     # One log record holding the given fields.
     defp record(fields), do: ld(1, ld(2, ld(2, fields)))
 
+    test "a packed run of numbers counts each number" do
+      # resource_metrics > scope_metrics > metric > exponential_histogram >
+      # data_points > positive > bucket_counts: 400,000 one-byte varints,
+      # one packed field, about 400 bytes gzipped.
+      counts = ld(2, :binary.copy(<<1>>, 400_000))
+      body = ld(1, ld(2, ld(2, ld(10, ld(1, ld(8, counts))))))
+      assert byte_size(:zlib.gzip(body)) < 2_000
+
+      assert {:error, "OTLP request has more than 100000 elements"} =
+               Limits.check_otlp(:metrics, body)
+
+      small = ld(1, ld(2, ld(2, ld(10, ld(1, ld(8, ld(2, <<1, 2, 3>>)))))))
+      # Six messages and three numbers.
+      assert :ok = Limits.check_otlp(:metrics, small, max_elements: 9)
+      assert {:error, _} = Limits.check_otlp(:metrics, small, max_elements: 8)
+    end
+
     test "attributes count against the element budget, not only records" do
       # One record with 50 attributes, each a key and a string value.
       attr = ld(1, "k") <> ld(2, ld(1, "v"))

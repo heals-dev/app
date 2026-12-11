@@ -13,7 +13,9 @@ defmodule HealProtocol.WireCheck do
       `:max_elements`: each occurrence of a message field, of a repeated field
       and of a field the schema doesn't know (the decoder keeps those one by
       one in `__unknown_fields__`). A known scalar that isn't repeated replaces
-      the one before, so it doesn't count.
+      the one before, so it doesn't count. A packed run of a repeated scalar
+      counts each value in it: its bytes over 8 or 4 for fixed-width types,
+      its varints (the bytes that end one) otherwise.
     * **Depth.** Message fields nest at most `:max_depth` levels.
     * **Items** (optional). With `items: {modules, max}`, at most `max`
       messages of the given types in all.
@@ -73,10 +75,14 @@ defmodule HealProtocol.WireCheck do
   end
 
   # What a message holds, by field number: the module of a message field (map
-  # entries included), :leaf for a repeated field that isn't a message, or
+  # entries included), {:leaf, packing} for a repeated field that isn't a
+  # message (packing: how a packed run's values are counted, 8 or 4 bytes
+  # each, :varint, or :none for strings and bytes, which aren't packed), or
   # :scalar; and the numbers of its singular message fields.
   @doc false
-  @spec shape(module()) :: {%{non_neg_integer() => module() | :leaf | :scalar}, MapSet.t()}
+  @spec shape(module()) ::
+          {%{non_neg_integer() => module() | {:leaf, 4 | 8 | :varint | :none} | :scalar},
+           MapSet.t()}
   def shape(module) do
     key = {__MODULE__, module}
 
@@ -97,7 +103,7 @@ defmodule HealProtocol.WireCheck do
     fields =
       Map.new(props, fn
         {num, %{embedded?: true, type: type}} -> {num, type}
-        {num, %{repeated?: true}} -> {num, :leaf}
+        {num, %{repeated?: true, type: type}} -> {num, {:leaf, packing(type)}}
         {num, _} -> {num, :scalar}
       end)
 
@@ -110,6 +116,11 @@ defmodule HealProtocol.WireCheck do
 
     {fields, singular}
   end
+
+  defp packing(type) when type in [:fixed64, :sfixed64, :double], do: 8
+  defp packing(type) when type in [:fixed32, :sfixed32, :float], do: 4
+  defp packing(type) when type in [:string, :bytes], do: :none
+  defp packing(_varint), do: :varint
 
   defp walk(bin, type, depth, counts, lim), do: walk(bin, shape(type), depth, counts, lim, [])
 
@@ -145,8 +156,12 @@ defmodule HealProtocol.WireCheck do
   # A known scalar replaces the last one; it doesn't add up.
   defp field(:scalar, _wire, _inner, _depth, counts, _lim), do: {:ok, counts}
 
-  # A repeated scalar: one element (a packed run counts once).
-  defp field(:leaf, _wire, _inner, _depth, counts, lim), do: count(:leaf, counts, lim)
+  # A repeated scalar: one element, or as many as a packed run holds (the
+  # decoder builds a list cell for each).
+  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing != :none,
+    do: count(:leaf, packed(packing, inner), counts, lim)
+
+  defp field({:leaf, _packing}, _wire, _inner, _depth, counts, lim), do: count(:leaf, counts, lim)
 
   # An unknown field, or a message field sent with another wire type: one
   # element, not walked.
@@ -161,9 +176,21 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
-  defp count(child, {items, elements}, lim) do
+  # The values in a packed run. A trailing partial value is not counted:
+  # the decoder refuses the run.
+  defp packed(:varint, inner), do: byte_size(inner) - count_continued(inner, 0)
+  defp packed(width, inner), do: div(byte_size(inner), width)
+
+  # Bytes with the continuation bit set: every byte but the last of a varint.
+  defp count_continued(<<1::1, _::7, rest::binary>>, n), do: count_continued(rest, n + 1)
+  defp count_continued(<<0::1, _::7, rest::binary>>, n), do: count_continued(rest, n)
+  defp count_continued(<<>>, n), do: n
+
+  defp count(child, counts, lim), do: count(child, 1, counts, lim)
+
+  defp count(child, n, {items, elements}, lim) do
     items = if child in lim.item_types, do: items + 1, else: items
-    elements = elements + 1
+    elements = elements + n
 
     cond do
       items > lim.items -> {:error, "#{lim.label} has more than #{lim.items} items"}

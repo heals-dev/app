@@ -75,6 +75,33 @@ defmodule HealProtocol.WireCheckTest do
              WireCheck.check(V1.ProbeMessage, bin, max_elements: 4)
   end
 
+  defmodule Packed do
+    @moduledoc false
+    use Protobuf, syntax: :proto3
+
+    field(:counts, 1, repeated: true, type: :uint64)
+    field(:sums, 2, repeated: true, type: :double)
+    field(:small, 3, repeated: true, type: :fixed32)
+    field(:names, 4, repeated: true, type: :string)
+  end
+
+  test "a packed run counts each value in it" do
+    msg = %Packed{counts: [1, 300, 2], sums: [1.0, 2.0], small: [7, 8, 9, 10], names: ["a"]}
+    bin = Packed.encode(msg)
+    assert {:ok, %{elements: 10}} = WireCheck.measure(Packed, bin)
+
+    assert {:error, "message has more than 9 elements"} =
+             WireCheck.check(Packed, bin, max_elements: 9)
+
+    # A few KB that would decode to a million list cells.
+    run = ld(1, :binary.copy(<<1>>, 1_000_000))
+    assert {:error, "message has more than 100000 elements"} = WireCheck.check(Packed, run)
+    assert {:ok, %{elements: 1_000_000}} = WireCheck.measure(Packed, run, max_elements: 2_000_000)
+    assert {:ok, %{elements: 3}} = WireCheck.measure(Packed, ld(2, <<0::64, 0::64, 0::64, 0::8>>))
+    # Strings aren't packed: each occurrence is one element.
+    assert {:ok, %{elements: 1}} = WireCheck.measure(Packed, ld(4, "abcdefgh"))
+  end
+
   test "known scalars don't count; unknown fields do" do
     patient = <<0x0A, 1, ?p>>
     hello = ld(1, :binary.copy(patient, 50))
