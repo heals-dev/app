@@ -1,0 +1,13 @@
+[package]
+name = "notifications"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The Rust SDK isn't published: it is used from the sibling checkout of
+# heals-dev/sdk-rs (app/../sdk-rs). tools/dev/playground.sh copies both into
+# the image build context with the same layout.
+heals = { path = "../../../../sdk-rs" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+serde_json = "1.0.157"
