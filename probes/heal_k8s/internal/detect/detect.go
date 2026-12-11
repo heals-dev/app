@@ -337,8 +337,9 @@ func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 const QuorumWindow = 10 * time.Minute
 
 const (
-	quorumKeys    = 1024 // (deployment, replicaset, kind, subject) tracked
-	quorumBallots = 2    // the most a quorum needs (Vote.Needed)
+	quorumKeys     = 1024 // (deployment, replicaset, kind, subject) tracked per patient
+	quorumPatients = 1024 // patients with questions open
+	quorumBallots  = 2    // the most a quorum needs (Vote.Needed)
 )
 
 // Quorum decides whether a pod's symptom counts for its Deployment. Whoever
@@ -356,11 +357,18 @@ const (
 // This does not make a namespace's pod creators untrusted: heals treats the
 // right to create pods in a patient's namespace as authority over that
 // patient. Quorum only keeps one stray pod from speaking for the Deployment.
+//
+// Each patient has a table of its own, of at most quorumKeys questions: a
+// full table makes room within that patient only, so one patient's pods
+// can't push out another patient's ballots. Only verified pods of a
+// configured patient's Deployments vote, so patients are few; past
+// quorumPatients tables with live ballots, a new patient's symptoms count
+// for their pods alone.
 type Quorum struct {
 	window time.Duration
 
 	mu    sync.Mutex
-	votes map[quorumKey][]ballot
+	votes map[string]map[quorumKey][]ballot // by patient
 }
 
 type quorumKey struct{ ns, source, replicaSet, kind, subject string }
@@ -372,7 +380,7 @@ type ballot struct {
 
 // NewQuorum returns a quorum whose reports count for window.
 func NewQuorum(window time.Duration) *Quorum {
-	return &Quorum{window: window, votes: map[quorumKey][]ballot{}}
+	return &Quorum{window: window, votes: map[string]map[quorumKey][]ballot{}}
 }
 
 // Count records s's vote, if it has one, and returns s as it counts: with the
@@ -391,8 +399,13 @@ func (q *Quorum) Count(s Symptom) Symptom {
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	votes := q.table(s.Patient, s.At)
+	if votes == nil {
+		s.Source = "pod/" + v.Pod
+		return s
+	}
 	key := quorumKey{s.Namespace, s.Source, v.ReplicaSet, s.Kind, s.Subject}
-	ballots, known := q.votes[key]
+	ballots, known := votes[key]
 	ballots = slices.DeleteFunc(slices.Clone(ballots), func(b ballot) bool {
 		return b.pod == id || s.At.Sub(b.at) >= q.window
 	})
@@ -400,10 +413,10 @@ func (q *Quorum) Count(s Symptom) Symptom {
 	if len(ballots) > quorumBallots {
 		ballots = ballots[len(ballots)-quorumBallots:]
 	}
-	if !known && len(q.votes) >= quorumKeys {
-		q.evict(s.At)
+	if !known && len(votes) >= quorumKeys {
+		q.evict(votes, s.At)
 	}
-	q.votes[key] = ballots
+	votes[key] = ballots
 
 	if len(ballots) < v.Needed {
 		s.Source = "pod/" + v.Pod
@@ -411,22 +424,53 @@ func (q *Quorum) Count(s Symptom) Symptom {
 	return s
 }
 
-// evict drops keys whose ballots have all expired, or the one with the
-// oldest latest ballot if none has. Called with q.mu held.
-func (q *Quorum) evict(now time.Time) {
+// table is patient's vote table, made if need be; nil when there are
+// quorumPatients tables with live ballots already. Called with q.mu held.
+func (q *Quorum) table(patient string, now time.Time) map[quorumKey][]ballot {
+	if votes, ok := q.votes[patient]; ok {
+		return votes
+	}
+	if len(q.votes) >= quorumPatients {
+		for p, votes := range q.votes {
+			q.expire(votes, now)
+			if len(votes) == 0 {
+				delete(q.votes, p)
+			}
+		}
+		if len(q.votes) >= quorumPatients {
+			return nil
+		}
+	}
+	votes := map[quorumKey][]ballot{}
+	q.votes[patient] = votes
+	return votes
+}
+
+// expire drops the keys of votes whose ballots have all expired. Called with
+// q.mu held.
+func (q *Quorum) expire(votes map[quorumKey][]ballot, now time.Time) {
+	for k, bs := range votes {
+		if now.Sub(bs[len(bs)-1].at) >= q.window {
+			delete(votes, k)
+		}
+	}
+}
+
+// evict drops one patient's keys whose ballots have all expired, or the one
+// with the oldest latest ballot if none has. Called with q.mu held.
+func (q *Quorum) evict(votes map[quorumKey][]ballot, now time.Time) {
+	q.expire(votes, now)
+	if len(votes) < quorumKeys {
+		return
+	}
 	var oldest quorumKey
 	var at time.Time
-	for k, bs := range q.votes {
-		last := bs[len(bs)-1].at
-		if now.Sub(last) >= q.window {
-			delete(q.votes, k)
-		} else if at.IsZero() || last.Before(at) {
+	for k, bs := range votes {
+		if last := bs[len(bs)-1].at; at.IsZero() || last.Before(at) {
 			oldest, at = k, last
 		}
 	}
-	if len(q.votes) >= quorumKeys {
-		delete(q.votes, oldest)
-	}
+	delete(votes, oldest)
 }
 
 func restarted(base Symptom, subject string, cs corev1.ContainerStatus) Symptom {

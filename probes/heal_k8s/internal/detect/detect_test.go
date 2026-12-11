@@ -550,7 +550,47 @@ func TestQuorumStateIsBounded(t *testing.T) {
 		s.Subject = fmt.Sprintf("container/c%d", i)
 		q.Count(s)
 	}
-	if len(q.votes) > quorumKeys {
-		t.Errorf("%d keys kept", len(q.votes))
+	if n := len(q.votes["checkout"]); n > quorumKeys {
+		t.Errorf("%d keys kept", n)
+	}
+
+	// And a bounded number of patients: past it, a new patient's symptom
+	// counts for its pod alone, until the others' ballots expire.
+	q = NewQuorum(QuorumWindow)
+	for i := range quorumPatients {
+		s := crashOf(t, "checkout-7f9c-bcdfg", "a", 1, now)
+		s.Patient = fmt.Sprintf("p%d", i)
+		q.Count(s)
+	}
+	late := crashOf(t, "checkout-7f9c-bcdfg", "a", 1, now.Add(time.Second))
+	late.Patient = "late"
+	if s := q.Count(late); s.Source != "pod/checkout-7f9c-bcdfg" || len(q.votes) != quorumPatients {
+		t.Errorf("patient past the bound: %+v, %d patients", s, len(q.votes))
+	}
+	late.At = now.Add(QuorumWindow)
+	if s := q.Count(late); s.Source != "deployment/checkout" || len(q.votes) != 1 {
+		t.Errorf("after the others expired: %+v, %d patients", s, len(q.votes))
+	}
+}
+
+// One patient's churn can't push out another patient's ballots: each has a
+// table of its own.
+func TestOnePatientCantEvictAnothersBallots(t *testing.T) {
+	q := NewQuorum(QuorumWindow)
+	a := crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now)
+	a.Patient = "a"
+	q.Count(a)
+
+	for i := range quorumKeys + 10 {
+		b := crashOf(t, "checkout-7f9c-bcdfg", "a", 3, now.Add(time.Second))
+		b.Patient, b.Namespace = "b", "b"
+		b.Subject = fmt.Sprintf("container/c%d", i)
+		q.Count(b)
+	}
+
+	second := crashOf(t, "checkout-7f9c-zzzzz", "b", 3, now.Add(2*time.Second))
+	second.Patient = "a"
+	if s := q.Count(second); s.Source != "deployment/checkout" {
+		t.Errorf("a's first ballot was evicted: %+v", s)
 	}
 }
