@@ -169,6 +169,23 @@ defmodule Healer.Approvals.RouterTest do
              call(:post, "/v1/approvals/#{r2.id}/approve", tok, %{steps_hash: r2.steps_hash})
   end
 
+  test "a refusal by the policy gate at the last approval", %{patient: p} do
+    {_t, r} = waiting(p, TestRemedies.Risky)
+    tok = token("alice")
+
+    assert %{status: 409, resp_body: b} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{steps_hash: r.steps_hash})
+
+    assert b =~ "policy:verdict_healthy"
+    # A deny with no body at all still needs a reason.
+    conn =
+      conn(:post, "/v1/approvals/#{r.id}/deny", "")
+      |> put_req_header("authorization", "Bearer " <> tok)
+      |> Router.call(@opts)
+
+    assert conn.status == 422
+  end
+
   test "bodies are capped and must be JSON", %{patient: p} do
     degraded(p)
     {_t, r} = waiting(p, TestRemedies.Risky)

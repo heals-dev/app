@@ -4,7 +4,8 @@
 # A demo patient, learning_demo, with one remedy (reset_cache). Its price cache
 # goes stale: the probe reports crashes until the cache is reset. No runbook
 # treats it, so:
-#   1. an operator (alice) proposes reset_cache and approves it; it is kept;
+#   1. an operator (alice) proposes reset_cache and bob approves it (nobody
+#      approves their own proposal); it is kept;
 #   2. heals records a runbook candidate; bob promotes it (assist);
 #   3. the cache goes stale again: the learned runbook proposes the treatment,
 #      and it waits for approval although the gate alone would allow it;
@@ -146,10 +147,15 @@ LearningDemo.say("incident #{first.id} open: #{first.kind} #{first.source} #{ins
 Process.sleep(2_000)
 LearningDemo.say("treatments proposed by heals: #{length(rpc.(Healer.Healing, :treatments, [patient]))}")
 
-LearningDemo.say("== 2. alice proposes reset_cache, and approves it")
+for {who, name} <- [{"alice", "Alice"}, {"bob", "Bob"}] do
+  {:ok, _} =
+    rpc.(Healer.Approvals.Approvers, :save, [who, [by: "demo", name: name, roles: ["#{patient}=approve"]]])
+end
+
+LearningDemo.say("== 2. alice proposes reset_cache; bob approves it")
 {:ok, t} = rpc.(Healer.Healing, :propose, [first.id, [%{remedy: "reset_cache", params: %{}}], [by: "alice"]])
 LearningDemo.say("proposed #{t.id}: decision #{t.decision} (#{t.reason})")
-:ok = rpc.(Healer.Healing, :approve, [t.id, [by: "alice"]])
+:ok = rpc.(Healer.Healing, :approve, [t.id, [by: "bob"]])
 t = treatment_in.(first.id, ["kept", "rolled_back", "rollback_failed", "interrupted"])
 LearningDemo.say("treatment #{t.id}: #{t.state}")
 

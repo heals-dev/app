@@ -66,6 +66,8 @@ defmodule Healer.Approvals.WebhookTest do
     start_supervised!({Bandit, plug: Receiver, ip: {127, 0, 0, 1}, port: @port})
 
     on_exit(fn ->
+      # Deliveries still queued would reach the next test's receiver.
+      eventually(fn -> Sender.size() == 0 end, 5_000)
       Application.put_env(:healer, :approvals, approvals)
       :persistent_term.erase({Webhook, :webhooks})
       :persistent_term.erase({Receiver, :test})
@@ -307,6 +309,30 @@ defmodule Healer.Approvals.WebhookTest do
       # Signed and fresh, once.
       assert callback(good).status == 200
       refused.(callback(good), 409, "replayed")
+    end
+
+    test "a callback with no signature, or a body that isn't an object", %{patient: p} do
+      approver!("carol", ["*=approve"], ["oncall"])
+      {_t, r} = waiting(p, TestRemedies.Risky)
+
+      conn =
+        conn(:post, "/v1/webhooks/oncall/callback", Jason.encode!(params(r, "carol")))
+        |> Router.call(Router.init([]))
+
+      assert conn.status == 401
+
+      conn =
+        conn(:post, "/v1/webhooks/oncall/callback", "[1]")
+        |> put_req_header("heals-signature", "v1=00")
+        |> Router.call(Router.init([]))
+
+      assert conn.status == 400
+
+      conn =
+        conn(:post, "/v1/webhooks/oncall/callback", String.duplicate("x", 20_000))
+        |> Router.call(Router.init([]))
+
+      assert conn.status == 413
     end
 
     test "a webhook without a callback secret takes no answers", %{patient: p} do

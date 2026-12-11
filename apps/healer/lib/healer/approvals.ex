@@ -162,7 +162,7 @@ defmodule Healer.Approvals do
           required: required,
           expires_at: expires_at,
           proposed_by: t.proposed_by,
-          view: view(t, incident, descriptors, reversible?)
+          view: view(t, fresh(incident), descriptors, reversible?)
         })
 
       Channel.notify(:requested, present(req))
@@ -208,6 +208,10 @@ defmodule Healer.Approvals do
       "advice" => t.advice
     }
   end
+
+  # The incident as stored now: the one an event carried can be a signal behind.
+  defp fresh(%Incident{id: id} = i) when is_binary(id), do: Repo.get(Incident, id) || i
+  defp fresh(i), do: i
 
   defp incident_view(nil), do: nil
 

@@ -4,9 +4,9 @@
 # in its own database, heals_learning_demo, dropped and created each run),
 # runs tools/dev/learning_demo.exs as a demo patient next to it, prints the
 # Scribe's report and similar incidents with `mix healer.learning`, and stops
-# the healer. Nothing else may listen on 7443 or 7480.
+# the healer. Nothing else may listen on 7443, 7480 or 7490.
 #
-#   1. an incident no runbook treats; alice proposes reset_cache and approves it; kept
+#   1. an incident no runbook treats; alice proposes reset_cache, bob approves it; kept
 #   2. heals records a runbook candidate; bob promotes it (assist)
 #   3. the same failure again: the learned runbook proposes, alice approves; kept
 #   4. the report and similar incidents

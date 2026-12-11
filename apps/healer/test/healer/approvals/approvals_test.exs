@@ -400,6 +400,34 @@ defmodule Healer.ApprovalsTest do
     assert %Request{state: "pending"} = Approvals.for_treatment(t.id)
   end
 
+  test "past the bound, a proposal that needs people is denied, never left unseen",
+       %{patient: p} do
+    put_approvals(max_pending_per_patient: 0)
+
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.merge(Application.fetch_env!(:healer, :healing), enabled: true)
+    )
+
+    Application.put_env(:healer, :runbooks, [
+      %{
+        name: "test/full-#{p}",
+        patient: p,
+        kind: "crash",
+        source: "Elixir.Orders.Worker",
+        steps: [%{remedy: "risky", params: %{}}]
+      }
+    ])
+
+    session(p, [TestRemedies.Risky])
+    degraded(p)
+
+    eventually(fn ->
+      match?([%{state: "denied", reason: "approval_queue_full"}], Healing.treatments(p))
+    end)
+  end
+
   test "the kill switch is audited first", %{patient: _p} do
     assert {:error, :invalid_by} = Healing.kill_switch(true, [])
     assert :ok = Healing.kill_switch(true, by: "alice")
