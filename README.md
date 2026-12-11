@@ -92,7 +92,8 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
 - Bodies are bounded before they're decoded: gzip inflates to at most 4 MB
   (`max_inflated_bytes`), JSON nests at most 32 deep and holds at most 100,000
   values, and an OTLP protobuf holds at most 10,000 resources, scopes and
-  records, counted on the wire.
+  records, counted on the wire, and repeats no singular message field (such
+  as a resource or an attribute value) within one message.
 
 Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
 exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
