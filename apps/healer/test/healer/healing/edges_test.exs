@@ -156,6 +156,32 @@ defmodule Healer.Healing.EdgesTest do
     refute "approved" in events(t.id)
   end
 
+  test "the flapping budget is the patient's own, whatever another patient's fingerprints", %{
+    patient: p
+  } do
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    {id, _} = register_session(p, TestRemedies.Bump)
+    fp = "fp-#{System.unique_integer()}"
+
+    with_fp = fn patient, state ->
+      treatment(patient, steps, state)
+      |> Ecto.Changeset.change(session_id: id, fingerprint: fp)
+      |> Repo.update!()
+    end
+
+    t = with_fp.(p, "awaiting_approval")
+    degraded(p)
+
+    # The patient's own treatments with the fingerprint count (per_fingerprint is 2).
+    own = for _ <- 1..2, do: with_fp.(p, "kept")
+    assert {:error, {:policy, :flapping}} = Healing.approve(t.id)
+    Enum.each(own, &Repo.delete!/1)
+
+    # Another patient's don't.
+    for _ <- 1..2, do: with_fp.(p <> "-other", "kept")
+    assert :ok = Healing.approve(t.id)
+  end
+
   test "an executor that crashes leaves the treatment interrupted", %{patient: p} do
     # A remedy name that isn't a string can't be put on the wire: the executor crashes mid-step.
     t = treatment(p, [%{"remedy" => 42, "params" => %{}, "reversibility" => "reversible"}])

@@ -267,7 +267,8 @@ defmodule Healer.Healing do
           from t in Treatment,
             where: t.patient == ^incident.patient and t.state in ^acted and t.inserted_at > ^since
         ),
-      recent_for_fingerprint: recent_for_fingerprint(incident.fingerprint, acted, since),
+      recent_for_fingerprint:
+        recent_for_fingerprint(incident.patient, incident.fingerprint, acted, since),
       limits: limits
     }
   end
@@ -275,13 +276,17 @@ defmodule Healer.Healing do
   defp count(query), do: Repo.aggregate(query, :count)
 
   # A treatment recorded without a fingerprint has no flapping budget to use.
-  defp recent_for_fingerprint(nil, _acted, _since), do: 0
+  # The budget is the patient's own: fingerprints are 64 bits, and another
+  # patient's treatments must not use it up, collision or not.
+  defp recent_for_fingerprint(_patient, nil, _acted, _since), do: 0
 
-  defp recent_for_fingerprint(fingerprint, acted, since),
+  defp recent_for_fingerprint(patient, fingerprint, acted, since),
     do:
       count(
         from t in Treatment,
-          where: t.fingerprint == ^fingerprint and t.state in ^acted and t.inserted_at > ^since
+          where:
+            t.patient == ^patient and t.fingerprint == ^fingerprint and t.state in ^acted and
+              t.inserted_at > ^since
       )
 
   # The patient's connected sessions, oldest first.
