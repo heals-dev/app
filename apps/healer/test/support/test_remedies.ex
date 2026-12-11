@@ -4,10 +4,16 @@ defmodule Healer.TestRemedies do
   # Agent (Healer.TestRemedies.State) records what ran.
 
   def start,
-    do: Agent.start_link(fn -> %{count: 0, undo_fails: false} end, name: __MODULE__.State)
+    do:
+      Agent.start_link(fn -> %{count: 0, undo_fails: false, on_bump: nil} end,
+        name: __MODULE__.State
+      )
 
   def count, do: Agent.get(__MODULE__.State, & &1.count)
   def fail_undo, do: Agent.update(__MODULE__.State, &%{&1 | undo_fails: true})
+
+  # A function Bump runs (once) after it applies, in the probe.
+  def on_bump(fun), do: Agent.update(__MODULE__.State, &%{&1 | on_bump: fun})
 
   defmodule Bump do
     @moduledoc false
@@ -25,10 +31,16 @@ defmodule Healer.TestRemedies do
     def validate(%{"by" => by}) when is_number(by), do: {:ok, %{by: round(by)}}
     def validate(%{}), do: {:ok, %{by: 1}}
 
-    def apply(%{by: by}),
-      do:
-        {:ok,
-         Agent.get_and_update(Healer.TestRemedies.State, &{by, %{&1 | count: &1.count + by}})}
+    def apply(%{by: by}) do
+      {by, hook} =
+        Agent.get_and_update(
+          Healer.TestRemedies.State,
+          &{{by, &1.on_bump}, %{&1 | count: &1.count + by, on_bump: nil}}
+        )
+
+      if hook, do: hook.()
+      {:ok, by}
+    end
 
     def rollback(by) do
       Agent.get_and_update(Healer.TestRemedies.State, fn st ->

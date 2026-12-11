@@ -106,7 +106,9 @@ defmodule Healer.Healing do
 
   @doc """
   Turns the healer's kill switch on or off (every patient drops to
-  `observe`), written to the intent log first. Until a restart: the
+  `observe`), written to the intent log first. While it is on, a final
+  approval starts nothing (`{:policy, :kill_switch}`), and a treatment in
+  flight sends no further step: it rolls back what it applied. Until a restart: the
   configured `kill_switch` (`HEALS_KILL_SWITCH`) applies again then.
   """
   @spec kill_switch(boolean(), keyword()) :: :ok | {:error, :invalid_by}
@@ -370,6 +372,12 @@ defmodule Healer.Healing do
           {:error, :probe_changed}
 
         {:deny, why} ->
+          {:ok, _} =
+            IntentLog.append(t.id, "approval_refused", %{
+              reason: to_string(why),
+              by: answer.approver.id
+            })
+
           Logger.warning(
             "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
           )
@@ -763,7 +771,8 @@ defmodule Healer.Healing do
   end
 
   # The gate's checks at approval: no other treatment of the patient in
-  # flight, then the guards of Policy.decide with the current context.
+  # flight, then the kill switch and the guards of Policy.decide (frozen,
+  # budgets, verdict) with the current context.
   defp recheck(%Treatment{} = t) do
     busy? =
       Repo.exists?(

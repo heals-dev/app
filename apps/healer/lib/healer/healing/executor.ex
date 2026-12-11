@@ -4,6 +4,8 @@ defmodule Healer.Healing.Executor do
   (`Healer.Healing.Treatment`). It is the only part of the healer that sends
   treatment steps, and it does so one step at a time:
 
+  0. Read the healer's kill switch. On: send no further step, log
+     `kill_switch`, and roll back what was applied (below).
   1. Write the intent to the log (`apply_intent`), with the step and whether
      it can be undone, *before* sending anything.
   2. Sign the step (`Healer.Healing.Signer`) and send it to the probe session
@@ -75,17 +77,12 @@ defmodule Healer.Healing.Executor do
 
   @impl true
   def handle_info(:next, %{index: i, t: t} = s) when i < length(t.steps) do
-    step = Enum.at(t.steps, i)
-    s = %{s | t: Healing.set_state!(t, "applying")}
-
-    log(s, "apply_intent", %{
-      step: i,
-      remedy: step["remedy"],
-      params: step["params"],
-      undo: step["reversibility"]
-    })
-
-    {:noreply, send_step(s, i, :ACTION_APPLY, step["remedy"], step["params"], "")}
+    if cfg(:kill_switch) == true do
+      log(s, "kill_switch", %{step: i})
+      {:noreply, rollback(s, "kill switch on before step #{i}")}
+    else
+      {:noreply, apply_step(s, i)}
+    end
   end
 
   def handle_info(:next, s) do
@@ -191,6 +188,20 @@ defmodule Healer.Healing.Executor do
   def handle_info({:step_timeout, _}, s), do: {:noreply, s}
 
   def handle_info(:stop, s), do: {:stop, :normal, s}
+
+  defp apply_step(%{t: t} = s, i) do
+    step = Enum.at(t.steps, i)
+    s = %{s | t: Healing.set_state!(t, "applying")}
+
+    log(s, "apply_intent", %{
+      step: i,
+      remedy: step["remedy"],
+      params: step["params"],
+      undo: step["reversibility"]
+    })
+
+    send_step(s, i, :ACTION_APPLY, step["remedy"], step["params"], "")
+  end
 
   defp applied(s, i, r) do
     log(s, "applied", %{step: i, undo_ref: r.undo_ref, duration_ms: r.duration_ms})

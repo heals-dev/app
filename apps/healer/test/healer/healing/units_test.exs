@@ -91,6 +91,18 @@ defmodule Healer.Healing.UnitsTest do
       assert {:suggest, _} =
                Policy.decide(steps(["quarantine"]), ctx(%{kill_switch?: true, mode: :autopilot}))
     end
+
+    test "at approval, the kill switch, frozen and budgets are checked again" do
+      assert :ok = Policy.recheck(steps(["quarantine"]), ctx())
+
+      assert {:deny, :kill_switch} =
+               Policy.recheck(steps(["quarantine"]), ctx(%{kill_switch?: true}))
+
+      assert {:deny, :frozen} = Policy.recheck(steps(["quarantine"]), ctx(%{frozen?: true}))
+
+      assert {:deny, :budget} =
+               Policy.recheck(steps(["quarantine"]), ctx(%{recent_for_patient: 3}))
+    end
   end
 
   describe "runbooks" do

@@ -285,6 +285,41 @@ defmodule Healer.HealingTest do
     assert TestRemedies.count() == 1
   end
 
+  test "while the kill switch is on, the final approval starts nothing", %{patient: p} do
+    runbook(p, [%{remedy: "risky", params: %{}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["awaiting_approval"])
+    approver!("operator")
+    :ok = Healing.kill_switch(true, by: "boss")
+
+    assert {:error, {:policy, :kill_switch}} = Healing.approve(t.id, by: "operator")
+    assert "approval_refused" in events(t)
+    assert %{state: "awaiting_approval"} = Repo.get!(Healer.Healing.Treatment, t.id)
+    Process.sleep(100)
+    assert TestRemedies.count() == 0
+
+    :ok = Healing.kill_switch(false, by: "boss")
+    assert :ok = Healing.approve(t.id, by: "operator")
+    assert %{state: "kept"} = treatment(p, ["kept"])
+  end
+
+  test "the kill switch stops a treatment in flight before its next step", %{patient: p} do
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "bump", params: %{"by" => 2}}])
+    connect(p)
+    TestRemedies.on_bump(fn -> :ok = Healing.kill_switch(true, by: "boss") end)
+    crash(p)
+
+    t = treatment(p, ["rolled_back", "kept"])
+    assert t.state == "rolled_back"
+    assert [%{"outcome" => "rolled_back"}, step2] = t.steps
+    refute step2["outcome"]
+    assert TestRemedies.count() == 0
+    assert "kill_switch" in events(t)
+    assert Enum.count(events(t), &(&1 == "apply_intent")) == 1
+  end
+
   test "without a connected probe the verdict is unknown and nothing is done", %{patient: p} do
     runbook(p, [%{remedy: "bump", params: %{}}])
     crash(p)

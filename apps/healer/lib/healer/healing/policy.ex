@@ -45,11 +45,15 @@ defmodule Healer.Healing.Policy do
   end
 
   @doc """
-  Rules 2 to 6 again, for a treatment a human is about to approve: what the
-  gate checked when it was proposed may no longer hold (the patient was
-  frozen, its budget used up, it got healthy). `:ok`, or the denial.
+  The kill switch and rules 2 to 6 again, for a treatment a human is about
+  to approve: what the gate checked when it was proposed may no longer hold
+  (the kill switch went on, the patient was frozen, its budget used up, it
+  got healthy). While the kill switch is on nothing approved starts
+  (`deny :kill_switch`). `:ok`, or the denial.
   """
   @spec recheck([map()], map()) :: :ok | {:deny, atom() | String.t()}
+  def recheck(_steps, %{kill_switch?: true}), do: {:deny, :kill_switch}
+
   def recheck(steps, ctx),
     do: guards(steps, Enum.map(steps, &Map.get(ctx.descriptors, &1.remedy)), ctx)
 
