@@ -119,6 +119,48 @@ defmodule Healer.ProbeLink.SessionTest do
     assert %V1.BatchAck{accepted: 0, rejected: 1} = ack2
   end
 
+  test "a multi-patient probe is one sender for triage's per-sender cap", %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+    triage = Application.fetch_env!(:healer, :triage)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => :any})
+    )
+
+    Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 2))
+
+    on_exit(fn ->
+      Application.put_env(:healer, :probe_link, link)
+      Application.put_env(:healer, :triage, triage)
+    end)
+
+    # One made-up patient per session: it opens 2, then its own overflow.
+    for i <- 1..5 do
+      patient = "#{p}-made-up-#{i}"
+
+      {:cont, [%{body: {:welcome, _}}], s} =
+        Session.handle(hello(patient), Session.new(nil, {:probe, "k8s"}))
+
+      assert s.principal == "probe:k8s"
+      {:cont, [], _} = Session.handle(batch([signal(patient)]), s)
+      Session.close(s)
+    end
+
+    by_probe =
+      Registry.count_select(Healer.IncidentRegistry, [
+        {{:_, :_, :"$1"}, [{:==, :"$1", "probe:k8s"}], [true]}
+      ])
+
+    assert by_probe == 3
+    assert Incidents.for_patient("#{p}-made-up-5") == []
+
+    # A single-patient probe is its patient.
+    assert Session.principal({:patient, p}, p) == "patient:" <> p
+    assert Session.principal(:none, p) == "patient:" <> p
+  end
+
   test "anything before Hello is refused and closes the stream" do
     assert {:halt, [%V1.HealerMessage{body: {:refusal, %{reason: "expected_hello"}}}], _} =
              Session.handle(msg({:heartbeat, %V1.Heartbeat{}}), Session.new())

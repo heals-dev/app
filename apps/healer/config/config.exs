@@ -75,9 +75,9 @@ config :healer, :triage,
   max_open_per_patient: 100,
   # All patients together; past it signals share one global overflow incident.
   max_open_total: 5_000,
-  # One sender (an ingest token; a probe counts per patient); past it that
-  # sender's new fingerprints share its own overflow incident, so it can't fill
-  # the global cap for everyone else.
+  # One sender (an ingest token, a multi-patient probe's certificate; any other
+  # probe counts per patient); past it that sender's new fingerprints share its
+  # own overflow incident, so it can't fill the global cap for everyone else.
   max_open_per_principal: 500,
   max_batch_size: 500,
   record_timeout_ms: 5_000,

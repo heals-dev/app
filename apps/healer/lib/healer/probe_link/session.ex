@@ -40,6 +40,7 @@ defmodule Healer.ProbeLink.Session do
   defstruct state: :awaiting_hello,
             stream: nil,
             identity: :none,
+            principal: nil,
             session_id: nil,
             patient: nil,
             probe_kind: nil,
@@ -167,6 +168,7 @@ defmodule Healer.ProbeLink.Session do
        %{
          s
          | state: :ready,
+           principal: principal(s.identity, h.patient),
            session_id: id,
            patient: h.patient,
            probe_kind: h.probe_kind,
@@ -176,6 +178,15 @@ defmodule Healer.ProbeLink.Session do
       {:refuse, reason, detail} -> refuse(s, reason, detail)
     end
   end
+
+  @doc """
+  Who sends this session's signals, for triage's per-sender cap: a
+  multi-patient probe is one sender (`probe:<id>`) whatever patients it names;
+  a single-patient probe, or one without TLS, is its patient (`patient:<name>`).
+  """
+  @spec principal(Identity.t(), String.t()) :: String.t()
+  def principal({:probe, id}, _patient), do: "probe:" <> id
+  def principal(_identity, patient), do: "patient:" <> patient
 
   @doc """
   The session id for a probe nonce: its lowercase hex, ".", and 16 random
@@ -248,7 +259,7 @@ defmodule Healer.ProbeLink.Session do
     Enum.reduce(kept, {s, tally}, fn w, {acc, t} ->
       with {:ok, signal} <- Convert.signal_from_wire(w),
            true <- to_string(signal.patient) == acc.patient || {:error, :foreign_patient},
-           {:ok, _incident} <- safe_ingest(signal) do
+           {:ok, _incident} <- safe_ingest(signal, acc.principal) do
         {%{acc | accepted: acc.accepted + 1}, %{t | accepted: t.accepted + 1}}
       else
         {:error, reason} ->
@@ -282,8 +293,8 @@ defmodule Healer.ProbeLink.Session do
 
   # One bad signal (a stuck or failing incident process) must never take down
   # the whole session and lose the rest of the batch.
-  defp safe_ingest(signal) do
-    Healer.Triage.ingest(signal)
+  defp safe_ingest(signal, principal) do
+    Healer.Triage.ingest(signal, principal)
   catch
     :exit, reason -> {:error, {:triage_failed, reason}}
   end

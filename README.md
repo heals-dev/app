@@ -161,7 +161,8 @@ nothing but such signals, or over the request rate, gets `429` with
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated. A patient has
-at most 100 incidents open, one sender (an ingest token) at most 500, and
+at most 100 incidents open, one sender (an ingest token, or a multi-patient
+probe's certificate) at most 500, and
 all patients together at most 5000 (`:triage` `max_open_per_patient`,
 `max_open_per_principal`, `max_open_total`); past any of them, signals go to
 an overflow incident that no runbook acts on. A sender that fills its own
