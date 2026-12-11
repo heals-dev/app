@@ -108,6 +108,48 @@ defmodule HealProbe.CollectorTest do
     assert_receive {:batch, ["s1", "s2"], 0}
   end
 
+  test "a stalled delivery doesn't let pushes pile up in the mailbox; they are counted" do
+    test = self()
+
+    # The first delivery stalls (a link that grants no window) until released.
+    start(fn s, d ->
+      send(test, {:batch, length(s), d})
+
+      unless Process.get(:stalled) do
+        Process.put(:stalled, true)
+        send(test, :stalled)
+        receive(do: (:go -> :ok))
+      end
+
+      :ok
+    end)
+
+    pid = Process.whereis(Collector)
+    for i <- 1..3, do: Collector.push(signal(i))
+    assert_receive :stalled
+    for i <- 4..1_000, do: Collector.push(signal(i))
+
+    # At most twice max_buffer pushes wait; the rest are dropped and counted.
+    {:message_queue_len, waiting} = Process.info(pid, :message_queue_len)
+    assert waiting <= 10
+
+    send(pid, :go)
+    :ok = Collector.flush()
+    assert %{buffered: 0, dropped: 0} = Collector.stats()
+
+    # Every signal is delivered or reported dropped, none lost uncounted.
+    batches = collect_batches([])
+    assert Enum.sum(Enum.map(batches, fn {n, d} -> n + d end)) == 1_000
+  end
+
+  defp collect_batches(acc) do
+    receive do
+      {:batch, n, d} -> collect_batches([{n, d} | acc])
+    after
+      0 -> acc
+    end
+  end
+
   test "flushes on its timer" do
     test = self()
 

@@ -9,6 +9,12 @@ defmodule HealProbe.Collector do
   arrives, so it never sits in the buffer while the healer is away. A batch
   the sink can't take, or a sink that raises or exits, leaves it in the buffer.
 
+  The mailbox is bounded as well. Delivery calls the sink (the link) from the
+  collector, so while the link is stalled the collector takes no new pushes;
+  `push/1` then drops a signal and counts it (reported like any other drop)
+  when twice `max_buffer` pushes are already waiting, instead of letting them
+  pile up.
+
   Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
   `:max_buffer` (1000), `:batch_size` (100), `:flush_ms` (500).
   """
@@ -16,7 +22,17 @@ defmodule HealProbe.Collector do
 
   alias HealCore.Signal
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  # Shared with pushing processes: signals shed at intake, and the mailbox
+  # bound (twice max_buffer). Made once per node and kept across restarts, so
+  # a count isn't lost with a crashed collector; set before the collector is
+  # registered, so a push never sees a bound of 0.
+  @shed 1
+  @bound 2
+
+  def start_link(opts) do
+    :atomics.put(counters(), @bound, 2 * Keyword.get(opts, :max_buffer, 1000))
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
 
   @doc """
   Queues a signal, made safe to send first (`HealProbe.Clean`: valid UTF-8,
@@ -24,11 +40,38 @@ defmodule HealProbe.Collector do
   """
   @spec push(Signal.t()) :: :ok
   def push(%Signal{} = signal) do
-    case Process.whereis(__MODULE__) do
-      nil -> :ok
-      pid -> GenServer.cast(pid, {:push, HealProbe.Clean.signal(signal)})
+    with pid when is_pid(pid) <- Process.whereis(__MODULE__) do
+      if backed_up?(pid),
+        do: :atomics.add(counters(), @shed, 1),
+        else: GenServer.cast(pid, {:push, HealProbe.Clean.signal(signal)})
+    end
+
+    :ok
+  end
+
+  defp counters do
+    case :persistent_term.get(__MODULE__, nil) do
+      nil ->
+        ref = :atomics.new(2, signed: true)
+        :persistent_term.put(__MODULE__, ref)
+        ref
+
+      ref ->
+        ref
     end
   end
+
+  # Twice as many pushes waiting as the buffer holds: the collector is stuck in
+  # a delivery (a stalled link), and most of them would push an older signal
+  # out of the buffer anyway. A burst the collector is merely busy with passes.
+  defp backed_up?(pid) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, n} -> n >= :atomics.get(counters(), @bound)
+      nil -> false
+    end
+  end
+
+  defp shed, do: :atomics.get(counters(), @shed)
 
   @doc "Tries to deliver everything buffered now."
   @spec flush() :: :ok
@@ -80,7 +123,9 @@ defmodule HealProbe.Collector do
   def handle_call(:flush, _from, s), do: {:reply, :ok, drain(s)}
 
   def handle_call(:stats, _from, s),
-    do: {:reply, %{buffered: s.size, sent: s.sent, dropped: s.dropped, failed: s.failed}, s}
+    do:
+      {:reply, %{buffered: s.size, sent: s.sent, dropped: s.dropped + shed(), failed: s.failed},
+       s}
 
   @impl true
   def handle_info(:flush, s) do
@@ -101,16 +146,22 @@ defmodule HealProbe.Collector do
     n = min(s.batch, s.size)
     {front, rest} = :queue.split(n, s.queue)
 
-    case sink(s, :queue.to_list(front)) do
-      :ok -> %{s | queue: rest, size: s.size - n, sent: s.sent + n, dropped: 0}
-      {:error, _} -> %{s | failed: s.failed + 1}
+    shed = shed()
+
+    case sink(s, :queue.to_list(front), s.dropped + shed) do
+      :ok ->
+        :atomics.sub(counters(), @shed, shed)
+        %{s | queue: rest, size: s.size - n, sent: s.sent + n, dropped: 0}
+
+      {:error, _} ->
+        %{s | failed: s.failed + 1}
     end
   end
 
   # A sink that raises or exits (a link call that timed out) is a failed
   # delivery, never a crash that would lose the buffer.
-  defp sink(s, signals) do
-    s.sink.(signals, s.dropped)
+  defp sink(s, signals, dropped) do
+    s.sink.(signals, dropped)
   rescue
     e -> {:error, e}
   catch
