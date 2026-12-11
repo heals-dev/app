@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -115,14 +116,25 @@ func TestHelloWelcomeBatchesAndHeartbeats(t *testing.T) {
 		t.Errorf("session: %q", l.Stats().Session)
 	}
 
-	// Three signals with a healer max batch of 2: two batches, in order.
+	// Three signals with a healer max batch of 2: every batch within the
+	// maximum, in order. How they split depends on when the flush timer
+	// fires between Enqueue calls, so batches are read until all three are
+	// in, never assumed to be exactly two.
 	for _, id := range []string{"a", "b", "c"} {
 		l.Enqueue(sig(id))
 	}
-	b1 := next(t, f, isBatch).GetSignals().GetSignals()
-	b2 := next(t, f, isBatch).GetSignals().GetSignals()
-	if len(b1) != 2 || b1[0].GetId() != "a" || b1[1].GetId() != "b" || len(b2) != 1 || b2[0].GetId() != "c" {
-		t.Errorf("batches: %v %v", b1, b2)
+	var ids []string
+	for len(ids) < 3 {
+		b := next(t, f, isBatch).GetSignals().GetSignals()
+		if len(b) == 0 || len(b) > 2 {
+			t.Fatalf("batch of %d signals, want 1 or 2: %v", len(b), b)
+		}
+		for _, s := range b {
+			ids = append(ids, s.GetId())
+		}
+	}
+	if strings.Join(ids, ",") != "a,b,c" {
+		t.Errorf("signals in order: %v", ids)
 	}
 	next(t, f, isHeartbeat)
 	if s := l.Stats(); s.Sent != 3 || s.Buffered != 0 {

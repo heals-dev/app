@@ -447,12 +447,12 @@ defmodule Healer.ProbeLink.SessionTest do
     on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
   end
 
-  test "every message takes from the session's bucket: past it, dropped; kept up, closed",
+  test "every message takes from the sender's bucket: past it, dropped; kept up, closed",
        %{patient: p} do
     with_probe_link(messages_per_second: 0.001, messages_burst: 3)
     heartbeat = msg({:heartbeat, %V1.Heartbeat{}})
-    # The Hello took the first token.
     s = ready(p)
+    {:cont, [%{body: {:heartbeat, _}}], s} = Session.handle(heartbeat, s)
     {:cont, [%{body: {:heartbeat, _}}], s} = Session.handle(heartbeat, s)
     {:cont, [%{body: {:heartbeat, _}}], s} = Session.handle(heartbeat, s)
 
@@ -465,6 +465,24 @@ defmodule Healer.ProbeLink.SessionTest do
 
     assert {:halt, [%{body: {:refusal, %V1.Refusal{reason: "too_many_messages"}}}], _} =
              Session.handle(heartbeat, s)
+  end
+
+  test "a sender's sessions share one message bucket", %{patient: p} do
+    with_probe_link(messages_per_second: 0.001, messages_burst: 3)
+    heartbeat = msg({:heartbeat, %V1.Heartbeat{}})
+    a = ready(p)
+    b = ready(p)
+
+    a =
+      Enum.reduce(1..3, a, fn _, a ->
+        {:cont, [%{body: {:heartbeat, _}}], a} = Session.handle(heartbeat, a)
+        a
+      end)
+
+    # The other session gets no fresh burst: the sender's bucket is empty.
+    {:cont, [], b} = Session.handle(heartbeat, b)
+    {:cont, [], _a} = Session.handle(heartbeat, a)
+    assert b.messages_dropped == 1
   end
 
   test "a sender's warnings are rate limited; the dropped ones are counted", %{patient: p} do

@@ -38,11 +38,12 @@ defmodule Healer.ProbeLink.Session do
       so an ack means the signals are in the database. If a signal failed for
       a reason that may pass (its incident was unavailable), the ack asks the
       probe to retry; redelivered signals are ignored by signal id.
-    * Every message, of any type, takes a token from the session's own
-      bucket (`messages_per_second`, bursts up to `messages_burst`, config
-      `:probe_link`). A message past it is dropped unanswered; a session that
-      keeps sending past it (a debt of more than a burst) is refused
-      (`too_many_messages`) and closed.
+    * Every message after the Hello, of any type, takes a token from the
+      sender's message bucket (`messages_per_second`, bursts up to
+      `messages_burst`, config `:probe_link`), shared by all its sessions
+      like the signal bucket. A message past it is dropped unanswered; a
+      session that keeps sending past it (an overdraft of more than a burst)
+      is refused (`too_many_messages`) and closed.
     * The warnings a sender's sessions write are rate limited together
       (`log_lines_per_second`, bursts of `log_lines_burst`); the rest are
       counted and dropped.
@@ -72,8 +73,8 @@ defmodule Healer.ProbeLink.Session do
             rejected: 0,
             reported_dropped: 0,
             rate_limited: 0,
-            # The message bucket: tokens (negative is debt) as of msg_at.
-            msg_tokens: nil,
+            # This session's overdraft of the sender's message bucket, as of msg_at.
+            msg_debt: 0,
             msg_at: nil,
             messages_dropped: 0,
             logs_dropped: 0
@@ -103,7 +104,7 @@ defmodule Healer.ProbeLink.Session do
         refuse(
           s,
           "too_many_messages",
-          "a session may send #{elem(message_rate(), 0)} messages a second"
+          "a sender may send #{elem(message_rate(), 0)} messages a second"
         )
     end
   end
@@ -160,25 +161,25 @@ defmodule Healer.ProbeLink.Session do
 
   defp dispatch(%V1.ProbeMessage{}, s), do: {:cont, [], s}
 
-  # Takes a token from the session's message bucket. Past it the message is
-  # dropped, and the bucket goes into debt; a debt of more than a burst means
-  # the session keeps sending past its rate, and is closed.
+  # Takes a token from the sender's message bucket, shared by all its
+  # sessions in Throttle like the signal bucket, so more sessions don't mean
+  # more messages. Past it the message is dropped and counted against this
+  # session's own overdraft, which drains at the sender's rate; an overdraft
+  # of more than a burst means this session keeps sending past the rate, and
+  # it is closed. The Hello isn't counted: before it there is no sender, and
+  # any other first message closes the stream anyway.
+  defp pace(%{state: :awaiting_hello} = s), do: {:ok, s}
+
   defp pace(s) do
     {rate, burst} = message_rate()
-    now = System.monotonic_time(:millisecond)
 
-    tokens =
-      case s.msg_at do
-        nil -> burst
-        at -> min(burst, s.msg_tokens + (now - at) * rate / 1000)
-      end
-
-    s = %{s | msg_tokens: tokens - 1, msg_at: now}
-
-    cond do
-      tokens >= 1 -> {:ok, s}
-      tokens - 1 < -burst -> {:close, s}
-      true -> {:drop, %{s | messages_dropped: s.messages_dropped + 1}}
+    if Throttle.take({:probe_messages, s.principal}, 1, rate, burst) == 1 do
+      {:ok, s}
+    else
+      now = System.monotonic_time(:millisecond)
+      drained = if s.msg_at, do: max(s.msg_debt - (now - s.msg_at) * rate / 1000, 0), else: 0
+      s = %{s | msg_debt: drained + 1, msg_at: now, messages_dropped: s.messages_dropped + 1}
+      if s.msg_debt > burst, do: {:close, s}, else: {:drop, s}
     end
   end
 
@@ -192,7 +193,7 @@ defmodule Healer.ProbeLink.Session do
 
   defp message_rate do
     cfg = Application.fetch_env!(:healer, :probe_link)
-    {Keyword.get(cfg, :messages_per_second, 50), Keyword.get(cfg, :messages_burst, 500)}
+    {Keyword.get(cfg, :messages_per_second, 200), Keyword.get(cfg, :messages_burst, 2000)}
   end
 
   # A warning about this session, within its sender's log budget (shared by
