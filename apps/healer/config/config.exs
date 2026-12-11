@@ -110,6 +110,12 @@ config :healer, :triage,
   # probe counts per patient); past it that sender's new fingerprints share its
   # own overflow incident, so it can't fill the global cap for everyone else.
   max_open_per_principal: 500,
+  # A signal's stored data (Healer.Triage.normalize): at most this many entries
+  # in any one map or list, values in all, and bytes of JSON. The excess is
+  # dropped (map keys in sorted order) and counted under "_truncated".
+  data_max_entries: 64,
+  data_max_elements: 512,
+  data_max_bytes: 16_384,
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,

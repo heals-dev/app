@@ -10,6 +10,17 @@ defmodule Healer.Triage do
   are cut to #{255} bytes; NUL bytes and invalid UTF-8 in any string become
   U+FFFD; data strings are capped.
 
+  A signal's data is bounded too, whoever sent it: at most `data_max_entries`
+  entries in any one map or list (default 64), `data_max_elements` values in
+  all (default 512) and `data_max_bytes` of JSON (default 16 KiB), with
+  strings cut to 4096 bytes and nesting past 8 levels replaced by nil. The
+  walk goes through a map's keys in sorted order and a list's items in order,
+  so the same data always keeps the same part. Anything dropped is counted
+  under the reserved top-level key `"_truncated"` (`entries`, `elements`,
+  `bytes`, and the `limits` applied); a `"_truncated"` key a sender put there
+  is removed. The fingerprint never reads data, so a cut can't split an
+  incident.
+
   A patient has at most `max_open_per_patient` incidents open at a time from
   each principal (config `:triage`, default 100; principals below). Past that,
   that principal's new fingerprints for the patient go to one overflow
@@ -125,6 +136,9 @@ defmodule Healer.Triage do
   @column 255
   @data_string 4_096
   @data_depth 8
+  @data_entries 64
+  @data_elements 512
+  @data_bytes 16_384
 
   @doc "The signal made safe to store, or why it can't be."
   @spec normalize(Signal.t()) :: {:ok, Signal.t()} | {:error, {:invalid_signal, atom()}}
@@ -142,7 +156,7 @@ defmodule Healer.Triage do
            s
            | source: field(s.source),
              subject: s.subject && field(s.subject),
-             data: data(s.data, 0)
+             data: data(s.data)
          }}
     end
   end
@@ -184,17 +198,149 @@ defmodule Healer.Triage do
     |> elem(0)
   end
 
-  defp data(_v, depth) when depth > @data_depth, do: nil
-  defp data(v, _depth) when is_binary(v), do: v |> clean() |> cut(@data_string)
-  defp data(v, depth) when is_list(v), do: Enum.map(v, &data(&1, depth + 1))
+  # data/1: the signal's data made safe to store. Strings are cleaned and cut,
+  # nesting past @data_depth becomes nil, and the whole map is bounded: at most
+  # max_entries entries in any one map or list, max_elements values in all, and
+  # max_bytes of JSON. The walk is in a fixed order (a map's keys sorted, a
+  # list's items in order), so the same data always keeps the same part. What
+  # was dropped is counted under "_truncated", a key reserved for this.
+  @truncated "_truncated"
+  @marker_reserve 160
 
-  defp data(%{} = v, depth) when not is_struct(v),
-    do: Map.new(v, fn {k, val} -> {data_key(k), data(val, depth + 1)} end)
+  defp data(v) when not is_map(v) or is_struct(v), do: %{}
 
-  defp data(v, _depth), do: v
+  defp data(v) do
+    cfg = Application.get_env(:healer, :triage, [])
+
+    limits = %{
+      entries: cfg[:data_max_entries] || @data_entries,
+      elements: cfg[:data_max_elements] || @data_elements,
+      bytes: cfg[:data_max_bytes] || @data_bytes
+    }
+
+    budget = %{elements: limits.elements, bytes: max(limits.bytes - @marker_reserve, 2)}
+    dropped = %{"entries" => 0, "elements" => 0, "bytes" => 0}
+
+    {kept, _budget, dropped} =
+      container(Map.delete(v, @truncated), 0, limits, budget, dropped)
+
+    if Enum.all?(dropped, fn {_, n} -> n == 0 end),
+      do: kept,
+      else:
+        Map.put(
+          kept,
+          @truncated,
+          Map.put(dropped, "limits", Map.new(limits, fn {k, n} -> {Atom.to_string(k), n} end))
+        )
+  end
+
+  # A map or list: its first `entries` items, each kept while the element and
+  # byte budgets last. The budget already holds the container's own brackets.
+  defp container(v, depth, limits, budget, dropped) do
+    {items, kind} =
+      if is_list(v),
+        do: {v, :list},
+        else: {v |> Map.to_list() |> Enum.sort_by(&elem(&1, 0)), :map}
+
+    {taken, over} = split(items, limits.entries)
+    dropped = bump(dropped, "entries", over)
+    budget = %{budget | bytes: budget.bytes - 2}
+
+    {acc, budget, dropped} =
+      Enum.reduce(taken, {[], budget, dropped}, fn item, {acc, budget, dropped} ->
+        case item(kind, item, depth, limits, budget, dropped) do
+          {:ok, kept, budget, dropped} -> {[kept | acc], budget, dropped}
+          {:drop, reason} -> {acc, budget, bump(dropped, reason, 1)}
+        end
+      end)
+
+    acc = Enum.reverse(acc)
+    {if(kind == :map, do: Map.new(acc), else: acc), budget, dropped}
+  end
+
+  # One map entry or list item, charged one element and its encoded size: a
+  # separator, and for an entry its key and colon.
+  defp item(_kind, _item, _depth, _limits, %{elements: n}, _dropped) when n <= 0,
+    do: {:drop, "elements"}
+
+  defp item(:list, v, depth, limits, budget, dropped),
+    do: charge(:item, v, 1, depth, limits, budget, dropped)
+
+  defp item(:map, {k, v}, depth, limits, budget, dropped) do
+    key = data_key(k)
+
+    case key_size(key) do
+      nil -> {:drop, "bytes"}
+      size -> charge({:key, key}, v, size + 2, depth, limits, budget, dropped)
+    end
+  end
+
+  defp charge(slot, v, overhead, depth, limits, budget, dropped) do
+    budget = %{budget | elements: budget.elements - 1, bytes: budget.bytes - overhead}
+
+    case value(v, depth + 1, limits, budget, dropped) do
+      {:ok, kept, budget, dropped} ->
+        {:ok, slotted(slot, kept), budget, dropped}
+
+      :too_big ->
+        {:drop, "bytes"}
+    end
+  end
+
+  defp slotted(:item, v), do: v
+  defp slotted({:key, k}, v), do: {k, v}
+
+  defp value(_v, depth, _limits, budget, dropped) when depth > @data_depth,
+    do: fit(nil, budget, dropped)
+
+  defp value(v, depth, limits, budget, dropped)
+       when is_list(v) or (is_map(v) and not is_struct(v)) do
+    if budget.bytes < 2 do
+      :too_big
+    else
+      {kept, budget, dropped} = container(v, depth, limits, budget, dropped)
+      {:ok, kept, budget, dropped}
+    end
+  end
+
+  defp value(v, _depth, _limits, budget, dropped) when is_binary(v),
+    do: v |> clean() |> cut(@data_string) |> fit(budget, dropped)
+
+  defp value(v, _depth, _limits, budget, dropped), do: fit(v, budget, dropped)
+
+  defp fit(v, budget, dropped) do
+    case json_size(v) do
+      n when is_integer(n) and n <= budget.bytes ->
+        {:ok, v, %{budget | bytes: budget.bytes - n}, dropped}
+
+      _ ->
+        :too_big
+    end
+  end
+
+  # The encoded size of a scalar or key; nil for what JSON can't hold.
+  defp json_size(v) do
+    case Jason.encode(v) do
+      {:ok, json} -> byte_size(json)
+      {:error, _} -> nil
+    end
+  end
+
+  defp split(items, n) do
+    {taken, rest} = Enum.split(items, n)
+    {taken, length(rest)}
+  end
+
+  defp bump(dropped, _reason, 0), do: dropped
+  defp bump(dropped, reason, n), do: Map.update!(dropped, reason, &(&1 + n))
 
   defp data_key(k) when is_binary(k), do: k |> clean() |> cut(@column)
   defp data_key(k), do: k
+
+  # A key's encoded size; JSON writes atom and number keys as strings.
+  defp key_size(k) when is_binary(k), do: json_size(k)
+  defp key_size(k) when is_atom(k) or is_number(k), do: json_size(to_string(k))
+  defp key_size(_k), do: nil
 
   defp ingest(_key, _signal, _principal, 0), do: {:error, :incident_unavailable}
 

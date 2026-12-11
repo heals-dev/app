@@ -188,6 +188,13 @@ all patients together at most 5000 (`:triage` `max_open_per_patient`,
 an overflow incident that no runbook acts on. A sender that fills its own
 share goes to its own overflow incident, so it can't use up the global one.
 
+Each signal's data, from a probe or from HTTP ingest, is stored bounded: at
+most 64 entries in any one map or list, 512 values in all, and 16 KiB of JSON
+(`:triage` `data_max_entries`, `data_max_elements`, `data_max_bytes`), with
+strings cut to 4096 bytes. The rest is dropped, keeping a map's keys in sorted
+order, and counted under a `"_truncated"` key in the stored data. Stored
+signals are not yet pruned, so these caps are what bounds each row.
+
 Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
 which kind of probe runs their treatment, by its certificate, not by the
 remedies its `Hello` lists: `executor: :patient` (the default; the patient's

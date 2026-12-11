@@ -55,7 +55,7 @@ defmodule Healer.Ingest.Alertmanager do
         data: %{
           "labels" => short(Map.drop(labels, ["heals_patient", "heals_kind", "heals_subject"])),
           "annotations" => short(Map.get(alert, "annotations", %{})),
-          "alertmanager_fingerprint" => alert["fingerprint"]
+          "alertmanager_fingerprint" => fingerprint(alert)
         }
       })
     end
@@ -88,9 +88,13 @@ defmodule Healer.Ingest.Alertmanager do
 
   # Stable across re-sends of the same firing alert.
   defp id(alert, labels) do
-    base = alert["fingerprint"] || :erlang.phash2(labels) |> Integer.to_string()
+    base = fingerprint(alert) || :erlang.phash2(labels) |> Integer.to_string()
     "am-" <> base <> "-" <> to_string(alert["startsAt"])
   end
+
+  # Alertmanager's fingerprint is a string; anything else is ignored.
+  defp fingerprint(%{"fingerprint" => fp}) when is_binary(fp), do: fp
+  defp fingerprint(_alert), do: nil
 
   defp short(map) when is_map(map) do
     for {k, v} <- map,

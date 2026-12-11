@@ -529,4 +529,146 @@ defmodule Healer.TriageTest do
                )
     end
   end
+
+  describe "how much of a signal's data is stored" do
+    alias HealCore.Signal
+    alias Healer.Incidents.SignalEvent
+    import Ecto.Query
+
+    defp stored(p), do: Repo.all(from e in SignalEvent, where: e.patient == ^p, select: e.data)
+
+    defp bounded!(data) do
+      assert byte_size(Jason.encode!(data)) <= 16_384
+      assert count(Map.delete(data, "_truncated")) <= 512
+      data
+    end
+
+    defp count(%{} = m), do: Enum.reduce(m, 0, fn {_, v}, n -> n + 1 + count(v) end)
+    defp count(l) when is_list(l), do: Enum.reduce(l, 0, &(&2 + 1 + count(&1)))
+    defp count(_), do: 0
+
+    defp wide(n), do: Map.new(1..n, &{"k" <> String.pad_leading("#{&1}", 5, "0"), "v"})
+
+    test "small data is stored as sent, with no marker", %{patient: p} do
+      data = %{"a" => [1, 2, %{"b" => "c"}], "d" => true}
+      {:ok, s} = Triage.normalize(signal(p, %{data: data}))
+      assert s.data == data
+    end
+
+    test "a map keeps its first 64 keys in sorted order, and says what it dropped", %{patient: p} do
+      {:ok, s} = Triage.normalize(signal(p, %{data: wide(1_000)}))
+      kept = Map.delete(s.data, "_truncated")
+      assert map_size(kept) == 64
+
+      assert Enum.sort(Map.keys(kept)) ==
+               wide(1_000) |> Map.keys() |> Enum.sort() |> Enum.take(64)
+
+      assert %{"entries" => 936, "limits" => %{"entries" => 64}} = s.data["_truncated"]
+      bounded!(s.data)
+    end
+
+    test "lists keep their first 64 items, and all of data at most 512 values", %{patient: p} do
+      data = Map.new(1..64, &{"l#{&1}", Enum.to_list(1..1_000)})
+      {:ok, s} = Triage.normalize(signal(p, %{data: data}))
+      assert s.data["l1"] == Enum.to_list(1..64)
+      assert s.data["_truncated"]["elements"] > 0 and s.data["_truncated"]["entries"] > 0
+      bounded!(s.data)
+    end
+
+    test "the encoded data stays under 16 KiB, whatever the strings", %{patient: p} do
+      data = Map.new(1..64, &{"s#{&1}", String.duplicate("x", 4_096)})
+      {:ok, s} = Triage.normalize(signal(p, %{data: data}))
+      assert map_size(s.data) > 2 and s.data["_truncated"]["bytes"] > 0
+      bounded!(s.data)
+    end
+
+    test "the cut is the same for the same data, and the fingerprint ignores it", %{patient: p} do
+      big = signal(p, %{data: wide(5_000)})
+      small = signal(p, %{data: %{}})
+      {:ok, a} = Triage.normalize(big)
+      {:ok, b} = Triage.normalize(%{big | data: big.data |> Enum.shuffle() |> Map.new()})
+      assert a.data == b.data
+      assert Signal.fingerprint(a) == Signal.fingerprint(small)
+
+      {:ok, id} = Triage.ingest(big)
+      assert {:ok, ^id} = Triage.ingest(small)
+    end
+
+    test "a sender can't forge the marker", %{patient: p} do
+      {:ok, s} = Triage.normalize(signal(p, %{data: %{"_truncated" => "no", "a" => 1}}))
+      assert s.data == %{"a" => 1}
+    end
+
+    test "over the probe link", %{patient: p} do
+      alias Healer.ProbeLink.Session
+      alias Heals.V1
+
+      {:cont, _, s} =
+        Session.handle(
+          %V1.ProbeMessage{
+            body:
+              {:hello,
+               %V1.Hello{
+                 probe_nonce: :crypto.strong_rand_bytes(16),
+                 patient: p,
+                 protocol_version: HealProtocol.version()
+               }}
+          },
+          Session.new()
+        )
+
+      data = %{"many" => wide(2_000), "long" => List.duplicate(String.duplicate("y", 4_000), 200)}
+      wire = HealProtocol.Convert.signal_to_wire(signal(p, %{data: data}))
+
+      {:cont, [], s} =
+        Session.handle(%V1.ProbeMessage{body: {:signals, %V1.SignalBatch{signals: [wire]}}}, s)
+
+      assert s.accepted == 1
+      Session.close(s)
+      assert [stored] = stored(p)
+      assert bounded!(stored)["_truncated"]["entries"] > 0
+    end
+
+    test "over HTTP ingest: Alertmanager labels and OTLP attributes", %{patient: p} do
+      post = fn path, body ->
+        Plug.Test.conn(:post, path, Jason.encode!(body))
+        |> Map.put(:host, "localhost")
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Router.call([])
+      end
+
+      labels =
+        Map.new(1..2_000, &{"l#{&1}", String.duplicate("v", 200)})
+        |> Map.merge(%{"alertname" => "Wide", "heals_patient" => p})
+
+      alert = %{
+        "status" => "firing",
+        "labels" => labels,
+        "annotations" => Map.new(1..2_000, &{"a#{&1}", "x"}),
+        "startsAt" => "2026-12-10T12:00:00Z",
+        "fingerprint" => Enum.to_list(1..5_000)
+      }
+
+      conn = post.("/ingest/alertmanager", %{"alerts" => [alert]})
+      assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
+
+      res = %{"attributes" => [%{"key" => "service.name", "value" => %{"stringValue" => p}}]}
+
+      log = %{
+        "severityNumber" => 17,
+        "severityText" => Map.new(1..2_000, &{"t#{&1}", String.duplicate("s", 100)}),
+        "traceId" => List.duplicate(String.duplicate("t", 1_000), 2_000)
+      }
+
+      conn =
+        post.("/v1/logs", %{
+          "resourceLogs" => [%{"resource" => res, "scopeLogs" => [%{"logRecords" => [log]}]}]
+        })
+
+      assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
+
+      assert [_, _] = rows = stored(p)
+      for d <- rows, do: assert(bounded!(d)["_truncated"])
+    end
+  end
 end
