@@ -16,8 +16,12 @@ defmodule Healer.ProbeLink.Session do
       `signals_burst` (config `:probe_link`), across all its sessions; a new
       or reconnected stream doesn't get a fresh burst. Signals past that are
       rejected in the `BatchAck` and never stored.
-    * A sender has at most `max_sessions_per_patient` sessions open for one
-      patient (default 64); a Hello past that is refused.
+    * A sender has at most `max_sessions_per_sender` sessions open, for all
+      its patients together (default 1000); a Hello past that is refused.
+    * A Hello is bounded before anything in it is kept: at most #{64}
+      remedies of at most #{16_384} bytes each, at most #{64} queries, and
+      names (patient, probe kind and version, queries) of at most #{255}
+      bytes. A larger one is refused (`hello_too_large`).
     * The Hello carries a 16-byte `probe_nonce`, fresh for each connection.
       The session id is its lowercase hex, a ".", and 16 random bytes in hex,
       so a session id, and every step signed for it, belongs to this one
@@ -143,12 +147,13 @@ defmodule Healer.ProbeLink.Session do
              "not_authorized",
              "this probe's certificate does not allow patient #{inspect(h.patient)}"
            ),
+         :ok <- bounded(h),
          principal = principal(s.identity, h.patient),
          :ok <-
            check(
-             sessions(h.patient, principal) < max_sessions(),
+             sessions(principal) < max_sessions(),
              "too_many_sessions",
-             "this probe already has #{max_sessions()} sessions for patient #{inspect(h.patient)}"
+             "this probe already has #{max_sessions()} sessions open"
            ),
          {:ok, remedies} <- remedies(h.remedies) do
       cfg = Application.fetch_env!(:healer, :triage)
@@ -199,15 +204,34 @@ defmodule Healer.ProbeLink.Session do
   def principal({:probe, id}, _patient), do: "probe:" <> id
   def principal(_identity, patient), do: "patient:" <> patient
 
-  # Sessions this sender already has for the patient (replicas each have one).
-  defp sessions(patient, principal) do
-    Healer.SessionRegistry
-    |> Registry.lookup(patient)
-    |> Enum.count(fn {_pid, meta} -> meta[:principal] == principal end)
+  # Sessions this sender already has, for any patient (replicas each have one).
+  defp sessions(principal) do
+    Registry.count_select(Healer.SessionRegistry, [
+      {{:_, :_, :"$1"}, [{:==, {:map_get, :principal, :"$1"}, principal}], [true]}
+    ])
   end
 
   defp max_sessions,
-    do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_patient, 64)
+    do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_sender, 1000)
+
+  @max_remedies 64
+  @max_remedy_bytes 16_384
+  @max_queries 64
+  @max_name 255
+
+  # What a Hello may make the healer keep for the session's lifetime.
+  defp bounded(h) do
+    names = [h.patient, h.probe_kind, h.probe_version | h.queries]
+
+    check(
+      length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries and
+        Enum.all?(names, &(byte_size(&1) <= @max_name)) and
+        Enum.all?(h.remedies, &(byte_size(V1.RemedyDescriptor.encode(&1)) <= @max_remedy_bytes)),
+      "hello_too_large",
+      "a Hello may carry #{@max_remedies} remedies of #{@max_remedy_bytes} bytes, " <>
+        "#{@max_queries} queries, and names of #{@max_name} bytes"
+    )
+  end
 
   @doc """
   The session id for a probe nonce: its lowercase hex, ".", and 16 random

@@ -152,9 +152,18 @@ defmodule Healer.ProbeLink.SessionTest do
     assert length(Incidents.for_patient(p)) == 3
   end
 
-  test "a sender has at most max_sessions_per_patient sessions for a patient", %{patient: p} do
+  test "a sender has at most max_sessions_per_sender sessions, for all its patients",
+       %{patient: p} do
     cfg = Application.fetch_env!(:healer, :probe_link)
-    Application.put_env(:healer, :probe_link, Keyword.put(cfg, :max_sessions_per_patient, 2))
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      cfg
+      |> Keyword.put(:max_sessions_per_sender, 2)
+      |> Keyword.put(:multi_patient_probes, %{"k8s" => :any})
+    )
+
     on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
 
     one = ready(p)
@@ -167,6 +176,50 @@ defmodule Healer.ProbeLink.SessionTest do
     Session.close(one)
     assert %{state: :ready} = ready(p)
     Session.close(two)
+
+    # A multi-patient probe counts its sessions for every patient together.
+    k8s = Session.new(nil, {:probe, "k8s"})
+    {:cont, _, a} = Session.handle(hello("#{p}-a"), k8s)
+    {:cont, _, b} = Session.handle(hello("#{p}-b"), k8s)
+
+    assert {:halt, [%{body: {:refusal, %{reason: "too_many_sessions"}}}], _} =
+             Session.handle(hello("#{p}-c"), k8s)
+
+    Enum.each([a, b], &Session.close/1)
+  end
+
+  test "a Hello is bounded before anything in it is kept", %{patient: p} do
+    {:ok, d} = Remedy.descriptor(RestartChild)
+    wire = Convert.descriptor_to_wire(d)
+    big = %{wire | description: String.duplicate("x", 20_000)}
+
+    for overrides <- [
+          %{remedies: List.duplicate(wire, 65)},
+          %{remedies: [big]},
+          %{queries: Enum.map(1..65, &"q#{&1}")},
+          %{queries: [String.duplicate("q", 256)]},
+          %{probe_kind: String.duplicate("k", 256)},
+          %{probe_version: String.duplicate("v", 256)}
+        ] do
+      assert {:halt, [%{body: {:refusal, %{reason: "hello_too_large"}}}], _} =
+               Session.handle(hello(p, overrides), Session.new())
+    end
+
+    assert {:halt, [%{body: {:refusal, %{reason: "hello_too_large"}}}], _} =
+             Session.handle(hello(String.duplicate("p", 256)), Session.new())
+
+    assert Registry.lookup(Healer.SessionRegistry, p) == []
+
+    # At the bounds it is welcome.
+    at_bounds = %{remedies: List.duplicate(wire, 64), queries: Enum.map(1..64, &"q#{&1}")}
+
+    assert {:cont, [%{body: {:welcome, _}}], s} =
+             Session.handle(hello(p, at_bounds), Session.new())
+
+    Session.close(s)
+
+    # And no probe-link message may be larger than 2 MiB (grpc's default is 2 GiB).
+    assert Application.fetch_env!(:grpc, :max_message_length) <= 2 * 1024 * 1024
   end
 
   test "a multi-patient probe is one sender for triage's per-sender cap", %{patient: p} do

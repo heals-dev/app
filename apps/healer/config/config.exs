@@ -16,6 +16,11 @@ if config_env() in [:dev, :test] do
     database: "heals_#{config_env()}"
 end
 
+# The largest gRPC message the probe link takes or sends (grpc's default is
+# 2 GiB): probes send batches of at most 1 MiB, and a Hello is bounded far
+# below this (Healer.ProbeLink.Session).
+config :grpc, max_message_length: 2 * 1024 * 1024
+
 config :healer, :probe_link,
   # With tls, every probe needs a client certificate (spiffe://heals.dev/patient/<name>
   # or /probe/<id>). Without tls, nothing proves who a probe is: any local process
@@ -37,9 +42,10 @@ config :healer, :probe_link,
   # are rejected in the BatchAck and never stored.
   signals_per_second: 200,
   signals_burst: 1000,
-  # Sessions one sender may have open for one patient (replicas each have one);
-  # a Hello past it is refused.
-  max_sessions_per_patient: 64,
+  # Sessions one sender may have open, for all its patients together (replicas
+  # each have one; a multi-patient probe has one per patient); a Hello past it
+  # is refused.
+  max_sessions_per_sender: 1000,
   start: config_env() != :test
 
 config :healer, :http_ingest,

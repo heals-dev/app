@@ -138,9 +138,10 @@ most `signals_per_second` (200) signals from one sender, in bursts up to
 `signals_burst` (1000), across all its sessions, so reconnecting doesn't
 refill the bucket (a multi-patient probe's certificate is one sender; any other
 probe is its patient, shared by its replicas); the rest are rejected in the
-`BatchAck`, never stored. A sender may have at most `max_sessions_per_patient`
-(64) sessions open for one patient; a `Hello` past that is refused
-(`too_many_sessions`).
+`BatchAck`, never stored. A sender may have at most `max_sessions_per_sender`
+(1000) sessions open, for all its patients together; a `Hello` past that is
+refused (`too_many_sessions`). A `Hello` may carry at most 64 remedies of
+16 KiB each, 64 queries, and names of 255 bytes (`hello_too_large`).
 
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was
