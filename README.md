@@ -142,7 +142,10 @@ probe is its patient, shared by its replicas); the rest are rejected in the
 `BatchAck`, never stored. A sender may have at most `max_sessions_per_sender`
 (1000) sessions open, for all its patients together; a `Hello` past that is
 refused (`too_many_sessions`). A `Hello` may carry at most 64 remedies of
-16 KiB each, 64 queries, and names of 255 bytes (`hello_too_large`).
+16 KiB each, 64 queries, names of 255 bytes, and 64 KiB of remedies and
+names in all (`hello_too_large`). The `Hello` data one sender's sessions keep
+together is at most `max_hello_bytes_per_sender` (16 MiB); a `Hello` past that
+is refused (`hello_budget_exceeded`).
 
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was

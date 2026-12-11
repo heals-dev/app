@@ -19,9 +19,14 @@ defmodule Healer.ProbeLink.Session do
     * A sender has at most `max_sessions_per_sender` sessions open, for all
       its patients together (default 1000); a Hello past that is refused.
     * A Hello is bounded before anything in it is kept: at most #{64}
-      remedies of at most #{16_384} bytes each, at most #{64} queries, and
+      remedies of at most #{16_384} bytes each, at most #{64} queries,
       names (patient, probe kind and version, queries) of at most #{255}
-      bytes. A larger one is refused (`hello_too_large`).
+      bytes, and #{65_536} bytes of remedies and names in all. A larger one
+      is refused (`hello_too_large`).
+    * What a sender's Hellos keep, across all its sessions, is bounded too:
+      at most `max_hello_bytes_per_sender` bytes (default 16 MiB); a Hello
+      past that is refused (`hello_budget_exceeded`). The descriptors are kept
+      once, in `Healer.SessionRegistry`; the session keeps only the names.
     * The Hello carries a 16-byte `probe_nonce`, fresh for each connection.
       The session id is its lowercase hex, a ".", and 16 random bytes in hex,
       so a session id, and every step signed for it, belongs to this one
@@ -147,11 +152,11 @@ defmodule Healer.ProbeLink.Session do
              "not_authorized",
              "this probe's certificate does not allow patient #{inspect(h.patient)}"
            ),
-         :ok <- bounded(h),
+         {:ok, bytes} <- bounded(h),
          principal = principal(s.identity, h.patient),
          {:ok, remedies} <- remedies(h.remedies),
          id = session_id(h.probe_nonce),
-         :ok <- register(h, s, principal, remedies, id) do
+         :ok <- register(h, s, principal, remedies, id, bytes) do
       cfg = Application.fetch_env!(:healer, :triage)
 
       welcome = %V1.Welcome{
@@ -170,7 +175,7 @@ defmodule Healer.ProbeLink.Session do
            session_id: id,
            patient: h.patient,
            probe_kind: h.probe_kind,
-           remedies: remedies
+           remedies: Enum.map(remedies, & &1.name)
        }}
     else
       {:refuse, reason, detail} -> refuse(s, reason, detail)
@@ -186,12 +191,13 @@ defmodule Healer.ProbeLink.Session do
   def principal({:probe, id}, _patient), do: "probe:" <> id
   def principal(_identity, patient), do: "patient:" <> patient
 
-  # Registers the session, within the sender's session cap. Register first,
-  # then count, and take it back if over: a check before registering would let
-  # concurrent Hellos all see room and all register. This way the last of any
-  # over-cap group to register always sees the whole group, so the cap holds;
-  # at worst a racing Hello is refused when there was room, and retries.
-  defp register(h, s, principal, remedies, id) do
+  # Registers the session, within the sender's session cap and Hello byte
+  # budget. Register first, then count, and take it back if over: a check
+  # before registering would let concurrent Hellos all see room and all
+  # register. This way the last of any over-cap group to register always sees
+  # the whole group, so the caps hold; at worst a racing Hello is refused when
+  # there was room, and retries.
+  defp register(h, s, principal, remedies, id, bytes) do
     {:ok, _} =
       Registry.register(Healer.SessionRegistry, h.patient, %{
         session_id: id,
@@ -202,45 +208,81 @@ defmodule Healer.ProbeLink.Session do
         descriptors: remedies,
         queries: h.queries,
         stream: s.stream,
+        hello_bytes: bytes,
         connected_at: DateTime.utc_now()
       })
 
-    if sessions(principal) <= max_sessions() do
-      :ok
-    else
-      Registry.unregister_match(Healer.SessionRegistry, h.patient, %{session_id: id})
+    {count, held} = held(principal)
 
-      {:refuse, "too_many_sessions", "this probe already has #{max_sessions()} sessions open"}
+    cond do
+      count > max_sessions() ->
+        unregister(h.patient, id)
+        {:refuse, "too_many_sessions", "this probe already has #{max_sessions()} sessions open"}
+
+      held > max_hello_bytes() ->
+        unregister(h.patient, id)
+
+        {:refuse, "hello_budget_exceeded",
+         "this probe's sessions already hold #{max_hello_bytes()} bytes of Hello data"}
+
+      true ->
+        :ok
     end
   end
 
-  # Sessions this sender has, for any patient (replicas each have one).
-  defp sessions(principal) do
-    Registry.count_select(Healer.SessionRegistry, [
-      {{:_, :_, :"$1"}, [{:==, {:map_get, :principal, :"$1"}, principal}], [true]}
+  defp unregister(patient, id),
+    do: Registry.unregister_match(Healer.SessionRegistry, patient, %{session_id: id})
+
+  # Sessions this sender has, for any patient (replicas each have one), and
+  # the Hello bytes they hold.
+  defp held(principal) do
+    Healer.SessionRegistry
+    |> Registry.select([
+      {{:_, :_, :"$1"}, [{:==, {:map_get, :principal, :"$1"}, principal}],
+       [{:map_get, :hello_bytes, :"$1"}]}
     ])
+    |> Enum.reduce({0, 0}, fn bytes, {n, sum} -> {n + 1, sum + bytes} end)
   end
 
   defp max_sessions,
     do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_sender, 1000)
 
+  defp max_hello_bytes,
+    do:
+      Keyword.get(
+        Application.fetch_env!(:healer, :probe_link),
+        :max_hello_bytes_per_sender,
+        16 * 1024 * 1024
+      )
+
   @max_remedies 64
   @max_remedy_bytes 16_384
   @max_queries 64
   @max_name 255
+  @max_hello_bytes 65_536
 
-  # What a Hello may make the healer keep for the session's lifetime.
+  # What a Hello may make the healer keep for the session's lifetime: within
+  # the bounds, its size (remedies and names), else a refusal.
   defp bounded(h) do
     names = [h.patient, h.probe_kind, h.probe_version | h.queries]
+    counts_ok = length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries
+    sizes = if counts_ok, do: Enum.map(h.remedies, &byte_size(V1.RemedyDescriptor.encode(&1)))
+    total = if counts_ok, do: Enum.sum(sizes) + Enum.sum(Enum.map(names, &byte_size/1))
 
-    check(
-      length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries and
-        Enum.all?(names, &(byte_size(&1) <= @max_name)) and
-        Enum.all?(h.remedies, &(byte_size(V1.RemedyDescriptor.encode(&1)) <= @max_remedy_bytes)),
-      "hello_too_large",
-      "a Hello may carry #{@max_remedies} remedies of #{@max_remedy_bytes} bytes, " <>
-        "#{@max_queries} queries, and names of #{@max_name} bytes"
-    )
+    ok? =
+      counts_ok and Enum.all?(names, &(byte_size(&1) <= @max_name)) and
+        Enum.all?(sizes, &(&1 <= @max_remedy_bytes)) and total <= @max_hello_bytes
+
+    case check(
+           ok?,
+           "hello_too_large",
+           "a Hello may carry #{@max_remedies} remedies of #{@max_remedy_bytes} bytes, " <>
+             "#{@max_queries} queries, names of #{@max_name} bytes, " <>
+             "and #{@max_hello_bytes} bytes in all"
+         ) do
+      :ok -> {:ok, total}
+      refusal -> refusal
+    end
   end
 
   @doc """

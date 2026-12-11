@@ -46,6 +46,10 @@ config :healer, :probe_link,
   # each have one; a multi-patient probe has one per patient); a Hello past it
   # is refused.
   max_sessions_per_sender: 1000,
+  # Bytes of Hello data (remedy descriptors and names) one sender's sessions
+  # may keep together; a Hello past it is refused. One Hello is at most 64 KiB
+  # (Healer.ProbeLink.Session).
+  max_hello_bytes_per_sender: 16 * 1024 * 1024,
   start: config_env() != :test
 
 config :healer, :http_ingest,

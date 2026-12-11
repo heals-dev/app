@@ -56,7 +56,11 @@ defmodule Healer.ProbeLink.SessionTest do
     assert w.max_batch_size == 500
     assert w.heartbeat_seconds == 15
     assert w.protocol_version == HealProtocol.version()
-    assert [%{name: "restart_child"}] = s.remedies
+    # The session keeps the names; the descriptors are kept once, in the registry.
+    assert s.remedies == ["restart_child"]
+
+    assert [{_, %{descriptors: [%{name: "restart_child"}]}}] =
+             Registry.lookup(Healer.SessionRegistry, p)
 
     assert [{_, %{probe_kind: "beam", remedies: ["restart_child"]}}] =
              Registry.lookup(Healer.SessionRegistry, p)
@@ -188,6 +192,42 @@ defmodule Healer.ProbeLink.SessionTest do
     Enum.each([a, b], &Session.close/1)
   end
 
+  test "a sender's sessions keep at most max_hello_bytes_per_sender of Hello data",
+       %{patient: p} do
+    {:ok, d} = Remedy.descriptor(RestartChild)
+    wire = Convert.descriptor_to_wire(d)
+    # About 40 KiB each: two fit in a 100 KB budget, a third doesn't.
+    full = %{remedies: List.duplicate(%{wire | description: String.duplicate("x", 600)}, 64)}
+
+    cfg = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      cfg
+      |> Keyword.put(:max_hello_bytes_per_sender, 100_000)
+      |> Keyword.put(:multi_patient_probes, %{"k8s" => :any})
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    k8s = Session.new(nil, {:probe, "k8s"})
+    {:cont, [%{body: {:welcome, _}}], a} = Session.handle(hello("#{p}-a", full), k8s)
+    {:cont, [%{body: {:welcome, _}}], b} = Session.handle(hello("#{p}-b", full), k8s)
+
+    assert {:halt, [%{body: {:refusal, %{reason: "hello_budget_exceeded"}}}], _} =
+             Session.handle(hello("#{p}-c", full), k8s)
+
+    assert Registry.lookup(Healer.SessionRegistry, "#{p}-c") == []
+
+    # Small Hellos still fit; closing a session frees its share.
+    {:cont, [%{body: {:welcome, _}}], c} = Session.handle(hello("#{p}-c"), k8s)
+    Session.close(a)
+    {:cont, [%{body: {:welcome, _}}], d} = Session.handle(hello("#{p}-d", full), k8s)
+
+    Enum.each([b, c, d], &Session.close/1)
+  end
+
   test "concurrent Hellos can't overrun max_sessions_per_sender", %{patient: p} do
     cfg = Application.fetch_env!(:healer, :probe_link)
     Application.put_env(:healer, :probe_link, Keyword.put(cfg, :max_sessions_per_sender, 2))
@@ -241,10 +281,13 @@ defmodule Healer.ProbeLink.SessionTest do
     {:ok, d} = Remedy.descriptor(RestartChild)
     wire = Convert.descriptor_to_wire(d)
     big = %{wire | description: String.duplicate("x", 20_000)}
+    # Each under the per-remedy bound, 64 of them over 64 KiB in all.
+    wide = %{wire | description: String.duplicate("x", 1_100)}
 
     for overrides <- [
           %{remedies: List.duplicate(wire, 65)},
           %{remedies: [big]},
+          %{remedies: List.duplicate(wide, 64)},
           %{queries: Enum.map(1..65, &"q#{&1}")},
           %{queries: [String.duplicate("q", 256)]},
           %{probe_kind: String.duplicate("k", 256)},
