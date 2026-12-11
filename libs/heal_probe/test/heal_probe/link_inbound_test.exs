@@ -1,0 +1,196 @@
+defmodule HealProbe.LinkInboundTest do
+  @moduledoc """
+  What the healer sends below the link's reader: each message is checked on
+  the wire before it is decoded, and what is decoded but not yet taken is
+  bounded. Against grpc's own stream response process, and end to end against
+  a fake healer.
+  """
+  use ExUnit.Case, async: false
+
+  alias GRPC.Client.Adapters.Mint.StreamResponseProcess
+  alias HealProbe.Link
+  alias HealProbe.Link.Inbound
+  alias Heals.V1
+
+  @moduletag :capture_log
+  @port 17_544
+
+  # Sends `{:raw, bytes}` as they are, anything else as protobuf.
+  defmodule RawCodec do
+    @moduledoc false
+    alias GRPC.Codec.Proto
+    def name, do: "proto"
+    def encode(msg, opts \\ [])
+    def encode({:raw, bin}, _opts), do: bin
+    def encode(msg, opts), do: Proto.encode(msg, opts)
+    def decode(bin, mod), do: Proto.decode(bin, mod)
+  end
+
+  # A healer that tells the test about each Hello, then sends what the test
+  # asks it to.
+  defmodule FakeHealer do
+    @moduledoc false
+    use GRPC.Server, service: Heals.V1.ProbeLink.Service, codecs: [RawCodec]
+
+    def connect(requests, stream) do
+      test = :persistent_term.get({__MODULE__, :test})
+
+      Enum.each(requests, fn
+        %V1.ProbeMessage{body: {:hello, hello}} ->
+          send(test, {:hello, self(), hello})
+          serve(stream)
+
+        _ ->
+          :ok
+      end)
+    end
+
+    defp serve(stream) do
+      receive do
+        {:send, replies} ->
+          Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
+          serve(stream)
+      end
+    end
+  end
+
+  defp frame(bin), do: <<0, byte_size(bin)::32>> <> bin
+
+  defp heartbeat,
+    do: V1.HealerMessage.encode(%V1.HealerMessage{body: {:heartbeat, %V1.Heartbeat{}}})
+
+  defp response_process do
+    stream = %{response_mod: V1.HealerMessage, codec: Inbound, accepted_compressors: []}
+    {:ok, pid} = GenServer.start(StreamResponseProcess, {stream, false})
+    ref = Process.monitor(pid)
+    {pid, ref}
+  end
+
+  describe "in grpc's stream response process" do
+    test "a message that repeats a singular field stops it undecoded" do
+      {pid, ref} = response_process()
+      welcome = V1.HealerMessage.encode(%V1.HealerMessage{body: {:welcome, %V1.Welcome{}}})
+
+      assert {:error, {:shutdown, {:misbehaving_peer, why}}} =
+               StreamResponseProcess.consume(pid, :data, frame(welcome <> welcome))
+
+      assert why =~ "repeats a singular field (1)"
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:misbehaving_peer, _}}}
+    end
+
+    test "at most 64 messages wait to be taken; a taken one makes room" do
+      {pid, ref} = response_process()
+
+      for _ <- 1..64,
+          do: assert(:ok = StreamResponseProcess.consume(pid, :data, frame(heartbeat())))
+
+      # Taking (and releasing) one makes room for one more.
+      [{:ok, %Inbound{message: %V1.HealerMessage{body: {:heartbeat, _}}} = first}] =
+        pid |> StreamResponseProcess.build_stream(false) |> Enum.take(1)
+
+      Inbound.release(first)
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(heartbeat()))
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :inbound_backlog}}} =
+               StreamResponseProcess.consume(pid, :data, frame(heartbeat()))
+
+      assert_receive {:DOWN, ^ref, :process, ^pid,
+                      {:shutdown, {:misbehaving_peer, :inbound_backlog}}}
+    end
+
+    test "at most 8 MiB wait to be taken" do
+      {pid, ref} = response_process()
+
+      big = fn n ->
+        V1.HealerMessage.encode(%V1.HealerMessage{
+          body: {:refusal, %V1.Refusal{detail: String.duplicate("x", n)}}
+        })
+      end
+
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :inbound_backlog}}} =
+               StreamResponseProcess.consume(pid, :data, frame(big.(400_000)))
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    end
+
+    test "bytes that aren't protobuf stop it" do
+      {pid, _ref} = response_process()
+
+      assert {:error, {:shutdown, {:misbehaving_peer, "invalid protobuf"}}} =
+               StreamResponseProcess.consume(pid, :data, frame(<<0x0A, 5>>))
+    end
+  end
+
+  describe "against a healer" do
+    setup do
+      :persistent_term.put({FakeHealer, :test}, self())
+
+      start_supervised!(
+        {GRPC.Server.Supervisor,
+         servers: [FakeHealer],
+         port: @port,
+         start_server: true,
+         adapter_opts: [ip: {127, 0, 0, 1}]}
+      )
+
+      start_supervised!(
+        {Link, patient: "p", healer: "127.0.0.1:#{@port}", insecure_loopback: true}
+      )
+
+      assert_receive {:hello, healer, hello}, 5_000
+      welcome = %V1.Welcome{session_id: Base.encode16(hello.probe_nonce, case: :lower) <> ".x"}
+      %{healer: healer, welcome: welcome}
+    end
+
+    test "a Welcome repeated in one message is never decoded: the link reconnects", %{
+      healer: healer,
+      welcome: welcome
+    } do
+      once = V1.HealerMessage.encode(%V1.HealerMessage{body: {:welcome, welcome}})
+      send(healer, {:send, [{:raw, once <> once}]})
+
+      # The link dials again; it never became ready on that Welcome.
+      assert_receive {:hello, _healer, _hello}, 5_000
+      refute Link.status().status == :ready
+    end
+
+    test "a healer that floods a stalled link is cut off", %{healer: healer, welcome: welcome} do
+      test = self()
+      handler = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:grpc, :client, :mint, :stream_response, :dead],
+        fn _event, _measures, meta, _ -> send(test, {:dead, meta.reason}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      send(healer, {:send, [%V1.HealerMessage{body: {:welcome, welcome}}]})
+      wait_until(fn -> Link.status().status == :ready end)
+
+      # The link takes nothing while suspended; the healer sends on.
+      :sys.suspend(Link)
+      beat = %V1.HealerMessage{body: {:heartbeat, %V1.Heartbeat{}}}
+      send(healer, {:send, List.duplicate(beat, 200)})
+
+      assert_receive {:dead, {:shutdown, {:misbehaving_peer, :inbound_backlog}}}, 5_000
+      :sys.resume(Link)
+
+      # And it reconnects.
+      assert_receive {:hello, _healer, _hello}, 5_000
+    end
+  end
+
+  defp wait_until(f, tries \\ 100) do
+    cond do
+      f.() -> :ok
+      tries == 0 -> flunk("condition never held")
+      true -> Process.sleep(20) && wait_until(f, tries - 1)
+    end
+  end
+end

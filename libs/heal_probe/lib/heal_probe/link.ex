@@ -45,12 +45,20 @@ defmodule HealProbe.Link do
   reading too. A link that takes longer than that, or a healer that sends more
   than #{1200} messages a minute, is a misbehaving peer: the connection is
   closed and reconnected, which drops whatever it had buffered.
+
+  Below the reader, grpc decodes and queues the healer's messages as they
+  arrive. `HealProbe.Link.Inbound`, the stream's codec, checks each one on the
+  wire before it is decoded (a repeated singular message field, which the
+  decoder would merge in quadratic time, is refused) and bounds that queue
+  (#{64} messages, #{8} MiB): past either, the stream is reset and the link
+  reconnects.
   """
   use GenServer
 
   require Logger
 
   alias HealProbe.Clean
+  alias HealProbe.Link.Inbound
   alias HealProtocol.Convert
   alias Heals.V1
 
@@ -385,6 +393,20 @@ defmodule HealProbe.Link do
   # A tick from an older session's timer, or while disconnected: dropped.
   def handle_info({:heartbeat, _tag}, s), do: {:noreply, s}
 
+  # The stream's response process refused what the healer sent
+  # (`HealProbe.Link.Inbound`): grpc has reset the stream.
+  def handle_info({:EXIT, pid, {:shutdown, {:misbehaving_peer, why}}}, s) do
+    if pid == response_pid(s.stream) do
+      Logger.warning(
+        "heal_probe: healer #{s.addr} misbehaved (#{Clean.quoted(why)}); reconnecting"
+      )
+
+      {:noreply, s |> disconnect() |> retry()}
+    else
+      {:noreply, s}
+    end
+  end
+
   def handle_info({:DOWN, _ref, :process, pid, _reason}, %{reader: pid} = s) do
     {:noreply, s |> disconnect() |> retry()}
   end
@@ -400,6 +422,9 @@ defmodule HealProbe.Link do
     disconnect(s)
     :ok
   end
+
+  defp response_pid(%GRPC.Client.Stream{payload: %{stream_response_pid: pid}}), do: pid
+  defp response_pid(_stream), do: nil
 
   defp schedule_heartbeat(s, tag, ms),
     do: %{
@@ -525,7 +550,7 @@ defmodule HealProbe.Link do
       queries: HealProbe.Queries.names()
     }
 
-    stream = V1.ProbeLink.Stub.connect(channel)
+    stream = V1.ProbeLink.Stub.connect(channel, codec: HealProbe.Link.Inbound)
     {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
   rescue
     e -> {:error, e}
@@ -560,6 +585,12 @@ defmodule HealProbe.Link do
 
     {_start, _n} =
       Enum.reduce(replies, {System.monotonic_time(:millisecond), 0}, fn
+        {:ok, %Inbound{message: %V1.HealerMessage{body: body}} = inbound}, window ->
+          window = count_inbound(window, limit)
+          hand_over(link, body, timeout)
+          Inbound.release(inbound)
+          window
+
         {:ok, %V1.HealerMessage{body: body}}, window ->
           window = count_inbound(window, limit)
           hand_over(link, body, timeout)
