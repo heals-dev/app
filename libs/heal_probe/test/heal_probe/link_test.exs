@@ -261,8 +261,11 @@ defmodule HealProbe.LinkTest do
 
     on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
 
+    # Signed before the probe starts, so issued a little ahead: a step issued
+    # before the probe's nonce store started is refused (no replay after a
+    # restart), and up to 30 s in the future is allowed.
     step = fn index, remedy, params ->
-      now = DateTime.utc_now()
+      now = DateTime.add(DateTime.utc_now(), 5)
 
       %V1.TreatmentStep{
         treatment_id: "t-link",

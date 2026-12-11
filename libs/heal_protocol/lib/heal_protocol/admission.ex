@@ -15,9 +15,10 @@ defmodule HealProtocol.Admission do
     * `:patient`: this probe's patient name (string)
     * `:now`: the current time (`DateTime`)
     * `:store_started_at` (optional): when the probe's nonce store was
-      created (`DateTime`). A step issued before it, less the skew, is
-      `:expired`: the store can't know whether that step already ran, for
-      example before a restart. Every probe passes it.
+      created (`DateTime`). A step issued before it is `:expired`: the store
+      can't know whether that step already ran, for example before a
+      restart. No skew applies here, so a restart soon after a step was
+      issued can't readmit it. Every probe passes it.
     * `:seen_nonce?`: `(nonce -> boolean)`, true if already used
     * `:registered?`: `(remedy_name -> boolean)`
     * `:kill_switch?`: boolean
@@ -32,7 +33,7 @@ defmodule HealProtocol.Admission do
   A step is `:expired` when it expired more than the skew (30 s) ago, was
   issued more than the skew in the future, is valid for longer than
   300 s (`max_lifetime_seconds/0`), or was issued before the nonce store
-  started (less the skew). Together these mean every step that can be
+  started. Together these mean every step that can be
   admitted was issued while the current in-memory nonce store was running,
   so a restart can't readmit a step that already ran.
   """
@@ -119,8 +120,7 @@ defmodule HealProtocol.Admission do
 
   defp before_store?(_issued, nil), do: false
 
-  defp before_store?(issued, %DateTime{} = started),
-    do: after?(DateTime.add(started, -@skew_seconds), issued)
+  defp before_store?(issued, %DateTime{} = started), do: after?(started, issued)
 
   defp after?(a, b), do: DateTime.compare(a, b) == :gt
 
