@@ -57,6 +57,9 @@ config :healer, :probe_link,
   hello_timeout_ms: 10_000,
   idle_timeout_ms: nil,
   max_pending_per_peer: 64,
+  # How often an open stream's client certificate is checked again (expired,
+  # or on a deny list changed since it opened); it is closed if it fails.
+  recheck_ms: 60_000,
   # Elements (as the wire check counts them) of the messages one peer's
   # streams may be decoding or handling at once; a message past it ends its
   # stream undecoded (Healer.ProbeLink.Codec). One message holds at most

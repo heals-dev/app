@@ -23,7 +23,11 @@ defmodule Healer.TestPKI do
     Map.put(pki, :server, server)
   end
 
-  @doc "A client certificate whose SAN is `uri` (or none), signed by `pki`'s CA, or by another CA."
+  @doc """
+  A client certificate whose SAN is `uri` (or none), signed by `pki`'s CA, or
+  by another CA (`foreign_ca: true`); `validity:` as `X509.Certificate.new/5`
+  takes it (default a year).
+  """
   @spec client(map(), String.t(), String.t() | nil, keyword()) :: keyword()
   def client(pki, name, uri, opts \\ []) do
     sans =
@@ -44,22 +48,27 @@ defmodule Healer.TestPKI do
         pki
       end
 
-    leaf(signer, name, sans) |> Keyword.put(:cacertfile, pki.cacertfile)
+    leaf(signer, name, sans, opts[:validity]) |> Keyword.put(:cacertfile, pki.cacertfile)
   end
 
-  defp leaf(pki, name, sans) do
+  defp leaf(pki, name, sans, validity \\ nil) do
     key = X509.PrivateKey.new_ec(:secp384r1)
 
     cert =
       key
       |> X509.PublicKey.derive()
-      |> Certificate.new("/CN=#{name}", pki.ca, pki.ca_key,
-        template: :server,
-        hash: :sha384,
-        extensions: [
-          subject_alt_name: Extension.subject_alt_name(sans),
-          ext_key_usage: Extension.ext_key_usage([:serverAuth, :clientAuth])
-        ]
+      |> Certificate.new(
+        "/CN=#{name}",
+        pki.ca,
+        pki.ca_key,
+        [
+          template: :server,
+          hash: :sha384,
+          extensions: [
+            subject_alt_name: Extension.subject_alt_name(sans),
+            ext_key_usage: Extension.ext_key_usage([:serverAuth, :clientAuth])
+          ]
+        ] ++ if(validity, do: [validity: validity], else: [])
       )
 
     certfile = Path.join(pki.dir, "#{name}.crt")

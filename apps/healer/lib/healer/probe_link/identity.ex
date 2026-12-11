@@ -17,6 +17,12 @@ defmodule Healer.ProbeLink.Identity do
   still valid for the CA. An entry that isn't a SPIFFE URI or a hex serial
   stops the healer from starting, so a typo can't quietly revoke nothing.
 
+  A certificate past its notAfter is `:expired` and may report for no one
+  either. The TLS handshake checks expiry only when a connection opens, and
+  HTTP/2 keeps a connection open for new streams, so each stream checks it
+  again (`of_stream/2`), and `Healer.ProbeLink.Server` closes a stream when
+  its certificate expires (`not_after/1`) or is denied while it is open.
+
   The trust domain is `heals.dev` unless configured. Without TLS (local
   development only, bound to loopback) a probe has no identity and the patient
   in its Hello is trusted.
@@ -44,7 +50,8 @@ defmodule Healer.ProbeLink.Identity do
 
   @san {2, 5, 29, 17}
 
-  @type t :: :none | {:patient, String.t()} | {:probe, String.t()} | :unknown | :denied
+  @type t ::
+          :none | {:patient, String.t()} | {:probe, String.t()} | :unknown | :denied | :expired
 
   @doc """
   The identity behind a gRPC stream. `:none` (trust the Hello) only when the
@@ -54,29 +61,73 @@ defmodule Healer.ProbeLink.Identity do
   @spec of_stream(term(), boolean()) :: t()
   def of_stream(stream, tls? \\ false)
 
-  def of_stream(%{adapter: adapter, payload: payload}, tls?) do
+  def of_stream(stream, tls?), do: of_cert(cert(stream), tls?)
+
+  @doc "The DER client certificate of a gRPC stream, if it has one."
+  @spec cert(term()) :: binary() | nil
+  def cert(%{adapter: adapter, payload: payload}) do
     case adapter.get_cert(payload) do
-      der when is_binary(der) -> from_der(der)
-      _ -> no_cert(tls?)
+      der when is_binary(der) -> der
+      _ -> nil
     end
   end
 
-  def of_stream(_, tls?), do: no_cert(tls?)
+  def cert(_), do: nil
+
+  @doc "`of_stream/2` for the certificate `cert/1` read (nil: none)."
+  @spec of_cert(binary() | nil, boolean()) :: t()
+  def of_cert(der, _tls?) when is_binary(der), do: from_der(der)
+  def of_cert(nil, tls?), do: no_cert(tls?)
 
   defp no_cert(true), do: :unknown
   defp no_cert(false), do: :none
 
-  @doc "The identity in a DER certificate; `:unknown` if it names none."
+  @doc """
+  The identity in a DER certificate; `:unknown` if it names none, `:denied`
+  if it is on the deny list, `:expired` past its notAfter.
+  """
   @spec from_der(binary(), String.t()) :: t()
   def from_der(der, trust_domain \\ trust_domain()) do
     cert = :public_key.pkix_decode_cert(der, :otp)
     uris = uris(cert)
 
-    if denied?(cert, uris),
-      do: :denied,
-      else: Enum.find_value(uris, :unknown, &parse(&1, trust_domain))
+    cond do
+      denied?(cert, uris) -> :denied
+      expired?(cert) -> :expired
+      true -> Enum.find_value(uris, :unknown, &parse(&1, trust_domain))
+    end
   rescue
     _ -> :unknown
+  end
+
+  @doc "When a DER certificate expires (its notAfter); nil if it can't be read."
+  @spec not_after(binary()) :: DateTime.t() | nil
+  def not_after(der) do
+    der |> :public_key.pkix_decode_cert(:otp) |> cert_not_after()
+  rescue
+    _ -> nil
+  end
+
+  defp expired?(cert), do: DateTime.compare(cert_not_after(cert), DateTime.utc_now()) != :gt
+
+  defp cert_not_after(cert) do
+    otp_cert(tbsCertificate: otp_tbs(validity: {:Validity, _not_before, not_after})) = cert
+    asn1_time(not_after)
+  end
+
+  # X.509 times (RFC 5280 4.1.2.5): UTCTime YYMMDDHHMMSSZ, the year 1950-2049,
+  # or GeneralizedTime YYYYMMDDHHMMSSZ. Anything else raises (unreadable).
+  defp asn1_time({:utcTime, t}) do
+    t = to_string(t)
+    asn1_time({:generalTime, if(t < "50", do: "20", else: "19") <> t})
+  end
+
+  defp asn1_time({:generalTime, t}) do
+    <<y::binary-size(4), mo::binary-size(2), d::binary-size(2), h::binary-size(2),
+      mi::binary-size(2), s::binary-size(2), "Z">> = to_string(t)
+
+    {:ok, at, 0} = DateTime.from_iso8601("#{y}-#{mo}-#{d}T#{h}:#{mi}:#{s}Z")
+    at
   end
 
   defp denied?(cert, uris) do
@@ -137,6 +188,7 @@ defmodule Healer.ProbeLink.Identity do
 
   def allows?(:unknown, _patient), do: false
   def allows?(:denied, _patient), do: false
+  def allows?(:expired, _patient), do: false
 
   defp uris(cert) do
     otp_cert(tbsCertificate: tbs) = cert

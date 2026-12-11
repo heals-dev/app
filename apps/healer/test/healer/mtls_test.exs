@@ -4,6 +4,7 @@ defmodule Healer.MTLSTest do
 
   alias Healer.ProbeLink.{Identity, TLS}
   alias Healer.TestPKI
+  alias X509.Certificate.Validity
 
   @moduletag :capture_log
   @port 17_447
@@ -41,6 +42,27 @@ defmodule Healer.MTLSTest do
        tls: Keyword.take(client, [:certfile, :keyfile, :cacertfile]),
        flush_ms: 20}
     )
+  end
+
+  # A gRPC channel to the healer with `client`'s certificate.
+  defp channel(client) do
+    ssl =
+      [
+        certfile: client[:certfile],
+        keyfile: client[:keyfile],
+        cacertfile: client[:cacertfile],
+        verify: :verify_peer
+      ] ++
+        HealProtocol.TLS.probe_ssl_opts() ++
+        HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
+
+    {:ok, channel} =
+      GRPC.Stub.connect("localhost:#{@port}",
+        adapter: GRPC.Client.Adapters.Mint,
+        cred: GRPC.Credential.new(ssl: ssl)
+      )
+
+    channel
   end
 
   defp connected?(patient), do: Registry.lookup(Healer.SessionRegistry, patient) != []
@@ -88,6 +110,34 @@ defmodule Healer.MTLSTest do
 
       other = TestPKI.client(pki, "fine", "spiffe://heals.dev/patient/checkout")[:der]
       assert {:patient, "checkout"} = Identity.from_der(other)
+    end
+
+    test "a certificate past its notAfter is expired and may report for no one", %{pki: pki} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      gone = Validity.new(DateTime.add(now, -7200), DateTime.add(now, -60))
+      uri = "spiffe://heals.dev/patient/checkout"
+
+      der = TestPKI.client(pki, "old", uri, validity: gone)[:der]
+      assert :expired = Identity.from_der(der)
+      refute Identity.allows?(:expired, "checkout")
+      assert Identity.not_after(der) == DateTime.add(now, -60)
+
+      later = Validity.new(DateTime.add(now, -60), DateTime.add(now, 86_400))
+      der = TestPKI.client(pki, "new", uri, validity: later)[:der]
+      assert {:patient, "checkout"} = Identity.from_der(der)
+      assert Identity.not_after(der) == DateTime.add(now, 86_400)
+      assert Identity.not_after("junk") == nil
+
+      # From 2050 a notAfter is a GeneralizedTime; from 1950 to 2049 a UTCTime.
+      far = ~U[2051-02-03 04:05:06Z]
+      der = TestPKI.client(pki, "far", uri, validity: Validity.new(now, far))[:der]
+      assert Identity.not_after(der) == far
+      assert {:patient, "checkout"} = Identity.from_der(der)
+
+      old = Validity.new(~U[1990-01-01 00:00:00Z], ~U[1999-12-31 23:59:59Z])
+      der = TestPKI.client(pki, "1999", uri, validity: old)[:der]
+      assert Identity.not_after(der) == ~U[1999-12-31 23:59:59Z]
+      assert :expired = Identity.from_der(der)
     end
 
     test "the deny lists from the environment: spaces ignored, bad entries refused",
@@ -235,21 +285,7 @@ defmodule Healer.MTLSTest do
             TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}"),
             TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}")
           ] do
-        ssl =
-          [
-            certfile: client[:certfile],
-            keyfile: client[:keyfile],
-            cacertfile: client[:cacertfile],
-            verify: :verify_peer
-          ] ++
-            HealProtocol.TLS.probe_ssl_opts() ++
-            HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
-
-        {:ok, channel} =
-          GRPC.Stub.connect("localhost:#{@port}",
-            adapter: GRPC.Client.Adapters.Mint,
-            cred: GRPC.Credential.new(ssl: ssl)
-          )
+        channel = channel(client)
 
         # No Hello sent: the healer refuses and closes without waiting for one.
         stream = Heals.V1.ProbeLink.Stub.connect(channel)
@@ -259,6 +295,61 @@ defmodule Healer.MTLSTest do
         assert Registry.count(Healer.PendingProbeRegistry) == 0
         GRPC.Stub.disconnect(channel)
       end
+    end
+
+    test "a session is closed when its client certificate expires", %{pki: pki, patient: p} do
+      with_probe_link(idle_timeout_ms: 60_000)
+      start_tls_healer(pki)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      soon = Validity.new(DateTime.add(now, -60), DateTime.add(now, 3))
+
+      start_probe(
+        p,
+        TestPKI.client(pki, "brief", "spiffe://heals.dev/patient/#{p}", validity: soon)
+      )
+
+      eventually(fn -> connected?(p) end, 2_500)
+      # Within the idle timeout, so nothing but the expiry ends it.
+      eventually(fn -> not connected?(p) end, 6_000)
+      assert DateTime.compare(DateTime.utc_now(), DateTime.add(now, 3)) != :lt
+      Process.sleep(500)
+      refute connected?(p)
+    end
+
+    test "a new stream on a connection whose certificate has since expired is refused", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      soon = Validity.new(DateTime.add(now, -60), DateTime.add(now, 2))
+
+      channel =
+        channel(TestPKI.client(pki, "brief", "spiffe://heals.dev/patient/#{p}", validity: soon))
+
+      Process.sleep(DateTime.diff(DateTime.add(now, 3), DateTime.utc_now(), :millisecond))
+      stream = Heals.V1.ProbeLink.Stub.connect(channel)
+      {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+
+      assert [{:ok, %{body: {:refusal, %{reason: "certificate_expired"}}}}] =
+               Enum.to_list(replies)
+
+      GRPC.Stub.disconnect(channel)
+    end
+
+    test "a session whose certificate is denied while it is open is closed", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(recheck_ms: 200)
+      start_tls_healer(pki)
+      start_probe(p, TestPKI.client(pki, "later-revoked", "spiffe://heals.dev/patient/#{p}"))
+      eventually(fn -> connected?(p) end, 5_000)
+
+      with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
+      eventually(fn -> not connected?(p) end, 3_000)
+      Process.sleep(500)
+      refute connected?(p)
     end
 
     test "a multi-patient probe connects only for the patients it is allowed", %{
