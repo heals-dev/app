@@ -30,6 +30,9 @@ defmodule HealProbe.Link do
 
   @min_backoff 500
   @max_queries 4
+  @max_treatments 4
+  @default_heartbeat_ms 15_000
+  @max_heartbeat_seconds 3600
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
@@ -69,8 +72,9 @@ defmodule HealProbe.Link do
        stream: nil,
        reader: nil,
        session_id: nil,
-       heartbeat_ms: 15_000,
+       heartbeat_ms: @default_heartbeat_ms,
        queries: %{},
+       treatments: MapSet.new(),
        backoff: @min_backoff,
        # Delivery acknowledgements (see moduledoc).
        acks?: false,
@@ -131,7 +135,7 @@ defmodule HealProbe.Link do
   def handle_info(:connect, s), do: {:noreply, s}
 
   def handle_info({:reply, {:welcome, w}}, s) do
-    hb = max(w.heartbeat_seconds, 1) * 1000
+    hb = heartbeat_ms(w.heartbeat_seconds)
     Process.send_after(self(), :heartbeat, hb)
 
     s = %{
@@ -168,23 +172,36 @@ defmodule HealProbe.Link do
   # a deadline; at most @max_queries at once. A crash or a timeout is answered
   # as an error; an answer that arrives after its deadline is dropped.
   def handle_info({:reply, {:query, q}}, s) do
-    if map_size(s.queries) >= @max_queries do
-      {:noreply, answer(s, q.query_id, {:error, "busy"})}
-    else
-      link = self()
-      args = HealProtocol.JSON.from_struct(q.args)
-      worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, args)}) end)
-      Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
-      {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
+    cond do
+      Map.has_key?(s.queries, q.query_id) ->
+        {:noreply, answer(s, q.query_id, {:error, "duplicate query_id"})}
+
+      map_size(s.queries) >= @max_queries ->
+        {:noreply, answer(s, q.query_id, {:error, "busy"})}
+
+      true ->
+        start_query(s, q)
     end
   end
 
   # A signed treatment step: admitted and run by HealProbe.Executor in its
   # own process, so the link keeps reading; the result goes back on the stream.
+  # At most @max_treatments run at once; past that a step is refused as
+  # rate limited, without starting anything.
   def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s) do
-    link = self()
-    spawn(fn -> send(link, {:treatment_done, HealProbe.Executor.handle(envelope)}) end)
-    {:noreply, s}
+    if MapSet.size(s.treatments) >= @max_treatments do
+      send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
+      {:noreply, s}
+    else
+      link = self()
+
+      {pid, _ref} =
+        spawn_monitor(fn ->
+          send(link, {:treatment_done, HealProbe.Executor.handle(envelope)})
+        end)
+
+      {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
+    end
   end
 
   def handle_info({:reply, _other}, s), do: {:noreply, s}
@@ -237,6 +254,10 @@ defmodule HealProbe.Link do
     {:noreply, s |> disconnect() |> retry()}
   end
 
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, %{treatments: running} = s) do
+    {:noreply, %{s | treatments: MapSet.delete(running, pid)}}
+  end
+
   def handle_info(_msg, s), do: {:noreply, s}
 
   @impl true
@@ -244,6 +265,24 @@ defmodule HealProbe.Link do
     disconnect(s)
     :ok
   end
+
+  defp start_query(s, q) do
+    link = self()
+    args = HealProtocol.JSON.from_struct(q.args)
+    worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, args)}) end)
+    Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
+    {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
+  end
+
+  # The healer's heartbeat interval, in milliseconds: 0 (unset) means the
+  # default, and any other value is held to 1..3600 s, so a hostile or broken
+  # Welcome can't make send_after fail.
+  @doc false
+  @spec heartbeat_ms(non_neg_integer()) :: pos_integer()
+  def heartbeat_ms(0), do: @default_heartbeat_ms
+
+  def heartbeat_ms(seconds),
+    do: seconds |> max(1) |> min(@max_heartbeat_seconds) |> Kernel.*(1000)
 
   defp connect_opts(nil), do: [adapter: GRPC.Client.Adapters.Mint]
 
