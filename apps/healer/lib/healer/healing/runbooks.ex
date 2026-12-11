@@ -106,23 +106,37 @@ defmodule Healer.Healing.Runbooks do
         :none
 
       rb ->
+        {executor, steps} = plan_of(rb, incident)
+
         {:ok,
          %{
            name: rb.name,
            reason: rb[:reason] || rb.name,
-           executor: executor(rb),
+           executor: executor,
            senders: senders(rb),
            origin: "runbook",
            state: rb[:state],
-           steps:
-             Enum.map(rb.steps, fn st ->
-               %{
-                 remedy: st.remedy,
-                 params: if(rb[:exact], do: st.params, else: fill(st.params, incident))
-               }
-             end)
+           steps: steps
          }}
     end
+  end
+
+  @doc """
+  What a runbook would do for an incident, whatever sent its signals: its
+  executor and its steps with params filled. An approval request compares
+  this with its treatment's, so a changed runbook voids the request.
+  """
+  @spec plan_of(map(), Incident.t()) :: {principals(), [step()]}
+  def plan_of(rb, %Incident{} = incident) do
+    steps =
+      Enum.map(rb.steps, fn st ->
+        %{
+          remedy: st.remedy,
+          params: if(rb[:exact], do: st.params, else: fill(st.params, incident))
+        }
+      end)
+
+    {executor(rb), steps}
   end
 
   @doc """

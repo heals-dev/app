@@ -21,6 +21,7 @@ defmodule Healer.Healing.EdgesTest do
     )
 
     on_exit(fn -> Application.put_env(:healer, :healing, healing) end)
+    approver!("operator")
     :ok
   end
 
@@ -28,6 +29,8 @@ defmodule Healer.Healing.EdgesTest do
     Repo.insert!(%Treatment{
       patient: p,
       runbook: "edge",
+      # Not a runbook's: a runbook that isn't configured would void its approval.
+      origin: "operator",
       level: 2,
       steps: steps,
       state: state,
@@ -111,12 +114,12 @@ defmodule Healer.Healing.EdgesTest do
     {_, s} = register_session(p, TestRemedies.BumpHigh)
     degraded(p)
     t = waiting.()
-    assert {:error, :probe_changed} = Healing.approve(t.id)
+    assert {:error, :probe_changed} = Healing.approve(t.id, by: "operator")
     assert %{state: "awaiting_approval", session_id: "gone"} = Repo.get!(Treatment, t.id)
     Session.close(s)
 
     {id, _} = register_session(p, TestRemedies.Bump)
-    assert :ok = Healing.approve(t.id)
+    assert :ok = Healing.approve(t.id, by: "operator")
     assert %{session_id: ^id} = Repo.get!(Treatment, t.id)
     assert "rebound" in events(t.id)
   end
@@ -135,23 +138,23 @@ defmodule Healer.Healing.EdgesTest do
 
     # Healthy (no failure in the window): nothing to heal any more.
     t = waiting.()
-    assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id)
+    assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id, by: "operator")
     assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
     degraded(p)
 
     # Another treatment of the patient in flight.
     other = treatment(p, steps, "applying")
-    assert {:error, {:policy, :busy}} = Healing.approve(t.id)
+    assert {:error, {:policy, :busy}} = Healing.approve(t.id, by: "operator")
     other |> Ecto.Changeset.change(state: "kept") |> Repo.update!()
 
     # Frozen by a failed rollback.
     frozen = treatment(p, steps, "rollback_failed")
-    assert {:error, {:policy, :frozen}} = Healing.approve(t.id)
+    assert {:error, {:policy, :frozen}} = Healing.approve(t.id, by: "operator")
     Repo.delete!(frozen)
 
     # Past the patient's budget (3 in the window: the kept one and two more).
     for _ <- 1..2, do: treatment(p, steps, "rolled_back")
-    assert {:error, {:policy, :budget}} = Healing.approve(t.id)
+    assert {:error, {:policy, :budget}} = Healing.approve(t.id, by: "operator")
     assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
     refute "approved" in events(t.id)
   end
@@ -174,12 +177,12 @@ defmodule Healer.Healing.EdgesTest do
 
     # The patient's own treatments with the fingerprint count (per_fingerprint is 2).
     own = for _ <- 1..2, do: with_fp.(p, "kept")
-    assert {:error, {:policy, :flapping}} = Healing.approve(t.id)
+    assert {:error, {:policy, :flapping}} = Healing.approve(t.id, by: "operator")
     Enum.each(own, &Repo.delete!/1)
 
     # Another patient's don't.
     for _ <- 1..2, do: with_fp.(p <> "-other", "kept")
-    assert :ok = Healing.approve(t.id)
+    assert :ok = Healing.approve(t.id, by: "operator")
   end
 
   test "an executor that crashes leaves the treatment interrupted", %{patient: p} do
@@ -206,9 +209,9 @@ defmodule Healer.Healing.EdgesTest do
   end
 
   test "approving something that isn't waiting", %{patient: p} do
-    assert {:error, :not_found} = Healing.approve(Ecto.UUID.generate())
+    assert {:error, :not_found} = Healing.approve(Ecto.UUID.generate(), by: "operator")
     t = treatment(p, [%{"remedy" => "bump", "params" => %{}}], "kept")
-    assert {:error, {:not_awaiting, "kept"}} = Healing.approve(t.id)
+    assert {:error, {:not_awaiting, "kept"}} = Healing.approve(t.id, by: "operator")
   end
 
   test "without a signing key the healer can't sign" do

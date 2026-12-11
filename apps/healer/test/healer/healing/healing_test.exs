@@ -278,8 +278,9 @@ defmodule Healer.HealingTest do
     assert t.decision == "approve"
     assert TestRemedies.count() == 0
 
-    assert :ok = Healing.approve(t.id)
-    assert {:error, {:not_awaiting, _}} = Healing.approve(t.id)
+    approver!("operator")
+    assert :ok = Healing.approve(t.id, by: "operator")
+    assert {:error, {:not_awaiting, _}} = Healing.approve(t.id, by: "operator")
     assert %{state: "kept"} = treatment(p, ["kept"])
     assert TestRemedies.count() == 1
   end

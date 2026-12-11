@@ -1,0 +1,294 @@
+defmodule Healer.Approvals.Router do
+  @moduledoc """
+  The approvals API (`Healer.Approvals.Transport` starts it):
+
+    * `GET /healthz`
+    * `GET /v1/whoami`: the approver the token belongs to, and its roles
+    * `GET /v1/approvals[?patient=<name>]`: pending requests the approver may see
+    * `GET /v1/approvals/<id>`: one request
+    * `POST /v1/approvals/<id>/approve`: `{"steps_hash": "...", "reason": "..."}`.
+      `steps_hash` is required: the hash of the steps the approver was shown
+    * `POST /v1/approvals/<id>/deny`: `{"reason": "...", "steps_hash": "..."}`;
+      a reason is required
+    * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch` role
+    * `POST /v1/webhooks/<id>/callback`: a webhook relaying a named approver's
+      answer, signed (`Healer.Approvals.Webhook`); no bearer token
+
+  Everything else needs `Authorization: Bearer <personal token>`
+  (`Healer.Approvals.Approvers`). A request the approver has no role for is
+  answered `404`, as if it did not exist.
+
+  Limits: a token bucket per remote address for every request, and one per
+  token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
+  past 10 in a minute, further wrong tokens get `429`. Bodies are at most
+  #{16_384} bytes of JSON.
+  """
+  use Plug.Router
+
+  alias Healer.Approvals
+  alias Healer.Approvals.{Approvers, Channel, Webhook}
+  alias Healer.Healing
+  alias Healer.Ingest.Throttle
+
+  @max_body 16_384
+
+  plug :match
+  plug :limit_address
+  plug :dispatch
+
+  get "/healthz" do
+    send_resp(conn, 200, "ok")
+  end
+
+  get "/v1/whoami" do
+    authed(conn, fn conn, a ->
+      json(conn, 200, %{
+        id: a.id,
+        name: a.name,
+        roles: a.roles,
+        relays: a.relays,
+        kill_switch: Application.fetch_env!(:healer, :healing)[:kill_switch] == true
+      })
+    end)
+  end
+
+  get "/v1/approvals" do
+    authed(conn, fn conn, a ->
+      conn = fetch_query_params(conn)
+      patient = conn.query_params["patient"]
+      patient = if is_binary(patient) and patient != "", do: patient
+
+      json(conn, 200, %{approvals: Enum.map(Approvals.pending(a, patient), &Approvals.present/1)})
+    end)
+  end
+
+  get "/v1/approvals/:id" do
+    authed(conn, fn conn, a ->
+      case visible(id, a) do
+        nil -> error(conn, :not_found)
+        r -> json(conn, 200, Approvals.present(r))
+      end
+    end)
+  end
+
+  post "/v1/approvals/:id/approve" do
+    answer(conn, id, :approve)
+  end
+
+  post "/v1/approvals/:id/deny" do
+    answer(conn, id, :deny)
+  end
+
+  post "/v1/kill-switch" do
+    authed(conn, fn conn, a ->
+      with {:ok, %{"on" => on?}, conn} when is_boolean(on?) <- body(conn),
+           true <- Approvers.kill_switch?(a) || {:error, :forbidden},
+           :ok <- Healing.kill_switch(on?, by: a.id, channel: "api") do
+        json(conn, 200, %{kill_switch: on?})
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  post "/v1/webhooks/:webhook/callback" do
+    if Throttle.take(
+         {:approvals_hook, webhook},
+         1,
+         rate(:per_token_per_second),
+         rate(:per_token_burst)
+       ) ==
+         1 do
+      callback(conn, webhook)
+    else
+      too_many(conn)
+    end
+  end
+
+  match _ do
+    send_resp(conn, 404, "not found")
+  end
+
+  defp callback(conn, webhook) do
+    signature =
+      case get_req_header(conn, "heals-signature") do
+        [sig] -> sig
+        _ -> ""
+      end
+
+    with {:ok, %{} = params, conn} <- body(conn),
+         {:ok, answer} <-
+           Webhook.verify(%{webhook: webhook, signature: signature, params: params}),
+         {:ok, result} <- Healing.decide(answer) do
+      json(conn, 200, result)
+    else
+      {:ok, _, conn} -> error(conn, :invalid)
+      {:error, why, conn} -> error(conn, why)
+      {:error, why} -> error(conn, why)
+    end
+  end
+
+  # One request per remote address within its bucket, before anything else
+  # is read.
+  @doc false
+  def limit_address(%{request_path: "/healthz"} = conn, _opts), do: conn
+
+  def limit_address(conn, _opts) do
+    key = {:approvals_addr, conn.remote_ip}
+
+    if Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst)) == 1,
+      do: conn,
+      else: too_many(conn) |> halt()
+  end
+
+  defp answer(conn, id, decision) do
+    authed(conn, fn conn, a ->
+      with %{} <- visible(id, a) || {:error, :not_found},
+           {:ok, %{} = p, conn} <- body(conn),
+           :ok <- needs_hash(decision, p),
+           {:ok, answer} <-
+             Channel.API.verify(%{
+               approver: a,
+               request_id: id,
+               decision: decision,
+               steps_hash: str(p["steps_hash"]),
+               reason: str(p["reason"])
+             }),
+           {:ok, result} <- Healing.decide(answer) do
+        json(conn, 200, result)
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  defp needs_hash(:approve, %{"steps_hash" => h}) when is_binary(h) and h != "", do: :ok
+  defp needs_hash(:approve, _p), do: {:error, :steps_hash_required}
+  defp needs_hash(:deny, _p), do: :ok
+
+  defp str(s) when is_binary(s), do: s
+  defp str(_), do: nil
+
+  defp visible(id, a) do
+    case Approvals.get(id) do
+      nil -> nil
+      r -> if Approvers.may?(a, :view, r.patient), do: r
+    end
+  end
+
+  # The approver behind the bearer token, within the token's bucket; 401 for
+  # a wrong token (counted per address, 429 past the limit).
+  defp authed(conn, fun) do
+    peer = {:approvals, conn.remote_ip}
+
+    case Approvers.authenticate(bearer(conn)) do
+      {:ok, a, cred} ->
+        if Throttle.take(
+             {:approvals_token, cred},
+             1,
+             rate(:per_token_per_second),
+             rate(:per_token_burst)
+           ) == 1,
+           do: fun.(conn, a),
+           else: too_many(conn)
+
+      :error ->
+        if Throttle.blocked?(peer) do
+          send_resp(conn, 429, "too many failed attempts")
+        else
+          Throttle.failed(peer)
+          error(conn, :unauthorized)
+        end
+    end
+  end
+
+  defp bearer(conn) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer " <> token] -> token
+      _ -> ""
+    end
+  end
+
+  defp body(conn) do
+    case read_body(conn, length: @max_body, read_length: @max_body) do
+      {:ok, "", conn} ->
+        {:ok, %{}, conn}
+
+      {:ok, raw, conn} ->
+        case Jason.decode(raw) do
+          {:ok, decoded} -> {:ok, decoded, conn}
+          {:error, _} -> {:error, :invalid, conn}
+        end
+
+      {:more, _, conn} ->
+        {:error, :too_large, conn}
+
+      {:error, _} ->
+        {:error, :invalid, conn}
+    end
+  end
+
+  @rate_defaults [
+    per_address_per_second: 10,
+    per_address_burst: 30,
+    per_token_per_second: 5,
+    per_token_burst: 20
+  ]
+
+  defp rate(key) do
+    rates = Application.get_env(:healer, :approvals_api, [])[:rate_limit] || []
+    Keyword.get(rates, key, @rate_defaults[key])
+  end
+
+  defp too_many(conn) do
+    conn |> put_resp_header("retry-after", "1") |> send_resp(429, "too many requests")
+  end
+
+  @statuses %{
+    unauthorized: 401,
+    not_found: 404,
+    forbidden: 403,
+    self_approval: 403,
+    needs_direct_approver: 403,
+    not_relayed: 403,
+    unknown_approver: 403,
+    unknown_webhook: 403,
+    bad_signature: 401,
+    stale: 401,
+    replayed: 409,
+    stale_steps: 409,
+    already_decided: 409,
+    void: 409,
+    probe_changed: 409,
+    expired: 410,
+    invalid: 400,
+    too_large: 413,
+    steps_hash_required: 422,
+    reason_required: 422,
+    busy: 503,
+    not_recorded: 500
+  }
+
+  defp error(conn, why) do
+    {status, text} =
+      case why do
+        {:not_pending, state} -> {409, "not_pending:#{state}"}
+        {:not_awaiting, state} -> {409, "not_awaiting:#{state}"}
+        {:policy, p} -> {409, "policy:#{p}"}
+        atom when is_atom(atom) -> {Map.get(@statuses, atom, 400), Atom.to_string(atom)}
+        _ -> {400, "invalid"}
+      end
+
+    json(conn, status, %{error: text})
+  end
+
+  defp json(conn, status, body) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(body))
+  end
+end

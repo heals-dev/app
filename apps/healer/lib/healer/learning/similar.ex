@@ -167,7 +167,7 @@ defmodule Healer.Learning.Similar do
   def outcome("rolled_back"), do: "rolled_back"
   def outcome(s) when s in ["rollback_failed", "interrupted"], do: "frozen"
   def outcome("denied"), do: "denied"
-  def outcome(s) when s in ["awaiting_approval", "suggested"], do: "not_run"
+  def outcome(s) when s in ["awaiting_approval", "suggested", "expired", "void"], do: "not_run"
   def outcome(_s), do: "in_progress"
 
   defp tokens(%Incident{} = i), do: words(Enum.join([i.kind, i.source, i.subject || ""], " "))

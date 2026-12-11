@@ -1,0 +1,279 @@
+defmodule Healer.Approvals.RouterTest do
+  @moduledoc "The approvals API: tokens, roles, limits, and answers through it."
+  use Healer.DataCase, async: false
+
+  import Plug.Test
+  import Plug.Conn
+  import Healer.ApprovalFixtures
+
+  alias Healer.Approvals.{Approvers, Router, Transport}
+  alias Healer.Healing
+  alias Healer.Healing.Treatment
+  alias Healer.Ingest.Throttle
+  alias Healer.TestRemedies
+
+  @moduletag :capture_log
+  @opts Router.init([])
+
+  setup do
+    Throttle.reset()
+    api = Application.get_env(:healer, :approvals_api)
+    healing = Application.fetch_env!(:healer, :healing)
+
+    on_exit(fn ->
+      Application.put_env(:healer, :approvals_api, api)
+      Application.put_env(:healer, :healing, healing)
+      Throttle.reset()
+    end)
+
+    :ok
+  end
+
+  defp token(id, roles \\ ["*=approve"]) do
+    approver!(id, roles)
+    {:ok, token} = Approvers.issue_token(id, by: "test")
+    token
+  end
+
+  defp call(method, path, token, body \\ nil) do
+    conn =
+      conn(method, path, body && Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+
+    conn = if token, do: put_req_header(conn, "authorization", "Bearer " <> token), else: conn
+    Router.call(conn, @opts)
+  end
+
+  defp json(conn), do: Jason.decode!(conn.resp_body)
+
+  test "healthz needs nothing" do
+    assert %{status: 200, resp_body: "ok"} = call(:get, "/healthz", nil)
+    assert %{status: 404} = call(:get, "/nope", nil)
+  end
+
+  test "every other request needs a valid token; failures are throttled per address" do
+    assert %{status: 401} = call(:get, "/v1/approvals", nil)
+    assert %{status: 401} = call(:get, "/v1/approvals", "heals_nope")
+    t = token("alice")
+    assert %{status: 200} = call(:get, "/v1/whoami", t)
+
+    for _ <- 1..8, do: call(:get, "/v1/whoami", "wrong")
+    assert %{status: 429} = call(:get, "/v1/whoami", "wrong")
+    # A valid token still gets through from the same address.
+    assert %{status: 200} = call(:get, "/v1/whoami", t)
+  end
+
+  test "a revoked token stops working at once" do
+    t = token("alice")
+    assert %{status: 200} = call(:get, "/v1/whoami", t)
+    :ok = Approvers.revoke("alice", by: "test")
+    assert %{status: 401} = call(:get, "/v1/whoami", t)
+  end
+
+  test "whoami", %{patient: _p} do
+    t = token("alice", ["checkout/*=approve"])
+
+    assert %{
+             "id" => "alice",
+             "roles" => [%{"scope" => "checkout/*", "role" => "approve"}],
+             "kill_switch" => false
+           } =
+             call(:get, "/v1/whoami", t) |> json()
+  end
+
+  test "list and show only what the approver may see", %{patient: p} do
+    degraded(p)
+    {_t, r} = waiting(p, TestRemedies.Risky)
+    {_t2, r2} = waiting(p <> "-other", TestRemedies.Risky)
+    mine = token("alice", ["#{p}=deny"])
+
+    assert %{"approvals" => [%{"id" => id, "steps" => [%{"remedy" => "risky"}]}]} =
+             call(:get, "/v1/approvals", mine) |> json()
+
+    assert id == r.id
+    assert %{"approvals" => []} = call(:get, "/v1/approvals?patient=#{p}-other", mine) |> json()
+    assert %{"approvals" => [_]} = call(:get, "/v1/approvals?patient=#{p}", mine) |> json()
+    assert %{status: 200} = call(:get, "/v1/approvals/#{r.id}", mine)
+    assert %{status: 404} = call(:get, "/v1/approvals/#{r2.id}", mine)
+    assert %{status: 404} = call(:get, "/v1/approvals/not-a-uuid", mine)
+
+    # Nor answer it.
+    assert %{status: 404} =
+             call(:post, "/v1/approvals/#{r2.id}/deny", mine, %{reason: "no"})
+  end
+
+  test "approve: the steps hash is required and must match", %{patient: p} do
+    degraded(p)
+    {t, r} = waiting(p, TestRemedies.Risky)
+    tok = token("alice")
+
+    assert %{status: 422, resp_body: body} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{})
+
+    assert body =~ "steps_hash_required"
+
+    assert %{status: 409} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{
+               steps_hash: String.duplicate("a", 96)
+             })
+
+    assert %{status: 200} =
+             conn =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{
+               steps_hash: r.steps_hash,
+               reason: "looks right"
+             })
+
+    assert %{"state" => "approved", "remaining" => 0} = json(conn)
+    assert Repo.get!(Treatment, t.id).state != "awaiting_approval"
+
+    assert %{status: 409, resp_body: again} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{steps_hash: r.steps_hash})
+
+    assert again =~ "not_pending:approved"
+  end
+
+  test "deny needs a reason; the wrong role is refused", %{patient: p} do
+    degraded(p)
+    {_t, r} = waiting(p, TestRemedies.Purge, proposed_by: "alice")
+    alice = token("alice")
+    dan = token("dan", ["*=deny"])
+
+    assert %{status: 403, resp_body: b} =
+             call(:post, "/v1/approvals/#{r.id}/approve", alice, %{steps_hash: r.steps_hash})
+
+    assert b =~ "self_approval"
+
+    assert %{status: 403, resp_body: b} =
+             call(:post, "/v1/approvals/#{r.id}/approve", dan, %{steps_hash: r.steps_hash})
+
+    assert b =~ "forbidden"
+    assert %{status: 422} = call(:post, "/v1/approvals/#{r.id}/deny", dan, %{})
+    assert %{status: 200} = conn = call(:post, "/v1/approvals/#{r.id}/deny", dan, %{reason: "no"})
+    assert %{"state" => "denied"} = json(conn)
+  end
+
+  test "partial approvals report what remains; expired requests are gone", %{patient: p} do
+    degraded(p)
+    {_t, r} = waiting(p, TestRemedies.Purge)
+    tok = token("alice")
+
+    assert %{"state" => "pending", "remaining" => 1} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{steps_hash: r.steps_hash})
+             |> json()
+
+    {_t, r2} = waiting(p, TestRemedies.Risky)
+    Repo.update!(Ecto.Changeset.change(r2, expires_at: DateTime.add(DateTime.utc_now(), -1)))
+
+    assert %{status: 410} =
+             call(:post, "/v1/approvals/#{r2.id}/approve", tok, %{steps_hash: r2.steps_hash})
+  end
+
+  test "bodies are capped and must be JSON", %{patient: p} do
+    degraded(p)
+    {_t, r} = waiting(p, TestRemedies.Risky)
+    tok = token("alice")
+    big = %{reason: String.duplicate("x", 20_000)}
+    assert %{status: 413} = call(:post, "/v1/approvals/#{r.id}/deny", tok, big)
+
+    conn =
+      conn(:post, "/v1/approvals/#{r.id}/deny", "{nope")
+      |> put_req_header("authorization", "Bearer " <> tok)
+      |> Router.call(@opts)
+
+    assert conn.status == 400
+    assert %{status: 400} = call(:post, "/v1/approvals/#{r.id}/deny", tok, [1, 2])
+  end
+
+  test "rate limits per token and per address" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [
+        per_address_per_second: 0.001,
+        per_address_burst: 100,
+        per_token_per_second: 0.001,
+        per_token_burst: 2
+      ]
+    )
+
+    tok = token("alice")
+    assert %{status: 200} = call(:get, "/v1/whoami", tok)
+    assert %{status: 200} = call(:get, "/v1/whoami", tok)
+    assert %{status: 429} = call(:get, "/v1/whoami", tok)
+
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
+    )
+
+    Throttle.reset()
+    assert %{status: 401} = call(:get, "/v1/whoami", nil)
+    assert %{status: 429} = call(:get, "/v1/whoami", nil)
+  end
+
+  test "the kill switch needs its role" do
+    tok = token("alice")
+    assert %{status: 403} = call(:post, "/v1/kill-switch", tok, %{on: true})
+    boss = token("boss", ["*=kill_switch"])
+    assert %{status: 400} = call(:post, "/v1/kill-switch", boss, %{on: "yes"})
+    assert %{status: 200} = call(:post, "/v1/kill-switch", boss, %{on: true})
+    assert Application.fetch_env!(:healer, :healing)[:kill_switch]
+    assert %{"kill_switch" => true} = call(:get, "/v1/whoami", boss) |> json()
+    assert %{status: 200} = call(:post, "/v1/kill-switch", boss, %{on: false})
+    refute Application.fetch_env!(:healer, :healing)[:kill_switch]
+
+    assert %{status: 413} =
+             call(:post, "/v1/kill-switch", boss, %{on: String.duplicate("x", 20_000)})
+  end
+
+  test "answers through the API and IEx share the rules", %{patient: p} do
+    degraded(p)
+    {t, r} = waiting(p, TestRemedies.Purge)
+    tok = token("alice")
+    approver!("bob")
+
+    assert %{"remaining" => 1} =
+             call(:post, "/v1/approvals/#{r.id}/approve", tok, %{steps_hash: r.steps_hash})
+             |> json()
+
+    assert {:error, :already_decided} = Healing.approve(t.id, by: "alice")
+    assert :ok = Healing.approve(t.id, by: "bob")
+  end
+
+  describe "transport" do
+    test "plaintext only on loopback; TLS anywhere" do
+      assert {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1)
+      assert opts[:plug] == Router
+      assert {:error, msg} = Transport.bandit_opts(ip: {0, 0, 0, 0}, port: 1)
+      assert msg =~ "loopback"
+
+      assert {:ok, tls} =
+               Transport.bandit_opts(
+                 ip: {0, 0, 0, 0},
+                 port: 1,
+                 tls: [certfile: "c", keyfile: "k"]
+               )
+
+      assert tls[:scheme] == :https
+      assert tls[:thousand_island_options][:transport_options][:versions] == [:"tlsv1.3"]
+    end
+  end
+
+  test "the API channel verifies a token itself when not given an approver" do
+    tok = token("alice")
+    alias Healer.Approvals.Channel.API
+
+    assert {:ok, %{approver: %{id: "alice"}, channel: "api", relayed: false}} =
+             API.verify(%{bearer: tok, request_id: "x", decision: :approve})
+
+    assert {:error, :unauthorized} =
+             API.verify(%{bearer: "nope", request_id: "x", decision: :deny})
+
+    assert {:error, :invalid} = API.verify(%{decision: :maybe})
+    assert %{name: "api", answers: true} = API.describe()
+    assert :ok = API.deliver(:requested, %{})
+
+    alias Healer.Approvals.Channel.IEx
+    assert %{name: "iex"} = IEx.describe()
+    assert :ok = IEx.deliver(:updated, %{})
+    assert {:error, :invalid} = IEx.verify(%{})
+  end
+end

@@ -16,6 +16,7 @@ defmodule Healer.MixProject do
           Healer.DataCase,
           Healer.TestPKI,
           Healer.LearningFixtures,
+          Healer.ApprovalFixtures,
           ~r/^Healer\.TestRemedies/,
           ~r/^Opentelemetry\.Proto\./
         ]

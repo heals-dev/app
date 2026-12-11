@@ -117,7 +117,11 @@ defmodule Healer.Learning.LadderTest do
     assert t.origin == "operator" and t.proposed_by == "alice"
     assert TestRemedies.count() == 0
 
-    assert :ok = Healing.approve(t.id, by: "alice")
+    approver!("alice")
+    approver!("bob")
+    approver!("carol")
+    assert {:error, :self_approval} = Healing.approve(t.id, by: "alice")
+    assert :ok = Healing.approve(t.id, by: "bob")
     assert %{state: "kept"} = treatment(p, ["kept", "rolled_back"])
     Learning.Server.sync()
 
@@ -188,7 +192,8 @@ defmodule Healer.Learning.LadderTest do
     connect(p)
     first = crash(p)
     {:ok, t} = Healing.propose(first, [%{remedy: "bump", params: %{}}], by: "alice")
-    :ok = Healing.approve(t.id, by: "alice")
+    approver!("bob")
+    :ok = Healing.approve(t.id, by: "bob")
     treatment(p, ["verifying"])
     crash(p)
 

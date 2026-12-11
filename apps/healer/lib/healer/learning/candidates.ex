@@ -8,7 +8,8 @@ defmodule Healer.Learning.Candidates do
 
     * it was **kept** after verification (never rolled back, frozen, denied or
       never run);
-    * a human **approved** it (an `approved` entry in the intent log);
+    * people **approved** it (an `approved` entry in the intent log naming
+      its approvers, as `Healer.Approvals` writes it);
     * no runbook proposed it (`origin` is not `runbook`): a runbook's own
       runs go to its record (`Healer.Learning.Track`), and promoting them
       would only copy it;
@@ -68,12 +69,21 @@ defmodule Healer.Learning.Candidates do
   defp not_from_runbook(%Treatment{origin: "runbook"}), do: {:skip, :runbook}
   defp not_from_runbook(_t), do: :ok
 
+  # Approved by people: the `approved` entry `Healer.Approvals` writes names
+  # the approvers (never heals itself).
   defp approved(t) do
-    if Repo.exists?(
-         from e in IntentEntry, where: e.treatment_id == ^t.id and e.event == "approved"
-       ),
-       do: :ok,
-       else: {:skip, :not_approved}
+    from(e in IntentEntry,
+      where: e.treatment_id == ^t.id and e.event == "approved",
+      select: e.data
+    )
+    |> Repo.all()
+    |> Enum.any?(fn data ->
+      case data["approvers"] do
+        [_ | _] = ids -> Enum.all?(ids, &(is_binary(&1) and &1 not in ["", @system]))
+        _ -> false
+      end
+    end)
+    |> if(do: :ok, else: {:skip, :not_approved})
   end
 
   defp incident(%Treatment{incident_id: nil}), do: {:skip, :no_incident}

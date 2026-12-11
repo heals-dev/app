@@ -170,6 +170,55 @@ config :healer, :learning,
   max_pending_per_patient: 20,
   similar: [window_days: 30, scan: 500, min_score: 0.3, timeout_ms: 2_000]
 
+# Approvals that reach people (Healer.Approvals, docs/18-approvals-and-heal-modes.md).
+config :healer, :approvals,
+  # A request nobody answers in time expires; the treatment never runs.
+  expiry_ms: 30 * 60 * 1000,
+  # Distinct approvers needed, by reversibility and level (the most that
+  # applies), 1 to 5; per patient glob in patients:
+  #   [{"payments/*", [required: [reversible: 2], expiry_ms: 600_000]}]
+  required: [reversible: 1, forward_only: 2, level_4: 2],
+  patients: [],
+  max_pending_per_patient: 20,
+  max_pending_total: 1_000,
+  # How often expired requests and changed plans are swept (nil: never; tests
+  # sweep by hand).
+  sweep_ms: if(config_env() == :test, do: nil, else: 5_000),
+  # PBKDF2-HMAC-SHA-384 iterations for new personal tokens.
+  token_iterations: if(config_env() == :test, do: 1_000, else: 210_000),
+  # Channels on at once (Healer.Approvals.Channel); identity methods for
+  # bearer tokens (Healer.Approvals.Approvers).
+  channels: [Healer.Approvals.Channel.API, Healer.Approvals.Webhook],
+  identities: [Healer.Approvals.Approvers.Token],
+  # Webhooks (Healer.Approvals.Webhook), inline or from a JSON file
+  # (HEALS_APPROVAL_WEBHOOKS_FILE).
+  webhooks: [],
+  webhooks_file: nil,
+  webhook_delivery: [
+    max_queue: 1_000,
+    max_concurrency: 4,
+    max_attempts: 8,
+    base_ms: 1_000,
+    max_ms: 60_000,
+    timeout_ms: 10_000
+  ],
+  # A signed callback is fresh within this many seconds either way.
+  callback_skew_s: 300
+
+# The approvals API and the heals CLI's endpoint (Healer.Approvals.Router).
+# Without tls it only starts on loopback.
+config :healer, :approvals_api,
+  ip: {127, 0, 0, 1},
+  port: 7490,
+  tls: nil,
+  rate_limit: [
+    per_address_per_second: 10,
+    per_address_burst: 30,
+    per_token_per_second: 5,
+    per_token_burst: 20
+  ],
+  start: config_env() != :test
+
 # The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates
 # one on first start; probes pin tools/dev/keys/healer.pub.json.
 config :healer, :signing,

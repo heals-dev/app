@@ -7,6 +7,7 @@ defmodule Healer.DataCase do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias ExUnit.Assertions
+  alias Healer.Approvals.Approvers
   alias Healer.Learning.Library
 
   using do
@@ -41,6 +42,17 @@ defmodule Healer.DataCase do
       |> HealCore.Signal.new()
 
     s
+  end
+
+  @doc """
+  An approver, `roles` as `"glob=role"` strings (default: approve anything),
+  with `relays` webhook ids.
+  """
+  def approver!(id, roles \\ ["*=approve"], relays \\ []) do
+    {:ok, a} =
+      Approvers.save(id, by: "test", name: id, roles: roles, relays: relays)
+
+    a
   end
 
   @doc "Polls until `fun` returns truthy, or fails after `timeout` ms."

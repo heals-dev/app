@@ -109,3 +109,32 @@ end
 if port = System.get_env("HEALS_PROBE_LINK_PORT") do
   config :healer, :probe_link, port: String.to_integer(port)
 end
+
+# The approvals API (Healer.Approvals.Transport): its own certificate, or the
+# HTTP ingest's.
+approvals_cert =
+  System.get_env("HEALS_APPROVALS_TLS_CERT") || System.get_env("HEALS_INGEST_TLS_CERT")
+
+if approvals_cert do
+  approvals_key =
+    System.get_env("HEALS_APPROVALS_TLS_KEY") || System.fetch_env!("HEALS_INGEST_TLS_KEY")
+
+  config :healer, :approvals_api, tls: [certfile: approvals_cert, keyfile: approvals_key]
+end
+
+if ip = System.get_env("HEALS_APPROVALS_IP") do
+  {:ok, parsed} = ip |> String.to_charlist() |> :inet.parse_address()
+  config :healer, :approvals_api, ip: parsed
+end
+
+if port = System.get_env("HEALS_APPROVALS_PORT") do
+  config :healer, :approvals_api, port: String.to_integer(port)
+end
+
+if file = System.get_env("HEALS_APPROVAL_WEBHOOKS_FILE") do
+  config :healer, :approvals, webhooks_file: file
+end
+
+if expiry = System.get_env("HEALS_APPROVAL_EXPIRY_MS") do
+  config :healer, :approvals, expiry_ms: String.to_integer(expiry)
+end

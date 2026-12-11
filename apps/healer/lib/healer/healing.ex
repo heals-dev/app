@@ -16,7 +16,10 @@ defmodule Healer.Healing do
      steps only to that session; if it is gone, the steps fail;
   4. records the treatment with its decision, writes `proposed` to the intent
      log, and starts the executor when the decision is `:auto`. `:approve` and
-     `:suggest` wait for `approve/2`.
+     `:suggest` open an approval request (`Healer.Approvals`) and wait for
+     people: through the approvals API, the `heals` CLI, a webhook callback,
+     or `approve/2` and `deny/2` here. Every answer is decided here, one at a
+     time, by the same rules.
 
   A human can also propose a treatment for an open incident no runbook
   treats (`propose/3`): the same gate, and it always waits for approval. This
@@ -39,6 +42,8 @@ defmodule Healer.Healing do
 
   import Ecto.Query
 
+  alias Healer.Approvals
+  alias Healer.Approvals.{Channel, Request}
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Learning
@@ -47,29 +52,70 @@ defmodule Healer.Healing do
   alias Healer.Repo
 
   @active ~w(approved applying verifying rolling_back)
+  @waiting ~w(awaiting_approval suggested)
+  # Ended without running, by people or by time: the incident waits out the
+  # cooldown from when that happened before a new proposal.
+  @unrun ~w(denied expired void)
   @events [[:healer, :incident, :opened], [:healer, :incident, :updated]]
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
   @doc """
-  Approves a treatment waiting for a human, and starts it. The policy gate's
-  checks run again first (`Healer.Healing.Policy.recheck/2`): a treatment is
-  refused with `{:policy, why}` when the patient has another treatment in
-  flight (`:busy`), is frozen, is past its budget, or its verdict is no
-  longer degraded, whatever held when it was proposed.
+  Approves a treatment waiting for people, from the healer's shell, as the
+  named approver `by:` (an approver id, `Healer.Approvals.Approvers`; it must
+  hold the `approve` role for the patient). The same rules as every other
+  channel apply (`Healer.Approvals`): not the proposer, not twice, the exact
+  steps (`steps_hash:` optionally pins the hash you were shown).
 
-  `by:` names who approved it, for the intent log and the incident report
-  (default `"operator"`, capped at 64 bytes).
+  When this approval completes the request, the policy gate's checks run
+  again first (`Healer.Healing.Policy.recheck/2`): it is refused with
+  `{:policy, why}` when the patient has another treatment in flight
+  (`:busy`), is frozen, is past its budget, or its verdict is no longer
+  degraded, and nothing is recorded. Otherwise the treatment starts (`:ok`).
+  When more approvals are needed: `{:waiting, n}`.
   """
   @spec approve(Ecto.UUID.t(), keyword()) ::
-          :ok
-          | {:error,
-             :not_found
-             | :probe_changed
-             | {:not_awaiting, String.t()}
-             | {:policy, atom() | String.t()}}
-  def approve(id, opts \\ []),
-    do: GenServer.call(__MODULE__, {:approve, id, who(opts[:by] || "operator")})
+          :ok | {:waiting, pos_integer()} | {:error, term()}
+  def approve(id, opts \\ []) do
+    case GenServer.call(__MODULE__, {:iex, :approve, id, opts}) do
+      {:ok, %{state: "approved"}} -> :ok
+      {:ok, %{state: "pending", remaining: n}} -> {:waiting, n}
+      other -> other
+    end
+  end
+
+  @doc """
+  Denies a treatment waiting for people, from the healer's shell, as the
+  named approver `by:` (any role for the patient), with a `reason:`. The
+  request ends and the treatment never runs.
+  """
+  @spec deny(Ecto.UUID.t(), keyword()) :: :ok | {:error, term()}
+  def deny(id, opts) do
+    case GenServer.call(__MODULE__, {:iex, :deny, id, opts}) do
+      {:ok, %{state: "denied"}} -> :ok
+      other -> other
+    end
+  end
+
+  @doc """
+  Applies a verified answer from a channel (`Healer.Approvals.Channel`):
+  `{:ok, %{state: state, remaining: n}}` or `{:error, why}`.
+  """
+  @spec decide(Healer.Approvals.Channel.answer()) :: {:ok, map()} | {:error, term()}
+  def decide(answer), do: GenServer.call(__MODULE__, {:decide, answer})
+
+  @doc """
+  Turns the healer's kill switch on or off (every patient drops to
+  `observe`), written to the intent log first. Until a restart: the
+  configured `kill_switch` (`HEALS_KILL_SWITCH`) applies again then.
+  """
+  @spec kill_switch(boolean(), keyword()) :: :ok | {:error, :invalid_by}
+  def kill_switch(on?, opts) when is_boolean(on?) do
+    case who(opts[:by]) do
+      nil -> {:error, :invalid_by}
+      by -> GenServer.call(__MODULE__, {:kill_switch, on?, by, opts[:channel] || "iex"})
+    end
+  end
 
   @max_steps 8
   @max_params_bytes 4_096
@@ -150,6 +196,7 @@ defmodule Healer.Healing do
       __MODULE__
     )
 
+    schedule_sweep()
     {:ok, %{}}
   end
 
@@ -209,35 +256,140 @@ defmodule Healer.Healing do
   def handle_cast({:incident, _closed}, s), do: {:noreply, s}
 
   @impl true
-  def handle_call({:approve, _id, nil}, _from, s), do: {:reply, {:error, :invalid_by}, s}
+  def handle_info(:sweep, s) do
+    safely(&Approvals.sweep/0)
+    schedule_sweep()
+    {:noreply, s}
+  end
 
-  def handle_call({:approve, id, by}, _from, s) do
-    case Repo.get(Treatment, id) do
-      nil ->
-        {:reply, {:error, :not_found}, s}
+  defp schedule_sweep do
+    case Application.get_env(:healer, :approvals, [])[:sweep_ms] do
+      ms when is_integer(ms) and ms > 0 -> Process.send_after(self(), :sweep, ms)
+      _ -> :ok
+    end
+  end
 
-      %Treatment{state: state} = t when state in ["awaiting_approval", "suggested"] ->
-        with {:ok, t} <- rebind(t),
-             :ok <- recheck(t) do
-          t = set_state!(t, "approved")
-          {:ok, _} = IntentLog.append(t.id, "approved", %{by: by})
-          start(t)
-          {:reply, :ok, s}
-        else
-          :error ->
-            {:reply, {:error, :probe_changed}, s}
+  # An answer that can't be recorded is the caller's error, never a crash of
+  # this process (a restart would interrupt every treatment in flight).
+  defp safely(fun) do
+    fun.()
+  rescue
+    e ->
+      Logger.error("healer: approvals: #{LogText.quoted(Exception.message(e))}")
+      {:error, :not_recorded}
+  end
 
-          {:deny, why} ->
-            Logger.warning(
-              "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
-            )
+  defp iex_answer(decision, id, opts) do
+    with {:ok, by} <- by(opts[:by]),
+         {:ok, t} <- waiting(id),
+         {:ok, r} <- Approvals.ensure(t),
+         {:ok, answer} <-
+           Channel.IEx.verify(%{
+             by: by,
+             request_id: r.id,
+             decision: decision,
+             reason: opts[:reason],
+             steps_hash: opts[:steps_hash]
+           }) do
+      decide(r, t, answer)
+    end
+  end
 
-            {:reply, {:error, {:policy, why}}, s}
+  defp waiting(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} ->
+        case Repo.get(Treatment, id) do
+          nil -> {:error, :not_found}
+          %Treatment{state: state} = t when state in @waiting -> {:ok, t}
+          %Treatment{state: state} -> {:error, {:not_awaiting, state}}
         end
 
-      %Treatment{state: state} ->
-        {:reply, {:error, {:not_awaiting, state}}, s}
+      :error ->
+        {:error, :not_found}
     end
+  end
+
+  # One answer, by the rules of Healer.Approvals. The approval that completes
+  # a request starts the treatment, after the policy gate's checks again; if
+  # they refuse, nothing is recorded and the request stays pending.
+  defp decide(r, t, answer) do
+    case Approvals.check(r, t, answer) do
+      :ok ->
+        apply_answer(r, t, answer)
+
+      :expired ->
+        Approvals.expire(r, t)
+        {:error, :expired}
+
+      {:void, why} ->
+        Approvals.void(r, t, why)
+        {:error, :void}
+
+      {:error, why} = error ->
+        Logger.warning(
+          "healer: answer to #{LogText.quoted(r.id)} by #{LogText.quoted(answer.approver.id)} " <>
+            "refused: #{LogText.quoted(why)}"
+        )
+
+        error
+    end
+  end
+
+  defp apply_answer(r, t, %{decision: :deny} = answer), do: Approvals.record_denial(r, t, answer)
+
+  defp apply_answer(r, t, answer) do
+    if Approvals.remaining(r) > 1 do
+      Approvals.record_approval(r, answer)
+    else
+      with {:ok, t} <- rebind(t),
+           :ok <- recheck(t) do
+        {:ok, result} = Approvals.record_final(r, answer)
+        t = set_state!(t, "approved")
+        start(t)
+        {:ok, result}
+      else
+        :error ->
+          {:error, :probe_changed}
+
+        {:deny, why} ->
+          Logger.warning(
+            "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
+          )
+
+          {:error, {:policy, why}}
+      end
+    end
+  end
+
+  @impl true
+  def handle_call({:iex, decision, id, opts}, _from, s) do
+    {:reply, safely(fn -> iex_answer(decision, id, opts) end), s}
+  end
+
+  def handle_call({:decide, answer}, _from, s) do
+    reply =
+      safely(fn ->
+        with %Request{} = r <- Approvals.get(answer.request_id) || {:error, :not_found},
+             %Treatment{} = t <- Repo.get(Treatment, r.treatment_id) || {:error, :not_found} do
+          decide(r, t, answer)
+        end
+      end)
+
+    {:reply, reply, s}
+  end
+
+  def handle_call({:kill_switch, on?, by, channel}, _from, s) do
+    {:ok, _} =
+      IntentLog.append(nil, "kill_switch", %{on: on?, by: by, channel: LogText.cap(channel, 64)})
+
+    healing = Application.fetch_env!(:healer, :healing)
+    Application.put_env(:healer, :healing, Keyword.put(healing, :kill_switch, on?))
+
+    Logger.warning(
+      "healer: kill switch #{if on?, do: "on", else: "off"}, by #{LogText.quoted(by)}"
+    )
+
+    {:reply, :ok, s}
   end
 
   # A proposal that can't be recorded is the caller's error, never a crash of
@@ -359,7 +511,9 @@ defmodule Healer.Healing do
     Repo.exists?(
       from t in Treatment,
         where:
-          (t.incident_id == ^incident.id and (t.state in @active or t.inserted_at > ^cooldown)) or
+          (t.incident_id == ^incident.id and
+             (t.state in @active or t.state in @waiting or t.inserted_at > ^cooldown or
+                (t.state in @unrun and t.updated_at > ^cooldown))) or
             (t.patient == ^incident.patient and t.state in @active)
     )
   end
@@ -445,8 +599,33 @@ defmodule Healer.Healing do
           "healer: #{LogText.quoted(incident.patient)} advice: #{LogText.quoted(advice)}"
         )
 
-    if decision == :auto, do: start(t)
-    t
+    case decision do
+      :auto ->
+        start(t)
+        t
+
+      d when d in [:approve, :suggest] ->
+        request(t, incident, descriptors)
+
+      _ ->
+        t
+    end
+  end
+
+  # People decide: open the approval request. Past the bound on pending
+  # requests the treatment is denied, never left waiting unseen.
+  defp request(t, incident, descriptors) do
+    case Approvals.open(t, incident, descriptors) do
+      {:ok, _r} ->
+        t
+
+      {:error, :full} ->
+        Logger.warning(
+          "healer: #{LogText.quoted(t.patient)}: too many pending approval requests; denied"
+        )
+
+        set_state!(t, "denied", "approval_queue_full")
+    end
   end
 
   # Advisory only: a failure to find similar incidents never stops a proposal.

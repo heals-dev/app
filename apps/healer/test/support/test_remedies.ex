@@ -96,4 +96,22 @@ defmodule Healer.TestRemedies do
 
     def rollback(_), do: :ok
   end
+
+  defmodule Purge do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :purge,
+        domain: :app,
+        level: 3,
+        reversibility: :forward_only,
+        blast_radius: :application,
+        description: "Level 3, can't be undone."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, nil}
+    def rollback(_), do: {:error, :forward_only}
+  end
 end

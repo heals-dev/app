@@ -1,0 +1,341 @@
+defmodule Healer.Approvals.Approvers do
+  @moduledoc """
+  Approvers, their roles and their personal tokens.
+
+  ## Roles
+
+  An approver's roles are `{scope, role}` pairs. The scope is a patient glob:
+  `*` matches any run of characters, and `name/*` also matches `name` itself,
+  so `checkout/*` covers `checkout` and `checkout/production`. Roles add up:
+
+    * `approve`: may see, approve and deny the patient's requests;
+    * `deny`: may see and deny them (an on-call engineer who can stop a
+      treatment but not start one);
+    * `kill_switch`: may turn the healer's kill switch on or off (scope `*`).
+
+  ## Tokens
+
+  A personal token is `heals_<credential id>_<secret>`: a 24-hex-character
+  id to find the credential, and 32 random bytes. Only a PBKDF2-HMAC-SHA-384
+  hash of the secret is stored (16-byte salt, `token_iterations`, default
+  #{210_000}), and the derived hashes are compared in constant time. A token
+  is printed once, when it is made (`issue_token/2`); issuing a new one
+  revokes the approver's old tokens. The healer reads the credential on
+  every request, so a revoked token stops working at once.
+
+  ## Identity methods
+
+  `authenticate/1` tries each configured method (`:approvals`, `identities:`,
+  default `[#{inspect(__MODULE__)}]`), each a module with
+  `authenticate(bearer) :: {:ok, Approver.t(), credential_id} | :error`.
+  An OIDC method maps a verified ID token's issuer and subject to an approver
+  through a credential with `method: "oidc"` and `subject:`.
+
+  Every change is written to the intent log first.
+  """
+
+  import Ecto.Query
+
+  alias Healer.Approvals.{Approver, Credential}
+  alias Healer.Healing.IntentLog
+  alias Healer.LogText
+  alias Healer.Repo
+
+  @roles ~w(approve deny kill_switch)
+  @max_approvers 1_000
+  @max_roles 32
+  @max_relays 16
+  @name_bytes 128
+  @iterations 210_000
+  @id_re ~r/\A[a-z0-9][a-z0-9._@-]{0,63}\z/
+  @scope_re ~r/\A[A-Za-z0-9._:\/@*-]{1,128}\z/
+  @token_re ~r/\Aheals_([0-9a-f]{24})_([A-Za-z0-9_-]{43})\z/
+
+  @doc "The roles there are."
+  @spec roles() :: [String.t()]
+  def roles, do: @roles
+
+  @doc "An enabled approver by id, or nil."
+  @spec get(String.t()) :: Approver.t() | nil
+  def get(id) when is_binary(id) do
+    if valid_id?(id) do
+      Repo.one(from a in Approver, where: a.id == ^id and is_nil(a.disabled_at))
+    end
+  end
+
+  def get(_id), do: nil
+
+  @doc "Every approver, enabled or not, by id."
+  @spec list() :: [Approver.t()]
+  def list, do: Repo.all(from a in Approver, order_by: a.id)
+
+  @doc "Whether `id` is a valid approver id."
+  @spec valid_id?(term()) :: boolean()
+  def valid_id?(id), do: is_binary(id) and Regex.match?(@id_re, id) and id != "heals"
+
+  @doc """
+  Creates or updates an approver: `name:`, `roles:` (`[{scope, role}]` or
+  `"scope=role"` strings), `relays:` (webhook ids), and `by:` (who does it,
+  for the intent log). An update replaces roles and relays; a disabled
+  approver is enabled again.
+  """
+  @spec save(String.t(), keyword()) :: {:ok, Approver.t()} | {:error, atom()}
+  def save(id, opts) do
+    with :ok <- check_id(id),
+         {:ok, by} <- by(opts[:by]),
+         {:ok, roles} <- parse_roles(opts[:roles] || []),
+         {:ok, relays} <- relays(opts[:relays] || []),
+         existing = Repo.get(Approver, id),
+         :ok <- room(existing) do
+      name = LogText.cap(opts[:name] || (existing && existing.name) || id, @name_bytes)
+
+      {:ok, _} =
+        IntentLog.append(nil, "approver_saved", %{
+          approver: id,
+          name: name,
+          roles: roles,
+          relays: relays,
+          by: by
+        })
+
+      (existing || %Approver{id: id})
+      |> Ecto.Changeset.change(name: name, roles: roles, relays: relays, disabled_at: nil)
+      |> Repo.insert_or_update()
+    end
+  end
+
+  defp check_id(id), do: if(valid_id?(id), do: :ok, else: {:error, :invalid_id})
+
+  defp room(%Approver{}), do: :ok
+
+  defp room(nil) do
+    if Repo.aggregate(Approver, :count) < @max_approvers, do: :ok, else: {:error, :too_many}
+  end
+
+  @doc false
+  def by(by) when is_binary(by) and by != "" and byte_size(by) <= 64,
+    do: {:ok, LogText.cap(by, 64)}
+
+  def by(_by), do: {:error, :invalid_by}
+
+  @doc """
+  Roles as stored, from `{scope, role}` pairs or `"scope=role"` strings, at
+  most #{@max_roles}.
+  """
+  @spec parse_roles([term()]) :: {:ok, [map()]} | {:error, :invalid_roles}
+  def parse_roles(list) when is_list(list) and length(list) <= @max_roles do
+    roles = Enum.map(list, &role/1)
+    if nil in roles, do: {:error, :invalid_roles}, else: {:ok, Enum.uniq(roles)}
+  end
+
+  def parse_roles(_list), do: {:error, :invalid_roles}
+
+  defp role(text) when is_binary(text) do
+    case String.split(text, "=", parts: 2) do
+      [scope, role] -> role({scope, role})
+      _ -> nil
+    end
+  end
+
+  defp role({scope, role}) when is_binary(scope) and role in @roles do
+    cond do
+      not Regex.match?(@scope_re, scope) -> nil
+      role == "kill_switch" and scope != "*" -> nil
+      true -> %{"scope" => scope, "role" => role}
+    end
+  end
+
+  defp role(%{"scope" => scope, "role" => role}), do: role({scope, role})
+  defp role(_other), do: nil
+
+  defp relays(list) when is_list(list) and length(list) <= @max_relays do
+    if Enum.all?(list, &(is_binary(&1) and Regex.match?(~r/\A[a-z0-9-]{1,32}\z/, &1))),
+      do: {:ok, Enum.uniq(list)},
+      else: {:error, :invalid_relays}
+  end
+
+  defp relays(_list), do: {:error, :invalid_relays}
+
+  @doc "Disables an approver and revokes its credentials."
+  @spec disable(String.t(), keyword()) :: :ok | {:error, atom()}
+  def disable(id, opts) do
+    with :ok <- check_id(id),
+         {:ok, by} <- by(opts[:by]),
+         %Approver{} = a <- Repo.get(Approver, id) || {:error, :not_found} do
+      {:ok, _} = IntentLog.append(nil, "approver_disabled", %{approver: id, by: by})
+      now = DateTime.utc_now()
+      a |> Ecto.Changeset.change(disabled_at: now) |> Repo.update!()
+      revoke_all(id, now)
+      :ok
+    end
+  end
+
+  @doc """
+  Issues a personal token for an enabled approver and revokes its older
+  ones. The token is returned once and never stored.
+  """
+  @spec issue_token(String.t(), keyword()) :: {:ok, String.t()} | {:error, atom()}
+  def issue_token(id, opts) do
+    with {:ok, by} <- by(opts[:by]),
+         %Approver{} <- get(id) || {:error, :not_found} do
+      cred = :crypto.strong_rand_bytes(12) |> Base.encode16(case: :lower)
+      secret = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
+      salt = :crypto.strong_rand_bytes(16)
+      iterations = iterations()
+
+      {:ok, _} =
+        IntentLog.append(nil, "approver_token_issued", %{approver: id, credential: cred, by: by})
+
+      Repo.transaction(fn ->
+        revoke_all(id, DateTime.utc_now())
+
+        Repo.insert!(%Credential{
+          id: cred,
+          approver_id: id,
+          method: "token",
+          hash: derive(secret, salt, iterations),
+          salt: salt,
+          iterations: iterations
+        })
+      end)
+
+      {:ok, "heals_#{cred}_#{secret}"}
+    end
+  end
+
+  @doc "Revokes every credential of an approver."
+  @spec revoke(String.t(), keyword()) :: :ok | {:error, atom()}
+  def revoke(id, opts) do
+    with :ok <- check_id(id),
+         {:ok, by} <- by(opts[:by]) do
+      {:ok, _} = IntentLog.append(nil, "approver_tokens_revoked", %{approver: id, by: by})
+      revoke_all(id, DateTime.utc_now())
+      :ok
+    end
+  end
+
+  defp revoke_all(id, now),
+    do:
+      Repo.update_all(
+        from(c in Credential, where: c.approver_id == ^id and is_nil(c.revoked_at)),
+        set: [revoked_at: now]
+      )
+
+  @doc "Active credentials of an approver (no secrets)."
+  @spec credentials(String.t()) :: [Credential.t()]
+  def credentials(id),
+    do:
+      Repo.all(
+        from c in Credential,
+          where: c.approver_id == ^id and is_nil(c.revoked_at),
+          order_by: c.inserted_at
+      )
+
+  @doc """
+  The approver a bearer token belongs to, by every configured identity
+  method in turn: `{:ok, approver, credential_id}` or `:error`.
+  """
+  @spec authenticate(String.t()) :: {:ok, Approver.t(), String.t()} | :error
+  def authenticate(bearer) when is_binary(bearer) and bearer != "" do
+    methods = Application.get_env(:healer, :approvals, [])[:identities] || [__MODULE__.Token]
+
+    Enum.reduce_while(methods, :error, fn m, :error ->
+      case m.authenticate(bearer) do
+        {:ok, _a, _cred} = ok -> {:halt, ok}
+        _ -> {:cont, :error}
+      end
+    end)
+  end
+
+  def authenticate(_bearer), do: :error
+
+  @doc false
+  # The token method (`Healer.Approvals.Approvers.Token` delegates here).
+  def token_authenticate(bearer) do
+    case Regex.run(@token_re, bearer) do
+      [_, cred, secret] -> check_token(cred, secret)
+      _ -> :error
+    end
+  end
+
+  defp check_token(cred, secret) do
+    found =
+      Repo.one(
+        from c in Credential,
+          join: a in Approver,
+          on: a.id == c.approver_id,
+          where:
+            c.id == ^cred and c.method == "token" and is_nil(c.revoked_at) and
+              is_nil(a.disabled_at),
+          select: {c, a}
+      )
+
+    case found do
+      {c, a} ->
+        if Plug.Crypto.secure_compare(derive(secret, c.salt, c.iterations), c.hash),
+          do: {:ok, a, c.id},
+          else: :error
+
+      nil ->
+        # The same work as a real check, so the time doesn't say whether the
+        # credential exists.
+        _ = derive(secret, <<0::128>>, iterations())
+        :error
+    end
+  end
+
+  defp derive(secret, salt, iterations),
+    do: :crypto.pbkdf2_hmac(:sha384, secret, salt, iterations, 48)
+
+  defp iterations,
+    do: Application.get_env(:healer, :approvals, [])[:token_iterations] || @iterations
+
+  @doc "The approver's roles for a patient."
+  @spec roles_for(Approver.t(), String.t()) :: MapSet.t(String.t())
+  def roles_for(%Approver{roles: roles}, patient) do
+    roles
+    |> Enum.filter(&scope_matches?(&1["scope"], patient))
+    |> MapSet.new(& &1["role"])
+  end
+
+  @doc "Whether an approver may `:view`, `:approve` or `:deny` the patient's requests."
+  @spec may?(Approver.t(), :view | :approve | :deny, String.t()) :: boolean()
+  def may?(a, :approve, patient), do: "approve" in roles_for(a, patient)
+
+  def may?(a, action, patient) when action in [:view, :deny] do
+    roles = roles_for(a, patient)
+    "approve" in roles or "deny" in roles
+  end
+
+  @doc "Whether the approver holds the kill switch role."
+  @spec kill_switch?(Approver.t()) :: boolean()
+  def kill_switch?(%Approver{roles: roles}),
+    do: Enum.any?(roles, &(&1["role"] == "kill_switch" and &1["scope"] == "*"))
+
+  @doc """
+  Whether a patient glob covers a patient: `*` is any run of characters, and
+  `name/*` also covers `name`.
+  """
+  @spec scope_matches?(String.t(), String.t()) :: boolean()
+  def scope_matches?(scope, patient) when is_binary(scope) and is_binary(patient) do
+    base = String.replace_suffix(scope, "/*", "")
+
+    (String.ends_with?(scope, "/*") and base == patient) or
+      Regex.match?(glob(scope), patient)
+  end
+
+  def scope_matches?(_scope, _patient), do: false
+
+  defp glob(scope) do
+    body = scope |> Regex.escape() |> String.replace("\\*", ".*")
+    Regex.compile!("\\A" <> body <> "\\z", "s")
+  end
+end
+
+defmodule Healer.Approvals.Approvers.Token do
+  @moduledoc "Identity method: personal tokens (`Healer.Approvals.Approvers`)."
+
+  @spec authenticate(String.t()) ::
+          {:ok, Healer.Approvals.Approver.t(), String.t()} | :error
+  defdelegate authenticate(bearer), to: Healer.Approvals.Approvers, as: :token_authenticate
+end

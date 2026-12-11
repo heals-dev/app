@@ -1,0 +1,442 @@
+defmodule Healer.ApprovalsTest do
+  @moduledoc """
+  Approval requests and the rules every channel shares: who may approve, how
+  many, the exact steps, expiry, void, bounds, and the audit trail.
+  """
+  use Healer.DataCase, async: false
+
+  import Ecto.Query
+  import Healer.ApprovalFixtures
+
+  alias Healer.Approvals
+  alias Healer.Approvals.{Approvers, Request, Webhook}
+  alias Healer.Healing
+  alias Healer.Healing.{IntentEntry, IntentLog, Treatment}
+  alias Healer.TestRemedies
+
+  @moduletag :capture_log
+
+  setup do
+    approvals = Application.get_env(:healer, :approvals)
+    runbooks = Application.get_env(:healer, :runbooks)
+    healing = Application.fetch_env!(:healer, :healing)
+
+    on_exit(fn ->
+      Application.put_env(:healer, :approvals, approvals)
+      Application.put_env(:healer, :runbooks, runbooks)
+      Application.put_env(:healer, :healing, healing)
+      :persistent_term.erase({Webhook, :webhooks})
+    end)
+
+    :ok
+  end
+
+  defp put_approvals(kv),
+    do:
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.merge(Application.get_env(:healer, :approvals), kv)
+      )
+
+  defp events(id), do: id |> IntentLog.for_treatment() |> Enum.map(& &1.event)
+  defp state(t), do: Repo.get!(Treatment, t.id).state
+  defp req(r), do: Repo.get!(Request, r.id)
+
+  describe "requirement/3" do
+    test "one approver for reversible, two for forward-only and level 4" do
+      assert {1, 1_800_000} = Approvals.requirement("p", 3, true)
+      assert {2, _} = Approvals.requirement("p", 3, false)
+      assert {2, _} = Approvals.requirement("p", 4, true)
+      assert {1, _} = Approvals.requirement("p", 2, true)
+    end
+
+    test "per patient glob, clamped to 1..5" do
+      put_approvals(
+        required: [reversible: 0],
+        patients: [
+          {"pay/*", [required: [reversible: 3, forward_only: 9], expiry_ms: 60_000]},
+          {"*", [expiry_ms: 10]}
+        ]
+      )
+
+      assert {3, 60_000} = Approvals.requirement("pay", 3, true)
+      assert {5, 60_000} = Approvals.requirement("pay/prod", 3, false)
+      assert {1, 1_000} = Approvals.requirement("other", 3, true)
+    end
+  end
+
+  test "the steps hash covers the treatment, its steps and their params, in any key order" do
+    t = %Treatment{
+      id: Ecto.UUID.generate(),
+      patient: "p",
+      executor: "patient",
+      level: 3,
+      steps: [%{"remedy" => "r", "params" => %{"a" => 1, "b" => %{"y" => 2, "x" => [1]}}}]
+    }
+
+    h = Approvals.steps_hash(t)
+    assert h =~ ~r/\A[0-9a-f]{96}\z/
+
+    reordered = %{
+      t
+      | steps: [%{"remedy" => "r", "params" => %{"b" => %{"x" => [1], "y" => 2}, "a" => 1}}]
+    }
+
+    assert Approvals.steps_hash(reordered) == h
+
+    for other <- [
+          %{t | id: Ecto.UUID.generate()},
+          %{t | patient: "q"},
+          %{t | level: 4},
+          %{t | executor: "probe:k8s"},
+          %{t | steps: [%{"remedy" => "r", "params" => %{"a" => 2}}]}
+        ],
+        do: refute(Approvals.steps_hash(other) == h)
+  end
+
+  describe "deciding" do
+    test "a reversible level 3 treatment starts after one approval", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+
+      assert r.required == 1 and r.state == "pending"
+      assert "approval_requested" in events(t.id)
+
+      assert :ok = Healing.approve(t.id, by: "alice")
+      assert req(r).state == "approved"
+      assert state(t) in ~w(approved applying verifying rolling_back rolled_back)
+
+      evs = events(t.id)
+      assert Enum.find_index(evs, &(&1 == "approval")) < Enum.find_index(evs, &(&1 == "approved"))
+
+      assert Enum.find_index(evs, &(&1 == "approved")) <
+               Enum.find_index(evs, &(&1 == "apply_intent"))
+
+      approved = Repo.get_by!(IntentEntry, treatment_id: t.id, event: "approved")
+      assert approved.data["approvers"] == ["alice"]
+      assert approved.data["steps_hash"] == r.steps_hash
+      assert :ok = IntentLog.verify()
+    end
+
+    test "forward-only needs two distinct approvers; nobody counts twice", %{patient: p} do
+      approver!("alice")
+      approver!("bob")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert r.required == 2
+
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      assert {:error, :already_decided} = Healing.approve(t.id, by: "alice")
+      assert state(t) == "awaiting_approval"
+      assert :ok = Healing.approve(t.id, by: "bob")
+      assert req(r).state == "approved"
+
+      assert %{
+               "remaining" => 0,
+               "decisions" => [%{"approver" => "alice"}, %{"approver" => "bob"}]
+             } =
+               Approvals.present(req(r))
+    end
+
+    test "level 4 needs two", %{patient: p} do
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.BumpHigh)
+      assert r.required == 2
+    end
+
+    test "the proposer can't approve their own proposal", %{patient: p} do
+      approver!("alice")
+      approver!("bob")
+      degraded(p)
+      {t, _r} = waiting(p, TestRemedies.Risky, proposed_by: "alice")
+
+      assert {:error, :self_approval} = Healing.approve(t.id, by: "alice")
+      refute "approval" in events(t.id)
+      assert :ok = Healing.approve(t.id, by: "bob")
+    end
+
+    test "roles: approve needs approve for the patient; deny-only may deny", %{patient: p} do
+      approver!("other", ["elsewhere/*=approve"])
+      approver!("dan", ["*=deny"])
+      approver!("erin", ["#{p}/*=approve"])
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+
+      assert {:error, :forbidden} = Healing.approve(t.id, by: "other")
+      assert {:error, :forbidden} = Healing.deny(t.id, by: "other", reason: "no")
+      assert {:error, :forbidden} = Healing.approve(t.id, by: "dan")
+      assert {:error, :unknown_approver} = Healing.approve(t.id, by: "nobody")
+      assert {:error, :invalid_by} = Healing.approve(t.id, [])
+      assert {:error, :reason_required} = Healing.deny(t.id, by: "dan", reason: " ")
+      assert :ok = Healing.deny(t.id, by: "dan", reason: "not now")
+
+      assert %{state: "denied", reason: "denied by dan: not now"} = req(r)
+      assert %{state: "denied", reason: "denied by dan: not now"} = Repo.get!(Treatment, t.id)
+      assert {:error, {:not_awaiting, "denied"}} = Healing.approve(t.id, by: "erin")
+      assert "approval_denied" in events(t.id)
+    end
+
+    test "an approval names the exact steps it saw", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+
+      assert {:error, :stale_steps} =
+               Healing.approve(t.id, by: "alice", steps_hash: String.duplicate("0", 96))
+
+      assert :ok = Healing.approve(t.id, by: "alice", steps_hash: r.steps_hash)
+    end
+
+    test "a changed plan voids the request; the patient gets a fresh proposal later",
+         %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+
+      t
+      |> Ecto.Changeset.change(
+        steps: [%{"remedy" => "risky", "params" => %{"x" => 1}, "reversibility" => "reversible"}]
+      )
+      |> Repo.update!()
+
+      assert {:error, :void} = Healing.approve(t.id, by: "alice")
+      assert %{state: "void", reason: "the steps changed"} = req(r)
+      assert state(t) == "void"
+      assert "approval_void" in events(t.id)
+    end
+
+    test "a runbook that changed or is gone voids its pending requests", %{patient: p} do
+      i = Healer.LearningFixtures.incident(p, %{status: "open", source: "src"})
+
+      rb = %{
+        name: "test/rb-#{p}",
+        patient: p,
+        kind: "crash",
+        source: "src",
+        steps: [%{remedy: "risky", params: %{"n" => "{{source}}"}}]
+      }
+
+      Application.put_env(:healer, :runbooks, [rb])
+      degraded(p)
+
+      {t, r} =
+        waiting(p, TestRemedies.Risky,
+          origin: "runbook",
+          runbook: rb.name,
+          params: %{"n" => "src"}
+        )
+
+      Repo.update!(Ecto.Changeset.change(t, incident_id: i.id))
+      t = Repo.get!(Treatment, t.id)
+      r = Repo.update!(Ecto.Changeset.change(r, steps_hash: Approvals.steps_hash(t)))
+
+      # Unchanged: the sweep leaves it.
+      Approvals.sweep()
+      assert req(r).state == "pending"
+
+      Application.put_env(:healer, :runbooks, [
+        %{rb | steps: [%{remedy: "risky", params: %{"n" => "other"}}]}
+      ])
+
+      Approvals.sweep()
+      assert %{state: "void", reason: "runbook " <> _} = req(r)
+      assert state(t) == "void"
+
+      # Gone.
+      {t2, r2} = waiting(p, TestRemedies.Risky, origin: "runbook", runbook: "test/none")
+      assert Approvals.changed(r2, t2) == "runbook test/none is gone"
+    end
+
+    test "nothing applies because nobody answered", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+      past = DateTime.add(DateTime.utc_now(), -1, :second)
+      Repo.update!(Ecto.Changeset.change(r, expires_at: past))
+
+      assert {:error, :expired} = Healing.approve(t.id, by: "alice")
+      assert req(r).state == "expired"
+      assert state(t) == "expired"
+
+      {t2, r2} = waiting(p, TestRemedies.Risky)
+      Repo.update!(Ecto.Changeset.change(r2, expires_at: past))
+      Approvals.sweep()
+      assert req(r2).state == "expired"
+      assert state(t2) == "expired"
+      assert "approval_expired" in events(t2.id)
+      refute "approved" in events(t2.id)
+    end
+
+    test "requests are bounded per patient and in total", %{patient: p} do
+      put_approvals(max_pending_per_patient: 2)
+      degraded(p)
+      {_, _} = waiting(p, TestRemedies.Risky)
+      {_, _} = waiting(p, TestRemedies.Risky)
+      {t, nil} = waiting(p, TestRemedies.Risky, open: false)
+      assert {:error, :full} = Approvals.ensure(t)
+      assert %{state: "denied", reason: "approval_queue_full"} = Repo.get!(Treatment, t.id)
+
+      put_approvals(max_pending_per_patient: 20, max_pending_total: 2)
+      {t2, nil} = waiting(p <> "-b", TestRemedies.Risky, open: false)
+      assert {:error, :full} = Approvals.ensure(t2)
+    end
+
+    test "a waiting treatment without a request gets one: by sweep or on approval",
+         %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, nil} = waiting(p, TestRemedies.Risky, open: false)
+      Approvals.sweep()
+      assert %Request{state: "pending"} = Approvals.for_treatment(t.id)
+
+      {t2, nil} = waiting(p, TestRemedies.Risky, open: false, state: "suggested")
+      assert :ok = Healing.approve(t2.id, by: "alice")
+      assert %Request{state: "approved"} = Approvals.for_treatment(t2.id)
+      assert {:error, :not_waiting} = Approvals.open(Repo.get!(Treatment, t2.id), nil)
+    end
+
+    test "the policy gate's checks at the last approval leave earlier ones in place",
+         %{patient: p} do
+      approver!("alice")
+      approver!("bob")
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      # No failure: healthy, nothing to heal.
+      assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id, by: "bob")
+      assert Approvals.remaining(req(r)) == 1
+      degraded(p)
+      assert :ok = Healing.approve(t.id, by: "bob")
+    end
+
+    test "unknown requests and treatments", %{patient: p} do
+      approver!("alice")
+      assert {:error, :not_found} = Healing.approve("nope", by: "alice")
+      assert nil == Approvals.get("nope")
+
+      assert {:error, :not_found} =
+               Healing.decide(%{
+                 request_id: Ecto.UUID.generate(),
+                 decision: :approve,
+                 approver: Approvers.get("alice")
+               })
+
+      {_t, r} = waiting(p, TestRemedies.Risky)
+      Repo.delete_all(Treatment)
+
+      assert {:error, :not_found} =
+               Healing.decide(%{
+                 request_id: r.id,
+                 decision: :approve,
+                 approver: Approvers.get("alice")
+               })
+    end
+  end
+
+  test "pending lists only what the approver may see", %{patient: p} do
+    degraded(p)
+    {_, r} = waiting(p, TestRemedies.Risky)
+    {_, r2} = waiting(p <> "-x", TestRemedies.Risky)
+    mine = approver!("alice", ["#{p}=deny"])
+    all = approver!("root", ["*=approve"])
+
+    assert [%{id: id}] = Approvals.pending(mine)
+    assert id == r.id
+    assert length(Approvals.pending(all)) == 2
+    assert [%{id: ^id}] = Approvals.pending(all, p)
+    assert [] = Approvals.pending(mine, p <> "-x")
+    assert r2.patient == p <> "-x"
+  end
+
+  test "a request shows what docs/18 lists, never signal data", %{patient: p} do
+    i = Healer.LearningFixtures.incident(p, %{status: "open"})
+    degraded(p)
+    {t, _} = waiting(p, TestRemedies.Risky, open: false)
+    {:ok, r} = Approvals.open(t, i, %{})
+    view = Approvals.present(r)
+
+    assert %{"id" => _, "steps_hash" => _, "required" => 1, "remaining" => 1, "expires_at" => _} =
+             view
+
+    assert %{"incident" => %{"id" => _, "kind" => "crash", "source" => "cache/prices"}} = view
+    assert %{"verdict" => %{"verdict" => "degraded"}} = view
+
+    assert [%{"remedy" => "risky", "reversibility" => "reversible", "level" => nil}] =
+             view["steps"]
+
+    assert %{"gate" => %{"decision" => "approve"}, "proposer" => %{"origin" => "operator"}} = view
+    assert [%{"event" => "approval_requested"}] = view["timeline"]
+    refute Map.has_key?(view["incident"], "data")
+  end
+
+  test "an incident with a pending request isn't proposed for again", %{patient: p} do
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.merge(Application.fetch_env!(:healer, :healing), enabled: true, cooldown_ms: 0)
+    )
+
+    Application.put_env(:healer, :runbooks, [
+      %{
+        name: "test/risky-#{p}",
+        patient: p,
+        kind: "crash",
+        source: "Elixir.Orders.Worker",
+        steps: [%{remedy: "risky", params: %{}}]
+      }
+    ])
+
+    session(p, [TestRemedies.Risky])
+    degraded(p)
+
+    eventually(fn ->
+      match?([%{state: "awaiting_approval"}], Healing.treatments(p))
+    end)
+
+    for _ <- 1..3, do: degraded(p)
+    _ = :sys.get_state(Healing)
+    assert [%{state: "awaiting_approval"} = t] = Healing.treatments(p)
+    assert %Request{state: "pending"} = Approvals.for_treatment(t.id)
+  end
+
+  test "the kill switch is audited first", %{patient: _p} do
+    assert {:error, :invalid_by} = Healing.kill_switch(true, [])
+    assert :ok = Healing.kill_switch(true, by: "alice")
+    assert Application.fetch_env!(:healer, :healing)[:kill_switch]
+    assert :ok = Healing.kill_switch(false, by: "alice", channel: "api")
+    refute Application.fetch_env!(:healer, :healing)[:kill_switch]
+
+    assert [
+             %{data: %{"on" => true, "by" => "alice"}},
+             %{data: %{"on" => false, "channel" => "api"}}
+           ] =
+             Repo.all(from e in IntentEntry, where: e.event == "kill_switch", order_by: e.seq)
+  end
+
+  test "the sweep runs on its own when configured" do
+    put_approvals(sweep_ms: 10)
+    send(Healing, :sweep)
+    _ = :sys.get_state(Healing)
+    put_approvals(sweep_ms: nil)
+    send(Healing, :sweep)
+    _ = :sys.get_state(Healing)
+  end
+
+  test "an answer that can't be recorded is an error, not a crash", %{patient: p} do
+    approver!("alice")
+    degraded(p)
+    {t, _r} = waiting(p, TestRemedies.Risky)
+    pid = Process.whereis(Healing)
+
+    # A decision with an approver that isn't a struct makes the rules raise.
+    assert {:error, :not_recorded} =
+             Healing.decide(%{
+               request_id: Approvals.for_treatment(t.id).id,
+               decision: :approve,
+               approver: :nobody
+             })
+
+    assert Process.whereis(Healing) == pid
+  end
+end

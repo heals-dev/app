@@ -5,11 +5,14 @@ defmodule Healer.Healing.Treatment do
   where it is in the state machine (`docs/11-rollback.md`):
 
       proposed ─┬─► denied
-                ├─► awaiting_approval ─► (approve) ─┐
-                └─► approved ──────────────────────┴─► applying ─► verifying ─┬─► kept
-                                          │                                    │
-                                          └─ step failed ──────────────────────┴─► rolling_back ─┬─► rolled_back
-                                                                                                  └─► rollback_failed
+                ├─► awaiting_approval | suggested ─┬─► denied | expired | void (never run)
+                │                                  └─► (approved by people) ─┐
+                └─► approved ◄────────────────────────────────────────────────┘
+                      │
+                      └─► applying ─► verifying ─┬─► kept
+                             │                   │
+                             └─ step failed ─────┴─► rolling_back ─┬─► rolled_back
+                                                                    └─► rollback_failed
   """
   use Ecto.Schema
 

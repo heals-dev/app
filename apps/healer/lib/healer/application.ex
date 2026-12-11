@@ -13,15 +13,19 @@ defmodule Healer.Application do
       ├── Healer.Healing.IntentLog    the hash-chained intent log, one writer
       ├── Healer.ExecutorSupervisor   one Healer.Healing.Executor per running treatment
       ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
-      ├── Healer.Healing              incident -> runbook -> policy gate -> treatment
+      ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
+      ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
+      ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
       ├── Task                        closes incidents that went quiet while the healer was down
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
-      └── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
+      ├── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
+      └── Bandit                      the approvals API (not started in tests)
   """
   use Application
 
   import Bitwise, only: [<<<: 2]
 
+  alias Healer.Approvals.Webhook
   alias Healer.Healing.Signer
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
@@ -31,6 +35,7 @@ defmodule Healer.Application do
     :ok = check_otp(HealProtocol.Runtime.check(), System.get_env("HEALS_ALLOW_VULNERABLE_OTP"))
     :ok = Signer.load()
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
+    :ok = check(Webhook.load())
 
     children =
       [
@@ -47,10 +52,12 @@ defmodule Healer.Application do
         {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
         Healer.Learning.Server,
         Healer.Healing.Pending,
+        {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
+        Healer.Approvals.Webhook.Sender,
         Healer.Healing,
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
-      ] ++ probe_link() ++ http_ingest()
+      ] ++ probe_link() ++ http_ingest() ++ approvals_api()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Healer.Supervisor)
   end
@@ -92,6 +99,22 @@ defmodule Healer.Application do
       Healer.Incidents.close_stale()
     else
       0
+    end
+  end
+
+  defp check(:ok), do: :ok
+  defp check({:error, reason}), do: raise(ArgumentError, reason)
+
+  defp approvals_api do
+    cfg = Application.fetch_env!(:healer, :approvals_api)
+
+    if cfg[:start] do
+      case Healer.Approvals.Transport.bandit_opts(cfg) do
+        {:ok, opts} -> [Supervisor.child_spec({Bandit, opts}, id: :approvals_api)]
+        {:error, reason} -> raise ArgumentError, reason
+      end
+    else
+      []
     end
   end
 

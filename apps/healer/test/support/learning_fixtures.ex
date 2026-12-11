@@ -102,7 +102,11 @@ defmodule Healer.LearningFixtures do
         inserted_at: a.inserted_at
       })
 
-    if a.approved, do: {:ok, _} = IntentLog.append(t.id, "approved", %{by: a.approved_by})
+    if a.approved,
+      do:
+        {:ok, _} =
+          IntentLog.append(t.id, "approved", %{by: a.approved_by, approvers: [a.approved_by]})
+
     t
   end
 end
