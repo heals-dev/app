@@ -8,6 +8,8 @@ defmodule Heals.CLI do
       heals deny <id> --reason <text>
       heals whoami
       heals kill-switch on|off
+      heals login --issuer <url> --client-id <id>   sign in with OIDC (device flow)
+      heals logout
 
   Configuration, from the environment or flags:
 
@@ -17,6 +19,12 @@ defmodule Heals.CLI do
       (required for https: the connection is verified against it only);
     * `HEALS_TOKEN_FILE` / `--token-file`: a file holding your personal
       token (keep it mode 0600), or `HEALS_TOKEN`. Never on the command line.
+    * Or, without a personal token, the session `heals login` saved
+      (`HEALS_LOGIN_FILE` / `--login-file`, default
+      `~/.config/heals/login.json`, mode 0600; `Heals.Login`): its OIDC
+      token is sent instead, refreshed when it is about to expire.
+      `HEALS_OIDC_ISSUER`, `HEALS_OIDC_CLIENT_ID` and `HEALS_OIDC_CA` stand
+      for `--issuer`, `--client-id` and `--idp-ca`.
 
   `approve` fetches the request first and prints the steps and their hash,
   then approves exactly that hash. With `--steps-hash` it approves only if
@@ -35,10 +43,14 @@ defmodule Heals.CLI do
     deny <id> --reason <text>
     whoami
     kill-switch on|off
+    login --issuer <url> --client-id <id> [--idp-ca <file>] [--scope <scopes>]
+          [--send id_token|access_token]  sign in with your OpenID provider (device flow)
+    logout                                forget the saved sign-in
 
   options: --url <url> (HEALS_URL, default #{@default_url})
            --ca <file> (HEALS_CA, required for https)
            --token-file <file> (HEALS_TOKEN_FILE; or HEALS_TOKEN)
+           --login-file <file> (HEALS_LOGIN_FILE, default ~/.config/heals/login.json)
            --json
   """
 
@@ -50,13 +62,19 @@ defmodule Heals.CLI do
     reason: :string,
     steps_hash: :string,
     json: :boolean,
-    help: :boolean
+    help: :boolean,
+    login_file: :string,
+    issuer: :string,
+    client_id: :string,
+    idp_ca: :string,
+    scope: :string,
+    send: :string
   ]
 
   @doc "The escript's entry point."
   @spec main([String.t()], (non_neg_integer() -> no_return())) :: :ok | no_return()
   def main(argv, halt \\ &System.halt/1) do
-    case run(argv, System.get_env(), &Heals.HTTP.request/5) do
+    case run(argv, System.get_env(), &Heals.HTTP.request/5, %{}) do
       {:ok, text} ->
         IO.puts(text)
 
@@ -69,27 +87,43 @@ defmodule Heals.CLI do
   @doc """
   Runs a command with an environment and an HTTP function
   (`Heals.HTTP.request/5`'s shape): `{:ok, text}` or `{:error, text}`.
+  `deps` may replace `sleep` (ms), `say` (progress for the person, to
+  stderr) and `now` (unix seconds), for tests.
   """
-  @spec run([String.t()], map(), function()) :: {:ok, String.t()} | {:error, String.t()}
-  def run(argv, env, http) do
+  @spec run([String.t()], map(), function(), map()) :: {:ok, String.t()} | {:error, String.t()}
+  def run(argv, env, http, deps \\ %{}) do
+    deps =
+      Map.merge(
+        %{
+          http: http,
+          sleep: &Process.sleep/1,
+          say: &IO.puts(:stderr, &1),
+          now: fn -> System.os_time(:second) end
+        },
+        deps
+      )
+
     case OptionParser.parse(argv, strict: @switches) do
       {opts, args, []} ->
-        if opts[:help] == true or args in [[], ["help"]],
-          do: {:ok, @usage},
-          else: with_config(args, opts, env, http)
+        cond do
+          opts[:help] == true or args in [[], ["help"]] -> {:ok, @usage}
+          args == ["login"] -> Heals.Login.login(opts, env, deps)
+          args == ["logout"] -> Heals.Login.logout(opts, env)
+          true -> with_config(args, opts, env, deps)
+        end
 
       {_opts, _args, bad} ->
         {:error, "unknown option #{bad |> hd() |> elem(0)}\n\n" <> @usage}
     end
   end
 
-  defp with_config(args, opts, env, http) do
-    with {:ok, token, warning} <- token(opts, env) do
+  defp with_config(args, opts, env, deps) do
+    with {:ok, token, warning} <- token(opts, env, deps) do
       ctx = %{
         url: String.trim_trailing(opts[:url] || env["HEALS_URL"] || @default_url, "/"),
         ca: opts[:ca] || env["HEALS_CA"],
         token: token,
-        http: http,
+        http: deps.http,
         json: opts[:json] == true
       }
 
@@ -100,17 +134,29 @@ defmodule Heals.CLI do
     end
   end
 
-  # The token from a file (preferred) or the environment; never argv.
-  defp token(opts, env) do
+  # A personal token from a file (preferred) or the environment, never argv;
+  # else the session heals login saved.
+  defp token(opts, env, deps) do
     case opts[:token_file] || env["HEALS_TOKEN_FILE"] do
       nil ->
         case env["HEALS_TOKEN"] do
           t when is_binary(t) and t != "" -> {:ok, t, nil}
-          _ -> {:error, "no token: set HEALS_TOKEN_FILE (or --token-file), or HEALS_TOKEN"}
+          _ -> session_token(opts, env, deps)
         end
 
       path ->
         read_token(path)
+    end
+  end
+
+  defp session_token(opts, env, deps) do
+    case Heals.Login.token(Heals.Login.path(opts, env), deps) do
+      :none ->
+        {:error,
+         "no token: set HEALS_TOKEN_FILE (or --token-file) or HEALS_TOKEN, or run heals login"}
+
+      other ->
+        other
     end
   end
 
@@ -196,7 +242,8 @@ defmodule Heals.CLI do
        if(ctx.json,
          do: encode(me),
          else:
-           "#{me["id"]} (#{me["name"]})\n  roles: #{roles}\n  kill switch: #{onoff(me["kill_switch"])}"
+           "#{me["id"]} (#{me["name"]})\n  roles: #{roles}\n  signed in: #{auth(me["auth"])}\n" <>
+             "  kill switch: #{onoff(me["kill_switch"])}"
        )}
     end
   end
@@ -208,6 +255,10 @@ defmodule Heals.CLI do
   end
 
   defp command(_args, _opts, _ctx), do: {:error, @usage}
+
+  defp auth(%{"method" => "oidc", "issuer" => iss, "subject" => sub}), do: "oidc #{sub} at #{iss}"
+  defp auth(%{"method" => m}), do: m
+  defp auth(_), do: "-"
 
   defp onoff(true), do: "on"
   defp onoff(_), do: "off"
@@ -243,7 +294,8 @@ defmodule Heals.CLI do
   end
 
   @reasons %{
-    "unauthorized" => "the token was not accepted (wrong, revoked or expired)",
+    "unauthorized" =>
+      "the token was not accepted (wrong, revoked or expired; or your OIDC identity is not linked to an approver)",
     "not_found" => "no such request (or you have no role for its patient)",
     "forbidden" => "you don't have the role for this",
     "self_approval" => "you proposed this treatment: someone else must approve it",

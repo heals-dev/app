@@ -2,11 +2,17 @@ defmodule Heals.HTTP do
   @moduledoc """
   The CLI's HTTP client: OTP's `:httpc`, nothing else.
 
-  HTTPS is always verified against a pinned CA file (`HEALS_CA`), never the
-  system's store: TLS 1.3 only, AES-256-GCM, the ML-KEM-1024 key exchanges
-  the healer offers (P-384 + ML-KEM-1024 hybrid, then ML-KEM-1024), and the
-  host name checked against the certificate. Plain HTTP only to a loopback
-  address. No redirects are followed.
+  To the healer, HTTPS is always verified against a pinned CA file
+  (`HEALS_CA`), never the system's store: TLS 1.3 only, AES-256-GCM, the
+  ML-KEM-1024 key exchanges the healer offers (P-384 + ML-KEM-1024 hybrid,
+  then ML-KEM-1024), and the host name checked against the certificate.
+
+  To an OpenID provider (`idp: true`, for `heals login`): TLS 1.3 with OTP's
+  default ciphers and groups (hybrid ML-KEM first), verified against the
+  provider's CA file if given (`HEALS_OIDC_CA`), else the system's CAs, and
+  the host name checked.
+
+  Plain HTTP only to a loopback address. No redirects are followed.
   """
 
   @max_body 4_000_000
@@ -20,12 +26,15 @@ defmodule Heals.HTTP do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
 
-    with {:ok, ssl} <- ssl_opts(url, opts[:ca]) do
+    ssl = if opts[:idp], do: idp_ssl_opts(url, opts[:ca]), else: ssl_opts(url, opts[:ca])
+
+    with {:ok, ssl} <- ssl do
       headers = Enum.map(headers, fn {k, v} -> {to_charlist(k), to_charlist(v)} end)
+      type = to_charlist(opts[:content_type] || "application/json")
 
       req =
         if body,
-          do: {to_charlist(url), headers, ~c"application/json", IO.iodata_to_binary(body)},
+          do: {to_charlist(url), headers, type, IO.iodata_to_binary(body)},
           else: {to_charlist(url), headers}
 
       http_opts = [ssl: ssl, timeout: 15_000, connect_timeout: 5_000, autoredirect: false]
@@ -38,7 +47,8 @@ defmodule Heals.HTTP do
           {:error, "the answer is too large"}
 
         {:error, reason} ->
-          {:error, "could not reach the healer: #{inspect(reason)}"}
+          {:error,
+           "could not reach #{if opts[:idp], do: "the provider", else: "the healer"}: #{inspect(reason)}"}
       end
     end
   end
@@ -70,6 +80,40 @@ defmodule Heals.HTTP do
       _ ->
         {:error, "the healer URL must be https://host:port (or http:// to loopback)"}
     end
+  end
+
+  @doc """
+  TLS options for an OpenID provider's URL: for `https`, verified against
+  the CA file if given, else the system's CAs; for `http`, none, and only to
+  a loopback host.
+  """
+  @spec idp_ssl_opts(String.t(), String.t() | nil) :: {:ok, keyword()} | {:error, String.t()}
+  def idp_ssl_opts(url, ca) do
+    case URI.parse(url) do
+      %URI{scheme: "https", host: host} when is_binary(host) and host != "" ->
+        cond do
+          ca in [nil, ""] -> {:ok, idp_tls([cacerts: :public_key.cacerts_get()], host)}
+          File.regular?(ca) -> {:ok, idp_tls([cacertfile: to_charlist(ca)], host)}
+          true -> {:error, "CA file not found: #{ca}"}
+        end
+
+      %URI{scheme: "http", host: host} when is_binary(host) ->
+        if loopback?(host),
+          do: {:ok, []},
+          else: {:error, "plain http only to a loopback address; the provider needs https"}
+
+      _ ->
+        {:error, "the provider URL must be https://host[:port]/..."}
+    end
+  end
+
+  defp idp_tls(cas, host) do
+    [
+      verify: :verify_peer,
+      versions: [:"tlsv1.3"],
+      server_name_indication: sni(host),
+      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+    ] ++ cas
   end
 
   defp tls(ca, host) do
