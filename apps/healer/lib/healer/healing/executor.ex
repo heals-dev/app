@@ -10,8 +10,9 @@ defmodule Healer.Healing.Executor do
      the treatment is bound to (the one whose descriptors the policy gate
      decided on). If that session is gone, the step is not sent anywhere else.
   3. Wait for that session's `TreatmentResult`; results from any other session
-     are ignored. Applied: record the undo ref and go on. Rejected, failed or
-     no answer in time: roll back.
+     are ignored. Applied: record the undo ref and go on. Rejected or failed:
+     roll back. No answer in time: the step's outcome is `unknown` (the probe
+     may still apply it), and the treatment rolls back what it knows of.
   4. After the last step, wait a short grace (the change taking effect, e.g. a
      rollout replacing pods) and then the settle window, and take the verdict
      over failures after the grace: `:healthy` keeps the treatment; anything
@@ -21,6 +22,15 @@ defmodule Healer.Healing.Executor do
   Forward-only steps (a restart) can't be undone and are noted. If an undo
   fails, the treatment ends `rollback_failed` and the patient is frozen: the
   policy gate allows nothing more until a human looks.
+
+  A step with an `unknown` outcome keeps the treatment open for `late_result_ms`
+  (config `:healing`, default 60 s: a probe admits a step until its expiry
+  plus 30 s of clock skew, then runs it with a deadline). A late `APPLIED`
+  from the bound session is recorded and undone like any applied step; any
+  other late answer settles the step. If no answer comes, the treatment ends
+  `interrupted` and the patient is frozen: it is never recorded as rolled
+  back while a change may still be in place. A step that was never sent (the
+  session was gone) is known not to have run and is an ordinary failure.
   """
   use GenServer, restart: :temporary
 
@@ -42,7 +52,9 @@ defmodule Healer.Healing.Executor do
   @impl true
   def init(%Treatment{} = t) do
     send(self(), :next)
-    {:ok, %{t: t, index: 0, applied: [], waiting: nil, applied_at: nil}}
+
+    {:ok,
+     %{t: t, index: 0, applied: [], waiting: nil, applied_at: nil, unknown: %{}, late_timer: nil}}
   end
 
   @impl true
@@ -83,7 +95,7 @@ defmodule Healer.Healing.Executor do
 
   def handle_info(
         {:treatment_result, session_id, %V1.TreatmentResult{step_index: i} = r},
-        %{waiting: {i, timer}, t: %Treatment{session_id: session_id}} = s
+        %{waiting: {i, timer, _sent?}, t: %Treatment{session_id: session_id}} = s
       )
       when is_binary(session_id) do
     Process.cancel_timer(timer)
@@ -96,23 +108,64 @@ defmodule Healer.Healing.Executor do
     end
   end
 
-  # A late or unexpected result (the step already timed out), or one from a
-  # session this treatment isn't bound to.
+  # A late answer, from the bound session, for a step whose outcome is
+  # unknown: kept, and settled when the rollback has nothing else in flight.
+  def handle_info(
+        {:treatment_result, session_id, %V1.TreatmentResult{step_index: i} = r},
+        %{t: %Treatment{session_id: session_id}, unknown: unknown} = s
+      )
+      when is_binary(session_id) and is_map_key(unknown, i) and
+             :erlang.map_get(i, unknown) == :pending do
+    log(s, "late_result", %{step: i, outcome: outcome(r)})
+    s = %{s | unknown: Map.put(unknown, i, r)}
+
+    case s.index do
+      {:awaiting_late, status} -> {:noreply, settle_late(s, status)}
+      _ -> {:noreply, s}
+    end
+  end
+
+  # An unexpected result, or one from a session this treatment isn't bound to.
   def handle_info({:treatment_result, _session_id, _r}, s), do: {:noreply, s}
 
-  def handle_info({:step_timeout, i}, %{waiting: {i, _}} = s) do
+  def handle_info({:step_timeout, i}, %{waiting: {i, _, sent?}} = s) do
     s = %{s | waiting: nil}
 
-    if i >= @rollback_index,
-      do:
+    cond do
+      i >= @rollback_index ->
         {:noreply,
          rolled_back_step(s, %V1.TreatmentResult{
            step_index: i,
            outcome: :OUTCOME_FAILED,
            detail: "no answer"
-         })},
-      else: {:noreply, rollback(failed(s, i, "no answer"), "step #{i} got no answer")}
+         })}
+
+      # Never sent: it can't have run.
+      not sent? ->
+        {:noreply, rollback(failed(s, i, "not sent"), "step #{i} could not be sent")}
+
+      # Sent, no answer: the probe may still apply it.
+      true ->
+        log(s, "step_unknown", %{step: i})
+        t = Healing.update_step!(s.t, i, %{"outcome" => "unknown"})
+        s = %{s | t: t, unknown: Map.put(s.unknown, i, :pending)}
+        {:noreply, rollback(s, "step #{i} got no answer")}
+    end
   end
+
+  def handle_info(:late_deadline, %{index: {:awaiting_late, _}} = s) do
+    steps = s.unknown |> Map.keys() |> Enum.sort()
+    log(s, "outcome_unknown", %{steps: steps})
+
+    Logger.error(
+      "healer: treatment #{s.t.id} has steps #{inspect(steps)} with unknown outcome; patient frozen"
+    )
+
+    {:stop, :normal,
+     %{s | t: Healing.set_state!(s.t, "interrupted", "step outcome unknown: no answer")}}
+  end
+
+  def handle_info(:late_deadline, s), do: {:noreply, s}
 
   def handle_info({:step_timeout, _}, s), do: {:noreply, s}
 
@@ -136,6 +189,11 @@ defmodule Healer.Healing.Executor do
     s = %{s | t: Healing.set_state!(s.t, "rolling_back", reason)}
     next_undo(%{s | applied: s.applied, index: :rolling_back}, :ok)
   end
+
+  # Nothing left to undo, but a step's outcome is still unknown: settle what
+  # came in late, or wait for it.
+  defp next_undo(%{applied: [], unknown: unknown} = s, status) when map_size(unknown) > 0,
+    do: settle_late(s, status)
 
   defp next_undo(%{applied: []} = s, status) do
     {state, event} =
@@ -161,6 +219,42 @@ defmodule Healer.Healing.Executor do
     else
       s = %{s | applied: rest, index: {:undoing, i, status}}
       send_step(s, @rollback_index + i, :ACTION_ROLLBACK, step["remedy"], %{}, step["undo_ref"])
+    end
+  end
+
+  # Late answers that came in: an APPLIED step joins the steps to undo; any
+  # other answer settles it. Steps still without an answer are waited for,
+  # until :late_deadline.
+  defp settle_late(s, status) do
+    {answered, pending} = Enum.split_with(s.unknown, fn {_i, v} -> v != :pending end)
+
+    s =
+      Enum.reduce(answered, %{s | unknown: Map.new(pending)}, fn {i, r}, s ->
+        if r.outcome == :OUTCOME_APPLIED do
+          log(s, "applied_late", %{step: i, undo_ref: r.undo_ref})
+
+          t =
+            Healing.update_step!(s.t, i, %{"outcome" => "applied_late", "undo_ref" => r.undo_ref})
+
+          %{s | t: t, applied: [i | s.applied]}
+        else
+          %{s | t: Healing.update_step!(s.t, i, %{"outcome" => outcome(r)})}
+        end
+      end)
+
+    cond do
+      s.applied != [] ->
+        next_undo(s, status)
+
+      s.unknown == %{} ->
+        next_undo(s, status)
+
+      true ->
+        timer =
+          s.late_timer ||
+            Process.send_after(self(), :late_deadline, cfg(:late_result_ms) || 60_000)
+
+        %{s | index: {:awaiting_late, status}, late_timer: timer}
     end
   end
 
@@ -199,21 +293,27 @@ defmodule Healer.Healing.Executor do
 
     timer = Process.send_after(self(), {:step_timeout, index}, cfg(:step_timeout_ms))
 
-    with {:ok, envelope} <- Signer.sign(step),
-         {:ok, stream} <- stream_for(s.t, remedy) do
-      try do
-        GRPC.Server.send_reply(stream, %V1.HealerMessage{
-          body: {:treatment, %V1.TreatmentRequest{envelope: envelope}}
-        })
-      catch
-        :exit, _ -> :ok
-      end
-    else
-      {:error, why} -> log(s, "not_sent", %{step: index, reason: Atom.to_string(why)})
-    end
+    sent? =
+      with {:ok, envelope} <- Signer.sign(step),
+           {:ok, stream} <- stream_for(s.t, remedy) do
+        try do
+          GRPC.Server.send_reply(stream, %V1.HealerMessage{
+            body: {:treatment, %V1.TreatmentRequest{envelope: envelope}}
+          })
 
-    # Nothing sent: the timeout handles it like a probe that didn't answer.
-    %{s | waiting: {index, timer}}
+          true
+        catch
+          # The stream ended under us: the step may or may not have gone out.
+          :exit, _ -> true
+        end
+      else
+        {:error, why} ->
+          log(s, "not_sent", %{step: index, reason: Atom.to_string(why)})
+          false
+      end
+
+    # Not sent: the timeout handles it as a step that can't have run.
+    %{s | waiting: {index, timer, sent?}}
   end
 
   # Only the bound session, and only if it still offers the remedy.

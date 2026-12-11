@@ -125,7 +125,10 @@ together.
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was
 issued before the probe's nonce store started. Keep the healer's
-`step_timeout_ms` at 300 s or less (default 15 s).
+`step_timeout_ms` at 300 s or less (default 15 s). A step that gets no answer in time is
+recorded as `unknown`, not failed: a late `APPLIED` from the bound session
+within `late_result_ms` (60 s) is undone, and with no answer the treatment
+ends `interrupted` and the patient is frozen.
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
 development, loopback only); without either the link refuses to start.

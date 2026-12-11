@@ -47,7 +47,7 @@ defmodule Healer.Healing.EdgesTest do
     {:ok, _} = DynamicSupervisor.start_child(Healer.ExecutorSupervisor, {Executor, t})
 
     t = wait_state(t.id, "rolled_back")
-    assert [%{"outcome" => "no answer"}] = t.steps
+    assert [%{"outcome" => "not sent"}] = t.steps
     assert events(t.id) == ~w(apply_intent not_sent step_failed rollback_intent rolled_back)
   end
 
@@ -70,7 +70,7 @@ defmodule Healer.Healing.EdgesTest do
 
     send(executor(t), {:treatment_result, "other", applied})
     t = wait_state(t.id, "rolled_back")
-    assert [%{"outcome" => "no answer"}] = t.steps
+    assert [%{"outcome" => "not sent"}] = t.steps
 
     t2 = treatment(p, [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}])
     t2 = t2 |> Ecto.Changeset.change(session_id: "bound") |> Repo.update!()

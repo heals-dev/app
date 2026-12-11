@@ -99,6 +99,9 @@ config :healer, :healing,
   # takes a moment, and the old pods can still report one more crash.
   grace_ms: 10_000,
   step_timeout_ms: 15_000,
+  # After a step got no answer, how long a late answer is still waited for
+  # (the probe admits it until expiry plus 30 s of skew); none: interrupted.
+  late_result_ms: 60_000,
   # The same incident is not re-proposed within this time.
   cooldown_ms: 60_000,
   limits: %{per_patient: 3, per_fingerprint: 2, window_ms: 10 * 60 * 1000}
