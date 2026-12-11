@@ -328,7 +328,8 @@ defmodule Healer.Approvals.Webhook do
   end
 
   defp relayed_by(approver_id, webhook_id) do
-    case Approvers.get(approver_id) do
+    # Revoked approvers too: a relay is sign-in without a credential row.
+    case Approvers.unrevoked(approver_id) do
       nil -> {:error, :unknown_approver}
       a -> if webhook_id in a.relays, do: {:ok, a}, else: {:error, :not_relayed}
     end

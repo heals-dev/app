@@ -437,6 +437,20 @@ defmodule Healer.Approvals.OIDCTest do
                inspect(claims)
       end
 
+      # revoke stops sign-in by email too (there is no link to revoke), until
+      # the approver is saved again; disable stops it as well.
+      :ok = Approvers.revoke("alice@example.com", by: "test")
+      assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
+      {:ok, _} = Approvers.issue_token("alice@example.com", by: "test")
+      assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
+      approver!("alice@example.com")
+
+      assert {:ok, %{id: "alice@example.com"}, _} =
+               OIDC.verify(FakeIdP.id_token(idp, "u", verified))
+
+      :ok = Approvers.disable("alice@example.com", by: "test")
+      assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
+
       # A subject link wins over the address.
       :ok = linked(idp, "carol", "u")
 
@@ -587,7 +601,8 @@ defmodule Healer.Approvals.OIDCTest do
       {:ok, list} = CLI.run(["list"])
       assert list =~ "oidc: https://idp.example|u-1" and list =~ "active tokens: 0"
 
-      assert {:ok, "Revoked every token and OIDC link of alice."} =
+      assert {:ok,
+              "Revoked every token and OIDC link of alice; no email sign-in or relays until add."} =
                CLI.run(~w(revoke alice --by root))
 
       {:ok, list} = CLI.run(["list"])

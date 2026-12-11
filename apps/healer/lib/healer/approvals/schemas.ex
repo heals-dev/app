@@ -81,6 +81,9 @@ defmodule Healer.Approvals.Approver do
     field :roles, {:array, :map}, default: []
     field :relays, {:array, :string}, default: []
     field :disabled_at, :utc_datetime_usec
+    # Set by `revoke`: no sign-in without a credential row of its own (OIDC
+    # by email, webhook relays) until the approver is saved again.
+    field :revoked_at, :utc_datetime_usec
     timestamps()
   end
 end

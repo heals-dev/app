@@ -29,7 +29,9 @@ defmodule Healer.Approvals.OIDC do
       (`mix healer.approvers oidc <id> --issuer <url> --subject <sub>`);
     * `:email`: the approver whose id is the token's `email`, lowercased,
       only when `email_verified` is `true` and the domain is one of the
-      provider's `email_domains` (which `:email` requires).
+      provider's `email_domains` (which `:email` requires), and the
+      approver is not revoked (`Healer.Approvals.Approvers.revoke/2`: there
+      is no link to revoke, so the approver itself is marked).
 
   ## Roles from groups
 
@@ -238,7 +240,7 @@ defmodule Healer.Approvals.OIDC do
 
       :email ->
         with {:ok, email} <- verified_email(claims, p),
-             %Approver{} = a <- Approvers.get(email) do
+             %Approver{} = a <- Approvers.unrevoked(email) do
           {:ok, a, "email:" <> email, "email"}
         else
           _ -> nil

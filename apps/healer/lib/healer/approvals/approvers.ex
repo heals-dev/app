@@ -24,6 +24,12 @@ defmodule Healer.Approvals.Approvers do
   both). The healer reads the credential on
   every request, so a revoked token stops working at once.
 
+  `revoke/2` also marks the approver revoked: sign-in that rests on no
+  credential row of its own (an OIDC token mapped by its verified email, a
+  webhook relaying the approver's answer) is refused until the approver is
+  saved again (`save/2`). A token issued or an OIDC subject linked after
+  `revoke/2` is a new credential and works.
+
   ## Identity methods
 
   `authenticate/1` tries each configured method (`:approvals`, `identities:`,
@@ -69,6 +75,18 @@ defmodule Healer.Approvals.Approvers do
 
   def get(_id), do: nil
 
+  @doc """
+  An enabled approver that `revoke/2` has not revoked, or nil: for sign-in
+  without a credential row of its own (OIDC by email, webhook relays).
+  """
+  @spec unrevoked(String.t()) :: Approver.t() | nil
+  def unrevoked(id) do
+    case get(id) do
+      %Approver{revoked_at: nil} = a -> a
+      _ -> nil
+    end
+  end
+
   @doc "Every approver, enabled or not, by id."
   @spec list() :: [Approver.t()]
   def list, do: Repo.all(from a in Approver, order_by: a.id)
@@ -80,8 +98,8 @@ defmodule Healer.Approvals.Approvers do
   @doc """
   Creates or updates an approver: `name:`, `roles:` (`[{scope, role}]` or
   `"scope=role"` strings), `relays:` (webhook ids), and `by:` (who does it,
-  for the intent log). An update replaces roles and relays; a disabled
-  approver is enabled again.
+  for the intent log). An update replaces roles and relays; a disabled or
+  revoked approver is enabled again.
   """
   @spec save(String.t(), keyword()) :: {:ok, Approver.t()} | {:error, atom()}
   def save(id, opts) do
@@ -103,7 +121,13 @@ defmodule Healer.Approvals.Approvers do
         })
 
       (existing || %Approver{id: id})
-      |> Ecto.Changeset.change(name: name, roles: roles, relays: relays, disabled_at: nil)
+      |> Ecto.Changeset.change(
+        name: name,
+        roles: roles,
+        relays: relays,
+        disabled_at: nil,
+        revoked_at: nil
+      )
       |> Repo.insert_or_update()
     end
   end
@@ -291,13 +315,23 @@ defmodule Healer.Approvals.Approvers do
 
   def oidc_approver(_issuer, _sub), do: :error
 
-  @doc "Revokes every credential of an approver: personal tokens and OIDC links."
+  @doc """
+  Revokes every credential of an approver (personal tokens and OIDC links)
+  and marks it revoked, so OIDC sign-in by email and webhook relays stop
+  too, until `save/2`.
+  """
   @spec revoke(String.t(), keyword()) :: :ok | {:error, atom()}
   def revoke(id, opts) do
     with :ok <- check_id(id),
          {:ok, by} <- by(opts[:by]) do
       {:ok, _} = IntentLog.append(nil, "approver_tokens_revoked", %{approver: id, by: by})
-      revoke_all(id, DateTime.utc_now())
+      now = DateTime.utc_now()
+
+      Repo.transaction(fn ->
+        Repo.update_all(from(a in Approver, where: a.id == ^id), set: [revoked_at: now])
+        revoke_all(id, now)
+      end)
+
       :ok
     end
   end

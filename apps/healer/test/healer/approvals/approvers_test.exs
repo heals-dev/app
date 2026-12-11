@@ -205,7 +205,8 @@ defmodule Healer.Approvals.ApproversTest do
       assert {:ok, _, _} = Approvers.authenticate(token)
       assert {:error, "No token: not_found."} = CLI.run(~w(token bob --by root))
 
-      assert {:ok, "Revoked every token and OIDC link of alice."} =
+      assert {:ok,
+              "Revoked every token and OIDC link of alice; no email sign-in or relays until add."} =
                CLI.run(~w(revoke alice --by root))
 
       assert {:error, "Not revoked: invalid_by."} = CLI.run(~w(revoke alice))

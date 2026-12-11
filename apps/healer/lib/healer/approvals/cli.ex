@@ -8,7 +8,8 @@ defmodule Healer.Approvals.CLI do
       token <id> --by <you>          a new personal token, printed once; older ones are revoked
       oidc <id> --issuer <url> --subject <sub> --by <you>
                                      sign in with this OIDC identity (Healer.Approvals.OIDC)
-      revoke <id> --by <you>         revoke every token and OIDC link of the approver
+      revoke <id> --by <you>         revoke every token and OIDC link of the approver, and
+                                     its OIDC sign-in by email and webhook relays until `add`
       disable <id> --by <you>        the approver can no longer answer anything
 
   Roles: `approve`, `deny`, `kill_switch` (scope `*` only), each for a
@@ -26,7 +27,8 @@ defmodule Healer.Approvals.CLI do
     token <id> --by <you>       print a new personal token (once); older ones are revoked
     oidc <id> --issuer <url> --subject <sub> --by <you>
                                 link an OIDC identity (the issuer exactly as configured, the sub claim)
-    revoke <id> --by <you>      revoke every token and OIDC link of the approver
+    revoke <id> --by <you>      revoke every token and OIDC link of the approver, and its
+                                OIDC sign-in by email and webhook relays until `add`
     disable <id> --by <you>     the approver can no longer answer
 
   roles: approve | deny | kill_switch (scope * only), e.g. --role 'checkout/*=approve'
@@ -61,7 +63,13 @@ defmodule Healer.Approvals.CLI do
            creds = Approvers.credentials(a.id)
            tokens = Enum.count(creds, &(&1.method == "token"))
            oidc = for c <- creds, c.method == "oidc", do: c.subject
-           state = if a.disabled_at, do: "disabled", else: "enabled"
+
+           state =
+             cond do
+               a.disabled_at -> "disabled"
+               a.revoked_at -> "revoked"
+               true -> "enabled"
+             end
 
            "#{a.id}  #{inspect(a.name)}  #{state}  roles: #{roles}  " <>
              "relays: #{Enum.join(a.relays, ",")}  active tokens: #{tokens}" <>
@@ -106,8 +114,11 @@ defmodule Healer.Approvals.CLI do
 
   defp command(["revoke", id], opts) do
     case Approvers.revoke(id, by: opts[:by]) do
-      :ok -> {:ok, "Revoked every token and OIDC link of #{id}."}
-      {:error, why} -> {:error, "Not revoked: #{why}."}
+      :ok ->
+        {:ok, "Revoked every token and OIDC link of #{id}; no email sign-in or relays until add."}
+
+      {:error, why} ->
+        {:error, "Not revoked: #{why}."}
     end
   end
 
