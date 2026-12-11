@@ -138,6 +138,36 @@ defmodule Healer.Ingest.LimitsTest do
       assert {:error, "OTLP request has more than 11 elements"} =
                Limits.check_otlp(:traces, body, max_elements: 11)
     end
+
+    test "a singular message field repeated in one message is refused" do
+      # The decoder merges repeats of a non-repeated message field into one
+      # another (concatenating the lists inside), quadratic in their number.
+      # Repeated ResourceLogs.resource, each with one attribute: 2 elements
+      # per repeat, well under the element budget.
+      resources = String.duplicate(ld(1, ld(1, ld(1, "k"))), 1_000)
+      body = ld(1, resources)
+
+      assert {:error, "OTLP request repeats a singular field (1) in a message"} =
+               Limits.check_otlp(:logs, body)
+
+      # Once per message is fine, in sibling messages too.
+      one = ld(1, ld(1, ld(1, ld(1, "k"))) <> ld(2, ""))
+      assert :ok = Limits.check_otlp(:logs, one <> one)
+
+      # Deeper: a span's status, an attribute's value, a record's body.
+      span = ld(15, ld(2, "a")) <> ld(15, ld(2, "b"))
+
+      assert {:error, "OTLP request repeats a singular field (15)" <> _} =
+               Limits.check_otlp(:traces, ld(1, ld(2, ld(2, span))))
+
+      kv = ld(1, "k") <> ld(2, ld(1, "v")) <> ld(2, ld(1, "w"))
+      assert {:error, _} = Limits.check_otlp(:logs, record(ld(6, kv)))
+      assert {:error, _} = Limits.check_otlp(:logs, record(ld(5, "") <> ld(5, "")))
+
+      # Repeated fields (attributes) and scalars may repeat.
+      attrs = String.duplicate(ld(6, ld(1, "k")), 10) <> ld(3, "a") <> ld(3, "b")
+      assert :ok = Limits.check_otlp(:logs, record(attrs))
+    end
   end
 
   describe "throttle" do

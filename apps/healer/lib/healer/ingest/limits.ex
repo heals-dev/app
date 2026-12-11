@@ -13,7 +13,10 @@ defmodule Healer.Ingest.Limits do
       events, links, nested array and kvlist values included, and every field
       the schema doesn't know, which the decoder keeps one by one) and #{32}
       levels of nesting, all counted on the wire before the request is
-      decoded.
+      decoded. A message field that isn't repeated (a resource, scope,
+      status, attribute value, array or kvlist) may appear once per message:
+      the decoder merges repeats into one another, which costs time quadratic
+      in their number, and no OTLP encoder sends one twice.
 
   The inflated size of a gzip body is bounded too (`Healer.Ingest.Body`).
   """
@@ -126,6 +129,19 @@ defmodule Healer.Ingest.Limits do
            {type, mod.__message_props__().field_props |> Map.keys() |> MapSet.new()}
          end)
 
+  # The message fields each message holds at most once (not repeated). The
+  # decoder merges a repeat into the one before, concatenating every repeated
+  # field inside, so N repeats cost N^2 work; the walk refuses a second one.
+  @singular Map.new(@modules, fn {type, mod} ->
+              singular =
+                for {num, %{embedded?: true, repeated?: false}} <-
+                      mod.__message_props__().field_props,
+                    into: MapSet.new(),
+                    do: num
+
+              {type, singular}
+            end)
+
   # Resources, scopes and records: the request's top-level items.
   @items [:resource_logs, :resource_spans, :scope_logs, :scope_spans, :log_record, :span]
 
@@ -151,14 +167,29 @@ defmodule Healer.Ingest.Limits do
     end
   end
 
-  defp walk(<<>>, _type, _depth, counts, _lim), do: {:ok, counts}
+  defp walk(bin, type, depth, counts, lim), do: walk(bin, type, depth, counts, lim, [])
 
-  defp walk(bin, type, depth, counts, lim) do
+  defp walk(<<>>, _type, _depth, counts, _lim, _seen), do: {:ok, counts}
+
+  defp walk(bin, type, depth, counts, lim, seen) do
     with {key, bin} <- varint(bin),
          {:ok, inner, bin} <- skip(key &&& 7, bin),
+         {:ok, seen} <- once(type, key, seen),
          {:ok, counts} <-
            field(child(type, key >>> 3), key &&& 7, inner, depth, counts, lim) do
-      walk(bin, type, depth, counts, lim)
+      walk(bin, type, depth, counts, lim, seen)
+    end
+  end
+
+  # A singular message field seen a second time in the same message. Sent
+  # with another wire type it isn't merged (it counts as unknown, below).
+  defp once(type, key, seen) do
+    number = key >>> 3
+
+    cond do
+      (key &&& 7) != 2 or not MapSet.member?(@singular[type], number) -> {:ok, seen}
+      number in seen -> {:error, "OTLP request repeats a singular field (#{number}) in a message"}
+      true -> {:ok, [number | seen]}
     end
   end
 
