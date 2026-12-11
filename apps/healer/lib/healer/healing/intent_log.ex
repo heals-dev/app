@@ -35,6 +35,7 @@ defmodule Healer.Healing.IntentLog do
   require Logger
 
   alias Healer.Healing.IntentEntry
+  alias Healer.LogText
   alias Healer.Repo
 
   @genesis :binary.copy(<<0>>, 48)
@@ -162,9 +163,7 @@ defmodule Healer.Healing.IntentLog do
     reply
   rescue
     e ->
-      Logger.error(
-        "intent log: entry not written: #{Exception.message(e) |> String.slice(0, 200)}"
-      )
+      Logger.error("intent log: entry not written: #{LogText.quoted(Exception.message(e))}")
 
       {:error, :not_written}
   end

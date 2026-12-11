@@ -42,6 +42,7 @@ defmodule Healer.Triage do
 
   alias HealCore.Signal
   alias Healer.Incident.Case
+  alias Healer.LogText
 
   @attempts 3
 
@@ -79,7 +80,7 @@ defmodule Healer.Triage do
     cond do
       principal_count(principal) >= per_principal ->
         Logger.warning(
-          "triage: #{principal} has #{per_principal} open incidents; signal goes to its overflow"
+          "triage: #{LogText.quoted(principal)} has #{per_principal} open incidents; signal goes to its overflow"
         )
 
         {{@global_overflow_patient, principal_overflow(principal)}, overflowed}
@@ -93,7 +94,7 @@ defmodule Healer.Triage do
 
       true ->
         Logger.warning(
-          "triage: #{patient} has #{max} open incidents from #{principal}; signal goes to its overflow"
+          "triage: #{LogText.quoted(patient)} has #{max} open incidents from #{LogText.quoted(principal)}; signal goes to its overflow"
         )
 
         {{patient, principal_overflow(principal)}, overflowed}
@@ -152,7 +153,19 @@ defmodule Healer.Triage do
       is_binary(v) and v != "" and byte_size(v) <= @column and String.valid?(v) and
         not String.contains?(v, <<0>>)
 
-  defp field(v), do: v |> to_string() |> clean() |> cut(@column)
+  @doc """
+  A free-text column (source, subject) made safe to store: invalid UTF-8 and
+  NUL replaced, cut to #{@column} bytes without splitting a character.
+
+  The work is bounded by the column, not the input: only a prefix is looked
+  at, since nothing past it can reach the result (cleaning only grows a
+  string, and a character that crosses the prefix end crosses the column).
+  """
+  @spec field(term()) :: String.t()
+  def field(v), do: v |> to_string() |> prefix(@column * 4) |> clean() |> cut(@column)
+
+  defp prefix(v, n) when byte_size(v) <= n, do: v
+  defp prefix(v, n), do: binary_part(v, 0, n)
 
   defp clean(v), do: v |> String.replace_invalid("\uFFFD") |> String.replace(<<0>>, "\uFFFD")
 

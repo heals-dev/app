@@ -116,8 +116,10 @@ func (e *Executor) SetKillSwitch(on bool) { e.killing.Store(on) }
 // Handle admits and runs one step for patient, which arrived on the link
 // session `session` (a step issued for any other session is a replay). It
 // always returns a result. Steps for the same patient run one at a time; a
-// step whose ctx ends while it waits for its turn is refused (rate_limited)
-// without running.
+// step whose ctx (its session) ends while it waits for its turn is refused
+// (rate_limited) without running, and one whose session ends after admission
+// is refused as a replay right before its remedy would run: its result and
+// undo_ref could no longer reach the healer.
 func (e *Executor) Handle(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	release, ok := e.take(ctx, patient)
 	if !ok {
@@ -164,6 +166,11 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", admission.KillSwitch)
 		return rejected(env, step, admission.KillSwitch)
 	}
+	// So may the session have ended.
+	if ctx.Err() != nil {
+		e.cfg.Log.Warn("treatment refused: its session ended", "patient", patient, "reason", admission.Replay)
+		return rejected(env, step, admission.Replay)
+	}
 	result := e.run(ctx, patient, step, target)
 	// Ids and names come from the healer: quoted and bounded in the log.
 	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", probelink.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
@@ -192,6 +199,13 @@ func (e *Executor) take(ctx context.Context, patient string) (func(), bool) {
 	}
 	select {
 	case t.ch <- struct{}{}:
+		// select picks at random when the turn frees as ctx ends: a session
+		// that ended while the step waited never gets the turn.
+		if ctx.Err() != nil {
+			<-t.ch
+			leave()
+			return nil, false
+		}
 		return func() { <-t.ch; leave() }, true
 	case <-ctx.Done():
 		leave()

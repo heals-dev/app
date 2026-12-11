@@ -118,8 +118,9 @@ Every signed treatment step names the session it was issued for
 (`TreatmentStep.session_id`, the `Welcome.session_id` of the probe the healer
 bound the treatment to; protocol 1.3). A probe refuses a step for any other
 session, or for none, as `replay`: a restart or reconnect starts a new
-session, so a captured step can't run again, whatever its times say. The
-healer serves only probes that speak 1.3 or later and refuses older ones with
+session, so a captured step can't run again, whatever its times say. A step
+still queued when its session ends is refused too, never run: its result and
+undo ref could no longer reach the healer. The healer serves only probes that speak 1.3 or later and refuses older ones with
 `unsupported_protocol_version`; update the healer and every probe and SDK
 together.
 

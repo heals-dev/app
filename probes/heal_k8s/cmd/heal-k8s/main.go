@@ -97,7 +97,7 @@ func main() {
 	go report(ctx, links, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
-	if err := watch.Run(ctx, cs, *namespace, func(s detect.Symptom) {
+	if err := watch.Run(ctx, cs, *namespace, ps.Allows, func(s detect.Symptom) {
 		log.Info("symptom", "patient", s.Patient, "source", s.Source, "subject", s.Subject, "kind", s.Kind, "reason", s.Reason)
 		links.Emit(s)
 	}); err != nil {

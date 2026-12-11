@@ -182,6 +182,20 @@ defmodule Healer.Ingest.ParsersTest do
       assert length(out) == 2000
       assert micros < 1_000_000
     end
+
+    test "a long service.name is cut once per resource, not passed to every record" do
+      # One 3.5 MB service.name shared by 500 records: uncut, Triage would
+      # segment the whole string once per record.
+      long = String.duplicate("é", 1_750_000)
+      records = List.duplicate(@error, 500)
+
+      {out, 0} =
+        OTLP.logs(logs(resource([{"service.name", long}, {"heals.patient", "shop"}]), records))
+
+      assert length(out) == 500
+      assert Enum.all?(out, &(&1.source == String.duplicate("é", 127)))
+      assert Enum.all?(out, &(&1.patient == "shop"))
+    end
   end
 
   describe "OTLP traces" do

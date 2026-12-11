@@ -4,6 +4,7 @@ package watch
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
@@ -18,7 +19,13 @@ import (
 // Run watches until ctx is done. namespace "" means all namespaces. Pods are
 // filtered server-side by the patient label; deployments may carry it on
 // their pod template only, so they are filtered in detect.
-func Run(ctx context.Context, cs kubernetes.Interface, namespace string, emit func(detect.Symptom)) error {
+//
+// allow says whether a (patient, namespace) is configured. Anyone who can
+// create a pod in a watched namespace can set the patient label, so a pod
+// allow refuses gets no API lookups: its symptoms keep the pod's own name as
+// their source and are dropped (and counted) by emit's receiver as before.
+func Run(ctx context.Context, cs kubernetes.Interface, namespace string,
+	allow func(patient, namespace string) bool, emit func(detect.Symptom)) error {
 	now := time.Now
 
 	pods := informers.NewSharedInformerFactoryWithOptions(cs, 0,
@@ -29,7 +36,13 @@ func Run(ctx context.Context, cs kubernetes.Interface, namespace string, emit fu
 	deps := informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithNamespace(namespace)).
 		Apps().V1().Deployments().Informer()
 
-	owners := APIOwners{Ctx: ctx, Client: cs}
+	api := NewAPIOwners(ctx, cs)
+	owners := func(p *corev1.Pod) detect.Owners {
+		if patient, ok := detect.Patient(p.Labels); ok && allow(patient, p.Namespace) {
+			return api
+		}
+		return nil
+	}
 
 	send := func(symptoms []detect.Symptom) {
 		for _, s := range symptoms {
@@ -40,14 +53,14 @@ func Run(ctx context.Context, cs kubernetes.Interface, namespace string, emit fu
 	if _, err := pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if p, ok := obj.(*corev1.Pod); ok {
-				send(detect.PodSymptoms(nil, p, owners, now()))
+				send(detect.PodSymptoms(nil, p, owners(p), now()))
 			}
 		},
 		UpdateFunc: func(oldObj, newObj any) {
 			o, ok1 := oldObj.(*corev1.Pod)
 			n, ok2 := newObj.(*corev1.Pod)
 			if ok1 && ok2 {
-				send(detect.PodSymptoms(o, n, owners, now()))
+				send(detect.PodSymptoms(o, n, owners(n), now()))
 			}
 		},
 	}); err != nil {
@@ -81,37 +94,97 @@ func Run(ctx context.Context, cs kubernetes.Interface, namespace string, emit fu
 // APIOwners reads a pod's controller chain from the API server (detect.Owners).
 // It needs get on replicasets, deployments, statefulsets and daemonsets in the
 // watched namespaces. A lookup that fails counts as "not there".
+//
+// Lookups share the operator's rate-limited client with remedies, so each
+// answer, found or not, is kept for ownerTTL: a pod that keeps flapping costs
+// at most one lookup per owner per ownerTTL. At most ownerCacheSize answers
+// are kept.
 type APIOwners struct {
-	Ctx    context.Context
-	Client kubernetes.Interface
+	ctx    context.Context
+	client kubernetes.Interface
+	now    func() time.Time
+
+	mu    sync.Mutex
+	cache map[ownerKey]ownerAnswer
 }
 
-const ownerLookup = 5 * time.Second
+type ownerKey struct{ kind, ns, name string }
 
-func (o APIOwners) ReplicaSet(ns, name string) (*appsv1.ReplicaSet, bool) {
-	ctx, cancel := context.WithTimeout(o.Ctx, ownerLookup)
-	defer cancel()
-	v, err := o.Client.AppsV1().ReplicaSets(ns).Get(ctx, name, metav1.GetOptions{})
-	return v, err == nil
+type ownerAnswer struct {
+	obj any
+	ok  bool
+	at  time.Time
 }
 
-func (o APIOwners) Deployment(ns, name string) (*appsv1.Deployment, bool) {
-	ctx, cancel := context.WithTimeout(o.Ctx, ownerLookup)
-	defer cancel()
-	v, err := o.Client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
-	return v, err == nil
+const (
+	ownerLookup    = 5 * time.Second
+	ownerTTL       = 10 * time.Second
+	ownerCacheSize = 1024
+)
+
+// NewAPIOwners returns owners that look up with client until ctx is done.
+func NewAPIOwners(ctx context.Context, client kubernetes.Interface) *APIOwners {
+	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{}}
 }
 
-func (o APIOwners) StatefulSet(ns, name string) (*appsv1.StatefulSet, bool) {
-	ctx, cancel := context.WithTimeout(o.Ctx, ownerLookup)
+func lookup[T any](o *APIOwners, kind, ns, name string, get func(context.Context) (*T, error)) (*T, bool) {
+	key := ownerKey{kind, ns, name}
+	o.mu.Lock()
+	a, hit := o.cache[key]
+	o.mu.Unlock()
+	if hit && o.now().Sub(a.at) < ownerTTL {
+		v, _ := a.obj.(*T)
+		return v, a.ok
+	}
+
+	ctx, cancel := context.WithTimeout(o.ctx, ownerLookup)
 	defer cancel()
-	v, err := o.Client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
-	return v, err == nil
+	v, err := get(ctx)
+	ok := err == nil
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.cache) >= ownerCacheSize {
+		o.evict()
+	}
+	o.cache[key] = ownerAnswer{obj: v, ok: ok, at: o.now()}
+	return v, ok
 }
 
-func (o APIOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
-	ctx, cancel := context.WithTimeout(o.Ctx, ownerLookup)
-	defer cancel()
-	v, err := o.Client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
-	return v, err == nil
+// evict drops expired answers, or every answer if none has expired. Called
+// with o.mu held.
+func (o *APIOwners) evict() {
+	now := o.now()
+	for k, a := range o.cache {
+		if now.Sub(a.at) >= ownerTTL {
+			delete(o.cache, k)
+		}
+	}
+	if len(o.cache) >= ownerCacheSize {
+		clear(o.cache)
+	}
+}
+
+func (o *APIOwners) ReplicaSet(ns, name string) (*appsv1.ReplicaSet, bool) {
+	return lookup(o, "ReplicaSet", ns, name, func(ctx context.Context) (*appsv1.ReplicaSet, error) {
+		return o.client.AppsV1().ReplicaSets(ns).Get(ctx, name, metav1.GetOptions{})
+	})
+}
+
+func (o *APIOwners) Deployment(ns, name string) (*appsv1.Deployment, bool) {
+	return lookup(o, "Deployment", ns, name, func(ctx context.Context) (*appsv1.Deployment, error) {
+		return o.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	})
+}
+
+func (o *APIOwners) StatefulSet(ns, name string) (*appsv1.StatefulSet, bool) {
+	return lookup(o, "StatefulSet", ns, name, func(ctx context.Context) (*appsv1.StatefulSet, error) {
+		return o.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+	})
+}
+
+func (o *APIOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
+	return lookup(o, "DaemonSet", ns, name, func(ctx context.Context) (*appsv1.DaemonSet, error) {
+		return o.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
+	})
 }

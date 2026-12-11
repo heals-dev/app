@@ -50,10 +50,15 @@ defmodule HealProbe.Executor do
   Admits and runs one signed step that arrived on the link's session
   `session_id` (`Welcome.session_id`). A step issued for any other session is
   refused as a replay. Always answers with a `TreatmentResult`.
+
+  `live?` says whether that session still is. Steps wait in the executor's
+  mailbox while another runs; one still waiting when its session ends is
+  refused as a replay, without running, since its result and undo_ref could
+  no longer reach the healer.
   """
-  @spec handle(SignedEnvelope.t(), String.t() | nil) :: TreatmentResult.t()
-  def handle(%SignedEnvelope{} = envelope, session_id),
-    do: GenServer.call(__MODULE__, {:handle, envelope, session_id}, @run_timeout + 1_000)
+  @spec handle(SignedEnvelope.t(), String.t() | nil, (-> boolean())) :: TreatmentResult.t()
+  def handle(%SignedEnvelope{} = envelope, session_id, live? \\ fn -> true end),
+    do: GenServer.call(__MODULE__, {:handle, envelope, session_id, live?}, @run_timeout + 1_000)
 
   @doc """
   Turns the local kill switch on or off. With it on, no treatment runs.
@@ -129,7 +134,17 @@ defmodule HealProbe.Executor do
   end
 
   @impl true
-  def handle_call({:handle, envelope, session_id}, _from, s) do
+  def handle_call({:handle, envelope, session_id, live?}, {caller, _}, s) do
+    # The caller gives up after its call timeout; a step it no longer waits
+    # for can't report either.
+    live? = fn -> Process.alive?(caller) and live?.() end
+
+    if live?.(),
+      do: admit_and_run(envelope, session_id, live?, s),
+      else: {:reply, rejected(envelope, :replay), log_refusal(s, :replay)}
+  end
+
+  defp admit_and_run(envelope, session_id, live?, s) do
     now = DateTime.utc_now()
     s = prune(s, now)
 
@@ -139,12 +154,18 @@ defmodule HealProbe.Executor do
 
         # Checked again right before the remedy runs: validation may have
         # taken a while, and the switch may have been turned on meanwhile.
-        if killed?(s) do
-          {:reply, rejected(envelope, :kill_switch), log_refusal(s, :kill_switch)}
-        else
-          {result, s} = run(step, s)
-          audit(step, result)
-          {:reply, result, s}
+        cond do
+          killed?(s) ->
+            {:reply, rejected(envelope, :kill_switch), log_refusal(s, :kill_switch)}
+
+          # So may the session have ended.
+          not live?.() ->
+            {:reply, rejected(envelope, :replay), log_refusal(s, :replay)}
+
+          true ->
+            {result, s} = run(step, s)
+            audit(step, result)
+            {:reply, result, s}
         end
 
       {:reject, reason} ->

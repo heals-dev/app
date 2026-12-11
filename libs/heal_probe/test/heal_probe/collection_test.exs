@@ -77,24 +77,15 @@ defmodule HealProbe.CollectionTest do
     assert Enum.all?(signals, &(String.length(&1.data.reason) <= 200))
   end
 
-  test "SASL settings and the console filter are restored when the probe stops" do
+  test "the probe leaves logger settings alone, and removes what it added when it stops" do
     {_, cfg} = Keyword.fetch!(:logger.get_primary_config().filters, :logger_translator)
-    assert cfg.sasl == true
-    assert console_hides_sasl?() in [true, :no_console]
+    assert cfg.sasl == false
+    assert Keyword.has_key?(:logger.get_primary_config().filters, :heal_probe_sasl)
 
     stop_supervised!(HealProbe)
 
-    {_, cfg} = Keyword.fetch!(:logger.get_primary_config().filters, :logger_translator)
-    assert cfg.sasl == false
-    assert console_hides_sasl?() in [false, :no_console]
+    {_, ^cfg} = Keyword.fetch!(:logger.get_primary_config().filters, :logger_translator)
+    refute Keyword.has_key?(:logger.get_primary_config().filters, :heal_probe_sasl)
     assert {:error, {:not_found, :heal_probe}} = :logger.get_handler_config(:heal_probe)
-  end
-
-  # ExUnit may run without the default console handler; the probe copes with both.
-  defp console_hides_sasl? do
-    case :logger.get_handler_config(:default) do
-      {:ok, %{filters: filters}} -> Keyword.has_key?(filters, :heal_probe_hide_sasl)
-      {:error, {:not_found, :default}} -> :no_console
-    end
   end
 end

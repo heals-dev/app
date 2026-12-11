@@ -27,6 +27,7 @@ defmodule Healer.Healing do
 
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
   alias Healer.Incidents.Incident
+  alias Healer.LogText
   alias Healer.ProbeLink.TLS
   alias Healer.Repo
 
@@ -111,7 +112,10 @@ defmodule Healer.Healing do
     {:noreply, s}
   rescue
     e ->
-      Logger.error("healer: could not consider incident #{incident.id}: #{Exception.message(e)}")
+      Logger.error(
+        "healer: could not consider incident #{LogText.quoted(incident.id)}: #{LogText.quoted(Exception.message(e))}"
+      )
+
       {:noreply, s}
   end
 
@@ -207,7 +211,10 @@ defmodule Healer.Healing do
         steps: t.steps
       })
 
-    Logger.info("healer: #{incident.patient} #{plan.name}: #{decision} (#{why})")
+    Logger.info(
+      "healer: #{LogText.quoted(incident.patient)} #{LogText.quoted(plan.name)}: #{decision} (#{LogText.quoted(why)})"
+    )
+
     if decision == :auto, do: start(t)
   end
 

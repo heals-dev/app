@@ -193,9 +193,13 @@ defmodule HealProbe.LinkTest do
     start_probe()
     wait_until(fn -> HealProbe.Link.status().status == :ready end)
     assert_receive {:healer_got, {:hello, _}}
+    # Treatments still queued check this: it must read "ended" once the session has.
+    live = :sys.get_state(HealProbe.Link).session_live
+    assert :atomics.get(live, 1) == 1
 
     stop_supervised!(:fake_healer)
     wait_until(fn -> HealProbe.Link.status().status != :ready end)
+    assert :atomics.get(live, 1) == 0
 
     HealProbe.Collector.push(signal())
     assert HealProbe.Link.send_batch([], 0) == {:error, :not_connected}

@@ -5,6 +5,7 @@ defmodule Healer.Ingest do
   """
 
   require Logger
+  alias Healer.LogText
 
   @doc "Records signals; returns `{accepted, rejected}`. One failure never stops the rest."
   @spec record([HealCore.Signal.t()], String.t() | nil) ::
@@ -16,7 +17,7 @@ defmodule Healer.Ingest do
           {ok + 1, failed}
 
         {:error, reason} ->
-          Logger.warning("ingest: signal rejected: #{inspect(reason)}")
+          Logger.warning("ingest: signal rejected: #{LogText.quoted(reason)}")
           {ok, failed + 1}
       end
     end)

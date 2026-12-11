@@ -3,6 +3,7 @@ package watch
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,9 +11,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func allowAll(string, string) bool { return true }
 
 type sink struct {
 	mu  sync.Mutex
@@ -48,7 +53,7 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 
 	s := &sink{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cs, "shop", s.emit) }()
+	go func() { done <- Run(ctx, cs, "shop", allowAll, s.emit) }()
 
 	labels := map[string]string{detect.PatientLabel: "checkout"}
 	pod := &corev1.Pod{
@@ -121,7 +126,7 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 		},
 	}
 	cs := fake.NewClientset(dep, rs)
-	owners := APIOwners{Ctx: ctx, Client: cs}
+	owners := NewAPIOwners(ctx, cs)
 
 	crashing := func(rsName, uid string) *corev1.Pod {
 		return &corev1.Pod{
@@ -148,5 +153,94 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 	}
 	if _, ok := owners.DaemonSet("shop", "none"); ok {
 		t.Error("a missing DaemonSet was found")
+	}
+}
+
+// countGets counts the API GETs of resource on cs.
+func countGets(cs *fake.Clientset, resource string) *atomic.Int64 {
+	var n atomic.Int64
+	cs.PrependReactor("get", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		n.Add(1)
+		return false, nil, nil
+	})
+	return &n
+}
+
+func crashingPod(ns, patient, rsName string) *corev1.Pod {
+	ctrl := true
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: rsName + "-x", Namespace: ns,
+			Labels:          map[string]string{detect.PatientLabel: patient},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rsName, UID: "rs-uid", Controller: &ctrl}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+		}},
+	}
+}
+
+// A labelled pod in a namespace its patient isn't configured for costs no API
+// lookups: its symptom still reaches emit (which drops and counts it), with
+// the pod's own name as its source.
+func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
+	cs := fake.NewClientset()
+	gets := countGets(cs, "replicasets")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	allow := func(patient, ns string) bool { return patient == "checkout" && ns == "shop" }
+	s := &sink{}
+	go func() { _ = Run(ctx, cs, "", allow, s.emit) }()
+	time.Sleep(100 * time.Millisecond) // let informers start
+
+	var got []detect.Symptom
+	for i, p := range []*corev1.Pod{
+		crashingPod("attacker", "checkout", "evil"), // configured patient, foreign namespace
+		crashingPod("shop", "nobody", "evil2"),      // unknown patient
+		crashingPod("shop", "checkout", "checkout"), // configured: looked up
+	} {
+		if _, err := cs.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		got = s.wait(t, i+1)
+	}
+
+	for _, sym := range got[:2] {
+		if sym.Source != "pod/"+map[string]string{"attacker": "evil", "shop": "evil2"}[sym.Namespace]+"-x" {
+			t.Errorf("source: %+v", sym)
+		}
+	}
+	if n := gets.Load(); n != 1 {
+		t.Errorf("replicaset GETs = %d, want 1 (only the configured patient's pod)", n)
+	}
+}
+
+// Repeated symptoms of the same pod look its owner up once per ownerTTL, and
+// the cache stays bounded.
+func TestOwnerLookupsAreCachedAndBounded(t *testing.T) {
+	cs := fake.NewClientset()
+	gets := countGets(cs, "replicasets")
+	owners := NewAPIOwners(context.Background(), cs)
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+
+	pod := crashingPod("shop", "checkout", "checkout")
+	for range 100 {
+		detect.PodSymptoms(nil, pod, owners, now)
+	}
+	if n := gets.Load(); n != 1 {
+		t.Fatalf("GETs for 100 symptoms = %d, want 1", n)
+	}
+
+	now = now.Add(ownerTTL)
+	detect.PodSymptoms(nil, pod, owners, now)
+	if n := gets.Load(); n != 2 {
+		t.Fatalf("GETs after the TTL = %d, want 2", n)
+	}
+
+	for i := range 3 * ownerCacheSize {
+		owners.ReplicaSet("shop", "rs-"+string(rune('a'+i%26))+time.Duration(i).String())
+	}
+	if n := len(owners.cache); n > ownerCacheSize {
+		t.Errorf("cache holds %d answers, over %d", n, ownerCacheSize)
 	}
 }

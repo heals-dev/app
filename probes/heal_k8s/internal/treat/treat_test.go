@@ -394,6 +394,24 @@ func TestOnePatientsSlowStepNeverHoldsAnothers(t *testing.T) {
 	}
 }
 
+// A step whose session ended before it got its turn never runs, even when
+// the turn is free at the same moment (select would pick either at random).
+func TestAStepWhoseSessionEndedNeverRuns(t *testing.T) {
+	f := setup(t)
+	f.e.cfg.MaxPerMinute = 1000
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := range 64 {
+		r := f.e.Handle(ctx, "checkout", "s1", f.step(t, nil))
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED {
+			t.Fatalf("step %d ran after its session ended: %v", i, r)
+		}
+	}
+	if f.c.n != 0 {
+		t.Fatalf("applied %d times", f.c.n)
+	}
+}
+
 func TestValidationHasADeadline(t *testing.T) {
 	f, g := gated(t, 50*time.Millisecond)
 	done := make(chan *healsv1.TreatmentResult, 1)

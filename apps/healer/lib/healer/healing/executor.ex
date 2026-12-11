@@ -38,6 +38,7 @@ defmodule Healer.Healing.Executor do
 
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentLog, Signer, Treatment}
+  alias Healer.LogText
   alias HealProtocol.{Convert, JSON}
   alias Heals.V1
 
@@ -158,7 +159,7 @@ defmodule Healer.Healing.Executor do
     log(s, "outcome_unknown", %{steps: steps})
 
     Logger.error(
-      "healer: treatment #{s.t.id} has steps #{inspect(steps)} with unknown outcome; patient frozen"
+      "healer: treatment #{LogText.quoted(s.t.id)} has steps #{LogText.quoted(steps)} with unknown outcome; patient frozen"
     )
 
     {:stop, :normal,
@@ -204,7 +205,8 @@ defmodule Healer.Healing.Executor do
     log(s, event, %{})
 
     if state == "rollback_failed",
-      do: Logger.error("healer: rollback failed for #{s.t.patient}; patient frozen")
+      do:
+        Logger.error("healer: rollback failed for #{LogText.quoted(s.t.patient)}; patient frozen")
 
     send(self(), :stop)
     %{s | t: Healing.set_state!(s.t, state), index: {:done, status}}
@@ -338,7 +340,10 @@ defmodule Healer.Healing.Executor do
   def terminate({:shutdown, _}, _s), do: :ok
 
   def terminate(reason, s) do
-    Logger.error("healer: treatment #{s.t.id} interrupted: #{inspect(reason, limit: 5)}")
+    Logger.error(
+      "healer: treatment #{LogText.quoted(s.t.id)} interrupted: #{LogText.quoted(reason)}"
+    )
+
     Healing.set_state!(s.t, "interrupted", "executor crashed")
     IntentLog.append(s.t.id, "interrupted", %{reason: inspect(reason, limit: 5)})
   rescue

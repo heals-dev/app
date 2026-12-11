@@ -360,6 +360,25 @@ defmodule Healer.TriageTest do
     assert {:ok, hd(ids)} == Triage.ingest(signal(p, %{source: "src-1"}))
   end
 
+  test "a patient name with control characters is logged escaped, not as a new line", %{
+    patient: p
+  } do
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_patient, 1))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    forged = p <> "\n[error] healer: forged line"
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        for i <- 1..2, do: {:ok, _} = Triage.ingest(signal(forged, %{source: "src-#{i}"}))
+      end)
+
+    assert log =~ "open incidents from"
+    assert log =~ ~S(\n[error] healer: forged line)
+    refute log =~ "\n[error] healer: forged line"
+  end
+
   test "one sender at a patient's cap doesn't push the patient's probe into overflow", %{
     patient: p
   } do

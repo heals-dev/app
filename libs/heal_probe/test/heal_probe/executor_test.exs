@@ -521,6 +521,37 @@ defmodule HealProbe.ExecutorTest do
     :ok = Executor.kill_switch(false)
   end
 
+  test "a step still queued when its session ends, or its caller gave up, is refused, not run",
+       %{pair: pair} do
+    live = :atomics.new(1, [])
+    :atomics.put(live, 1, 1)
+    live? = fn -> :atomics.get(live, 1) == 1 end
+    sign = &Envelope.sign(step(&1), "healer-1", pair)
+
+    # "sleepy" holds the executor until its deadline; the next step waits.
+    hold =
+      Task.async(fn -> Executor.handle(sign.(remedy: "sleepy", params: nil), "sess", live?) end)
+
+    Process.sleep(30)
+    queued = Task.async(fn -> Executor.handle(sign.([]), "sess", live?) end)
+    # This caller gives up (dies) while its step is queued.
+    {gone, ref} = spawn_monitor(fn -> Executor.handle(sign.([]), "sess") end)
+    Process.sleep(30)
+
+    :atomics.put(live, 1, 0)
+    Process.exit(gone, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^gone, :killed}
+
+    assert %{outcome: :OUTCOME_FAILED} = Task.await(hold)
+
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
+             Task.await(queued)
+
+    # The executor has handled the dead caller's step too by now.
+    :sys.get_state(Executor)
+    assert tally() == 0
+  end
+
   test "turning the kill switch on never waits for a running step", %{pair: pair} do
     task = Task.async(fn -> send_step(pair, remedy: "sleepy", params: JSON.to_struct(%{})) end)
     Process.sleep(50)

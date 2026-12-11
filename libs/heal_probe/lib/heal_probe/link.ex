@@ -135,6 +135,9 @@ defmodule HealProbe.Link do
        stream: nil,
        reader: nil,
        session_id: nil,
+       # An atomic, 1 while the session lives: a treatment checks it before it
+       # runs, so one still queued when the session ends never does.
+       session_live: nil,
        probe_nonce: nil,
        welcome_tag: nil,
        heartbeat_ms: @default_heartbeat_ms,
@@ -303,10 +306,12 @@ defmodule HealProbe.Link do
       link = self()
       # The step must have been issued for this session (protocol 1.3).
       session_id = s.session_id
+      live = s.session_live
+      live? = fn -> live != nil and :atomics.get(live, 1) == 1 and Process.alive?(link) end
 
       {pid, _ref} =
         spawn_monitor(fn ->
-          send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id)})
+          send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
         end)
 
       {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
@@ -427,12 +432,17 @@ defmodule HealProbe.Link do
   defp welcome(w, s) do
     hb = heartbeat_ms(w.heartbeat_seconds)
 
+    s = end_session(s)
+    live = :atomics.new(1, [])
+    :atomics.put(live, 1, 1)
+
     s = %{
       (s
        |> cancel_heartbeat()
        |> schedule_heartbeat(make_ref(), hb))
       | status: :ready,
         session_id: w.session_id,
+        session_live: live,
         heartbeat_ms: hb,
         backoff: @min_backoff,
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
@@ -670,8 +680,15 @@ defmodule HealProbe.Link do
     end
   end
 
+  defp end_session(%{session_live: nil} = s), do: s
+
+  defp end_session(s) do
+    :atomics.put(s.session_live, 1, 0)
+    %{s | session_live: nil}
+  end
+
   defp disconnect(s) do
-    s = cancel_heartbeat(s)
+    s = s |> end_session() |> cancel_heartbeat()
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
     if s.channel, do: GRPC.Stub.disconnect(s.channel)
     %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}

@@ -17,6 +17,7 @@ defmodule Healer.Ingest.OTLP do
   """
 
   alias HealCore.Signal
+  alias Healer.Triage
 
   @limit 200
   @error_severity 17
@@ -47,13 +48,15 @@ defmodule Healer.Ingest.OTLP do
     {Enum.reverse(signals), skipped}
   end
 
+  # The identity is worked out once per resource too: its strings are shared
+  # by every record, so a long service.name must be cut once, not per record.
   defp collect_resource(resource, acc, scopes_key, items_key, fun) do
-    resource_attrs = attrs(resource_attributes(resource))
+    id = resource |> resource_attributes() |> attrs() |> identity()
 
     for scope <- List.wrap(map_get(resource, scopes_key)),
         item <- List.wrap(map_get(scope, items_key)),
         reduce: acc do
-      acc -> add(fun.(item, resource_attrs), acc)
+      acc -> add(with({:ok, patient, service} <- id, do: fun.(item, {patient, service})), acc)
     end
   end
 
@@ -66,9 +69,8 @@ defmodule Healer.Ingest.OTLP do
   defp map_get(%{} = m, key), do: Map.get(m, key)
   defp map_get(_, _), do: nil
 
-  defp log_signal(record, resource) do
-    with {:ok, patient, service} <- identity(resource),
-         true <- (record["severityNumber"] || 0) >= @error_severity || :skip do
+  defp log_signal(record, {patient, service}) do
+    with true <- (record["severityNumber"] || 0) >= @error_severity || :skip do
       record_attrs = attrs(record["attributes"])
 
       Signal.new(%{
@@ -88,9 +90,8 @@ defmodule Healer.Ingest.OTLP do
     end
   end
 
-  defp span_signal(span, resource) do
-    with {:ok, patient, service} <- identity(resource),
-         true <- get_in(span, ["status", "code"]) == @span_status_error || :skip do
+  defp span_signal(span, {patient, service}) do
+    with true <- get_in(span, ["status", "code"]) == @span_status_error || :skip do
       exception = span |> Map.get("events", []) |> Enum.find(&(&1["name"] == "exception"))
       ex_attrs = attrs(exception && exception["attributes"])
 
@@ -111,12 +112,14 @@ defmodule Healer.Ingest.OTLP do
     end
   end
 
+  # The patient is a key and is checked (not cut) by Triage; the source is cut
+  # here, by the same rules Triage applies to every source.
   defp identity(resource) do
     service = resource["service.name"]
     patient = resource["heals.patient"] || service
 
     if is_binary(patient) and patient != "" do
-      {:ok, patient, service || patient}
+      {:ok, patient, Triage.field(service || patient)}
     else
       :skip
     end

@@ -47,6 +47,7 @@ defmodule Healer.ProbeLink.Session do
   require Logger
 
   alias Healer.Ingest.Throttle
+  alias Healer.LogText
   alias Healer.ProbeLink.Identity
   alias HealProtocol.Convert
   alias Heals.V1
@@ -311,7 +312,10 @@ defmodule Healer.ProbeLink.Session do
       {batch, 0, s}
     else
       {kept, over} = Enum.split(wire, got)
-      Logger.warning("probe #{s.patient}: over the signal rate, #{length(over)} signals rejected")
+
+      Logger.warning(
+        "probe #{LogText.quoted(s.patient)}: over the signal rate, #{length(over)} signals rejected"
+      )
 
       {%{batch | signals: kept}, length(over), %{s | rate_limited: s.rate_limited + length(over)}}
     end
@@ -335,9 +339,13 @@ defmodule Healer.ProbeLink.Session do
     {kept, cut} = Enum.split(wire, max)
 
     if cut != [],
-      do: Logger.warning("probe #{s.patient}: batch over #{max} signals, #{length(cut)} ignored")
+      do:
+        Logger.warning(
+          "probe #{LogText.quoted(s.patient)}: batch over #{max} signals, #{length(cut)} ignored"
+        )
 
-    if dropped > 0, do: Logger.warning("probe #{s.patient}: dropped #{dropped} signals locally")
+    if dropped > 0,
+      do: Logger.warning("probe #{LogText.quoted(s.patient)}: dropped #{dropped} signals locally")
 
     s = %{s | rejected: s.rejected + length(cut), reported_dropped: s.reported_dropped + dropped}
     tally = %{accepted: 0, rejected: length(cut), retry: false}
@@ -349,7 +357,9 @@ defmodule Healer.ProbeLink.Session do
         {%{acc | accepted: acc.accepted + 1}, %{t | accepted: t.accepted + 1}}
       else
         {:error, reason} ->
-          Logger.warning("probe #{acc.patient}: signal rejected: #{inspect(reason)}")
+          Logger.warning(
+            "probe #{LogText.quoted(acc.patient)}: signal rejected: #{LogText.quoted(reason)}"
+          )
 
           {%{acc | rejected: acc.rejected + 1},
            %{t | rejected: t.rejected + 1, retry: t.retry or transient?(reason)}}

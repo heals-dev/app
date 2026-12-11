@@ -11,6 +11,7 @@ defmodule HealProbe.LinkQueriesTest do
     do: %{
       status: :connecting,
       session_id: "s",
+      session_live: nil,
       queries: queries,
       query_times: [],
       refusal_logs: [],
@@ -238,6 +239,7 @@ defmodule HealProbe.LinkQueriesTest do
       channel: nil,
       reader: nil,
       session_id: "s",
+      session_live: nil,
       backoff: 10
     }
 
