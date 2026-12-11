@@ -31,11 +31,15 @@ config :healer, :probe_link,
   # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
   multi_patient_probes: %{},
   port: 7443,
-  # Signals one probe session may send: a token bucket, refilled at
-  # signals_per_second up to signals_burst. Signals past it are rejected in the
-  # BatchAck and never stored.
+  # Signals one sender may send, across all its sessions (a multi-patient
+  # probe's certificate is one sender; any other probe is its patient): a token
+  # bucket, refilled at signals_per_second up to signals_burst. Signals past it
+  # are rejected in the BatchAck and never stored.
   signals_per_second: 200,
   signals_burst: 1000,
+  # Sessions one sender may have open for one patient (replicas each have one);
+  # a Hello past it is refused.
+  max_sessions_per_patient: 64,
   start: config_env() != :test
 
 config :healer, :http_ingest,

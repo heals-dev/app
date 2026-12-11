@@ -119,6 +119,56 @@ defmodule Healer.ProbeLink.SessionTest do
     assert %V1.BatchAck{accepted: 0, rejected: 1} = ack2
   end
 
+  test "a new or reconnected session shares the sender's bucket, it gets no fresh burst",
+       %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.merge(cfg, signals_per_second: 1, signals_burst: 3)
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    first = ready(p)
+    signals = for i <- 1..3, do: signal(p, %{subject: "b#{i}"})
+    {:cont, [%{body: {:batch_ack, ack}}], _} = Session.handle(batch(signals, 0, 1), first)
+    assert %V1.BatchAck{accepted: 3, rejected: 0} = ack
+
+    # A second stream alongside, and one after reconnecting: the bucket is empty.
+    second = ready(p)
+    Session.close(first)
+    again = ready(p)
+
+    for {s, n} <- [{second, 4}, {again, 5}] do
+      {:cont, [%{body: {:batch_ack, ack}}], s} =
+        Session.handle(batch([signal(p, %{subject: "b#{n}"})], 0, n), s)
+
+      assert %V1.BatchAck{accepted: 0, rejected: 1} = ack
+      assert s.rate_limited == 1
+    end
+
+    assert length(Incidents.for_patient(p)) == 3
+  end
+
+  test "a sender has at most max_sessions_per_patient sessions for a patient", %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    Application.put_env(:healer, :probe_link, Keyword.put(cfg, :max_sessions_per_patient, 2))
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    one = ready(p)
+    two = ready(p)
+
+    assert {:halt, [%{body: {:refusal, %{reason: "too_many_sessions"}}}], _} =
+             Session.handle(hello(p), Session.new())
+
+    # A closed session makes room again.
+    Session.close(one)
+    assert %{state: :ready} = ready(p)
+    Session.close(two)
+  end
+
   test "a multi-patient probe is one sender for triage's per-sender cap", %{patient: p} do
     link = Application.fetch_env!(:healer, :probe_link)
     triage = Application.fetch_env!(:healer, :triage)

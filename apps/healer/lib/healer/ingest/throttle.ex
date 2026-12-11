@@ -6,6 +6,9 @@ defmodule Healer.Ingest.Throttle do
   `Healer.Ingest.Router.authorize/2`). The table is bounded
   (#{10_000} addresses): when full, it is cleared, which only ever lets an
   attacker start counting again, never in.
+
+  It also holds the senders' token buckets (`take/4`): HTTP ingest's, and the
+  probe link's signal rate, which every session of a sender shares.
   """
   use GenServer
 

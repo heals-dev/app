@@ -134,8 +134,13 @@ and counted, and batches carry at most 1 MiB; a message from the healer may be
 at most 4 MiB; the kill switch never waits for a running step and is read
 again right before a remedy runs. A plaintext healer name must resolve only
 to loopback addresses, and the probe dials that address. The healer takes at
-most `signals_per_second` (200) signals from one session, in bursts up to
-`signals_burst` (1000); the rest are rejected in the `BatchAck`, never stored.
+most `signals_per_second` (200) signals from one sender, in bursts up to
+`signals_burst` (1000), across all its sessions, so reconnecting doesn't
+refill the bucket (a multi-patient probe's certificate is one sender; any other
+probe is its patient, shared by its replicas); the rest are rejected in the
+`BatchAck`, never stored. A sender may have at most `max_sessions_per_patient`
+(64) sessions open for one patient; a `Hello` past that is refused
+(`too_many_sessions`).
 
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was

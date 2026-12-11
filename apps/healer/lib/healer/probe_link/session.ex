@@ -11,9 +11,13 @@ defmodule Healer.ProbeLink.Session do
     * A probe reports only for its own patient. A signal naming another
       patient is dropped and counted; it never reaches triage.
     * Batches larger than the advertised maximum are cut to the maximum.
-    * A session may send `signals_per_second` signals, with bursts up to
-      `signals_burst` (config `:probe_link`). Signals past that are rejected
-      in the `BatchAck` and never stored.
+    * A sender (`principal/2`: a multi-patient probe's certificate, or the
+      patient) may send `signals_per_second` signals, with bursts up to
+      `signals_burst` (config `:probe_link`), across all its sessions; a new
+      or reconnected stream doesn't get a fresh burst. Signals past that are
+      rejected in the `BatchAck` and never stored.
+    * A sender has at most `max_sessions_per_patient` sessions open for one
+      patient (default 64); a Hello past that is refused.
     * The Hello carries a 16-byte `probe_nonce`, fresh for each connection.
       The session id is its lowercase hex, a ".", and 16 random bytes in hex,
       so a session id, and every step signed for it, belongs to this one
@@ -33,6 +37,7 @@ defmodule Healer.ProbeLink.Session do
 
   require Logger
 
+  alias Healer.Ingest.Throttle
   alias Healer.ProbeLink.Identity
   alias HealProtocol.Convert
   alias Heals.V1
@@ -48,9 +53,7 @@ defmodule Healer.ProbeLink.Session do
             accepted: 0,
             rejected: 0,
             reported_dropped: 0,
-            tokens: nil,
-            rate_limited: 0,
-            refilled_at: nil
+            rate_limited: 0
 
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
@@ -73,7 +76,7 @@ defmodule Healer.ProbeLink.Session do
     do: refuse(s, "duplicate_hello", "Hello was already received")
 
   def handle(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
-    {batch, over, s} = admit(batch, refill(s))
+    {batch, over, s} = admit(batch, s)
     {s, tally} = signals(batch, s)
     s = %{s | rejected: s.rejected + over}
     tally = %{tally | rejected: tally.rejected + over}
@@ -140,6 +143,13 @@ defmodule Healer.ProbeLink.Session do
              "not_authorized",
              "this probe's certificate does not allow patient #{inspect(h.patient)}"
            ),
+         principal = principal(s.identity, h.patient),
+         :ok <-
+           check(
+             sessions(h.patient, principal) < max_sessions(),
+             "too_many_sessions",
+             "this probe already has #{max_sessions()} sessions for patient #{inspect(h.patient)}"
+           ),
          {:ok, remedies} <- remedies(h.remedies) do
       cfg = Application.fetch_env!(:healer, :triage)
       id = session_id(h.probe_nonce)
@@ -147,6 +157,7 @@ defmodule Healer.ProbeLink.Session do
       {:ok, _} =
         Registry.register(Healer.SessionRegistry, h.patient, %{
           session_id: id,
+          principal: principal,
           probe_kind: h.probe_kind,
           probe_version: h.probe_version,
           remedies: Enum.map(remedies, & &1.name),
@@ -168,7 +179,7 @@ defmodule Healer.ProbeLink.Session do
        %{
          s
          | state: :ready,
-           principal: principal(s.identity, h.patient),
+           principal: principal,
            session_id: id,
            patient: h.patient,
            probe_kind: h.probe_kind,
@@ -188,6 +199,16 @@ defmodule Healer.ProbeLink.Session do
   def principal({:probe, id}, _patient), do: "probe:" <> id
   def principal(_identity, patient), do: "patient:" <> patient
 
+  # Sessions this sender already has for the patient (replicas each have one).
+  defp sessions(patient, principal) do
+    Healer.SessionRegistry
+    |> Registry.lookup(patient)
+    |> Enum.count(fn {_pid, meta} -> meta[:principal] == principal end)
+  end
+
+  defp max_sessions,
+    do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_patient, 64)
+
   @doc """
   The session id for a probe nonce: its lowercase hex, ".", and 16 random
   bytes in hex. A probe accepts a Welcome only when the id starts with the hex
@@ -199,35 +220,24 @@ defmodule Healer.ProbeLink.Session do
       Base.encode16(nonce, case: :lower) <>
         "." <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
-  # The token bucket: refilled by the time since the last batch.
-  defp refill(s) do
+  # Takes as many signals as the sender's token bucket holds; the rest are
+  # rejected without being looked at (counted in the ack, never stored). The
+  # bucket is shared by every session of the same sender (Healer.Ingest.Throttle),
+  # so opening more streams or reconnecting doesn't refill it.
+  defp admit(%V1.SignalBatch{signals: wire} = batch, s) do
     cfg = Application.fetch_env!(:healer, :probe_link)
     rate = Keyword.get(cfg, :signals_per_second, 200)
     burst = Keyword.get(cfg, :signals_burst, 1000)
-    now = System.monotonic_time(:millisecond)
-
-    case s.refilled_at do
-      nil ->
-        %{s | tokens: burst, refilled_at: now}
-
-      at ->
-        %{s | tokens: min(burst, s.tokens + div((now - at) * rate, 1000)), refilled_at: now}
-    end
-  end
-
-  # Takes as many signals as there are tokens; the rest are rejected without
-  # being looked at (counted in the ack, never stored).
-  defp admit(%V1.SignalBatch{signals: wire} = batch, s) do
     n = length(wire)
+    got = if n == 0, do: 0, else: Throttle.take({:probe_signals, s.principal}, n, rate, burst)
 
-    if n <= s.tokens do
-      {batch, 0, %{s | tokens: s.tokens - n}}
+    if got == n do
+      {batch, 0, s}
     else
-      {kept, over} = Enum.split(wire, s.tokens)
+      {kept, over} = Enum.split(wire, got)
       Logger.warning("probe #{s.patient}: over the signal rate, #{length(over)} signals rejected")
 
-      {%{batch | signals: kept}, length(over),
-       %{s | tokens: 0, rate_limited: s.rate_limited + length(over)}}
+      {%{batch | signals: kept}, length(over), %{s | rate_limited: s.rate_limited + length(over)}}
     end
   end
 
