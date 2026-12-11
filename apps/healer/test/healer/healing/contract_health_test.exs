@@ -1,0 +1,453 @@
+defmodule Healer.Healing.ContractHealthTest do
+  @moduledoc """
+  Health contracts over stored signals: the verdict, its evidence, senders
+  and windows, breaches raised by the watch, runbooks for a breach, and a
+  heal triggered by latency (not a crash) and verified by the contract, over
+  real gRPC with a real probe's vitals.
+  """
+  use Healer.DataCase, async: false
+
+  import Ecto.Query
+
+  alias Healer.Healing
+  alias Healer.Healing.Contract.Watch
+  alias Healer.Healing.{Contracts, Health, IntentLog, Runbooks, Signer}
+  alias Healer.Incidents.Incident
+  alias Healer.TestRemedies
+
+  @moduletag :capture_log
+  @port 17_452
+
+  setup do
+    before = Contracts.all()
+    on_exit(fn -> Contracts.put(before) end)
+    :ok
+  end
+
+  defp contract!(patient, rules, extra \\ %{}) do
+    {:ok, cs} = Contracts.validate([Map.merge(%{patient: patient, rules: rules}, extra)])
+    Contracts.put(cs)
+  end
+
+  defp connected(p), do: {:ok, _} = Registry.register(Healer.SessionRegistry, p, %{})
+
+  defp vital(p, name, data, opts \\ []) do
+    s =
+      signal(p, %{
+        kind: :vital,
+        source: name,
+        severity: :info,
+        data: data,
+        at: Keyword.get(opts, :at, DateTime.utc_now())
+      })
+
+    {:ok, _} = Healer.Triage.ingest(s, Keyword.get(opts, :sender, "patient:" <> p))
+  end
+
+  defp rules(e), do: Map.new(e.rules, &{&1.rule, &1})
+
+  describe "the verdict" do
+    test "no probe: unknown, whatever the contract says", %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "x", above: 1}])
+      assert %{verdict: :unknown, rules: [], why: "no probe connected"} = Health.evaluate(p)
+    end
+
+    test "a vital over its threshold is degraded, with the evidence", %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", agg: :p95, above: 800}])
+      connected(p)
+
+      assert %{verdict: :healthy, rules: [%{rule: "failures"}, %{rule: "lat", missing: true}]} =
+               Health.evaluate(p)
+
+      for v <- [100, 200, 900], do: vital(p, "charge", %{"value" => v})
+
+      e = Health.evaluate(p)
+      assert e.verdict == :degraded
+
+      assert %{verdict: :degraded, value: 900, threshold: 800, samples: 3, window_ms: 60_000} =
+               rules(e)["lat"]
+
+      assert %{verdict: :healthy, value: 0} = rules(e)["failures"]
+      assert Health.verdict(p) == :degraded
+      # Another vital or another patient's readings don't count.
+      assert Health.verdict(p, only: ["failures"]) == :healthy
+    end
+
+    test "since: and the window; absent looks at its whole window", %{patient: p} do
+      contract!(p, [
+        %{name: "lat", vital: "charge", above: 800, window_ms: 5_000},
+        %{name: "hb", absent: "heartbeat", window_ms: 5_000}
+      ])
+
+      connected(p)
+      old = DateTime.add(DateTime.utc_now(), -10, :second)
+      vital(p, "charge", %{"value" => 900}, at: old)
+      vital(p, "heartbeat", %{"value" => 1}, at: old)
+
+      e = Health.evaluate(p)
+      assert %{verdict: :healthy, missing: true} = rules(e)["lat"]
+      assert %{verdict: :degraded} = rules(e)["hb"]
+
+      vital(p, "charge", %{"value" => 900})
+      vital(p, "heartbeat", %{"value" => 1})
+      assert %{verdict: :degraded} = rules(Health.evaluate(p))["lat"]
+
+      later = DateTime.add(DateTime.utc_now(), 1, :second)
+      e = Health.evaluate(p, since: later)
+      assert %{verdict: :healthy, missing: true} = rules(e)["lat"]
+      # The heartbeat from before `since` still shows the patient alive.
+      assert %{verdict: :healthy} = rules(e)["hb"]
+      # require: the rule must have readings.
+      assert Health.verdict(p, since: later, require: "lat") == :unknown
+    end
+
+    test "senders: only those principals' readings count; the healer's own never do",
+         %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", above: 800}])
+      connected(p)
+      vital(p, "charge", %{"value" => 900}, sender: "ingest:token-1")
+
+      assert Health.verdict(p) == :degraded
+      assert Health.verdict(p, senders: [:ingest]) == :degraded
+      assert Health.verdict(p, senders: [:patient]) == :healthy
+      assert Health.verdict(p, senders: [:patient], require: "lat") == :unknown
+      assert Health.breached?(p, "lat", [:ingest])
+      refute Health.breached?(p, "lat", [:patient])
+      refute Health.breached?(p, "nope", [:ingest])
+
+      q = "contract-only-#{p}"
+      contract!(q, [%{name: "lat", vital: "charge", above: 800}, %{name: "c", count: ["vital"]}])
+      connected(q)
+      vital(q, "charge", %{"value" => 900}, sender: Health.contract_sender())
+      assert Health.verdict(q) == :healthy
+    end
+
+    test "count rules: kinds, source, subject and severity", %{patient: p} do
+      contract!(
+        p,
+        [%{name: "errs", count: ["log"], source: "api", min_severity: :error, at_least: 2}],
+        %{builtin: false}
+      )
+
+      connected(p)
+      log = &signal(p, %{kind: :log, source: &1, severity: &2})
+      {:ok, _} = Healer.Triage.ingest(log.("api", :warning))
+      {:ok, _} = Healer.Triage.ingest(log.("other", :error))
+      {:ok, _} = Healer.Triage.ingest(log.("api", :error))
+      assert %{verdict: :healthy, value: 1} = rules(Health.evaluate(p))["errs"]
+      {:ok, _} = Healer.Triage.ingest(log.("api", :critical))
+      assert %{verdict: :degraded, value: 2} = rules(Health.evaluate(p))["errs"]
+      # A crash is not in this contract (builtin: false).
+      assert [_] = Health.evaluate(p).rules
+    end
+
+    test "error rates from two counters, and the histogram readings of an event vital",
+         %{patient: p} do
+      contract!(p, [
+        %{name: "e2", error_rate: %{errors: "req.errors", total: "req.total"}, above: 0.1},
+        %{name: "e1", error_rate: "charge", above: 0.1},
+        %{name: "p95", vital: "charge", agg: :p95, above: 250},
+        %{name: "sub", vital: "charge", subject: "eu", above: 0}
+      ])
+
+      connected(p)
+      cum = &%{"value" => &1, "cumulative" => true, "series" => "s"}
+      vital(p, "req.total", cum.(100))
+      vital(p, "req.errors", cum.(0))
+      vital(p, "req.total", cum.(120))
+      vital(p, "req.errors", cum.(5))
+
+      vital(p, "charge", %{
+        "count" => 10,
+        "errors" => 0,
+        "bounds" => [100, 500],
+        "buckets" => [9, 1, 0]
+      })
+
+      e = rules(Health.evaluate(p))
+      assert %{verdict: :degraded, value: 0.25, errors: 5, total: 20} = e["e2"]
+      assert %{verdict: :healthy, value: 0} = e["e1"]
+      # rank 9.5 of 10: in (100, 500], half of its one event: 300
+      assert %{verdict: :degraded, value: 300, events: 10} = e["p95"]
+      assert %{verdict: :healthy, missing: true} = e["sub"]
+    end
+
+    test "an adapter's answer, error or exception", %{patient: p} do
+      contract!(p, [
+        %{name: "ok", adapter: __MODULE__.Adapter, args: %{"answer" => "degraded"}},
+        %{name: "err", adapter: __MODULE__.Adapter, args: %{"answer" => "error"}},
+        %{name: "raise", adapter: __MODULE__.Adapter, args: %{"answer" => "raise"}},
+        %{name: "odd", adapter: __MODULE__.Adapter, args: %{"answer" => "odd"}},
+        %{name: "exit", adapter: __MODULE__.Adapter, args: %{"answer" => "exit"}}
+      ])
+
+      connected(p)
+      vital(p, "x", %{"value" => 3})
+      e = rules(Health.evaluate(p))
+      assert %{verdict: :degraded, evidence: evidence} = e["ok"]
+      assert evidence =~ "readings: 1"
+      assert %{verdict: :unknown, error: _} = e["err"]
+      assert %{verdict: :unknown, error: "evaluation failed"} = e["raise"]
+      assert %{verdict: :unknown} = e["odd"]
+      assert %{verdict: :unknown, error: "evaluation failed"} = e["exit"]
+    end
+
+    test "an evaluation past its deadline is unknown", %{patient: p} do
+      prev = Application.get_env(:healer, :contract_eval)
+      Application.put_env(:healer, :contract_eval, timeout_ms: 100)
+      on_exit(fn -> Application.put_env(:healer, :contract_eval, prev) end)
+
+      contract!(p, [%{name: "slow", adapter: __MODULE__.Adapter, args: %{"answer" => "slow"}}])
+      connected(p)
+      assert %{verdict: :unknown, why: "evaluation timed out"} = Health.evaluate(p)
+    end
+
+    test "at most max_samples readings, the newest", %{patient: p} do
+      prev = Application.get_env(:healer, :contract_eval)
+      Application.put_env(:healer, :contract_eval, max_samples: 2)
+      on_exit(fn -> Application.put_env(:healer, :contract_eval, prev) end)
+
+      contract!(p, [%{name: "first", vital: "x", agg: :delta, above: 0}])
+      connected(p)
+      now = DateTime.utc_now()
+
+      for {v, ago} <- [{1000, 3}, {1, 2}, {2, 1}],
+          do: vital(p, "x", %{"value" => v}, at: DateTime.add(now, -ago, :second))
+
+      assert %{value: 1, samples: 2} = rules(Health.evaluate(p))["first"]
+    end
+  end
+
+  defmodule Adapter do
+    @moduledoc false
+    @behaviour Healer.Healing.Contract.Adapter
+
+    @impl true
+    def evaluate(%{"answer" => "degraded"}, ctx),
+      do: {:ok, :degraded, %{readings: length(ctx.readings.("x"))}}
+
+    def evaluate(%{"answer" => "error"}, _ctx), do: {:error, :opa_down}
+    def evaluate(%{"answer" => "raise"}, _ctx), do: raise("boom")
+    def evaluate(%{"answer" => "odd"}, _ctx), do: :yes
+    def evaluate(%{"answer" => "exit"}, _ctx), do: exit(:db_gone)
+
+    def evaluate(%{"answer" => "slow"}, _ctx) do
+      Process.sleep(1_000)
+      {:ok, :healthy, %{}}
+    end
+  end
+
+  describe "the watch" do
+    test "a breach becomes a signal from the healer, repeated only after repeat_ms",
+         %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", above: 800, severity: :critical}])
+      connected(p)
+      assert {p, "lat"} not in Watch.check()
+
+      vital(p, "charge", %{"value" => 900})
+      assert {p, "lat"} in Watch.check()
+      assert {p, "lat"} not in Watch.check()
+
+      [i] = Repo.all(from i in Incident, where: i.patient == ^p and i.source == "contract/lat")
+      assert i.kind == "vital" and i.severity == "critical"
+
+      [e] = Repo.all(from e in Healer.Incidents.SignalEvent, where: e.incident_id == ^i.id)
+      assert e.sender == "healer:contract"
+      assert %{"rule" => "last(charge) > 800", "value" => 900, "op" => ">"} = e.data
+      # The breach signal itself never feeds a rule.
+      assert Health.verdict(p, only: ["lat"]) == :degraded
+
+      prev = Application.get_env(:healer, :contract_watch)
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :repeat_ms, 0))
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+      assert {p, "lat"} in Watch.check()
+    end
+
+    test "patients without rules of their own, and past max_patients, are skipped",
+         %{patient: p} do
+      connected(p)
+      {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}))
+      assert Watch.check() |> Enum.filter(&(elem(&1, 0) == p)) == []
+
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}])
+      vital(p, "charge", %{"value" => 900})
+      prev = Application.get_env(:healer, :contract_watch)
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :max_patients, 0))
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+      assert Watch.check() == []
+    end
+
+    test "a failing round is logged and the watch carries on", %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}])
+      connected(p)
+      :persistent_term.put({Contracts, :contracts}, :broken)
+      assert Watch.check() == []
+      send(Process.whereis(Watch), :tick)
+      assert Process.alive?(Process.whereis(Watch))
+    end
+  end
+
+  describe "runbooks for a breach" do
+    defp breach_incident(p) do
+      [i] = Repo.all(from i in Incident, where: i.patient == ^p and i.source == "contract/lat")
+      i
+    end
+
+    test "match only a healer breach signal, and only while the runbook's senders breach it",
+         %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", above: 800}])
+      connected(p)
+      rb = %{name: "t", patient: p, contract: "lat", steps: [%{remedy: "bump", params: %{}}]}
+
+      # Readings from an ingest token: the watch raises the breach, but a
+      # runbook whose senders are the patient's own probe doesn't match.
+      vital(p, "charge", %{"value" => 900}, sender: "ingest:token-1")
+      Watch.check()
+      i = breach_incident(p)
+      assert Runbooks.match(i, ["healer:contract"], [rb]) == :none
+      ingest_rb = Map.put(rb, :senders, [:ingest])
+
+      assert {:ok, %{name: "t", senders: [:ingest]}} =
+               Runbooks.match(i, ["healer:contract"], [ingest_rb])
+
+      # The same incident, without the healer's signal (someone sent a vital
+      # named contract/lat): no match.
+      assert Runbooks.match(i, ["ingest:token-1"], [ingest_rb]) == :none
+
+      # A learned runbook (exact trigger) for the breach is matched the same way.
+      learned = %{
+        name: "learned",
+        exact: true,
+        patient: p,
+        kind: "vital",
+        source: "contract/lat",
+        subject: nil,
+        senders: [:ingest],
+        steps: [%{remedy: "bump", params: %{}}]
+      }
+
+      assert {:ok, %{name: "learned"}} = Runbooks.match(i, ["healer:contract"], [learned])
+      other = %{learned | patient: "someone-else"}
+      assert Runbooks.match(i, ["healer:contract"], [other]) == :none
+
+      # Healthy again: no match.
+      Contracts.put([])
+      assert Runbooks.match(i, ["healer:contract"], [ingest_rb]) == :none
+    end
+  end
+
+  describe "a heal triggered and verified by the contract" do
+    setup %{patient: p} do
+      start_supervised!(
+        {GRPC.Server.Supervisor,
+         servers: [Healer.ProbeLink.Server],
+         port: @port,
+         start_server: true,
+         adapter_opts: [ip: {127, 0, 0, 1}]}
+      )
+
+      healing = Application.fetch_env!(:healer, :healing)
+      runbooks = Application.get_env(:healer, :runbooks)
+
+      Application.put_env(
+        :healer,
+        :healing,
+        Keyword.merge(healing,
+          enabled: true,
+          settle_ms: 600,
+          grace_ms: 100,
+          step_timeout_ms: 3_000
+        )
+      )
+
+      on_exit(fn ->
+        Application.put_env(:healer, :healing, healing)
+        Application.put_env(:healer, :runbooks, runbooks)
+      end)
+
+      Application.put_env(:healer, :runbooks, [
+        %{name: "test/slow", patient: p, contract: "lat", steps: [%{remedy: "bump", params: %{}}]}
+      ])
+
+      contract!(p, [%{name: "lat", vital: "t.charge", agg: :p95, above: 100, window_ms: 2_000}])
+      {:ok, _} = TestRemedies.start()
+      :ok
+    end
+
+    # A real probe whose charge latency is 500 ms until the bump remedy has
+    # run (`fixes?`), and 5 ms after.
+    defp connect(p, fixes?) do
+      key_file = Application.fetch_env!(:healer, :signing)[:key_file]
+
+      start_supervised!(
+        {HealProbe,
+         patient: p,
+         healer: "127.0.0.1:#{@port}",
+         insecure_loopback: true,
+         healer_keys: [Signer.public_file(key_file)],
+         remedies: [TestRemedies.Bump],
+         flush_ms: 20,
+         vitals: [%{name: "t.charge", event: [:contract_test, :charge], unit: :millisecond}],
+         vitals_ms: 50}
+      )
+
+      eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) != [] end, 5_000)
+
+      start_supervised!(
+        {Task,
+         fn ->
+           Stream.repeatedly(fn ->
+             slow = not fixes? or TestRemedies.count() == 0
+
+             :telemetry.execute(
+               [:contract_test, :charge],
+               %{duration: if(slow, do: 500, else: 5)},
+               %{}
+             )
+
+             Process.sleep(10)
+           end)
+           |> Stream.run()
+         end}
+      )
+    end
+
+    defp watch_until(p, states) do
+      eventually(
+        fn ->
+          Watch.check()
+
+          case Healing.treatments(p) do
+            [%{state: state} | _] -> state in states
+            [] -> false
+          end
+        end,
+        10_000
+      )
+
+      hd(Healing.treatments(p))
+    end
+
+    test "latency over the contract opens an incident, the runbook runs, the contract keeps it",
+         %{patient: p} do
+      connect(p, true)
+      t = watch_until(p, ["kept", "rolled_back"])
+      assert t.state == "kept"
+      assert t.runbook == "test/slow"
+      assert TestRemedies.count() == 1
+
+      kept = t.id |> IntentLog.for_treatment() |> Enum.find(&(&1.event == "kept"))
+      lat = Enum.find(kept.data["rules"], &(&1["rule"] == "lat"))
+      assert lat["verdict"] == "healthy" and lat["value"] < 100 and lat["samples"] > 0
+    end
+
+    test "a remedy that doesn't fix the latency is rolled back", %{patient: p} do
+      connect(p, false)
+      t = watch_until(p, ["kept", "rolled_back"])
+      assert t.state == "rolled_back"
+      not_healthy = t.id |> IntentLog.for_treatment() |> Enum.find(&(&1.event == "not_healthy"))
+      assert not_healthy.data["verdict"] == "degraded"
+      assert Enum.find(not_healthy.data["rules"], &(&1["rule"] == "lat"))["verdict"] == "degraded"
+    end
+  end
+end

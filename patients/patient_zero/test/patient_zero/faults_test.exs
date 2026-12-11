@@ -4,6 +4,7 @@ defmodule PatientZero.FaultsTest do
   use ExUnit.Case, async: false
 
   alias PatientZero.{EventSink, Faults, OrderQueue, Payments}
+  alias PatientZero.Remedy.OpenCircuit
 
   import PatientZero.Eventually
 
@@ -78,6 +79,32 @@ defmodule PatientZero.FaultsTest do
       Faults.clear(:slow_dependency)
       assert {:ok, "ch_" <> _} = Payments.charge(10)
       assert_receive {[:patient_zero, :payment, :charge], ^ref, _, %{result: :ok}}
+    end
+  end
+
+  describe "slow dependency, healed" do
+    test "open_circuit queues charges instead of waiting on the gateway; rollback restores it" do
+      Faults.inject(:slow_dependency)
+      assert {:error, :timeout} = Payments.charge(10)
+
+      assert {:ok, {:open_circuit, false} = token} = HealProbe.run(:open_circuit)
+      assert {:ok, "queued_" <> _} = Payments.charge(10)
+
+      assert :ok = HealProbe.rollback(token)
+      refute Payments.circuit_open?()
+      assert {:error, :timeout} = Payments.charge(10)
+      assert {:error, {:invalid_params, _}} = OpenCircuit.validate(%{"x" => 1})
+    end
+
+    test "charge latency and errors go out as a vital reading" do
+      Faults.inject(:slow_dependency)
+      {:error, :timeout} = Payments.charge(10)
+      Faults.clear(:slow_dependency)
+      {:ok, _} = Payments.charge(10)
+
+      HealProbe.Collector.flush()
+      :ok = HealProbe.Vitals.report()
+      assert Process.whereis(HealProbe.Vitals)
     end
   end
 

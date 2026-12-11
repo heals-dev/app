@@ -66,6 +66,29 @@ defmodule Healer.Healing.Runbooks do
         senders: ["probe:k8s"],          # its own reports only
         steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
       }
+  ## Contract breaches
+
+  A runbook with `contract: "<rule>"` (instead of `kind:`, `source:` and
+  `subject:`) treats a breach of that rule of the patient's health contract
+  (`Healer.Healing.Contracts`), which `Healer.Healing.Contract.Watch`
+  raises as a signal from the healer itself (`healer:contract`):
+
+      %{
+        name: "patient_zero/slow_payments",
+        patient: "patient_zero",
+        contract: "charge_latency",
+        reason: "Charges are slow: open the circuit to the payment gateway.",
+        steps: [%{remedy: "open_circuit", params: %{}}]
+      }
+
+  It matches only an incident with a recent breach signal, and only while
+  the rule is breached counting the runbook's `senders` alone
+  (`Healer.Healing.Health.breached?/3`): a principal the runbook leaves out
+  can't trigger it by feeding the rule. The treatment is verified on the
+  same senders and executor, and the breached rule must have readings in
+  the settle window (`require:`), so it is kept only when the rule is seen
+  to be healthy again.
+
   ## Runbooks in the database
 
   Besides the config runbooks, runbooks can live in the database
@@ -80,6 +103,7 @@ defmodule Healer.Healing.Runbooks do
   `state` (`assist` or `auto`), which `Healer.Healing.Policy.tighten/2` reads.
   """
 
+  alias Healer.Healing.Health
   alias Healer.Incidents.Incident
   alias Healer.Learning.Library
 
@@ -152,10 +176,30 @@ defmodule Healer.Healing.Runbooks do
   end
 
   defp matches?(rb, i, senders) do
-    trigger?(rb, i) and
-      Enum.any?(senders, fn sender ->
-        Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
-      end)
+    case contract_rule(rb) do
+      nil ->
+        trigger?(rb, i) and
+          Enum.any?(senders, fn sender ->
+            Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
+          end)
+
+      rule ->
+        contract_trigger?(rb, rule, i) and Health.contract_sender() in senders and
+          Health.breached?(i.patient, rule, senders(rb))
+    end
+  end
+
+  # The contract rule a runbook treats: `contract:`, or (a learned runbook)
+  # the trigger of a breach signal, kind vital and source contract/<rule>.
+  defp contract_rule(%{contract: rule}) when is_binary(rule), do: rule
+  defp contract_rule(%{kind: "vital", source: "contract/" <> rule}), do: rule
+  defp contract_rule(_rb), do: nil
+
+  defp contract_trigger?(rb, rule, i) do
+    patient_ok =
+      if rb[:exact], do: rb.patient == i.patient, else: rb[:patient] in [:any, i.patient]
+
+    patient_ok and i.kind == "vital" and i.source == "contract/" <> rule
   end
 
   defp trigger?(%{exact: true} = rb, i),

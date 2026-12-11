@@ -11,7 +11,7 @@ defmodule Healer.Ingest.Limits do
       bytes before `Jason` builds anything. Also used for Alertmanager bodies
       (`decode!/1` is the `Plug.Parsers` JSON decoder).
     * **OTLP protobuf:** at most #{10_000} resources, scopes and records
-      together, at most #{100_000} message elements of any kind (attributes,
+      (log records, spans, metrics and data points) together, at most #{100_000} message elements of any kind (attributes,
       events, links, nested array and kvlist values included, and every field
       the schema doesn't know, which the decoder keeps one by one) and #{32}
       levels of nesting, all counted on the wire before the request is
@@ -97,7 +97,8 @@ defmodule Healer.Ingest.Limits do
   # `HealProtocol.WireCheck`, with the schema from the generated modules.
   @roots %{
     logs: Opentelemetry.Proto.Collector.Logs.V1.ExportLogsServiceRequest,
-    traces: Opentelemetry.Proto.Collector.Trace.V1.ExportTraceServiceRequest
+    traces: Opentelemetry.Proto.Collector.Trace.V1.ExportTraceServiceRequest,
+    metrics: Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceRequest
   }
 
   @items [
@@ -106,19 +107,28 @@ defmodule Healer.Ingest.Limits do
     Opentelemetry.Proto.Logs.V1.ScopeLogs,
     Opentelemetry.Proto.Trace.V1.ScopeSpans,
     Opentelemetry.Proto.Logs.V1.LogRecord,
-    Opentelemetry.Proto.Trace.V1.Span
+    Opentelemetry.Proto.Trace.V1.Span,
+    Opentelemetry.Proto.Metrics.V1.ResourceMetrics,
+    Opentelemetry.Proto.Metrics.V1.ScopeMetrics,
+    Opentelemetry.Proto.Metrics.V1.Metric,
+    Opentelemetry.Proto.Metrics.V1.NumberDataPoint,
+    Opentelemetry.Proto.Metrics.V1.HistogramDataPoint,
+    Opentelemetry.Proto.Metrics.V1.ExponentialHistogramDataPoint,
+    Opentelemetry.Proto.Metrics.V1.SummaryDataPoint
   ]
 
   @doc """
-  Checks an OTLP export request (`:logs` or `:traces`) on the wire, before it
-  is decoded: at most `max_items` resources, scopes and records together
+  Checks an OTLP export request (`:logs`, `:traces` or `:metrics`) on the
+  wire, before it is decoded: at most `max_items` resources, scopes and
+  records (log records, spans, metrics and their data points) together
   (default #{@max_otlp_items}), at most `max_elements` message elements of
   any kind at any depth (default #{@max_values}), and at most `max_depth`
   levels of nesting (default #{@max_depth}). `:error` when it isn't valid
   protobuf.
   """
-  @spec check_otlp(:logs | :traces, binary(), keyword()) :: :ok | {:error, String.t()} | :error
-  def check_otlp(kind, body, opts \\ []) when kind in [:logs, :traces] do
+  @spec check_otlp(:logs | :traces | :metrics, binary(), keyword()) ::
+          :ok | {:error, String.t()} | :error
+  def check_otlp(kind, body, opts \\ []) when kind in [:logs, :traces, :metrics] do
     HealProtocol.WireCheck.check(@roots[kind], body,
       items: {@items, Keyword.get(opts, :max_items, @max_otlp_items)},
       max_elements: Keyword.get(opts, :max_elements, @max_values),

@@ -24,6 +24,9 @@ defmodule HealProbe do
       healer, for local development only. Without `:tls` and without it the
       link refuses to start: nothing would prove the healer is the healer.
     * `:telemetry`: telemetry rules, see `HealProbe.TelemetryRules`.
+    * `:vitals`: vital signs for the healer's health contracts (telemetry
+      events summarised, polled numbers, mailbox lengths), and `:vitals_ms`,
+      how often they are read (default 5 s); see `HealProbe.Vitals`.
     * `:healer_keys`: paths of the healer's public signing keys to pin
       (`HealProtocol.Keys`). Without them no treatment from the healer runs.
     * `:kill_switch`: start with treatments refused (default `false`);
