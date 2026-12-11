@@ -202,6 +202,22 @@ defmodule Healer.MTLSTest do
                handshake(pki, versions: [:"tlsv1.3"], supported_groups: [:secp384r1mlkem1024])
     end
 
+    test "a client offering only pure ML-KEM-1024 (CNSA 2.0) connects", %{pki: pki} do
+      start_tls_healer(pki)
+
+      assert {:ok, _} = handshake(pki, versions: [:"tlsv1.3"], supported_groups: [:mlkem1024])
+    end
+
+    test "post-quantum groups below CNSA 2.0 strength are refused", %{pki: pki} do
+      start_tls_healer(pki)
+
+      for group <- [:x25519mlkem768, :secp256r1mlkem768, :mlkem768, :mlkem512] do
+        assert {:error, {:tls_alert, {:insufficient_security, _}}} =
+                 handshake(pki, versions: [:"tlsv1.3"], supported_groups: [group]),
+               "#{group} must be refused"
+      end
+    end
+
     test "TLS 1.2, weaker curves and AES-128 are refused", %{pki: pki} do
       start_tls_healer(pki)
 
@@ -223,7 +239,7 @@ defmodule Healer.MTLSTest do
     test "the profile itself" do
       opts = HealProtocol.TLS.ssl_opts()
       assert opts[:versions] == [:"tlsv1.3"]
-      assert opts[:supported_groups] == [:secp384r1mlkem1024, :secp384r1]
+      assert opts[:supported_groups] == [:secp384r1mlkem1024, :mlkem1024, :secp384r1]
       assert HealProtocol.TLS.groups() == opts[:supported_groups]
       assert [%{cipher: :aes_256_gcm}] = opts[:ciphers]
     end

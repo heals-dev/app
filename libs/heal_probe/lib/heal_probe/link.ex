@@ -255,7 +255,7 @@ defmodule HealProbe.Link do
         keyfile: Keyword.fetch!(tls, :keyfile),
         cacertfile: Keyword.fetch!(tls, :cacertfile),
         verify: :verify_peer
-      ] ++ HealProtocol.TLS.ssl_opts()
+      ] ++ HealProtocol.TLS.probe_ssl_opts()
 
     [adapter: GRPC.Client.Adapters.Mint, cred: GRPC.Credential.new(ssl: ssl)]
   end

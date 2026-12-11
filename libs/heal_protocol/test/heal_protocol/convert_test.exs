@@ -223,7 +223,8 @@ defmodule HealProtocol.ConvertTest do
     opts = HealProtocol.TLS.ssl_opts()
     assert opts[:versions] == [:"tlsv1.3"]
     assert [%{cipher: :aes_256_gcm, prf: :sha384}] = HealProtocol.TLS.ciphers()
-    assert [:secp384r1mlkem1024, :secp384r1] = HealProtocol.TLS.groups()
+    assert [:secp384r1mlkem1024, :mlkem1024, :secp384r1] = HealProtocol.TLS.groups()
+    assert [:secp384r1mlkem1024] = HealProtocol.TLS.probe_ssl_opts()[:supported_groups]
     assert :ecdsa_secp384r1_sha384 in opts[:signature_algs]
   end
 end
