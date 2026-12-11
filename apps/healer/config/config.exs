@@ -84,6 +84,14 @@ config :healer, :runbooks, [
     ]
   },
   %{
+    name: "inventory/stuck_cache",
+    patient: "inventory",
+    kind: "crash",
+    source: "stock-cache",
+    reason: "The stock cache is stuck: flush it.",
+    steps: [%{remedy: "flush_cache", params: %{}}]
+  },
+  %{
     name: "payments/poison_message",
     patient: "payments",
     kind: "crash",

@@ -18,7 +18,7 @@ status=0
 targets=(
   "../sdk-go|proto/heals/v1/probe.proto|internal/admission/testdata/vectors.json|./gen.sh"
   "../sdk-py|proto/heals/v1/probe.proto|tests/testdata/vectors.json|./gen.sh"
-  "../sdk-rs|proto/heals/v1/probe.proto|tests/vectors.json|true"
+  "../sdk-rs|proto/heals/v1/probe.proto|tests/data/vectors.json|true"
 )
 
 for t in "${targets[@]}"; do
