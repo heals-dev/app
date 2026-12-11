@@ -98,6 +98,8 @@ defmodule Healer.Incident.Case do
         {:ok, incident, false}
 
       nil ->
+        seen = occurred_at(s.at, DateTime.utc_now())
+
         %Incident{
           patient: patient,
           fingerprint: fingerprint,
@@ -107,8 +109,8 @@ defmodule Healer.Incident.Case do
           severity: Atom.to_string(s.severity),
           status: "open",
           signal_count: 0,
-          first_seen_at: usec(s.at),
-          last_seen_at: usec(s.at)
+          first_seen_at: seen,
+          last_seen_at: seen
         }
         |> Repo.insert()
         |> case do
@@ -128,7 +130,8 @@ defmodule Healer.Incident.Case do
 
   # A sender's clock may be ahead, by mistake or on purpose: a failure is never
   # later than its arrival plus this skew, so a future-dated crash can't keep a
-  # patient degraded.
+  # patient degraded, or an incident open and first in the list (its first and
+  # last seen times are clamped the same way).
   @max_skew_ms 30_000
 
   @doc false
@@ -155,6 +158,8 @@ defmodule Healer.Incident.Case do
       received_at: now
     }
 
+    seen = row.occurred_at
+
     # insert_all reports how many rows went in: 0 means this signal was a redelivery.
     case Repo.insert_all(SignalEvent, [row],
            on_conflict: :nothing,
@@ -167,7 +172,7 @@ defmodule Healer.Incident.Case do
         incident
         |> Ecto.Changeset.change(
           signal_count: incident.signal_count + 1,
-          last_seen_at: later(incident.last_seen_at, usec(s.at)),
+          last_seen_at: later(incident.last_seen_at, seen),
           severity: higher(incident.severity, Atom.to_string(s.severity))
         )
         |> Repo.update()

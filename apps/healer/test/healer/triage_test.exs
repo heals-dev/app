@@ -195,6 +195,24 @@ defmodule Healer.TriageTest do
     assert %{status: "open"} = Incidents.get(fresh)
   end
 
+  test "a future-dated signal can't keep its incident from going stale", %{patient: p} do
+    future = DateTime.add(DateTime.utc_now(), 365, :day)
+    {:ok, opened} = Triage.ingest(signal(p, %{at: future}))
+    {:ok, joined} = Triage.ingest(signal(p, %{subject: "later", at: DateTime.utc_now()}))
+    {:ok, ^joined} = Triage.ingest(signal(p, %{subject: "later", at: future}))
+
+    for id <- [opened, joined] do
+      incident = Incidents.get(id)
+      cap = DateTime.add(DateTime.utc_now(), 31, :second)
+      assert DateTime.compare(incident.first_seen_at, cap) == :lt
+      assert DateTime.compare(incident.last_seen_at, cap) == :lt
+    end
+
+    assert Incidents.close_stale(DateTime.add(DateTime.utc_now(), 1, :hour)) >= 2
+    assert Incidents.get(opened).status == "closed"
+    assert Incidents.get(joined).status == "closed"
+  end
+
   test "the startup sweep runs only when enabled", %{patient: p} do
     {:ok, stale} = Triage.ingest(signal(p, %{at: ~U[2020-01-01 00:00:00.000000Z]}))
     assert Healer.Application.close_stale_on_start() == 0
