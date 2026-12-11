@@ -147,15 +147,24 @@ defmodule Healer.Ingest.OTLP do
   defp scalar(%{"doubleValue" => v}), do: to_string(v)
   defp scalar(_), do: nil
 
-  # OTLP JSON encodes 64-bit nanosecond times as strings.
-  defp nanos(n) when is_binary(n) do
+  # OTLP JSON encodes 64-bit nanosecond times as strings. A u64 has at most 20
+  # digits, so anything longer is refused before it is parsed: Limits caps
+  # number literals, but not strings, and turning a huge digit string into a
+  # bignum costs superlinear time. Times beyond u64 fall back to now too, so a
+  # 64-digit number literal cannot make DateTime.from_unix! raise.
+  @max_nanos_digits 20
+  @max_u64 18_446_744_073_709_551_615
+
+  defp nanos(n) when is_binary(n) and byte_size(n) <= @max_nanos_digits do
     case Integer.parse(n) do
       {i, ""} -> nanos(i)
       _ -> DateTime.utc_now()
     end
   end
 
-  defp nanos(n) when is_integer(n) and n > 0, do: DateTime.from_unix!(div(n, 1000), :microsecond)
+  defp nanos(n) when is_integer(n) and n > 0 and n <= @max_u64,
+    do: DateTime.from_unix!(div(n, 1000), :microsecond)
+
   defp nanos(_), do: DateTime.utc_now()
 
   defp short(nil), do: nil

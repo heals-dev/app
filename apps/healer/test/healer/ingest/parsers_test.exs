@@ -156,6 +156,32 @@ defmodule Healer.Ingest.ParsersTest do
       assert DateTime.diff(DateTime.utc_now(), s.at) < 5
     end
 
+    test "time strings longer than a u64 (20 digits) are not parsed; out-of-range times are now" do
+      at = fn time ->
+        {[s], 0} =
+          OTLP.logs(logs(resource([{"service.name", "p"}]), [%{@error | "timeUnixNano" => time}]))
+
+        s.at
+      end
+
+      # 21 characters that would parse to a valid time: refused by length.
+      assert DateTime.diff(DateTime.utc_now(), at.("001765368000000000000")) < 5
+
+      assert DateTime.diff(
+               DateTime.utc_now(),
+               at.(String.duplicate("0", 12) <> "1765368000000000000")
+             ) < 5
+
+      # A huge digit string is refused without being turned into a bignum.
+      assert DateTime.diff(DateTime.utc_now(), at.(String.duplicate("9", 200_000))) < 5
+      # A number literal beyond u64 (Limits allows up to 64 digits) is now, not a crash.
+      assert DateTime.diff(DateTime.utc_now(), at.(String.to_integer(String.duplicate("9", 60)))) <
+               5
+
+      # 20 digits is still fine.
+      assert at.("01765368000000000000") == ~U[2025-12-10 12:00:00.000000Z]
+    end
+
     test "each resource keeps its own identity; its attributes are converted once, not per record" do
       two = %{
         "resourceLogs" => [
