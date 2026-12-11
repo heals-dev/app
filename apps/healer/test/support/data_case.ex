@@ -58,10 +58,19 @@ defmodule Healer.DataCase do
     end
   end
 
+  # Incident processes and treatment executors outlive the test that started
+  # them. Stop them, then let the intent log finish any write already asked
+  # for, before the sandbox owner goes: a query in flight when it does fails
+  # in a later test.
   defp stop_incidents do
-    for {_, pid, _, _} <- DynamicSupervisor.which_children(Healer.IncidentSupervisor) do
-      DynamicSupervisor.terminate_child(Healer.IncidentSupervisor, pid)
+    for sup <- [Healer.IncidentSupervisor, Healer.ExecutorSupervisor],
+        {_, pid, _, _} <- DynamicSupervisor.which_children(sup) do
+      DynamicSupervisor.terminate_child(sup, pid)
     end
+
+    for name <- [Healer.Healing.IntentLog, Healer.Healing],
+        pid = Process.whereis(name),
+        do: :sys.get_state(pid)
   end
 
   defp sleep_then(ms, fun) do
