@@ -289,6 +289,50 @@ func TestOwnerLookupsHaveAGlobalBudget(t *testing.T) {
 	}
 }
 
+// Each patient's pods have a budget of their own: one patient's pods naming
+// owner after owner can't use up the lookups of another patient's pods. All
+// patients together stay within the global budget.
+func TestOwnerLookupsHaveAPerPatientBudget(t *testing.T) {
+	lookups := fake.NewClientset()
+	gets := countGets(lookups, "replicasets")
+	owners := NewAPIOwners(context.Background(), lookups)
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+
+	attacker := owners.For("attacker")
+	for i := range 100 {
+		pod := crashingPod("evil", "attacker", fmt.Sprintf("fake-%d", i))
+		detect.PodSymptoms(nil, pod, attacker, now)
+	}
+	if n := gets.Load(); n != PatientLookupBurst {
+		t.Fatalf("one patient's GETs = %d, want its burst %d", n, PatientLookupBurst)
+	}
+
+	// Another patient's pods are still looked up.
+	checkout := owners.For("checkout")
+	for i := range 5 {
+		checkout.ReplicaSet("shop", fmt.Sprintf("rs-%d", i))
+	}
+	if n := gets.Load(); n != PatientLookupBurst+5 {
+		t.Fatalf("GETs for another patient = %d, want %d", n, PatientLookupBurst+5)
+	}
+
+	// Many patients together: the global budget.
+	for i := range 100 {
+		owners.For(fmt.Sprintf("p%d", i)).ReplicaSet("shop", fmt.Sprintf("many-%d", i))
+	}
+	if n := gets.Load(); n != OwnerLookupBurst {
+		t.Fatalf("GETs for all patients = %d, want the global burst %d", n, OwnerLookupBurst)
+	}
+
+	// Each budget refills with time.
+	now = now.Add(time.Second)
+	attacker.ReplicaSet("evil", "after-a-second")
+	if n := gets.Load(); n != OwnerLookupBurst+1 {
+		t.Fatalf("GETs a second later = %d, want %d", n, OwnerLookupBurst+1)
+	}
+}
+
 // A full cache drops its oldest answer, never every answer still in use.
 func TestAFullOwnerCacheDropsTheOldest(t *testing.T) {
 	owners := NewAPIOwners(context.Background(), fake.NewClientset())

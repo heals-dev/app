@@ -45,7 +45,7 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 	api := NewAPIOwners(ctx, lookups)
 	owners := func(p *corev1.Pod) detect.Owners {
 		if patient, ok := detect.Patient(p.Labels); ok && allow(patient, p.Namespace) {
-			return api
+			return api.For(patient)
 		}
 		return nil
 	}
@@ -106,20 +106,24 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 //
 // Pods name their owners, so whoever creates pods chooses what is looked
 // up. Each answer, found or not, is kept for ownerTTL: a pod that keeps
-// flapping costs at most one lookup per owner per ownerTTL. Lookups across
-// all owners have one budget too, a token bucket of OwnerLookupsPerSecond
-// with bursts of OwnerLookupBurst: past it a lookup is skipped and counts as
-// "not there", so the symptom keeps the pod's own name as its source. At
-// most ownerCacheSize answers are kept; past it the oldest goes.
+// flapping costs at most one lookup per owner per ownerTTL. Lookups have
+// budgets too, token buckets: each patient's pods (For) one of
+// PatientLookupsPerSecond with bursts of PatientLookupBurst, so one patient's
+// pods can't use up the lookups of the others, and all of them together one
+// of OwnerLookupsPerSecond with bursts of OwnerLookupBurst. Past either a
+// lookup is skipped and counts as "not there", so the symptom keeps the pod's
+// own name as its source. Several patients' pods together can still use up
+// the global budget. At most ownerCacheSize answers are kept; past it the
+// oldest goes.
 type APIOwners struct {
 	ctx    context.Context
 	client kubernetes.Interface
 	now    func() time.Time
 
-	mu     sync.Mutex
-	cache  map[ownerKey]ownerAnswer
-	tokens float64
-	filled time.Time // when tokens was last topped up
+	mu       sync.Mutex
+	cache    map[ownerKey]ownerAnswer
+	global   bucket
+	patients map[string]*bucket
 
 	// Skipped counts lookups skipped over the budget.
 	Skipped atomic.Int64
@@ -142,29 +146,86 @@ const (
 	// budget; the lookup client's own rate limit is set to match (main).
 	OwnerLookupsPerSecond = 2
 	OwnerLookupBurst      = 20
+
+	// PatientLookupsPerSecond and PatientLookupBurst are each patient's
+	// share: half the global budget.
+	PatientLookupsPerSecond = 1
+	PatientLookupBurst      = 10
 )
+
+// bucket is a token bucket.
+type bucket struct {
+	tokens float64
+	filled time.Time // when tokens was last topped up
+}
+
+// refill tops b up for the time since it was last.
+func (b *bucket) refill(now time.Time, perSecond, burst float64) {
+	if !b.filled.IsZero() {
+		b.tokens = min(burst, b.tokens+now.Sub(b.filled).Seconds()*perSecond)
+	}
+	b.filled = now
+}
 
 // NewAPIOwners returns owners that look up with client until ctx is done.
 func NewAPIOwners(ctx context.Context, client kubernetes.Interface) *APIOwners {
-	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{}, tokens: OwnerLookupBurst}
+	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{},
+		global: bucket{tokens: OwnerLookupBurst}, patients: map[string]*bucket{}}
 }
 
-// take spends a token of the lookup budget, if there is one. Called with
-// o.mu held.
-func (o *APIOwners) take() bool {
+// take spends a token of the global budget and one of patient's, if both
+// have one; "" spends from the global budget only. Called with o.mu held.
+func (o *APIOwners) take(patient string) bool {
 	now := o.now()
-	if !o.filled.IsZero() {
-		o.tokens = min(OwnerLookupBurst, o.tokens+now.Sub(o.filled).Seconds()*OwnerLookupsPerSecond)
+	o.global.refill(now, OwnerLookupsPerSecond, OwnerLookupBurst)
+	var own *bucket
+	if patient != "" {
+		own = o.patients[patient]
+		if own == nil {
+			own = &bucket{tokens: PatientLookupBurst}
+			o.patients[patient] = own
+		}
+		own.refill(now, PatientLookupsPerSecond, PatientLookupBurst)
+		if own.tokens < 1 {
+			return false
+		}
 	}
-	o.filled = now
-	if o.tokens < 1 {
+	if o.global.tokens < 1 {
 		return false
 	}
-	o.tokens--
+	o.global.tokens--
+	if own != nil {
+		own.tokens--
+	}
 	return true
 }
 
-func lookup[T any](o *APIOwners, kind, ns, name string, get func(context.Context) (*T, error)) (*T, bool) {
+// For returns the owners a pod of patient sees: lookups it causes are charged
+// to patient's budget as well as the global one.
+func (o *APIOwners) For(patient string) detect.Owners { return patientOwners{o, patient} }
+
+type patientOwners struct {
+	o       *APIOwners
+	patient string
+}
+
+func (p patientOwners) ReplicaSet(ns, name string) (*appsv1.ReplicaSet, bool) {
+	return p.o.replicaSet(p.patient, ns, name)
+}
+
+func (p patientOwners) Deployment(ns, name string) (*appsv1.Deployment, bool) {
+	return p.o.deployment(p.patient, ns, name)
+}
+
+func (p patientOwners) StatefulSet(ns, name string) (*appsv1.StatefulSet, bool) {
+	return p.o.statefulSet(p.patient, ns, name)
+}
+
+func (p patientOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
+	return p.o.daemonSet(p.patient, ns, name)
+}
+
+func lookup[T any](o *APIOwners, patient, kind, ns, name string, get func(context.Context) (*T, error)) (*T, bool) {
 	key := ownerKey{kind, ns, name}
 	o.mu.Lock()
 	a, hit := o.cache[key]
@@ -173,7 +234,7 @@ func lookup[T any](o *APIOwners, kind, ns, name string, get func(context.Context
 		v, _ := a.obj.(*T)
 		return v, a.ok
 	}
-	if !o.take() {
+	if !o.take(patient) {
 		o.mu.Unlock()
 		o.Skipped.Add(1)
 		return nil, false
@@ -212,26 +273,44 @@ func (o *APIOwners) evict() {
 	}
 }
 
+// ReplicaSet, Deployment, StatefulSet and DaemonSet look up on the global
+// budget only; Run gives pods For(patient) instead.
 func (o *APIOwners) ReplicaSet(ns, name string) (*appsv1.ReplicaSet, bool) {
-	return lookup(o, "ReplicaSet", ns, name, func(ctx context.Context) (*appsv1.ReplicaSet, error) {
+	return o.replicaSet("", ns, name)
+}
+
+func (o *APIOwners) Deployment(ns, name string) (*appsv1.Deployment, bool) {
+	return o.deployment("", ns, name)
+}
+
+func (o *APIOwners) StatefulSet(ns, name string) (*appsv1.StatefulSet, bool) {
+	return o.statefulSet("", ns, name)
+}
+
+func (o *APIOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
+	return o.daemonSet("", ns, name)
+}
+
+func (o *APIOwners) replicaSet(patient, ns, name string) (*appsv1.ReplicaSet, bool) {
+	return lookup(o, patient, "ReplicaSet", ns, name, func(ctx context.Context) (*appsv1.ReplicaSet, error) {
 		return o.client.AppsV1().ReplicaSets(ns).Get(ctx, name, metav1.GetOptions{})
 	})
 }
 
-func (o *APIOwners) Deployment(ns, name string) (*appsv1.Deployment, bool) {
-	return lookup(o, "Deployment", ns, name, func(ctx context.Context) (*appsv1.Deployment, error) {
+func (o *APIOwners) deployment(patient, ns, name string) (*appsv1.Deployment, bool) {
+	return lookup(o, patient, "Deployment", ns, name, func(ctx context.Context) (*appsv1.Deployment, error) {
 		return o.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 	})
 }
 
-func (o *APIOwners) StatefulSet(ns, name string) (*appsv1.StatefulSet, bool) {
-	return lookup(o, "StatefulSet", ns, name, func(ctx context.Context) (*appsv1.StatefulSet, error) {
+func (o *APIOwners) statefulSet(patient, ns, name string) (*appsv1.StatefulSet, bool) {
+	return lookup(o, patient, "StatefulSet", ns, name, func(ctx context.Context) (*appsv1.StatefulSet, error) {
 		return o.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
 	})
 }
 
-func (o *APIOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
-	return lookup(o, "DaemonSet", ns, name, func(ctx context.Context) (*appsv1.DaemonSet, error) {
+func (o *APIOwners) daemonSet(patient, ns, name string) (*appsv1.DaemonSet, bool) {
+	return lookup(o, patient, "DaemonSet", ns, name, func(ctx context.Context) (*appsv1.DaemonSet, error) {
 		return o.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
 	})
 }

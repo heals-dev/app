@@ -67,6 +67,13 @@ owners. Don't share a patient's namespace with other tenants or workloads, and
 don't map namespaces where untrusted principals create pods to a patient in
 `--patients`.
 
+What one patient's pods can cost the others is bounded: each patient has a
+quorum table of its own (a full one makes room within that patient only), and
+the owner lookups its pods cause have a budget of their own (1 a second,
+bursts of 10) within the operator's global one (2 a second, bursts of 20).
+Several misbehaving patients together can still use up the global lookup
+budget.
+
 `--namespace` still limits what the operator watches (empty means all). The
 operator needs `get` on replicasets, deployments, statefulsets and daemonsets
 in the watched namespaces, besides watching pods and deployments.
