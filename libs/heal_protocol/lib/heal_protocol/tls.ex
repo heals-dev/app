@@ -14,6 +14,10 @@ defmodule HealProtocol.TLS do
       ML-KEM, such as a database server). Weaker curves (X25519, P-256),
       ML-KEM-512/768 and finite-field groups are not offered. Every accepted
       group is CNSA-approved.
+    * **Probes check the healer's identity.** Beyond the CA chain and the host
+      name, the healer's certificate must carry the URI SAN
+      `spiffe://heals.dev/healer` (`verify_healer/1`), so another certificate
+      from the same CA can't stand in for the healer.
     * **Probes offer ML-KEM-1024 only.** `probe_ssl_opts/0` offers only the
       hybrid, so a BEAM probe never falls back to classical P-384 (CNSA 2.0).
     * **Signatures: ML-DSA-87 first** (CNSA 2.0, FIPS 204), then ECDSA P-384
@@ -23,6 +27,29 @@ defmodule HealProtocol.TLS do
   a PKI can't issue ML-DSA yet. ML-DSA certificates need Erlang/OTP 28.5.0.10
   or later (GHSA-89j7-9chq-5cc9; see `HealProtocol.Runtime`).
   """
+
+  require Record
+
+  Record.defrecordp(
+    :otp_cert,
+    :OTPCertificate,
+    Record.extract(:OTPCertificate, from_lib: "public_key/include/public_key.hrl")
+  )
+
+  Record.defrecordp(
+    :tbs,
+    :OTPTBSCertificate,
+    Record.extract(:OTPTBSCertificate, from_lib: "public_key/include/public_key.hrl")
+  )
+
+  Record.defrecordp(
+    :extension,
+    :Extension,
+    Record.extract(:Extension, from_lib: "public_key/include/public_key.hrl")
+  )
+
+  @healer_id "spiffe://heals.dev/healer"
+  @subject_alt_name {2, 5, 29, 17}
 
   @groups [:secp384r1mlkem1024, :mlkem1024, :secp384r1]
   @probe_groups [:secp384r1mlkem1024]
@@ -46,6 +73,40 @@ defmodule HealProtocol.TLS do
   @doc "SSL options for a probe's client side: the profile, ML-KEM-1024 only."
   @spec probe_ssl_opts() :: keyword()
   def probe_ssl_opts, do: Keyword.put(ssl_opts(), :supported_groups, @probe_groups)
+
+  @doc "The identity a healer's certificate carries, as a URI SAN."
+  @spec healer_id() :: String.t()
+  def healer_id, do: @healer_id
+
+  @doc """
+  SSL options that make a probe accept the server only if its certificate
+  carries `expected` as a URI SAN, after the usual chain and host name checks.
+  """
+  @spec verify_healer(String.t()) :: keyword()
+  def verify_healer(expected \\ @healer_id),
+    do: [verify_fun: {&__MODULE__.verify_identity/3, expected}]
+
+  @doc false
+  def verify_identity(_cert, {:bad_cert, _} = reason, _expected), do: {:fail, reason}
+  def verify_identity(_cert, {:extension, _}, expected), do: {:unknown, expected}
+  def verify_identity(_cert, :valid, expected), do: {:valid, expected}
+
+  def verify_identity(cert, :valid_peer, expected) do
+    if expected in uris(cert),
+      do: {:valid, expected},
+      else: {:fail, {:bad_cert, :not_the_healer}}
+  end
+
+  @doc "The URI SANs of a certificate (OTP form)."
+  @spec uris(tuple()) :: [String.t()]
+  def uris(cert) do
+    otp_cert(tbsCertificate: tbs(extensions: exts)) = cert
+
+    for extension(extnID: @subject_alt_name, extnValue: names) <- List.wrap(exts),
+        is_list(names),
+        {:uniformResourceIdentifier, uri} <- names,
+        do: to_string(uri)
+  end
 
   @doc "The one TLS 1.3 cipher suite allowed."
   @spec ciphers() :: [:ssl.erl_cipher_suite()]

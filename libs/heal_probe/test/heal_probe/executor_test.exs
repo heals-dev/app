@@ -126,6 +126,47 @@ defmodule HealProbe.ExecutorTest do
              send_step(pair, action: :ACTION_ROLLBACK, undo_ref: ref, params: nil)
   end
 
+  test "a step that ran before a restart is refused after it (expired)", %{pair: pair} do
+    pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
+    now = DateTime.utc_now()
+    stop_supervised!(Executor)
+
+    start_supervised!(
+      {Executor, patient: "p", healer_keys: pinned, started_at: DateTime.add(now, -120)}
+    )
+
+    envelope =
+      Envelope.sign(step(issued_at: Convert.timestamp(DateTime.add(now, -60))), "healer-1", pair)
+
+    assert %TreatmentResult{outcome: :OUTCOME_APPLIED} = Executor.handle(envelope)
+    assert tally() == 2
+
+    # A restart empties the nonce store; the step was issued before it started.
+    stop_supervised!(Executor)
+    start_supervised!({Executor, patient: "p", healer_keys: pinned})
+
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_EXPIRED} =
+             Executor.handle(envelope)
+
+    assert tally() == 2
+  end
+
+  test "steps valid for over 300 s or issued in the future are refused", %{pair: pair} do
+    now = DateTime.utc_now()
+
+    for overrides <- [
+          [expires_at: Convert.timestamp(DateTime.add(now, 600))],
+          [
+            issued_at: Convert.timestamp(DateTime.add(now, 120)),
+            expires_at: Convert.timestamp(DateTime.add(now, 180))
+          ]
+        ] do
+      assert %TreatmentResult{reject_reason: :REJECT_REASON_EXPIRED} = send_step(pair, overrides)
+    end
+
+    assert tally() == 0
+  end
+
   test "each admission check refuses, in order, and nothing runs", %{pair: pair} do
     other = Envelope.generate_keypair(:ml_dsa_87)
     past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))

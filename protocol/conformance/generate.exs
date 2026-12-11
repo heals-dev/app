@@ -45,6 +45,7 @@ b64 = fn env -> env |> Heals.V1.SignedEnvelope.encode() |> Base.encode64() end
 base_ctx = %{
   "patient" => "checkout",
   "now" => DateTime.to_iso8601(now),
+  "store_started_at" => DateTime.to_iso8601(DateTime.add(now, -3600)),
   "seen_nonces_hex" => [],
   "registered" => ["quarantine_message", "restart_pod"],
   "kill_switch" => false,
@@ -79,6 +80,25 @@ cases = [
    "expired", true},
   {"expired within the 30 s skew is still admitted",
    sign.(step.(%{expires_at: Convert.timestamp(DateTime.add(now, -10))}), "mldsa-test"), %{}, "ok", true},
+  {"issued in the future, past the skew",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, 120)), expires_at: Convert.timestamp(DateTime.add(now, 180))}), "mldsa-test"),
+   %{}, "expired", true},
+  {"issued in the future within the skew is still admitted",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, 10)), expires_at: Convert.timestamp(DateTime.add(now, 60))}), "mldsa-test"),
+   %{}, "ok", true},
+  {"valid for longer than 300 s",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, -5)), expires_at: Convert.timestamp(DateTime.add(now, 296))}), "mldsa-test"),
+   %{}, "expired", true},
+  {"valid for exactly 300 s is admitted",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, -5)), expires_at: Convert.timestamp(DateTime.add(now, 295))}), "mldsa-test"),
+   %{}, "ok", true},
+  {"issued before the nonce store started (a restart) is refused",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, -60)), expires_at: Convert.timestamp(DateTime.add(now, 60))}), "mldsa-test"),
+   %{"store_started_at" => DateTime.to_iso8601(DateTime.add(now, -20))}, "expired", true},
+  {"issued within the skew before the nonce store started is admitted",
+   sign.(step.(%{issued_at: Convert.timestamp(DateTime.add(now, -40)), expires_at: Convert.timestamp(DateTime.add(now, 60))}), "mldsa-test"),
+   %{"store_started_at" => DateTime.to_iso8601(DateTime.add(now, -20))}, "ok", true},
+  {"a missing issued_at is refused", sign.(step.(%{issued_at: nil}), "mldsa-test"), %{}, "expired", true},
   {"replayed nonce", good, %{"seen_nonces_hex" => [hex.(:crypto.hash(:md5, "nonce-1"))]}, "replay", true},
   {"remedy not registered", sign.(step.(%{remedy: "drop_database"}), "mldsa-test"), %{}, "unknown_remedy", true},
   {"kill switch on", good, %{"kill_switch" => true}, "kill_switch", true},
@@ -101,7 +121,7 @@ fingerprints =
 
 vectors = %{
   "about" =>
-    "heals probe protocol v1.1 conformance vectors. Keys were generated for these vectors only: test use only.",
+    "heals probe protocol v1.2 conformance vectors. Keys were generated for these vectors only: test use only.",
   "keys" =>
     for {id, k} <- Enum.sort(keys) do
       %{"key_id" => id, "algorithm" => Envelope.name(k.algorithm), "public_key_hex" => hex.(k.public)}

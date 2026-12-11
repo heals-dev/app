@@ -385,4 +385,26 @@ defmodule HealProbe.LinkTest do
     Process.sleep(ms)
     fun.()
   end
+
+  test "plaintext only to a loopback healer" do
+    for addr <- ["localhost:7443", "127.0.0.1:7443", "127.9.9.9:1", "[::1]:7443", "::1"] do
+      assert HealProbe.Link.loopback?(addr), addr
+    end
+
+    for addr <- [
+          "healer.example:7443",
+          "10.0.0.1:7443",
+          "0.0.0.0:7443",
+          "[2001:db8::1]:7443",
+          "localhost.evil:1",
+          ""
+        ] do
+      refute HealProbe.Link.loopback?(addr), addr
+    end
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:plaintext_needs_loopback, "healer.example:7443"}} =
+             GenServer.start_link(HealProbe.Link, healer: "healer.example:7443", patient: "p")
+  end
 end

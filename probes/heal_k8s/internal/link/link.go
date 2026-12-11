@@ -32,7 +32,14 @@ func New(cfg Config) *Link {
 // Profile is the probe-link TLS profile.
 func Profile() *tls.Config { return probelink.Profile() }
 
-// ClientTLS loads a client certificate and the CA that pins the healer.
+// HealerID is the identity a healer's certificate carries, as a URI SAN.
+const HealerID = probelink.HealerID
+
+// ClientTLS loads a client certificate and the CA that pins the healer, and
+// requires HealerID in the healer's certificate.
 func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	return probelink.ClientTLS(certFile, keyFile, caFile)
 }
+
+// VerifyHealer requires id, instead of HealerID, in the healer's certificate.
+func VerifyHealer(id string) func(tls.ConnectionState) error { return probelink.VerifyHealer(id) }

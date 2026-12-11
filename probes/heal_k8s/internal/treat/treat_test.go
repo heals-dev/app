@@ -189,3 +189,40 @@ func TestWithoutKeysNothingRuns(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// A restart empties the nonce store, so a step that already ran must not be
+// admitted again: a new executor refuses steps issued before it started.
+func TestAStepFromBeforeARestartIsRefused(t *testing.T) {
+	f := setup(t)
+	issued := time.Now().Add(-time.Minute)
+	f.e.started = issued.Add(-time.Minute) // this executor was running before the step
+	env := f.step(t, func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(issued) })
+	if r := f.e.Handle(context.Background(), "checkout", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("first run: %v", r)
+	}
+	restarted := New(Config{Keys: f.e.cfg.Keys, Remedies: f.e.cfg.Remedies, Log: f.e.cfg.Log})
+	r := restarted.Handle(context.Background(), "checkout", env)
+	if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED || f.c.n != 1 {
+		t.Fatalf("replay after restart: %v, count %d", r, f.c.n)
+	}
+}
+
+func TestStepsValidTooLongOrFromTheFutureAreRefused(t *testing.T) {
+	f := setup(t)
+	for name, mod := range map[string]func(*healsv1.TreatmentStep){
+		"lifetime over 300 s": func(s *healsv1.TreatmentStep) {
+			s.ExpiresAt = timestamppb.New(time.Now().Add(10 * time.Minute))
+		},
+		"issued in the future": func(s *healsv1.TreatmentStep) {
+			s.IssuedAt = timestamppb.New(time.Now().Add(2 * time.Minute))
+			s.ExpiresAt = timestamppb.New(time.Now().Add(3 * time.Minute))
+		},
+	} {
+		if r := f.send(t, mod); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
+			t.Errorf("%s: %v", name, r)
+		}
+	}
+	if f.c.n != 0 {
+		t.Fatalf("something ran: %d", f.c.n)
+	}
+}

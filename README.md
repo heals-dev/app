@@ -94,7 +94,18 @@ tools/dev/certs.sh                # dev CA, healer, patient and operator certifi
 
 It prints the environment for the healer (`HEALS_TLS_CERT`, `HEALS_TLS_KEY`,
 `HEALS_TLS_CA`) and the probe options. Without TLS the healer only binds to
-loopback.
+loopback, and probes only connect in plaintext to a loopback healer.
+
+Probes check the healer's identity, not just the CA and host name: its
+certificate must carry the URI SAN `spiffe://heals.dev/healer` (BEAM probe
+`tls: [healer_id: ...]`, heal-k8s `--healer-id` to change it). Certificates
+from an older `certs.sh` lack it: run `tools/dev/certs.sh` again.
+
+A probe refuses a treatment step (as `expired`) that expired more than 30 s
+ago, was issued more than 30 s in the future, is valid for more than 300 s,
+or was issued before the probe's nonce store started (a restart), so a
+captured step can't be replayed after a restart. Keep the healer's
+`step_timeout_ms` at 300 s or less (default 15 s).
 
 Ask a running app what's going on (read-only):
 

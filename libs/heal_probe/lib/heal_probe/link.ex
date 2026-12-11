@@ -59,14 +59,25 @@ defmodule HealProbe.Link do
 
   @impl true
   def init(opts) do
+    addr = Keyword.fetch!(opts, :healer)
+    tls = Keyword.get(opts, :tls)
+
+    if tls == nil and not loopback?(addr) do
+      {:stop, {:plaintext_needs_loopback, addr}}
+    else
+      start(opts, addr, tls)
+    end
+  end
+
+  defp start(opts, addr, tls) do
     Process.flag(:trap_exit, true)
     send(self(), :connect)
 
     {:ok,
      %{
-       addr: Keyword.fetch!(opts, :healer),
+       addr: addr,
        patient: Keyword.fetch!(opts, :patient),
-       tls: Keyword.get(opts, :tls),
+       tls: tls,
        status: :disconnected,
        channel: nil,
        stream: nil,
@@ -286,15 +297,19 @@ defmodule HealProbe.Link do
 
   defp connect_opts(nil), do: [adapter: GRPC.Client.Adapters.Mint]
 
-  # mTLS: our client certificate proves who we are; the CA pins the healer.
+  # mTLS: our client certificate proves who we are; the CA, the host name and
+  # the healer's identity (a URI SAN, `spiffe://heals.dev/healer` unless
+  # `tls: [healer_id: ...]` says otherwise) pin the healer.
   defp connect_opts(tls) do
+    healer_id = Keyword.get(tls, :healer_id, HealProtocol.TLS.healer_id())
+
     ssl =
       [
         certfile: Keyword.fetch!(tls, :certfile),
         keyfile: Keyword.fetch!(tls, :keyfile),
         cacertfile: Keyword.fetch!(tls, :cacertfile),
         verify: :verify_peer
-      ] ++ HealProtocol.TLS.probe_ssl_opts()
+      ] ++ HealProtocol.TLS.probe_ssl_opts() ++ HealProtocol.TLS.verify_healer(healer_id)
 
     [adapter: GRPC.Client.Adapters.Mint, cred: GRPC.Credential.new(ssl: ssl)]
   end
@@ -431,4 +446,25 @@ defmodule HealProbe.Link do
     Process.send_after(self(), :connect, wait + :rand.uniform(div(wait, 4) + 1))
     %{s | status: :disconnected, backoff: min(wait * 2, @max_backoff)}
   end
+
+  # Plaintext is only for a healer on this machine: localhost, 127.0.0.0/8
+  # or ::1. Anything else needs `tls:`.
+  @doc false
+  @spec loopback?(String.t()) :: boolean()
+  def loopback?(addr) when is_binary(addr) do
+    host =
+      case Regex.run(~r/^\[([^\]]+)\](?::\d+)?$/, addr) do
+        [_, v6] -> v6
+        nil -> if addr =~ "::", do: addr, else: addr |> String.split(":") |> hd()
+      end
+
+    host == "localhost" or
+      case :inet.parse_address(to_charlist(host)) do
+        {:ok, {127, _, _, _}} -> true
+        {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+        _ -> false
+      end
+  end
+
+  def loopback?(_), do: false
 end

@@ -41,6 +41,7 @@ namespace can set `heals.dev/patient` to any value. So:
 | `--patients` | patients and their namespaces (required) |
 | `--tls-cert`, `--tls-key`, `--tls-ca` | mutual TLS, all three or none (plaintext only to a loopback healer) |
 | `--tls-server-name` | the name in the healer's certificate, when `--healer` is an IP |
+| `--healer-id` | the identity the healer's certificate must carry as a URI SAN (default `spiffe://heals.dev/healer`) |
 | `--healer-key` | healer public keys to pin; without one, no treatment runs |
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--kubeconfig`, `--namespace`, `-v` | cluster access, watch scope, debug logs |

@@ -53,6 +53,9 @@ defmodule HealProbe.Executor do
            max_per_minute: Keyword.get(opts, :max_treatments_per_minute, @default_rate),
            run_timeout: Keyword.get(opts, :run_timeout_ms, @run_timeout),
            nonces: %{},
+           # Steps issued before the nonce store started are refused, so a
+           # restart (which empties it) can't readmit a step that already ran.
+           started_at: Keyword.get(opts, :started_at, DateTime.utc_now()),
            undo: %{},
            recent: []
          }}
@@ -88,6 +91,7 @@ defmodule HealProbe.Executor do
       keys: s.keys,
       patient: s.patient,
       now: now,
+      store_started_at: s.started_at,
       seen_nonce?: &Map.has_key?(s.nonces, &1),
       registered?: &registered?/1,
       kill_switch?: s.kill_switch,

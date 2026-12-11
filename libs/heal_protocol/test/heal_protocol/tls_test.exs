@@ -75,4 +75,76 @@ defmodule HealProtocol.TLSTest do
                client ++ verify ++ no_sni ++ ecdsa_only
              )
   end
+
+  # A server certificate for `dns` with the given URI SANs.
+  defp healer_chain(dns, uris) do
+    spec = fn extra ->
+      {pub, priv} = :public_key.generate_key(:mldsa87)
+      [key: {:both, pub, priv}] ++ extra
+    end
+
+    names =
+      [dNSName: to_charlist(dns)] ++
+        Enum.map(uris, &{:uniformResourceIdentifier, to_charlist(&1)})
+
+    san = {:Extension, {2, 5, 29, 17}, false, names}
+    chain = %{root: spec.([]), intermediates: [], peer: spec.(extensions: [san])}
+    :public_key.pkix_test_data(%{server_chain: chain, client_chain: %{chain | peer: spec.([])}})
+  end
+
+  defp probe_handshake(%{server_config: server, client_config: client}, extra \\ []) do
+    verify = [verify: :verify_peer]
+
+    handshake(
+      server ++ verify ++ TLS.ssl_opts(),
+      client ++
+        verify ++
+        [server_name_indication: ~c"localhost"] ++
+        TLS.probe_ssl_opts() ++
+        TLS.verify_healer() ++ extra
+    )
+  end
+
+  test "a probe connects to a healer whose certificate names it" do
+    assert {:ok, socket} = probe_handshake(healer_chain("localhost", [TLS.healer_id()]))
+    {:ok, der} = :ssl.peercert(socket)
+    assert TLS.healer_id() in TLS.uris(:public_key.pkix_decode_cert(der, :otp))
+    :ssl.close(socket)
+  end
+
+  test "a certificate from the same CA without the healer identity is refused" do
+    for uris <- [[], ["spiffe://heals.dev/patient/checkout"]] do
+      assert {:error, {:tls_alert, {:handshake_failure, detail}}} =
+               probe_handshake(healer_chain("localhost", uris))
+
+      assert to_string(detail) =~ "not_the_healer"
+    end
+  end
+
+  test "the host name is still checked" do
+    assert {:error, {:tls_alert, {:bad_certificate, detail}}} =
+             probe_handshake(healer_chain("elsewhere.example", [TLS.healer_id()]))
+
+    assert to_string(detail) =~ "hostname_check_failed"
+  end
+
+  test "the expected identity can be configured" do
+    chain = healer_chain("localhost", ["spiffe://example.org/healer"])
+    assert {:error, _} = probe_handshake(chain)
+
+    assert {:ok, socket} =
+             probe_handshake(chain, TLS.verify_healer("spiffe://example.org/healer"))
+
+    :ssl.close(socket)
+  end
+
+  test "verify_identity passes chain events through and fails bad certificates" do
+    id = TLS.healer_id()
+
+    assert {:fail, {:bad_cert, :unknown_ca}} =
+             TLS.verify_identity(:cert, {:bad_cert, :unknown_ca}, id)
+
+    assert {:unknown, ^id} = TLS.verify_identity(:cert, {:extension, :any}, id)
+    assert {:valid, ^id} = TLS.verify_identity(:cert, :valid, id)
+  end
 end

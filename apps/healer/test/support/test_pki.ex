@@ -4,7 +4,7 @@ defmodule Healer.TestPKI do
   alias X509.Certificate
   alias X509.Certificate.Extension
 
-  @doc "Writes a CA and a healer server certificate (for `localhost`) into `dir`."
+  @doc "Writes a CA and a healer server certificate (`localhost`, `spiffe://heals.dev/healer`) into `dir`."
   @spec ca(Path.t()) :: map()
   def ca(dir) do
     File.mkdir_p!(dir)
@@ -13,7 +13,13 @@ defmodule Healer.TestPKI do
     File.write!(Path.join(dir, "ca.crt"), Certificate.to_pem(cert))
 
     pki = %{dir: dir, ca: cert, ca_key: key, cacertfile: Path.join(dir, "ca.crt")}
-    server = leaf(pki, "healer", ["localhost"])
+    # Probes require the healer's identity as a URI SAN (HealProtocol.TLS).
+    server =
+      leaf(pki, "healer", [
+        "localhost",
+        {:uniformResourceIdentifier, ~c"spiffe://heals.dev/healer"}
+      ])
+
     Map.put(pki, :server, server)
   end
 

@@ -14,6 +14,10 @@ defmodule HealProtocol.Admission do
       (`HealProtocol.Envelope.default_allowed/0`); Ed25519 only if listed
     * `:patient`: this probe's patient name (string)
     * `:now`: the current time (`DateTime`)
+    * `:store_started_at` (optional): when the probe's nonce store was
+      created (`DateTime`). A step issued before it, less the skew, is
+      `:expired`: the store can't know whether that step already ran, for
+      example before a restart. Every probe passes it.
     * `:seen_nonce?`: `(nonce -> boolean)`, true if already used
     * `:registered?`: `(remedy_name -> boolean)`
     * `:kill_switch?`: boolean
@@ -22,12 +26,22 @@ defmodule HealProtocol.Admission do
 
   The probe must record the nonce of an admitted step (until it expires) so it
   can't be replayed.
+
+  ## Freshness
+
+  A step is `:expired` when it expired more than the skew (30 s) ago, was
+  issued more than the skew in the future, is valid for longer than
+  300 s (`max_lifetime_seconds/0`), or was issued before the nonce store
+  started (less the skew). Together these mean every step that can be
+  admitted was issued while the current in-memory nonce store was running,
+  so a restart can't readmit a step that already ran.
   """
 
   alias HealProtocol.{Convert, Envelope}
   alias Heals.V1.{SignedEnvelope, TreatmentStep}
 
   @skew_seconds 30
+  @max_lifetime_seconds 300
 
   @type reason ::
           :bad_signature
@@ -53,12 +67,20 @@ defmodule HealProtocol.Admission do
       :invalid_params
     ]
 
+  @doc "The longest a step may be valid, from issued_at to expires_at, in seconds."
+  @spec max_lifetime_seconds() :: pos_integer()
+  def max_lifetime_seconds, do: @max_lifetime_seconds
+
+  @doc "How far clocks may disagree, in seconds."
+  @spec skew_seconds() :: pos_integer()
+  def skew_seconds, do: @skew_seconds
+
   @doc "Admits a signed treatment step, or says why not."
   @spec admit(SignedEnvelope.t(), map()) :: {:ok, TreatmentStep.t()} | {:reject, reason()}
   def admit(%SignedEnvelope{} = envelope, ctx) do
     with {:ok, step} <- signature(envelope, ctx),
          :ok <- reject_unless(step.patient == ctx.patient, :patient_mismatch),
-         :ok <- reject_unless(fresh?(step, ctx.now), :expired),
+         :ok <- reject_unless(fresh?(step, ctx), :expired),
          :ok <- reject_unless(not ctx.seen_nonce?.(step.nonce), :replay),
          :ok <- reject_unless(ctx.registered?.(step.remedy), :unknown_remedy),
          :ok <- reject_unless(not ctx.kill_switch?, :kill_switch),
@@ -83,12 +105,24 @@ defmodule HealProtocol.Admission do
     end
   end
 
-  defp fresh?(%TreatmentStep{expires_at: expires_at}, now) do
-    case Convert.from_timestamp(expires_at) do
-      {:ok, expires} -> DateTime.compare(now, DateTime.add(expires, @skew_seconds)) != :gt
-      {:error, _} -> false
+  defp fresh?(%TreatmentStep{issued_at: issued_at, expires_at: expires_at}, ctx) do
+    with {:ok, issued} <- Convert.from_timestamp(issued_at),
+         {:ok, expires} <- Convert.from_timestamp(expires_at) do
+      not after?(ctx.now, DateTime.add(expires, @skew_seconds)) and
+        not after?(issued, DateTime.add(ctx.now, @skew_seconds)) and
+        DateTime.diff(expires, issued, :millisecond) <= @max_lifetime_seconds * 1000 and
+        not before_store?(issued, Map.get(ctx, :store_started_at))
+    else
+      _ -> false
     end
   end
+
+  defp before_store?(_issued, nil), do: false
+
+  defp before_store?(issued, %DateTime{} = started),
+    do: after?(DateTime.add(started, -@skew_seconds), issued)
+
+  defp after?(a, b), do: DateTime.compare(a, b) == :gt
 
   defp reject_unless(true, _reason), do: :ok
   defp reject_unless(false, reason), do: {:reject, reason}

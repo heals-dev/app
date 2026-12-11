@@ -42,6 +42,7 @@ defmodule HealProtocol.ConformanceTest do
   defp context(c) do
     seen = MapSet.new(c["seen_nonces_hex"], &Base.decode16!(&1, case: :lower))
     {:ok, now, 0} = DateTime.from_iso8601(c["now"])
+    {:ok, started, 0} = DateTime.from_iso8601(c["store_started_at"])
 
     keys =
       Map.new(@vectors["keys"], fn k ->
@@ -57,6 +58,7 @@ defmodule HealProtocol.ConformanceTest do
       allowed_algorithms: Enum.map(c["allowed_algorithms"], &algorithm/1),
       patient: c["patient"],
       now: now,
+      store_started_at: started,
       seen_nonce?: &MapSet.member?(seen, &1),
       registered?: &(&1 in c["registered"]),
       kill_switch?: c["kill_switch"],

@@ -36,6 +36,7 @@ type Executor struct {
 	cfg Config
 
 	mu      sync.Mutex
+	started time.Time // when nonces was created; steps issued before it are refused
 	nonces  map[string]time.Time
 	recent  map[string][]time.Time
 	undo    map[string]undoEntry
@@ -61,7 +62,7 @@ func New(cfg Config) *Executor {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Executor{cfg: cfg, nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, undo: map[string]undoEntry{}, killing: cfg.KillSwitch}
+	return &Executor{cfg: cfg, started: cfg.Now(), nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, undo: map[string]undoEntry{}, killing: cfg.KillSwitch}
 }
 
 // SetKillSwitch turns the local kill switch on or off.
@@ -80,13 +81,14 @@ func (e *Executor) Handle(ctx context.Context, patient string, env *healsv1.Sign
 
 	var target remedy.Target
 	step, reason := admission.Admit(env, admission.Context{
-		Keys:         e.cfg.Keys,
-		Patient:      patient,
-		Now:          now,
-		SeenNonce:    func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
-		Registered:   func(name string) bool { _, ok := e.cfg.Remedies[name]; return ok },
-		KillSwitch:   e.killing,
-		WithinLimits: func(*healsv1.TreatmentStep) bool { return len(e.recent[patient]) < e.cfg.MaxPerMinute },
+		Keys:           e.cfg.Keys,
+		Patient:        patient,
+		Now:            now,
+		StoreStartedAt: e.started,
+		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
+		Registered:     func(name string) bool { _, ok := e.cfg.Remedies[name]; return ok },
+		KillSwitch:     e.killing,
+		WithinLimits:   func(*healsv1.TreatmentStep) bool { return len(e.recent[patient]) < e.cfg.MaxPerMinute },
 		Validate: func(s *healsv1.TreatmentStep) error {
 			var err error
 			target, err = e.validate(ctx, patient, s)

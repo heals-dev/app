@@ -5,7 +5,8 @@
 # HEALS_CERT_ALG=mldsa87 (CNSA 2.0, needs OpenSSL 3.5+) or p384 (default:
 # P-384 keys, SHA-384 signatures; CNSA 1.0). NSA PP-26-4956.
 #   ca.crt                      the CA that probes and healer trust
-#   healer.crt/.key             server certificate for localhost and 127.0.0.1
+#   healer.crt/.key             server certificate for localhost and 127.0.0.1,
+#                               naming spiffe://heals.dev/healer (probes require it)
 #   patient-<name>.crt/.key     a probe for one patient (spiffe://heals.dev/patient/<name>)
 #   probe-k8s.crt/.key          the Kubernetes operator (spiffe://heals.dev/probe/k8s)
 #
@@ -44,7 +45,7 @@ issue() { # name subject-alt-names
   chmod 600 "$1.key"
 }
 
-issue healer "DNS:localhost,IP:127.0.0.1"
+issue healer "DNS:localhost,IP:127.0.0.1,URI:spiffe://heals.dev/healer"
 issue probe-k8s "URI:spiffe://heals.dev/probe/k8s"
 for p in "${patients[@]}"; do issue "patient-$p" "URI:spiffe://heals.dev/patient/$p"; done
 

@@ -40,6 +40,7 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "client certificate key")
 	tlsCA := flag.String("tls-ca", "", "CA certificate that signed the healer's certificate")
 	tlsServerName := flag.String("tls-server-name", "", "name in the healer's certificate, when --healer is an IP address")
+	healerID := flag.String("healer-id", link.HealerID, "identity the healer's certificate must carry, as a URI SAN")
 	healerKeys := flag.String("healer-key", "", "comma-separated public key files of the healer to pin; without them no treatment runs")
 	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
 	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
@@ -73,6 +74,9 @@ func main() {
 	defer stop()
 
 	tlsCfg, err := clientTLS(*tlsCert, *tlsKey, *tlsCA, *tlsServerName)
+	if tlsCfg != nil {
+		tlsCfg.VerifyConnection = link.VerifyHealer(*healerID)
+	}
 	if err != nil {
 		log.Error("tls", "err", err)
 		os.Exit(1)
