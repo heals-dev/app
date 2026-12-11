@@ -256,7 +256,7 @@ defmodule HealProbe.LinkTest do
         Process.sleep(50)
       end)
 
-    assert log =~ "t-late finished while disconnected"
+    assert log =~ ~S("t-late" finished while disconnected)
   end
 
   test "send_batch without a link running reports not connected" do

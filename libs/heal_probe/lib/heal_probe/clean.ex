@@ -12,6 +12,7 @@ defmodule HealProbe.Clean do
   alias HealCore.Signal
 
   @name_chars 200
+  @max_signal_bytes 64 * 1024
   @value_chars 1_000
   @max_depth 8
   @max_entries 64
@@ -31,6 +32,30 @@ defmodule HealProbe.Clean do
   @spec text(binary(), pos_integer()) :: String.t()
   def text(bin, max) when is_binary(bin),
     do: bin |> String.replace_invalid("�") |> String.slice(0, max)
+
+  @doc """
+  Whether a (cleaned) signal can go to the healer: it encodes, and is at most
+  64 KiB once encoded. The link drops any other, so the collector doesn't
+  buffer it at all.
+  """
+  @spec sendable?(Signal.t()) :: boolean()
+  def sendable?(%Signal{} = s) do
+    s |> HealProtocol.Convert.signal_to_wire() |> Protobuf.encode() |> byte_size() <=
+      @max_signal_bytes
+  rescue
+    _ -> false
+  end
+
+  @doc """
+  A peer-supplied value (from the healer, or whatever answers as it) made
+  safe to log: quoted and escaped like `inspect/1`, so CR/LF and other control
+  characters can't forge log lines, and bounded to about #{@name_chars} characters.
+  """
+  @spec quoted(term()) :: String.t()
+  def quoted(bin) when is_binary(bin), do: bin |> text(@name_chars) |> inspect()
+
+  def quoted(term),
+    do: term |> inspect(limit: 5, printable_limit: @name_chars) |> text(2 * @name_chars)
 
   # Atoms are kept as atoms (fingerprints use their string form) unless their
   # text needs cleaning.

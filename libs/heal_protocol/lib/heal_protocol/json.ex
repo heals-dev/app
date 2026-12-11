@@ -4,6 +4,10 @@ defmodule HealProtocol.JSON do
 
   Keys become strings. Atoms other than `true`, `false` and `nil` become
   strings. Integers come back as floats, as in JSON.
+
+  `from_struct/1` is total over anything the protobuf decoder can produce
+  from peer bytes: a map entry or list item with no value (or no kind) reads
+  as `nil`, never a crash.
   """
 
   alias Google.Protobuf.{ListValue, Struct, Value}
@@ -39,5 +43,7 @@ defmodule HealProtocol.JSON do
     do: Enum.map(vs, &from_value/1)
 
   defp from_value(%Value{kind: {:struct_value, s}}), do: from_struct(s)
+  # A map entry without a value decodes to nil; a Value without a kind too.
   defp from_value(%Value{kind: nil}), do: nil
+  defp from_value(nil), do: nil
 end

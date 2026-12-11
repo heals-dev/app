@@ -53,6 +53,61 @@ defmodule HealProbe.CollectorTest do
     assert %{buffered: 0, dropped: 0, sent: 5} = Collector.stats()
   end
 
+  test "a signal over 64 KiB encoded is dropped and counted as it arrives, never buffered" do
+    test = self()
+    {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+
+    start(fn s, d ->
+      Agent.get(agent, & &1)
+      |> tap(fn r -> if r == :ok, do: send(test, {:batch, Enum.map(s, & &1.subject), d}) end)
+    end)
+
+    # Each string is within Clean's bounds; together they are ~80 KB.
+    half = Map.new(1..40, &{"k#{&1}", String.duplicate("x", 1_000)})
+
+    {:ok, big} =
+      HealCore.Signal.new(
+        patient: "p",
+        kind: :crash,
+        source: "w",
+        subject: "big",
+        data: %{"a" => half, "b" => half}
+      )
+
+    Collector.push(big)
+    Collector.push(signal(1))
+    assert %{buffered: 1, dropped: 1} = Collector.stats()
+
+    Agent.update(agent, fn _ -> :ok end)
+    :ok = Collector.flush()
+    assert_receive {:batch, ["s1"], 1}
+  end
+
+  test "a sink that exits or raises is a failed delivery; the buffer is kept" do
+    test = self()
+    {:ok, agent} = Agent.start_link(fn -> :exit end)
+
+    start(fn s, d ->
+      case Agent.get(agent, & &1) do
+        :exit -> exit({:timeout, {GenServer, :call, []}})
+        :raise -> raise "sink blew up"
+        :ok -> tap(:ok, fn _ -> send(test, {:batch, Enum.map(s, & &1.subject), d}) end)
+      end
+    end)
+
+    pid = Process.whereis(Collector)
+    for i <- 1..2, do: Collector.push(signal(i))
+    :ok = Collector.flush()
+    Agent.update(agent, fn _ -> :raise end)
+    :ok = Collector.flush()
+    assert %{buffered: 2, failed: 2} = Collector.stats()
+    assert Process.whereis(Collector) == pid
+
+    Agent.update(agent, fn _ -> :ok end)
+    :ok = Collector.flush()
+    assert_receive {:batch, ["s1", "s2"], 0}
+  end
+
   test "flushes on its timer" do
     test = self()
 

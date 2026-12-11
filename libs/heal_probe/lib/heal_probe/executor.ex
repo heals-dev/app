@@ -60,24 +60,48 @@ defmodule HealProbe.Executor do
 
   It never waits for a running step: the switch is an atomic the executor
   reads at admission and again right before the remedy (or rollback) runs.
+
+  The switch belongs to the VM, not to the executor process: it holds across
+  executor and probe restarts, and it can be set before the probe starts. A
+  restart never turns it off; only `kill_switch(false)` does.
   """
   @spec kill_switch(boolean()) :: :ok
   def kill_switch(on?) when is_boolean(on?) do
-    case :persistent_term.get({__MODULE__, :kill_switch}, nil) do
-      nil -> :ok
-      ref -> :atomics.put(ref, 1, if(on?, do: 1, else: 0))
-    end
-
+    :atomics.put(switch(), 1, if(on?, do: 1, else: 0))
     :ok
+  end
+
+  # The one switch of this VM, made on first use. Making it is serialised, so
+  # a switch turned on while the executor starts is never replaced by a new one.
+  defp switch do
+    case :persistent_term.get({__MODULE__, :kill_switch}, nil) do
+      nil ->
+        :global.trans({{__MODULE__, :kill_switch}, self()}, &make_switch/0, [node()])
+
+      ref ->
+        ref
+    end
+  end
+
+  defp make_switch do
+    case :persistent_term.get({__MODULE__, :kill_switch}, nil) do
+      nil ->
+        ref = :atomics.new(1, [])
+        :persistent_term.put({__MODULE__, :kill_switch}, ref)
+        ref
+
+      ref ->
+        ref
+    end
   end
 
   @impl true
   def init(opts) do
     case keys(Keyword.get(opts, :healer_keys, [])) do
       {:ok, keys} ->
-        switch = :atomics.new(1, [])
-        :atomics.put(switch, 1, if(Keyword.get(opts, :kill_switch, false), do: 1, else: 0))
-        :persistent_term.put({__MODULE__, :kill_switch}, switch)
+        # Kept from before a restart: the start option can turn it on, never off.
+        switch = switch()
+        if Keyword.get(opts, :kill_switch, false), do: :atomics.put(switch, 1, 1)
 
         {:ok,
          %{
@@ -327,8 +351,9 @@ defmodule HealProbe.Executor do
 
   defp audit(step, result) do
     Logger.info(
-      "heal_probe: treatment #{step.treatment_id} step #{step.step_index} #{step.action} " <>
-        "#{step.remedy}: #{result.outcome}#{if result.detail != "", do: " (#{result.detail})"}"
+      "heal_probe: treatment #{HealProbe.Clean.quoted(step.treatment_id)} step #{step.step_index} " <>
+        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: #{result.outcome}" <>
+        if(result.detail != "", do: " (#{result.detail})", else: "")
     )
   end
 

@@ -467,6 +467,46 @@ defmodule HealProbe.ExecutorTest do
     :ok = HealProbe.kill_switch(false)
   end
 
+  test "a kill switch turned on at runtime survives an executor restart", %{pair: pair} do
+    :ok = HealProbe.kill_switch(true)
+    on_exit(fn -> HealProbe.kill_switch(false) end)
+
+    # A crash: the supervisor starts a new executor with the same options.
+    old = Process.whereis(Executor)
+    ref = Process.monitor(old)
+    Process.exit(old, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, _}
+    wait_for(fn -> Process.whereis(Executor) not in [nil, old] end)
+
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+
+    # A fresh start with kill_switch: false doesn't turn it off either.
+    stop_supervised!(Executor)
+    start_supervised!({Executor, patient: "p", healer_keys: pinned(pair), kill_switch: false})
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+
+    :ok = HealProbe.kill_switch(false)
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a kill switch turned on while the executor is down holds once it starts", %{pair: pair} do
+    on_exit(fn -> HealProbe.kill_switch(false) end)
+    stop_supervised!(Executor)
+    :ok = HealProbe.kill_switch(true)
+    start_supervised!({Executor, patient: "p", healer_keys: pinned(pair)})
+    assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
+  end
+
+  defp pinned(pair), do: %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
+
+  defp wait_for(fun, tries \\ 100) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition never held")
+      true -> Process.sleep(10) && wait_for(fun, tries - 1)
+    end
+  end
+
   test "a remedy that hangs is stopped at the deadline and reported as failed", %{pair: pair} do
     assert %{outcome: :OUTCOME_FAILED, detail: ":timeout"} =
              send_step(pair, remedy: "sleepy", params: nil)

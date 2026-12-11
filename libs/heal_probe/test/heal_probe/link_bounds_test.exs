@@ -72,6 +72,25 @@ defmodule HealProbe.LinkBoundsTest do
     end
   end
 
+  describe "peer strings in logs" do
+    import ExUnit.CaptureLog
+
+    test "a refusal's reason and detail are quoted and bounded, so they can't forge lines" do
+      forged = "no\n[error] heal_probe: forged line\r\n" <> String.duplicate("x", 5_000)
+      refusal = %V1.Refusal{reason: forged, detail: forged}
+
+      log =
+        capture_log(fn ->
+          assert {:noreply, %{status: :disconnected}} =
+                   Link.handle_info({:reply, {:refusal, refusal}}, connecting())
+        end)
+
+      assert log =~ ~S|healer refused this probe: "no\n[error] heal_probe: forged line\r\n|
+      refute log =~ "\n[error] heal_probe: forged"
+      assert String.length(log) < 1_000
+    end
+  end
+
   describe "plaintext only to loopback, after resolving" do
     test "a name is dialled at the loopback address it resolves to" do
       to = fn ips -> fn _host -> ips end end
@@ -188,6 +207,40 @@ defmodule HealProbe.LinkBoundsTest do
                Map.values(s.pending)
 
       assert_receive :connect, 1_000
+    end
+
+    # The healer grants no HTTP/2 window: grpc's send times out and exits.
+    defp stalled do
+      %{__interface__: %{send_request: fn _stream, _req, _opts -> exit({:timeout, :send}) end}}
+    end
+
+    test "a send that exits is a lost connection, never a crash of the link" do
+      ok = raw("ok", %{"n" => 1})
+
+      {:reply, :ok, s} =
+        Link.handle_call({:send, [ok], 0}, self(), sendable(%{acks?: true, stream: stalled()}))
+
+      assert s.status == :disconnected
+      assert [%V1.SignalBatch{batch_id: 1}] = Map.values(s.pending)
+      assert_receive :connect, 1_000
+
+      ready = sendable(%{stream: stalled(), heartbeat_tag: :hb})
+      assert {:noreply, %{status: :disconnected}} = Link.handle_info({:heartbeat, :hb}, ready)
+
+      assert {:noreply, %{status: :disconnected}} =
+               Link.handle_info(
+                 {:treatment_done, %V1.TreatmentResult{}},
+                 sendable(%{stream: stalled()})
+               )
+    end
+
+    test "a link that doesn't answer send_batch in time is an error, not an exit" do
+      {:ok, stuck} = Agent.start_link(fn -> :ok end)
+      Process.register(stuck, Link)
+      on_exit(fn -> if Process.alive?(stuck), do: Process.unregister(Link) end)
+      :sys.suspend(stuck)
+
+      assert {:error, :timeout} = Link.send_batch([], 0, 50)
     end
 
     test "without acks a failed send counts its signals as lost, for the next batch" do

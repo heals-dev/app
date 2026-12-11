@@ -42,6 +42,7 @@ defmodule HealProbe.Link do
 
   require Logger
 
+  alias HealProbe.Clean
   alias HealProtocol.Convert
   alias Heals.V1
 
@@ -61,16 +62,25 @@ defmodule HealProbe.Link do
   @welcome_timeout 10_000
   @max_signal_bytes 64 * 1024
   @max_batch_bytes 1024 * 1024
+  @send_timeout 15_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Sends a batch if connected; otherwise `{:error, :not_connected}`."
-  @spec send_batch([HealCore.Signal.t()], non_neg_integer()) :: :ok | {:error, term()}
-  def send_batch(signals, dropped) do
+  @doc """
+  Sends a batch if connected; otherwise `{:error, :not_connected}`. A link
+  that doesn't answer in time (a stalled stream) is `{:error, :timeout}`,
+  never an exit in the caller.
+  """
+  @spec send_batch([HealCore.Signal.t()], non_neg_integer(), timeout()) ::
+          :ok | {:error, term()}
+  def send_batch(signals, dropped, timeout \\ @send_timeout) do
     case Process.whereis(__MODULE__) do
       nil -> {:error, :not_connected}
-      pid -> GenServer.call(pid, {:send, signals, dropped})
+      pid -> GenServer.call(pid, {:send, signals, dropped}, timeout)
     end
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _ -> {:error, :not_connected}
   end
 
   @doc "`:ready`, `:connecting` or `:disconnected`, the session id, whether the healer acknowledges batches, and batches awaiting an ack."
@@ -202,7 +212,7 @@ defmodule HealProbe.Link do
        }}
     else
       error ->
-        Logger.debug("heal_probe: healer #{s.addr} unreachable: #{inspect(error)}")
+        Logger.debug("heal_probe: healer #{s.addr} unreachable: #{Clean.quoted(error)}")
         {:noreply, retry(s)}
     end
   end
@@ -240,7 +250,10 @@ defmodule HealProbe.Link do
   end
 
   def handle_info({:reply, {:refusal, r}}, s) do
-    Logger.warning("heal_probe: healer refused this probe: #{r.reason} (#{r.detail})")
+    Logger.warning(
+      "heal_probe: healer refused this probe: #{Clean.quoted(r.reason)} (#{Clean.quoted(r.detail)})"
+    )
+
     {:noreply, s |> disconnect() |> retry(@max_backoff)}
   end
 
@@ -311,7 +324,7 @@ defmodule HealProbe.Link do
 
   def handle_info({:treatment_done, result}, s) do
     Logger.warning(
-      "heal_probe: treatment #{result.treatment_id} finished while disconnected; result not sent"
+      "heal_probe: treatment #{Clean.quoted(result.treatment_id)} finished while disconnected; result not sent"
     )
 
     {:noreply, s}
@@ -392,10 +405,11 @@ defmodule HealProbe.Link do
     end
   end
 
+  # The args are healer input: they are read in the worker, so args that
+  # don't convert fail only that query, never the link.
   defp start_query(s, q) do
     link = self()
-    args = HealProtocol.JSON.from_struct(q.args)
-    worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, args)}) end)
+    worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, q.args)}) end)
     Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
     {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
   end
@@ -429,7 +443,7 @@ defmodule HealProbe.Link do
 
   defp foreign_welcome(w, s) do
     Logger.warning(
-      "heal_probe: Welcome session #{inspect(w.session_id)} isn't for this connection; reconnecting"
+      "heal_probe: Welcome session #{Clean.quoted(w.session_id)} isn't for this connection; reconnecting"
     )
 
     {:noreply, s |> disconnect() |> retry()}
@@ -485,6 +499,9 @@ defmodule HealProbe.Link do
     {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
   rescue
     e -> {:error, e}
+  catch
+    # A send that times out (the healer grants no HTTP/2 window) exits.
+    :exit, reason -> {:error, {:exit, reason}}
   end
 
   defp remedies do
@@ -508,7 +525,7 @@ defmodule HealProbe.Link do
   end
 
   defp run_query(name, args) do
-    HealProbe.Queries.run(name, args)
+    HealProbe.Queries.run(name, HealProtocol.JSON.from_struct(args))
   rescue
     _ -> {:error, "query failed"}
   catch
@@ -584,10 +601,15 @@ defmodule HealProbe.Link do
     end)
   end
 
+  # Any failure to send, an exception or an exit (a send that times out
+  # because the healer grants no HTTP/2 window), is a lost connection: the
+  # link disconnects and reconnects with backoff, it never crashes.
   defp transmit(s, body) do
     {:ok, %{s | stream: GRPC.Stub.send_request(s.stream, %V1.ProbeMessage{body: body})}}
   rescue
     e -> {:error, e, s |> disconnect() |> retry()}
+  catch
+    :exit, reason -> {:error, {:exit, reason}, s |> disconnect() |> retry()}
   end
 
   # Each signal on the wire, with its encoded size. A signal that can't be

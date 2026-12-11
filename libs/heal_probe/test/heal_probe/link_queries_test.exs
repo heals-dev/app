@@ -2,6 +2,7 @@ defmodule HealProbe.LinkQueriesTest do
   @moduledoc "The link's query bookkeeping, driven directly: busy, deadlines, late answers."
   use ExUnit.Case, async: true
 
+  alias Google.Protobuf.Struct
   alias HealProbe.Link
   alias Heals.V1
 
@@ -31,6 +32,16 @@ defmodule HealProbe.LinkQueriesTest do
     assert_receive {:query_done, "q1", {:ok, %{"process_count" => _}}}, 2_000
     {:noreply, s} = Link.handle_info({:query_done, "q1", {:ok, %{}}}, s)
     assert s.queries == %{}
+  end
+
+  test "args with a map entry that has no value fail at most that query, never the link" do
+    # Struct{fields: %{"a" => <no value>}}, as a peer can send it on the wire.
+    args = Struct.decode(<<0x0A, 3, 0x0A, 1, ?a>>)
+    q = {:reply, {:query, %V1.Query{query_id: "q1", name: "vm", args: args}}}
+
+    assert {:noreply, s} = Link.handle_info(q, state())
+    assert Map.has_key?(s.queries, "q1")
+    assert_receive {:query_done, "q1", {:ok, _}}, 2_000
   end
 
   test "with four queries running, a fifth is turned away" do

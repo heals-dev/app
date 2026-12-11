@@ -28,6 +28,7 @@ import (
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
 	"github.com/heals-dev/app/protocol/admission"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"github.com/heals-dev/app/protocol/probelink"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -164,8 +165,9 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		return rejected(env, step, admission.KillSwitch)
 	}
 	result := e.run(ctx, patient, step, target)
-	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", step.GetTreatmentId(), "step", step.GetStepIndex(),
-		"action", step.GetAction(), "remedy", step.GetRemedy(), "outcome", result.GetOutcome(), "detail", result.GetDetail())
+	// Ids and names come from the healer: quoted and bounded in the log.
+	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", probelink.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
+		"action", step.GetAction(), "remedy", probelink.LogString(step.GetRemedy()), "outcome", result.GetOutcome(), "detail", result.GetDetail())
 	return result
 }
 

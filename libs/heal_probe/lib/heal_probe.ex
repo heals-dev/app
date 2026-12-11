@@ -27,7 +27,8 @@ defmodule HealProbe do
     * `:healer_keys`: paths of the healer's public signing keys to pin
       (`HealProtocol.Keys`). Without them no treatment from the healer runs.
     * `:kill_switch`: start with treatments refused (default `false`);
-      flip it at runtime with `HealProbe.kill_switch/1`.
+      flip it at runtime with `HealProbe.kill_switch/1`. A switch turned on
+      at runtime stays on across probe restarts; `false` here doesn't undo it.
     * `:max_treatments_per_minute`: local rate limit (default 6).
     * `:max_buffer`, `:batch_size`, `:flush_ms`: collector tuning.
 

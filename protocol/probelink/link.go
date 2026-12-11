@@ -30,9 +30,11 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"google.golang.org/grpc"
@@ -51,12 +53,16 @@ const MaxTreatments = 4
 const ProtocolVersion = "1.3"
 
 // Bounds of one connection: connecting (TCP and TLS) and waiting for the
-// Welcome each have a deadline; a signal over MaxSignalBytes once encoded is
-// dropped and counted; a batch carries at most MaxBatchBytes; a message from
+// Welcome each have a deadline; one send to the healer must complete within
+// SendTimeout (a healer that stops reading, or withholds flow-control window,
+// ends the session like a lost connection, and the link reconnects with
+// backoff); a signal over MaxSignalBytes once encoded is dropped and counted
+// when it is enqueued; a batch carries at most MaxBatchBytes; a message from
 // the healer may be at most MaxRecvBytes.
 const (
 	ConnectTimeout = 10 * time.Second
 	WelcomeTimeout = 10 * time.Second
+	SendTimeout    = 10 * time.Second
 	MaxSignalBytes = 64 << 10
 	MaxBatchBytes  = 1 << 20
 	MaxRecvBytes   = 4 << 20
@@ -73,6 +79,7 @@ type Config struct {
 	MinBackoff   time.Duration // default 500ms
 	MaxBackoff   time.Duration // default 30s
 	MaxPending   int           // unacknowledged batches kept; default 64
+	SendTimeout  time.Duration // default SendTimeout
 	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
 	Log          *slog.Logger
 
@@ -141,16 +148,26 @@ func New(cfg Config) *Link {
 	if cfg.MaxPending <= 0 {
 		cfg.MaxPending = 64
 	}
+	if cfg.SendTimeout <= 0 {
+		cfg.SendTimeout = SendTimeout
+	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
 	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
-// Enqueue buffers a signal, dropping the oldest when the buffer is full.
+// Enqueue buffers a signal, dropping the oldest when the buffer is full. A
+// signal over MaxSignalBytes once encoded could never be sent: it is dropped
+// and counted here, so it never sits in the buffer while the healer is away.
 func (l *Link) Enqueue(s *healsv1.Signal) {
+	sz := proto.Size(s)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if sz > MaxSignalBytes {
+		l.dropped++
+		return
+	}
 	l.buf = append(l.buf, s)
 	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
 		l.buf = l.buf[over:]
@@ -194,7 +211,7 @@ func (l *Link) Run(ctx context.Context) {
 		} else if err == nil {
 			backoff = l.cfg.MinBackoff
 		}
-		l.cfg.Log.Debug("healer link down", "patient", l.cfg.Patient, "err", err, "retry_in", wait)
+		l.cfg.Log.Debug("healer link down", "patient", l.cfg.Patient, "err", LogError(err), "retry_in", wait)
 		select {
 		case <-ctx.Done():
 			return
@@ -253,7 +270,7 @@ func (l *Link) session(ctx context.Context) error {
 		return err
 	}
 	if r := first.GetRefusal(); r != nil {
-		l.cfg.Log.Warn("healer refused this probe", "patient", l.cfg.Patient, "reason", r.GetReason(), "detail", r.GetDetail())
+		l.cfg.Log.Warn("healer refused this probe", "patient", l.cfg.Patient, "reason", LogString(r.GetReason()), "detail", LogString(r.GetDetail()))
 		return &refusal{reason: r.GetReason(), detail: r.GetDetail()}
 	}
 	w := first.GetWelcome()
@@ -262,13 +279,15 @@ func (l *Link) session(ctx context.Context) error {
 	}
 	session := w.GetSessionId()
 	if !OwnSession(session, nonce) {
-		return fmt.Errorf("welcome session %q is not for this connection", session)
+		return fmt.Errorf("welcome session %s is not for this connection", LogString(session))
 	}
 	l.setStatus("ready", session)
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
 	l.mu.Unlock()
-	if err := l.resendPending(stream); err != nil {
+	// From here every send is bounded: one that stalls cancels the session.
+	out := bounded{stream, cancel, l.cfg.SendTimeout}
+	if err := l.resendPending(out); err != nil {
 		return err
 	}
 
@@ -312,26 +331,50 @@ func (l *Link) session(ctx context.Context) error {
 			return err
 		case res := <-results:
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: res}}
-			if err := stream.Send(msg); err != nil {
+			if err := out.Send(msg); err != nil {
 				return err
 			}
 		case <-beat.C:
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
-			if err := stream.Send(msg); err != nil {
+			if err := out.Send(msg); err != nil {
 				return err
 			}
-			if err := l.resendRetries(stream); err != nil {
+			if err := l.resendRetries(out); err != nil {
 				return err
 			}
 		case <-flush.C:
-			if err := l.flush(stream, maxBatch); err != nil {
+			if err := l.flush(out, maxBatch); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (l *Link) flush(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage], maxBatch int) error {
+// linkStream is the probe's side of a link session.
+type linkStream = grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage]
+
+var errSendTimeout = errors.New("send to healer timed out")
+
+// bounded sends on a session's stream, each within timeout. A send that
+// doesn't complete in time (the healer stopped reading, or withholds HTTP/2
+// flow-control window) cancels the session, which unblocks it: the session
+// ends like a lost connection, never wedged.
+type bounded struct {
+	linkStream
+	cancel  context.CancelFunc
+	timeout time.Duration
+}
+
+func (b bounded) Send(m *healsv1.ProbeMessage) error {
+	t := time.AfterFunc(b.timeout, b.cancel)
+	err := b.linkStream.Send(m)
+	if !t.Stop() {
+		return errSendTimeout
+	}
+	return err
+}
+
+func (l *Link) flush(stream linkStream, maxBatch int) error {
 	for {
 		batch, dropped := l.take(maxBatch)
 		if len(batch) == 0 && dropped == 0 {
@@ -533,7 +576,7 @@ func (l *Link) pendingIDs() []uint64 {
 
 // resendPending sends every pending batch again after Welcome. A healer that
 // no longer acknowledges gets them once, without ids.
-func (l *Link) resendPending(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
@@ -551,7 +594,7 @@ func (l *Link) resendPending(stream grpc.BidiStreamingClient[healsv1.ProbeMessag
 	return send(stream, batches)
 }
 
-func (l *Link) resendRetries(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
@@ -564,7 +607,7 @@ func (l *Link) resendRetries(stream grpc.BidiStreamingClient[healsv1.ProbeMessag
 	return send(stream, batches)
 }
 
-func send(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, healsv1.HealerMessage], batches []*healsv1.SignalBatch) error {
+func send(stream linkStream, batches []*healsv1.SignalBatch) error {
 	for _, b := range batches {
 		if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: b}}); err != nil {
 			return err
@@ -577,4 +620,30 @@ func (l *Link) setStatus(status, session string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.status, l.sessionID = status, session
+}
+
+// MaxLogString is how many bytes of a peer's string LogString keeps.
+const MaxLogString = 200
+
+// LogString makes a string from the healer (or any peer) safe for a log
+// line: cut to MaxLogString bytes on a rune boundary, marked "..." when cut,
+// and quoted with strconv.Quote, so CR, LF and other control bytes can't
+// forge a line and the length is bounded.
+func LogString(s string) string {
+	if len(s) > MaxLogString {
+		n := MaxLogString
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n] + "..."
+	}
+	return strconv.Quote(s)
+}
+
+// LogError is LogString of an error's text; nil stays nil.
+func LogError(err error) any {
+	if err == nil {
+		return nil
+	}
+	return LogString(err.Error())
 }

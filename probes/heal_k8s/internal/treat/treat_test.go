@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -452,4 +453,48 @@ func TestUndoValuesAreBoundedByCountAndAge(t *testing.T) {
 	if len(f.e.undo) != 0 {
 		t.Fatalf("undo entries left: %d", len(f.e.undo))
 	}
+}
+
+// attrs keeps the attributes of every log record, as given.
+type attrs struct {
+	mu   sync.Mutex
+	recs []map[string]string
+}
+
+func (a *attrs) Enabled(context.Context, slog.Level) bool { return true }
+func (a *attrs) WithAttrs([]slog.Attr) slog.Handler       { return a }
+func (a *attrs) WithGroup(string) slog.Handler            { return a }
+func (a *attrs) Handle(_ context.Context, r slog.Record) error {
+	m := map[string]string{"msg": r.Message}
+	r.Attrs(func(at slog.Attr) bool { m[at.Key] = at.Value.String(); return true })
+	a.mu.Lock()
+	a.recs = append(a.recs, m)
+	a.mu.Unlock()
+	return nil
+}
+
+// The treatment id and remedy name come from the healer: they are logged
+// quoted and bounded, so CR/LF can't forge a line in the operator's log.
+func TestHealerStringsAreLoggedQuotedAndBounded(t *testing.T) {
+	f := setup(t)
+	rec := &attrs{}
+	f.e.cfg.Log = slog.New(rec)
+	forged := "t1\nlevel=ERROR msg=forged\r" + strings.Repeat("x", 10_000)
+	if r := f.send(t, func(s *healsv1.TreatmentStep) { s.TreatmentId = forged }); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("apply: %v", r)
+	}
+	for _, m := range rec.recs {
+		if m["msg"] != "treatment step" {
+			continue
+		}
+		id := m["treatment"]
+		if strings.ContainsAny(id, "\r\n") || len(id) > 220 || !strings.HasPrefix(id, `"t1\nlevel=ERROR`) {
+			t.Fatalf("treatment logged as %.80q (%d bytes)", id, len(id))
+		}
+		if m["remedy"] != `"count"` {
+			t.Fatalf("remedy logged as %q", m["remedy"])
+		}
+		return
+	}
+	t.Fatal("no treatment step logged")
 }

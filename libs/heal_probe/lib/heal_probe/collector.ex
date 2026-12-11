@@ -4,7 +4,10 @@ defmodule HealProbe.Collector do
 
   The buffer is bounded. When it's full the oldest signal is dropped and
   counted, and the count goes out with the next batch that is delivered
-  (`SignalBatch.dropped`). A batch the sink can't take stays in the buffer.
+  (`SignalBatch.dropped`). A signal that could never be sent (over 64 KiB
+  encoded, see `HealProbe.Clean.sendable?/1`) is dropped and counted as it
+  arrives, so it never sits in the buffer while the healer is away. A batch
+  the sink can't take, or a sink that raises or exits, leaves it in the buffer.
 
   Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
   `:max_buffer` (1000), `:batch_size` (100), `:flush_ms` (500).
@@ -55,6 +58,12 @@ defmodule HealProbe.Collector do
 
   @impl true
   def handle_cast({:push, signal}, s) do
+    if HealProbe.Clean.sendable?(signal),
+      do: push(signal, s),
+      else: {:noreply, %{s | dropped: s.dropped + 1}}
+  end
+
+  defp push(signal, s) do
     s = %{s | queue: :queue.in(signal, s.queue), size: s.size + 1}
 
     s =
@@ -92,10 +101,20 @@ defmodule HealProbe.Collector do
     n = min(s.batch, s.size)
     {front, rest} = :queue.split(n, s.queue)
 
-    case s.sink.(:queue.to_list(front), s.dropped) do
+    case sink(s, :queue.to_list(front)) do
       :ok -> %{s | queue: rest, size: s.size - n, sent: s.sent + n, dropped: 0}
       {:error, _} -> %{s | failed: s.failed + 1}
     end
+  end
+
+  # A sink that raises or exits (a link call that timed out) is a failed
+  # delivery, never a crash that would lose the buffer.
+  defp sink(s, signals) do
+    s.sink.(signals, s.dropped)
+  rescue
+    e -> {:error, e}
+  catch
+    :exit, reason -> {:error, {:exit, reason}}
   end
 
   defp schedule(ms), do: Process.send_after(self(), :flush, ms)

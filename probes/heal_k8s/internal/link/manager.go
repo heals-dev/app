@@ -8,6 +8,7 @@ import (
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/signal"
+	"github.com/heals-dev/app/protocol/probelink"
 )
 
 // identityRefusals are the healer's refusals that retrying can't fix: this
@@ -139,7 +140,7 @@ func (m *Manager) link(patient string) *Link {
 		delete(m.links, patient)
 		m.mu.Unlock()
 		logger(m.base).Error("healer refused this operator for the patient: link stopped",
-			"patient", patient, "reason", reason, "detail", detail)
+			"patient", patient, "reason", probelink.LogString(reason), "detail", probelink.LogString(detail))
 		return true
 	}
 	l := New(cfg)
