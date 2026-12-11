@@ -34,7 +34,7 @@ defmodule HealProbe.Supervisor do
 
       patient ->
         [collector(opts), executor(opts, patient)] ++
-          link(opts, patient) ++ [hooks(opts, patient)]
+          link(opts, patient) ++ [hooks(opts, patient)] ++ vitals(opts, patient)
     end
   end
 
@@ -74,6 +74,19 @@ defmodule HealProbe.Supervisor do
          :max_treatments_per_minute,
          :run_timeout_ms
        ])}
+  end
+
+  defp vitals(opts, patient) do
+    case Keyword.get(opts, :vitals, []) do
+      [] ->
+        []
+
+      vitals ->
+        [
+          {HealProbe.Vitals,
+           [patient: patient, vitals: vitals] ++ Keyword.take(opts, [:vitals_ms])}
+        ]
+    end
   end
 
   defp hooks(opts, patient),
