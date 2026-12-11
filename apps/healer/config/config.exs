@@ -80,8 +80,9 @@ config :healer, :http_ingest,
 config :healer, :triage,
   # An incident with no new signals for this long is closed.
   quiet_after_ms: 5 * 60 * 1000,
-  # Past this many open incidents a patient's new fingerprints share one
-  # overflow incident (Healer.Triage).
+  # Past this many open incidents for a patient from one principal (sender),
+  # that principal's new fingerprints for it share one overflow incident
+  # (Healer.Triage), so one sender can't use up the patient's room for others.
   max_open_per_patient: 100,
   # All patients together; past it signals share one global overflow incident.
   max_open_total: 5_000,

@@ -10,11 +10,15 @@ defmodule Healer.Triage do
   are cut to #{255} bytes; NUL bytes and invalid UTF-8 in any string become
   U+FFFD; data strings are capped.
 
-  A patient has at most `max_open_per_patient` incidents open at a time
-  (config `:triage`, default 100). Past that, a new fingerprint's signals go to
-  one overflow incident for the patient (source `heals.overflow`, which no
+  A patient has at most `max_open_per_patient` incidents open at a time from
+  each principal (config `:triage`, default 100; principals below). Past that,
+  that principal's new fingerprints for the patient go to one overflow
+  incident of its own for the patient (source `heals.overflow`, which no
   runbook matches), so a flood of distinct signals can't start unbounded
-  processes. The signals keep their own kind, so health still sees them.
+  processes. The signals keep their own kind, so health still sees them. The
+  cap is per principal so that one sender (say, an ingest token allowed to
+  report for the patient) can't use up the patient's room and push the
+  patient's own probe signals into an overflow that no runbook treats.
 
   All patients together have at most `max_open_total` incidents open (default
   5000), so made-up patient names can't start unbounded processes either. Past
@@ -84,12 +88,15 @@ defmodule Healer.Triage do
         Logger.warning("triage: #{total} incidents open; signal goes to the global overflow")
         {{@global_overflow_patient, @overflow}, overflowed}
 
-      open_count(patient) < max ->
+      open_count(patient, principal) < max ->
         {key, signal}
 
       true ->
-        Logger.warning("triage: #{patient} has #{max} open incidents; signal goes to overflow")
-        {{patient, @overflow}, overflowed}
+        Logger.warning(
+          "triage: #{patient} has #{max} open incidents from #{principal}; signal goes to its overflow"
+        )
+
+        {{patient, principal_overflow(principal)}, overflowed}
     end
   end
 
@@ -99,14 +106,17 @@ defmodule Healer.Triage do
     ])
   end
 
-  # One overflow incident per principal; the fingerprint names it by hash, so
+  # One overflow incident per principal (globally, and per patient); the fingerprint names it by hash, so
   # it fits its column whatever the principal.
   defp principal_overflow(principal),
     do: @overflow <> "-" <> Base.encode16(:crypto.hash(:sha256, principal), case: :lower)
 
-  defp open_count(patient) do
+  # The patient's incidents opened by this principal; the registry value is
+  # the principal that opened each one.
+  defp open_count(patient, principal) do
     Registry.count_select(Healer.IncidentRegistry, [
-      {{{:"$1", :_}, :_, :_}, [{:==, :"$1", patient}], [true]}
+      {{{:"$1", :_}, :_, :"$2"}, [{:andalso, {:==, :"$1", patient}, {:==, :"$2", principal}}],
+       [true]}
     ])
   end
 

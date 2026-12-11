@@ -360,6 +360,35 @@ defmodule Healer.TriageTest do
     assert {:ok, hd(ids)} == Triage.ingest(signal(p, %{source: "src-1"}))
   end
 
+  test "one sender at a patient's cap doesn't push the patient's probe into overflow", %{
+    patient: p
+  } do
+    triage = Application.fetch_env!(:healer, :triage)
+    Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_patient, 2))
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    # An ingest token allowed to report for p fills its share of p's room.
+    for i <- 1..5,
+        do: {:ok, _} = Triage.ingest(signal(p, %{source: "flood-#{i}"}), "ingest:token-1")
+
+    # The probe's own signals still open their own incidents, with their own
+    # source, so a runbook can match them.
+    {:ok, id} = Triage.ingest(signal(p, %{source: "probe-src"}))
+    assert Incidents.get(id).source == "probe-src"
+
+    # The flood went to an overflow of its own, not one shared with the probe.
+    [flood_overflow] =
+      Enum.filter(Incidents.for_patient(p), &(&1.source == "heals.overflow"))
+
+    assert flood_overflow.signal_count == 3
+
+    # The probe has its own cap, and its own overflow past it.
+    {:ok, _} = Triage.ingest(signal(p, %{source: "probe-src-2"}))
+    {:ok, probe_overflow} = Triage.ingest(signal(p, %{source: "probe-src-3"}))
+    assert probe_overflow != flood_overflow.id
+    assert Incidents.get(probe_overflow).source == "heals.overflow"
+  end
+
   describe "caps under load" do
     import Ecto.Query
 
