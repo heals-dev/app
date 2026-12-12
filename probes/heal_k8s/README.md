@@ -100,6 +100,12 @@ in the watched namespaces, besides watching pods and deployments.
   is left alone. The undo of `scale`, `rollback_rollout` and `set_flag` also
   refuses when the field it set was changed again since (scaled again, a new
   deploy, the flag set again): that later change stays.
+- **An unknown outcome is not answered.** A step that overruns its deadline,
+  or whose Kubernetes call times out or loses its connection, may have taken
+  effect or not. It is not reported as failed (the healer would record the
+  treatment as rolled back while the change stayed): it gets no answer, so
+  the healer ends the treatment `interrupted` and freezes the patient until a
+  person looks.
 - **`rollback_rollout` only after a recent rollout.** It fixes a crash loop
   after a bad deploy, so the revision the deployment runs must have been
   rolled out (its ReplicaSet made) within `rollout_within_minutes` (default

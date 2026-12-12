@@ -5,6 +5,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -213,11 +215,7 @@ func TestFailuresAreReportedNotHidden(t *testing.T) {
 	if got := f.send(t, nil); got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || got.GetDetail() != "apply failed" {
 		t.Fatalf("apply failure: %v", got)
 	}
-	f.c.fail, f.c.slow = false, true
-	if got := f.send(t, nil); got.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || got.GetDetail() != "context deadline exceeded" {
-		t.Fatalf("deadline: %v", got)
-	}
-	f.c.slow = false
+	f.c.fail = false
 	r := f.send(t, nil)
 	f.c.stuck = true
 	got := f.send(t, func(s *healsv1.TreatmentStep) { s.Action, s.UndoRef = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef() })
@@ -653,4 +651,40 @@ func TestAFloodOfBadSignaturesIsRefusedUnverified(t *testing.T) {
 	}); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 		t.Fatalf("after the minute: %v", r)
 	}
+}
+
+// A step whose outcome is unknown (it overran its deadline, or the API's
+// answer was a timeout) is not answered: a failure would have the healer
+// record the treatment as rolled back while the change may be in place.
+func TestAStepWithAnUnknownOutcomeIsNotAnswered(t *testing.T) {
+	f := setup(t)
+	f.c.slow = true
+	if got := f.send(t, nil); got != nil {
+		t.Fatalf("an overrun was answered: %v", got)
+	}
+
+	f.c.slow = false
+	r := f.send(t, nil)
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("apply: %v", r)
+	}
+	lost := &lostAnswer{}
+	f.e.cfg.Remedies["count"] = lost
+	if got := f.send(t, nil); got != nil {
+		t.Fatalf("an apply whose answer was lost was answered: %v", got)
+	}
+	undo := func(s *healsv1.TreatmentStep) { s.Action, s.UndoRef = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef() }
+	if got := f.send(t, undo); got != nil {
+		t.Fatalf("a rollback whose answer was lost was answered: %v", got)
+	}
+}
+
+// lostAnswer's API calls time out at the server.
+type lostAnswer struct{ counter }
+
+func (l *lostAnswer) Apply(context.Context, remedy.Target) (remedy.Undo, error) {
+	return nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 1)
+}
+func (l *lostAnswer) Rollback(context.Context, remedy.Undo) error {
+	return fmt.Errorf("rollback: %w", apierrors.NewServerTimeout(appsv1.Resource("deployments"), "update", 1))
 }

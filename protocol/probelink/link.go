@@ -110,7 +110,9 @@ type Config struct {
 	// Remedies are announced in Hello; Treat admits and runs a signed step
 	// for this link's patient, on the session it arrived on (Welcome's
 	// session id: a step issued for another session is a replay; package treat). Without Treat, every
-	// treatment is answered as refused.
+	// treatment is answered as refused. A nil result is not answered: the
+	// step's outcome is unknown, and the healer times it out and ends the
+	// treatment interrupted.
 	Remedies []*healsv1.RemedyDescriptor
 	Treat    func(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
 
@@ -537,6 +539,9 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 	go func() {
 		defer func() { <-l.slots }()
 		r := l.treat(sctx, session, env)
+		if r == nil {
+			return
+		}
 		select {
 		case results <- r:
 		case <-sctx.Done():
