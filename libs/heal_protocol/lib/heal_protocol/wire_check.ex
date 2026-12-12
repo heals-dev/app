@@ -1,8 +1,4 @@
 defmodule HealProtocol.WireCheck do
-  # With `:share`, the first walk counts up to this many times each total
-  # before it refuses the whole message.
-  @share_ceiling 4
-
   @moduledoc """
   Checks a protobuf message on the wire, before it is decoded, against bounds
   on what decoding it would cost:
@@ -43,10 +39,15 @@ defmodule HealProtocol.WireCheck do
       field's bytes that names its group (in OTLP, a resource's patient);
       without it each field is a group of its own. One patient's resources
       in a collector's batch thus can't use up the totals the others need,
-      however many resources it sends. It costs a second walk, only when
-      the totals are passed. A message past #{@share_ceiling} times a total
-      is refused whole, as without `:share`: the first walk notes what each
-      top-level field needs, so it must stop somewhere.
+      however many resources it sends, nor have the others' records
+      refused with its own: no total refuses the whole, however far one
+      group passes it. It costs a second walk, only when the totals are
+      passed; each walk is linear in the message, and the first notes what
+      each top-level field holds (by group, one count for each distinct
+      size). It notes no more groups on their own than the smaller total,
+      and those after them as one group: past that many, a total shared
+      out between them leaves each nothing anyway (when each top-level
+      field counts toward it, as OTLP's resources do).
     * **UTF-8** (optional). With `utf8: true`, a `string` field that isn't
       valid UTF-8 (which the decoder refuses, with the whole message) is a
       fault like a message nested too deep: with `:skip`, the innermost
@@ -69,6 +70,9 @@ defmodule HealProtocol.WireCheck do
 
   @max_depth 32
   @max_elements 100_000
+
+  # With `:share`, the groups past those the first walk notes on their own.
+  @more {__MODULE__, :more}
 
   # Counts are {items, elements, local, skipped, group, needs}: see walk/5.
   @counts {0, 0, nil, 0, nil, nil}
@@ -145,6 +149,7 @@ defmodule HealProtocol.WireCheck do
       utf8: Keyword.get(opts, :utf8, false),
       share: nil,
       group: Keyword.get(opts, :group),
+      groups: nil,
       label: Keyword.get(opts, :label, "message")
     }
 
@@ -153,16 +158,26 @@ defmodule HealProtocol.WireCheck do
       else: result(walk(bin, module, 0, @counts, lim), bin)
   end
 
-  # First walked within #{@share_ceiling} times the totals, noting what each
-  # top-level field holds (`needs`: for each group, how many of its fields
-  # hold each {items, elements}); when that passes a total, walked again
-  # with each field's share of it (`shares/2`).
+  # First walked without the totals, noting what each top-level field
+  # holds (`needs`: for each group, how many of its fields hold each
+  # {items, elements}); when that passes a total, walked again with each
+  # field's share of it (`shares/2`). The first walk has no total to stop
+  # at, so one group past it many times over is levelled like any other,
+  # not a reason to refuse the others' fields with its own. It notes at
+  # most as many groups on their own as the smaller total allows (`groups`,
+  # an integer: the elements are always bounded), and those after as one
+  # (`@more`), so what it keeps doesn't grow with the names a sender makes
+  # up. Each group noted holds at least one element, so past that many
+  # groups the elements shared out leave each nothing anyway; so do the
+  # items, when each top-level field is one (OTLP's resources are).
+  # Otherwise the groups noted as one share one level between them.
   defp shared(bin, module, lim) do
     first = %{
       lim
-      | items: ceiling(lim.items),
-        elements: ceiling(lim.elements),
-        share: :measure
+      | items: :infinity,
+        elements: :infinity,
+        share: :measure,
+        groups: min(lim.items, lim.elements)
     }
 
     case walk(bin, module, 0, put_elem(@counts, 5, %{}), first) do
@@ -177,9 +192,6 @@ defmodule HealProtocol.WireCheck do
         result(other, bin)
     end
   end
-
-  defp ceiling(:infinity), do: :infinity
-  defp ceiling(max), do: @share_ceiling * max
 
   # Each group's level of items and elements for one of its fields: the
   # totals are levelled between the groups, then each group's part between
@@ -363,11 +375,11 @@ defmodule HealProtocol.WireCheck do
   defp top(0, {i, e, l, s, _group, needs}, %{share: share} = lim, field, fun)
        when share != nil do
     key = group(lim, field)
-    lim = if share == :measure, do: lim, else: %{lim | share: Map.get(share, key, {0, 0})}
+    lim = if share == :measure, do: lim, else: %{lim | share: share_of(share, key)}
 
     case fun.({i, e, l, s, {0, 0}, needs}, lim) do
       {:ok, {i, e, l, s, group, needs}, change} ->
-        {:ok, {i, e, l, s, nil, need(needs, key, group)}, change}
+        {:ok, {i, e, l, s, nil, need(needs, key, group, lim.groups)}, change}
 
       other ->
         other
@@ -381,10 +393,22 @@ defmodule HealProtocol.WireCheck do
   defp group(%{group: nil}, _inner), do: :field
   defp group(%{group: fun}, inner), do: fun.(inner)
 
-  defp need(nil, _key, _group), do: nil
-  defp need(needs, _key, {0, 0}), do: needs
+  # A group the first walk didn't note on its own is one of those it noted
+  # as one, or (holding nothing) gets nothing.
+  defp share_of(share, key) do
+    case share do
+      %{^key => mine} -> mine
+      %{@more => theirs} -> theirs
+      _ -> {0, 0}
+    end
+  end
 
-  defp need(needs, key, group) do
+  defp need(nil, _key, _group, _max), do: nil
+  defp need(needs, _key, {0, 0}, _max), do: needs
+
+  defp need(needs, key, group, max) do
+    key = if is_map_key(needs, key) or map_size(needs) < max, do: key, else: @more
+
     Map.update(needs, key, %{group => 1}, fn fields -> Map.update(fields, group, 1, &(&1 + 1)) end)
   end
 
@@ -594,7 +618,8 @@ defmodule HealProtocol.WireCheck do
   end
 
   # With shares, a total passed (which they keep from happening) is a fault
-  # of the innermost skippable message, like a share passed.
+  # of the innermost skippable message, like a share passed. The measuring
+  # walk has no totals.
   defp total(%{share: {_, _}}, why), do: {:local, why}
   defp total(_lim, why), do: {:error, why}
 

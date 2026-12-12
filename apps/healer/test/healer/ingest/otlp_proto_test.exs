@@ -275,6 +275,38 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
   end
 
+  test "one app's records far past the totals don't refuse the others either",
+       %{patient: p} do
+    # Past four times the item total (40,000), then the element total
+    # (400,000): empty records in several scopes, none past the per-record
+    # bound, around the other app's resource, in well under 4 MB.
+    tiny = %LogRecord{}
+    scopes = List.duplicate(%ScopeLogs{log_records: List.duplicate(tiny, 8_001)}, 3)
+    flood = %ResourceLogs{resource: resource(p <> "-flood"), scope_logs: scopes}
+
+    wide = %LogRecord{attributes: List.duplicate(%KeyValue{}, 100)}
+    scopes = List.duplicate(%ScopeLogs{log_records: List.duplicate(wide, 1_000)}, 3)
+    wide_flood = %ResourceLogs{resource: resource(p <> "-wide"), scope_logs: scopes}
+
+    for flood <- [flood, wide_flood] do
+      shared = %ExportLogsServiceRequest{
+        resource_logs: [flood | logs(p).resource_logs] ++ [flood]
+      }
+
+      body = ExportLogsServiceRequest.encode(shared)
+      assert byte_size(body) < 4_000_000
+
+      conn = proto("/v1/logs", :zlib.gzip(body), [{"content-encoding", "gzip"}])
+      assert conn.status == 200
+
+      assert %ExportLogsServiceResponse{partial_success: %{rejected_log_records: rejected}} =
+               ExportLogsServiceResponse.decode(conn.resp_body)
+
+      assert rejected > 0
+      assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
+    end
+  end
+
   test "one app's many resources share its own part of the totals, not the others'",
        %{patient: p} do
     # 5,000 resources of one record each (15,000 items) and the victim's
