@@ -782,3 +782,65 @@ func (l *lostAnswer) Apply(context.Context, remedy.Target) (remedy.Undo, error) 
 func (l *lostAnswer) Rollback(context.Context, remedy.Undo) error {
 	return fmt.Errorf("rollback: %w", apierrors.NewServerTimeout(appsv1.Resource("deployments"), "update", 1))
 }
+
+// capture_evidence's evidence goes with its result and is never kept as
+// undo data; its undo does nothing. quarantine_pod's result says which
+// labels it took off, the undo a person needs, since the healer never
+// undoes it.
+func TestEvidenceAndQuarantineThroughTheExecutor(t *testing.T) {
+	f := setup(t)
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7d9f", Namespace: "shop", UID: "rs-1"},
+		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "checkout"}}},
+	}
+	yes := true
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-1", Namespace: "shop", UID: "p-1",
+			Labels:          map[string]string{"app": "checkout", remedy.PatientLabel: "checkout"},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "checkout-7d9f", UID: "rs-1", Controller: &yes}}},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "checkout:v2"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Image: "checkout:v2", ImageID: "checkout@sha256:abc"}}},
+	}
+	cs := fake.NewClientset(rs, pod)
+	f.e.cfg.Remedies = remedy.Catalogue(cs, patients.Set{"checkout": {"shop"}})
+	with := func(name string) func(*healsv1.TreatmentStep) {
+		return func(s *healsv1.TreatmentStep) {
+			s.Remedy = name
+			s.Params, _ = structpb.NewStruct(map[string]any{"workload": "pod/checkout-1"})
+		}
+	}
+
+	r := f.send(t, with("capture_evidence"))
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("capture: %v", r)
+	}
+	pods := r.GetEvidence().GetFields()["pods"].GetListValue().GetValues()
+	if len(pods) != 1 {
+		t.Fatalf("evidence: %v", r.GetEvidence())
+	}
+	img := pods[0].GetStructValue().GetFields()["images"].GetListValue().GetValues()[0].GetStructValue().GetFields()
+	if img["image_id"].GetStringValue() != "checkout@sha256:abc" {
+		t.Fatalf("image digest: %v", img)
+	}
+	f.e.mu.Lock()
+	kept := f.e.undo[r.GetUndoRef()].undo
+	f.e.mu.Unlock()
+	if c, ok := kept.(remedy.Captured); !ok || c.Evidence != nil {
+		t.Fatalf("the undo store keeps %#v", kept)
+	}
+	undo := func(s *healsv1.TreatmentStep) {
+		s.Remedy, s.Action, s.UndoRef, s.StepIndex = "capture_evidence", healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000
+	}
+	if got := f.send(t, undo); got.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK {
+		t.Fatalf("undo of a capture: %v", got)
+	}
+
+	q := f.send(t, with("quarantine_pod"))
+	if q.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || !strings.Contains(q.GetDetail(), `{"app":"checkout"}`) || q.GetEvidence() != nil {
+		t.Fatalf("quarantine: %v", q)
+	}
+	got, _ := cs.CoreV1().Pods("shop").Get(context.Background(), "checkout-1", metav1.GetOptions{})
+	if _, has := got.Labels["app"]; has || got.Labels[remedy.QuarantineLabel] == "" {
+		t.Fatalf("labels after quarantine: %v", got.Labels)
+	}
+}

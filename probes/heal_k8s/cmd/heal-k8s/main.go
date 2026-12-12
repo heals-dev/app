@@ -130,6 +130,9 @@ func main() {
 		Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg,
 		Remedies: remedy.Descriptors(catalogue), Treat: exec.Handle,
 	}, ps)
+	// Every patient's link from the start: a patient's remedies must be
+	// there when its incident came only from ingest.
+	links.StartAll(watched)
 	// Each patient's pods and deployments in each namespace have a share of
 	// their cache, and so do each namespace's of unconfigured patients.
 	podCap := watch.NewPodCap(*maxPods, watch.Shares(watched, ps), ps.Allows, log)

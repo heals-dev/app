@@ -3,6 +3,8 @@ package link
 import (
 	"context"
 	"log/slog"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -16,8 +18,8 @@ import (
 // operator's certificate doesn't cover the patient. The link stops for good.
 var identityRefusals = map[string]bool{"not_authorized": true, "missing_patient": true}
 
-// Manager keeps one link per configured patient, started on the patient's
-// first symptom. The protocol gives each probe stream exactly one patient, and
+// Manager keeps one link per configured patient, started at once
+// (StartAll) or on the patient's first symptom. The protocol gives each probe stream exactly one patient, and
 // the healer drops signals for any other patient on that stream.
 //
 // Only patients in the configured set get a link, and only symptoms from one
@@ -265,6 +267,30 @@ func (m *Manager) expireWarnings(now time.Time) {
 		if !live {
 			delete(m.warned, ns)
 		}
+	}
+}
+
+// StartAll starts the link of every configured patient the healer hasn't
+// refused, so each patient's remedies are offered from the start: a
+// treatment of a patient can be bound to this operator when the signal came
+// from elsewhere (Falco, Hubble or Kyverno through HTTP ingest) and heal-k8s
+// has seen no symptom of it. Each link is still one patient's, with its own
+// buffer, budget and refusals. Only the patients with a namespace in
+// watched are started: a heal-k8s run with --namespace offers remedies for
+// the patients it watches, as its symptoms do.
+func (m *Manager) StartAll(watched []string) {
+	names := make([]string, 0, len(m.patients))
+	for p, nss := range m.patients {
+		for _, ns := range nss {
+			if slices.Contains(watched, ns) {
+				names = append(names, p)
+				break
+			}
+		}
+	}
+	sort.Strings(names)
+	for _, p := range names {
+		m.link(p)
 	}
 }
 

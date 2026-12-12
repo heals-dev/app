@@ -423,11 +423,19 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 		if err != nil {
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		} else {
+			// What a read-only remedy captured goes with the result; only
+			// an empty undo is kept, so the undo store never holds evidence.
+			if c, ok := undo.(remedy.Captured); ok {
+				res.Evidence, undo = c.Evidence, remedy.Captured{}
+			}
 			ref := newRef()
 			e.keep(ref, undoEntry{patient: patient, remedy: s.GetRemedy(), undo: undo})
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_APPLIED, ref
 			if n, ok := r.(remedy.Noted); ok {
 				res.Detail = n.AppliedNote()
+			}
+			if x, ok := undo.(remedy.Explained); ok {
+				res.Detail = cutDetail(x.Note(), maxNoteBytes)
 			}
 		}
 	}
@@ -528,14 +536,15 @@ func newRef() string {
 	return hex.EncodeToString(b)
 }
 
-// short is an error as a result detail: valid UTF-8 (proto3 refuses to
-// send anything else, and a result that can't be sent ends the session and
-// leaves the treatment interrupted) and at most 200 bytes, cut on a
-// character boundary.
-func short(err error) string {
-	s := strings.ToValidUTF8(fmt.Sprint(err), "\uFFFD")
-	if len(s) > 200 {
-		n := 200
+// maxNoteBytes bounds an Explained remedy's note: the healer keeps at most
+// 1,024 bytes of a detail.
+const maxNoteBytes = 1000
+
+// cutDetail is s as valid UTF-8, at most n bytes, cut on a character
+// boundary.
+func cutDetail(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) > n {
 		for n > 0 && !utf8.RuneStart(s[n]) {
 			n--
 		}
@@ -543,3 +552,9 @@ func short(err error) string {
 	}
 	return s
 }
+
+// short is an error as a result detail: valid UTF-8 (proto3 refuses to
+// send anything else, and a result that can't be sent ends the session and
+// leaves the treatment interrupted) and at most 200 bytes, cut on a
+// character boundary.
+func short(err error) string { return cutDetail(fmt.Sprint(err), 200) }

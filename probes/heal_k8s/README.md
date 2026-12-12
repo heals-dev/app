@@ -4,7 +4,8 @@ The heals probe for Kubernetes. It watches pods and deployments labelled
 `heals.dev/patient=<name>`, streams their symptoms to the healer (crash loops,
 OOM kills, start failures, readiness, stuck rollouts), and runs the remedies
 the healer signs: `rollback_rollout`, `scale`, `restart_rollout`, `set_flag`,
-`isolate_workload`.
+`isolate_workload`, and for security incidents `capture_evidence`,
+`quarantine_pod` and `deny_egress` (below).
 
 ```sh
 heal-k8s --healer healer.heals:7443 \
@@ -27,9 +28,14 @@ namespace can set `heals.dev/patient` to any value. So:
   once per patient and namespace every 10 minutes, for at most 16 patients a
   namespace: past that, only the namespace is named, as often, and the rest
   are counted.
-- A link to the healer opens only for a configured patient, on its first
-  symptom. A link the healer refuses for identity (`not_authorized`: the
-  operator's certificate doesn't cover the patient) stops for good.
+- A link to the healer opens only for a configured patient: at start, for
+  every patient with a namespace heal-k8s watches (all of `--patients`'
+  namespaces, or `--namespace`'s), so its remedies are offered when the
+  incident came from HTTP ingest alone (Falco, Hubble, Kyverno) and
+  heal-k8s has seen no symptom of it. Each link is still one patient's, with
+  its own buffer, signal budget and refusals. A link the healer refuses for
+  identity (`not_authorized`: the operator's certificate doesn't cover the
+  patient) stops for good.
 - A remedy looks for its target only in the patient's namespaces. A patient in
   more than one namespace must name one in the treatment's `namespace` param,
   and it must be one of the patient's.
@@ -229,6 +235,73 @@ inspection. In `assist` mode it waits for approval.
   accepts one either way. heal-k8s can't tell, so every isolation is refused
   until it runs with `--networkpolicy-enforced`.
 
+## Security response
+
+The healer treats an incident from a security source (`docs/23`) with
+approval only, and first captures evidence, then contains. heal-k8s offers
+the three remedies that needs. Each acts only on a pod or deployment
+labelled for the treatment's patient in one of its namespaces, read again
+by name and refused unless it has the same UID and label, like the others.
+
+- **`capture_evidence`** (level 0, read-only; its undo does nothing). Params
+  `workload` (`pod/<name>` or `deployment/<name>`), `namespace`. For the pod,
+  or a deployment's first 3 pods by name (the rest counted): its spec (8 KiB
+  of JSON), labels, node, phase and service account; every container's image
+  and image digest (`imageID`; init and ephemeral containers too, so a
+  `kubectl debug` shell shows), at most 16; the last 50 lines (at most 4 KiB)
+  of the log of up to 4 containers; and the NetworkPolicies of the namespace
+  that select it (8, each spec cut to 1 KiB, the rest counted). Every string
+  is valid UTF-8, cut on a character boundary; the whole is at most 96 KiB
+  of JSON, and pods past that are left out and counted. A log or list it
+  can't read is recorded with its error; it fails only when the target
+  can't be read. The evidence goes to the healer in the result
+  (`TreatmentResult.evidence`) and is never logged or kept here. The healer
+  puts this step first in every security treatment.
+- **`quarantine_pod`** (level 3, forward-only). Params `workload`
+  (`pod/<name>`), `namespace`. Takes a pod out of its Services and its
+  ReplicaSet while it keeps running for forensics: one JSON patch removes
+  the labels that the ReplicaSet's selector and every Service selecting the
+  pod select it by, adds `heals.dev/quarantined=<id>`, and records the
+  labels taken off, as JSON, in the annotation
+  `heals.dev/quarantined-labels`; it applies only to that pod (UID), still
+  labelled for the patient, with those label values. The Services drop it,
+  and the ReplicaSet lets it go and starts a replacement. The patient label
+  and every `heals.dev/` label stay. Refused: a pod being deleted or
+  quarantined already; one controlled by anything but a ReplicaSet (a
+  StatefulSet would make a pod of the same name, a DaemonSet or Job none),
+  or by a ReplicaSet that selects by match expressions; one nothing selects;
+  one selected by the patient label or a `heals.dev/` label; and a change
+  of labels that would take the pod out of a NetworkPolicy's hold (a
+  direction some policy governs now and none would after) or bring it under
+  a policy it isn't under now, since either could open it. Isolate the pod
+  itself first (`isolate_workload` or `deny_egress` with `pod/<name>`: they
+  select it by labels that stay). It is forward-only on purpose: putting
+  the labels back would return a pod that may be compromised to its Service,
+  and the ReplicaSet would adopt it and delete a surplus pod, perhaps the
+  one kept for forensics. The undo is written down instead, on the pod in
+  the same write and in the result's detail; the healer never runs it. To
+  return the pod, a person puts the labels back and removes
+  `heals.dev/quarantined`.
+- **`deny_egress`** (level 3, reversible). `isolate_workload` for egress
+  alone: a NetworkPolicy named `heals-deny-egress-<id>` whose only policy
+  type is Egress, so the workload's ingress is left as it is. DNS is kept
+  only with `dns: true` (resolving names is itself a way out); every
+  `--isolation-keep-egress` entry and the params' `allow_egress` rules
+  stay open; `allow_ingress` is refused. Another policy that allows the
+  workload's egress is named and refused (one that allows only its ingress
+  doesn't matter), and a workload already isolated or denied egress is
+  refused, either way round. Everything else is `isolate_workload`'s: what
+  it selects, its own policy only, its undo, `--networkpolicy-enforced`, and
+  new connections only. It is a plain Kubernetes NetworkPolicy, so it works
+  without Cilium, and Cilium enforces it too (a CiliumNetworkPolicy, with
+  egress to named domains, is not offered).
+
+RBAC (`deploy/rbac.yaml`): these need `pods` get and patch, `pods/log` get,
+`services` list and `networkpolicies` list, get, create and delete in the
+patient namespaces, and `replicasets` get (in `heal-k8s-watch`). Reading
+logs is reading whatever the patient's containers write, secrets included:
+grant it only where heal-k8s may act.
+
 ## Flags
 
 | Flag | Meaning |
@@ -240,7 +313,7 @@ inspection. In `assist` mode it waits for approval.
 | `--healer-id` | the identity the healer's certificate must carry as a URI SAN (default `spiffe://heals.dev/healer`) |
 | `--healer-key` | healer public keys to pin; without one, no treatment runs |
 | `--kill-switch` | refuse every treatment; signals still flow |
-| `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` refuses |
+| `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` and `deny_egress` refuse |
 | `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |

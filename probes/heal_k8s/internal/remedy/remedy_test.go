@@ -76,11 +76,12 @@ func TestCatalogueAndDescriptors(t *testing.T) {
 	var names []string
 	for _, d := range Descriptors(c) {
 		names = append(names, d.GetName())
-		if d.GetLevel() == 0 || d.GetDescription() == "" {
+		// Only the read-only capture is level 0.
+		if (d.GetLevel() == 0) != (d.GetName() == "capture_evidence") || d.GetDescription() == "" {
 			t.Errorf("%s: incomplete descriptor", d.GetName())
 		}
 	}
-	if strings.Join(names, ",") != "isolate_workload,restart_rollout,rollback_rollout,scale,set_flag" {
+	if strings.Join(names, ",") != "capture_evidence,deny_egress,isolate_workload,quarantine_pod,restart_rollout,rollback_rollout,scale,set_flag" {
 		t.Fatalf("catalogue: %v", names)
 	}
 }
