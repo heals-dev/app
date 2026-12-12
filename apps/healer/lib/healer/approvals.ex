@@ -24,9 +24,16 @@ defmodule Healer.Approvals do
       usual cooldown and budgets, starts again.
     * **Audited first.** Every answer and state change is written to the
       intent log before it takes effect.
-    * **Bounded.** At most `max_pending_per_patient` (20) and
-      `max_pending_total` (1000) pending requests; past that a treatment
-      that needs people is denied (`approval_queue_full`).
+    * **Bounded.** At most `max_pending_per_patient` (20),
+      `max_pending_per_principal` (200: requests for incidents one sender
+      opened, so a sender that reports for many patients can't fill the
+      queue for everyone; the healer's own contract breaches count per
+      patient only) and `max_pending_total` (1000) pending requests; past
+      that a treatment that needs people is denied (`approval_queue_full`).
+    * **Approvers who still may.** An approval counts only while its
+      approver is enabled, not revoked, and still holds the `approve` role
+      for the patient: one revoked, disabled or stripped of the role after
+      answering no longer counts toward the request.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -139,7 +146,9 @@ defmodule Healer.Approvals do
     reversible? = Enum.all?(t.steps, &(&1["reversibility"] != "forward_only"))
     {required, expiry_ms} = requirement(t.patient, t.level || 0, reversible?)
 
-    if full?(t.patient) do
+    principal = opener(incident)
+
+    if full?(t.patient, principal) do
       {:error, :full}
     else
       id = Ecto.UUID.generate()
@@ -164,6 +173,7 @@ defmodule Healer.Approvals do
           required: required,
           expires_at: expires_at,
           proposed_by: t.proposed_by,
+          principal: principal,
           view: view(t, fresh(incident), descriptors, reversible?, verdict)
         })
 
@@ -172,13 +182,39 @@ defmodule Healer.Approvals do
     end
   end
 
-  defp full?(patient) do
+  defp full?(patient, principal) do
     pending = from(r in Request, where: r.state == "pending")
     per_patient = Repo.aggregate(where(pending, [r], r.patient == ^patient), :count)
     total = Repo.aggregate(pending, :count)
 
-    per_patient >= cfg(:max_pending_per_patient, 20) or total >= cfg(:max_pending_total, 1_000)
+    per_principal =
+      if principal in [nil, Health.contract_sender()],
+        do: 0,
+        else: Repo.aggregate(where(pending, [r], r.principal == ^principal), :count)
+
+    per_patient >= cfg(:max_pending_per_patient, 20) or total >= cfg(:max_pending_total, 1_000) or
+      per_principal >= cfg(:max_pending_per_principal, 200)
   end
+
+  # The principal whose signal opened the incident (Healer.Triage registers
+  # each open incident with it), or, once closed, the first sender stored.
+  defp opener(%Incident{id: id, patient: patient, fingerprint: fp}) when is_binary(id) do
+    case Registry.lookup(Healer.IncidentRegistry, {patient, fp}) do
+      [{_pid, principal}] when is_binary(principal) ->
+        principal
+
+      _ ->
+        Repo.one(
+          from e in Healer.Incidents.SignalEvent,
+            where: e.incident_id == ^id,
+            order_by: e.received_at,
+            limit: 1,
+            select: e.sender
+        )
+    end
+  end
+
+  defp opener(_incident), do: nil
 
   # What a request shows (docs/18). Never signal data, process state or
   # message contents; every peer string capped.
@@ -282,7 +318,7 @@ defmodule Healer.Approvals do
       "reason" => r.reason,
       "steps_hash" => r.steps_hash,
       "required" => r.required,
-      "remaining" => max(r.required - length(approvals), 0),
+      "remaining" => max(r.required - length(counted(r, approvals)), 0),
       "decisions" =>
         Enum.map(decisions, fn d ->
           %{
@@ -363,13 +399,7 @@ defmodule Healer.Approvals do
 
   # With two or more approvals needed, at most required - 1 may be relayed.
   defp too_many_relayed?(r, %{decision: :approve, relayed: true}) when r.required >= 2 do
-    relayed =
-      Repo.aggregate(
-        from(d in Decision,
-          where: d.request_id == ^r.id and d.decision == "approve" and d.relayed
-        ),
-        :count
-      )
+    relayed = r |> approvals() |> Enum.count(& &1.relayed)
 
     relayed + 1 > r.required - 1
   end
@@ -379,14 +409,28 @@ defmodule Healer.Approvals do
   @doc false
   # Approvals still needed before this one.
   @spec remaining(Request.t()) :: non_neg_integer()
-  def remaining(r) do
-    got =
-      Repo.aggregate(
-        from(d in Decision, where: d.request_id == ^r.id and d.decision == "approve"),
-        :count
+  def remaining(r), do: max(r.required - length(approvals(r)), 0)
+
+  # The approvals that count now: their approvers still enabled, not
+  # revoked, and holding the approve role for the patient.
+  defp approvals(r) do
+    approvals =
+      Repo.all(
+        from d in Decision,
+          where: d.request_id == ^r.id and d.decision == "approve",
+          order_by: [d.at, d.id]
       )
 
-    max(r.required - got, 0)
+    counted(r, approvals)
+  end
+
+  defp counted(r, approvals) do
+    Enum.filter(approvals, fn d ->
+      case Approvers.unrevoked(d.approver_id) do
+        nil -> false
+        a -> Approvers.may?(a, :approve, r.patient)
+      end
+    end)
   end
 
   @doc false
@@ -404,8 +448,7 @@ defmodule Healer.Approvals do
   def record_final(%Request{} = r, answer) do
     log_and_insert(r, answer, "approval")
 
-    ids =
-      r |> decisions() |> Enum.filter(&(&1.decision == "approve")) |> Enum.map(& &1.approver_id)
+    ids = r |> approvals() |> Enum.map(& &1.approver_id)
 
     {:ok, _} =
       IntentLog.append(r.treatment_id, "approved", %{

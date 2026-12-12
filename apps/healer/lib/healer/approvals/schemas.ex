@@ -27,6 +27,8 @@ defmodule Healer.Approvals.Request do
     field :required, :integer
     field :expires_at, :utc_datetime_usec
     field :proposed_by, :string
+    # The principal whose signal opened the incident (the per-sender cap).
+    field :principal, :string
     field :view, :map
     field :reason, :string
     field :decided_at, :utc_datetime_usec

@@ -11,7 +11,7 @@ defmodule Healer.ApprovalsTest do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Request, Webhook}
   alias Healer.Healing
-  alias Healer.Healing.{IntentEntry, IntentLog, Treatment}
+  alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
   alias Healer.TestRemedies
 
   @moduletag :capture_log
@@ -138,6 +138,45 @@ defmodule Healer.ApprovalsTest do
                "decisions" => [%{"approver" => "alice"}, %{"approver" => "bob"}]
              } =
                Approvals.present(req(r))
+    end
+
+    test "an approval stops counting once its approver is revoked, disabled or loses the role",
+         %{patient: p} do
+      for id <- ~w(alice bob carol), do: approver!(id)
+
+      for {change, i} <-
+            Enum.with_index([
+              fn -> :ok = Approvers.revoke("alice", by: "test") end,
+              fn -> :ok = Approvers.disable("alice", by: "test") end,
+              fn ->
+                {:ok, _} = Approvers.save("alice", by: "test", name: "alice", roles: ["*=deny"])
+              end
+            ]) do
+        approver!("alice")
+        p = "#{p}-#{i}"
+        degraded(p)
+        {t, r} = waiting(p, TestRemedies.Purge)
+        assert r.required == 2
+        assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+        change.()
+        assert {:waiting, 1} = Healing.approve(t.id, by: "bob")
+        assert state(t) == "awaiting_approval"
+        assert %{"remaining" => 1} = Approvals.present(req(r))
+        assert :ok = Healing.approve(t.id, by: "carol")
+        assert req(r).state == "approved"
+        approved = Repo.get_by!(IntentEntry, treatment_id: t.id, event: "approved")
+        assert approved.data["approvers"] == ["bob", "carol"]
+      end
+    end
+
+    test "a denial's reason of up to 500 bytes is kept", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+      reason = String.duplicate("r", 480)
+      assert :ok = Healing.deny(t.id, by: "alice", reason: reason)
+      assert [%{reason: ^reason}] = Approvals.decisions(req(r))
+      assert state(t) == "denied"
     end
 
     test "level 4 needs two", %{patient: p} do
@@ -281,6 +320,24 @@ defmodule Healer.ApprovalsTest do
       put_approvals(max_pending_per_patient: 20, max_pending_total: 2)
       {t2, nil} = waiting(p <> "-b", TestRemedies.Risky, open: false)
       assert {:error, :full} = Approvals.ensure(t2)
+    end
+
+    test "requests are bounded per principal: one sender can't fill the queue", %{patient: p} do
+      put_approvals(max_pending_per_principal: 2)
+
+      open = fn patient, principal ->
+        {:ok, id} = Healer.Triage.ingest(signal(patient), principal)
+        {t, nil} = waiting(patient, TestRemedies.Risky, open: false)
+        Approvals.open(t, Healer.Incidents.get(id))
+      end
+
+      assert {:ok, %{principal: "probe:k8s"}} = open.("#{p}-1", "probe:k8s")
+      assert {:ok, _} = open.("#{p}-2", "probe:k8s")
+      assert {:error, :full} = open.("#{p}-3", "probe:k8s")
+      # Others still have room, and the healer's own breaches count per patient.
+      assert {:ok, _} = open.("#{p}-x", "probe:other")
+      sender = Health.contract_sender()
+      for i <- 4..6, do: assert({:ok, _} = open.("#{p}-#{i}", sender))
     end
 
     test "a waiting treatment without a request gets one: by sweep or on approval",
