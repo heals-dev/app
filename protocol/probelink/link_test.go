@@ -2,6 +2,7 @@ package probelink
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -252,5 +253,66 @@ func TestDefaults(t *testing.T) {
 	l := New(Config{Addr: "x", Patient: "p"})
 	if l.cfg.MaxBuffer != 1000 || l.cfg.FlushEvery != 500*time.Millisecond || l.cfg.MinBackoff != 500*time.Millisecond || l.cfg.MaxBackoff != 30*time.Second || l.cfg.Log == nil {
 		t.Errorf("defaults: %+v", l.cfg)
+	}
+}
+
+// Large signals can't make the buffer hold more than its byte bound: past it
+// the oldest are dropped and counted, as past the count bound.
+func TestBufferIsBoundedByBytes(t *testing.T) {
+	cfg := testConfig("127.0.0.1:1")
+	cfg.MaxBufferBytes = 200 << 10
+	l := New(cfg)
+	big := func(id string) *healsv1.Signal {
+		s := sig(id)
+		s.Subject = strings.Repeat("x", 60<<10)
+		return s
+	}
+	for i := range 100 {
+		l.Enqueue(big(fmt.Sprint(i)))
+	}
+	s := l.Stats()
+	if s.Buffered != 3 || s.Dropped != 97 {
+		t.Fatalf("stats: %+v", s)
+	}
+	if l.bufBytes > cfg.MaxBufferBytes {
+		t.Errorf("buffered %d bytes, bound %d", l.bufBytes, cfg.MaxBufferBytes)
+	}
+
+	batch, dropped := l.take(1)
+	if len(batch) != 1 || batch[0].GetId() != "97" || dropped != 97 {
+		t.Fatalf("take: %d signals, first %q, dropped %d", len(batch), batch[0].GetId(), dropped)
+	}
+	l.putBack(batch, dropped)
+	l.Enqueue(big("100"))
+	if s := l.Stats(); s.Buffered != 3 || s.Dropped != 98 || l.bufBytes > cfg.MaxBufferBytes {
+		t.Errorf("after putBack: %+v, %d bytes", s, l.bufBytes)
+	}
+	for len(l.buf) > 0 {
+		l.take(10)
+	}
+	if l.bufBytes != 0 {
+		t.Errorf("empty buffer counts %d bytes", l.bufBytes)
+	}
+}
+
+// Unacknowledged batches are bounded by bytes too.
+func TestPendingIsBoundedByBytes(t *testing.T) {
+	cfg := testConfig("127.0.0.1:1")
+	cfg.MaxPendingBytes = 200 << 10
+	l := New(cfg)
+	l.acks = true
+	for i := range 10 {
+		s := sig(fmt.Sprint(i))
+		s.Subject = strings.Repeat("x", 60<<10)
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{s}})
+	}
+	if len(l.pending) != 3 || l.pendBytes > cfg.MaxPendingBytes || l.dropped != 7 {
+		t.Fatalf("pending %d batches, %d bytes, dropped %d", len(l.pending), l.pendBytes, l.dropped)
+	}
+	for id := range l.pending {
+		l.ack(&healsv1.BatchAck{BatchId: id})
+	}
+	if l.pendBytes != 0 {
+		t.Errorf("no batch pending, %d bytes counted", l.pendBytes)
 	}
 }
