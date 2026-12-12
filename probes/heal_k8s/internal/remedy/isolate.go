@@ -405,12 +405,23 @@ func (r *IsolateWorkload) nothingElseOpens(ctx context.Context, ns, workload str
 // carry more (an earlier pod isolation's heals.dev/isolation,
 // pod-template-hash, labels an admission webhook adds). At most maxPods are
 // listed; more is refused.
+//
+// The pods are listed with the deployment's own selector, not the narrowed
+// one (sel), so pods the policy would not select are seen too: a pod of an
+// older revision, left by an unfinished rollout, may predate the patient
+// label or use the host network. Either kind keeps its network while the
+// deployment would be reported isolated, so a pod that hasn't finished and
+// is either is refused.
 func (r *IsolateWorkload) podLabels(ctx context.Context, d *appsv1.Deployment, sel *metav1.LabelSelector) ([]labels.Set, error) {
-	selector, err := metav1.LabelSelectorAsSelector(sel)
+	own, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
 	if err != nil {
 		return nil, fmt.Errorf("deployment %s/%s: %w", d.Namespace, d.Name, err)
 	}
-	list, err := r.cs.CoreV1().Pods(d.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String(), Limit: maxPods})
+	narrowed, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return nil, fmt.Errorf("deployment %s/%s: %w", d.Namespace, d.Name, err)
+	}
+	list, err := r.cs.CoreV1().Pods(d.Namespace).List(ctx, metav1.ListOptions{LabelSelector: own.String(), Limit: maxPods})
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +430,15 @@ func (r *IsolateWorkload) podLabels(ctx context.Context, d *appsv1.Deployment, s
 	}
 	out := []labels.Set{labels.Set(d.Spec.Template.Labels)}
 	for _, p := range list.Items {
-		out = append(out, labels.Set(p.Labels))
+		finished := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+		switch {
+		case !finished && p.Spec.HostNetwork:
+			return nil, fmt.Errorf("deployment %s/%s: pod %s uses the host network, which a NetworkPolicy doesn't isolate", d.Namespace, d.Name, p.Name)
+		case !finished && !narrowed.Matches(labels.Set(p.Labels)):
+			return nil, fmt.Errorf("deployment %s/%s: pod %s isn't labelled %s=%s, so the policy would not select it", d.Namespace, d.Name, p.Name, PatientLabel, d.Spec.Template.Labels[PatientLabel])
+		case narrowed.Matches(labels.Set(p.Labels)):
+			out = append(out, labels.Set(p.Labels))
+		}
 	}
 	return out, nil
 }
