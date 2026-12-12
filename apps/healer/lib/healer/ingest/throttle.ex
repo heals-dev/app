@@ -112,7 +112,7 @@ defmodule Healer.Ingest.Throttle do
   was not evicted since), read without a call.
   """
   @spec known?(term(), class()) :: boolean()
-  def known?(key, class \\ :principal) when class in @classes,
+  def known?(key, class) when class in @classes,
     do: :ets.member(table(class), key)
 
   @doc """

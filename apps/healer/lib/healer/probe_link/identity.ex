@@ -18,7 +18,7 @@ defmodule Healer.ProbeLink.Identity do
   stops the healer from starting, so a typo can't quietly revoke nothing;
   so does a SPIFFE URI that names no identity this healer accepts (another
   trust domain, or a path other than `/patient/<name>` or `/probe/<id>`:
-  `unmatchable_deny_ids/1`), which no certificate's identity could match.
+  `unmatchable_deny_ids/2`), which no certificate's identity could match.
 
   A certificate past its notAfter is `:expired` and may report for no one
   either. The TLS handshake checks expiry only when a connection opens, and
@@ -179,7 +179,7 @@ defmodule Healer.ProbeLink.Identity do
   domain>/patient/<name>` or `/probe/<id>`.
   """
   @spec unmatchable_deny_ids([String.t()], String.t()) :: [String.t()]
-  def unmatchable_deny_ids(ids, domain \\ trust_domain()),
+  def unmatchable_deny_ids(ids, domain),
     do: Enum.reject(ids, &parse(&1, domain))
 
   defp entries(list),

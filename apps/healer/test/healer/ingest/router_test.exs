@@ -407,6 +407,31 @@ defmodule Healer.Ingest.RouterTest do
              "ingest: Alertmanager from ingest:lone: notification refused (400): JSON nested deeper than 32"
   end
 
+  test "an Alertmanager notification that isn't JSON, or whose alerts name no patient besides one, is refused and logged",
+       %{patient: p} do
+    t = String.duplicate("m", 40)
+    with_ingest(tokens: [%{id: "many", token: t, patients: :any}])
+
+    # An alert without heals_patient is another patient's than p's.
+    unlabelled = Map.update!(alert(p), "labels", &Map.delete(&1, "heals_patient"))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        conn = post_json("/ingest/alertmanager", %{"alerts" => [unlabelled, alert(p)]}, bearer(t))
+        assert conn.status == 400
+
+        conn =
+          conn(:post, "/ingest/alertmanager", "{not json")
+          |> put_req_header("content-type", "application/json")
+          |> put_req_header("authorization", "Bearer " <> t)
+
+        assert {400, _, _} = sent_resp(catch_error_conn(conn))
+      end)
+
+    assert log =~ "ingest: Alertmanager from ingest:many: notification refused (400): an"
+    assert log =~ ~r/ingest: Alertmanager from ingest:many: notification refused \(400\): (?!an )/
+  end
+
   defp nest(0), do: "x"
   defp nest(n), do: %{"a" => nest(n - 1)}
 
