@@ -19,7 +19,7 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `protocol/` | The language-neutral probe protocol: `.proto` schema, generated Go code, shared conformance vectors. |
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). Its probe streams signals to a local healer in dev. |
 | `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals, only in the namespaces `--patients` gives each patient. |
-| `apps/heals_cli` | `heals`, the operator's CLI for approvals (an escript on OTP only: `mix escript.build`). |
+| `apps/heals_cli` | `heals`, the operator's CLI for approvals (an escript on OTP only: `mix escript.build`). It shows characters that print as nothing (format, bidi and zero-width characters, odd spaces) as `<U+XXXX>`. |
 | `examples/polyglot-shop` | The polyglot playground: checkout (Go), payments (Python), notifications (Rust) and orders (patient zero) on kind, healed live (`tools/dev/playground.sh`). |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 
@@ -94,7 +94,8 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   so each token reports only for its own patients. Off loopback, ingest needs
   TLS and a token; an empty token is refused. Ingest can't send the probe
   kinds `crash` and `supervisor_gave_up` unless allowed (`allow_probe_kinds`,
-  or a token's `probe_kinds: true`), and a request carries at most 500 signals.
+  or a token's `probe_kinds: true`), and a request carries at most 500 signals
+  the token may send, shared evenly between the request's patients.
 - Each token is one sender (principal): the short form is `ingest:token`; a
   `tokens:` entry is `ingest:<id>` with its `id:` (`[a-z0-9._-]`, at most 32),
   else `ingest:` and the first 12 hex digits of the token's SHA-256. Its place
@@ -107,7 +108,12 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   (`max_inflated_bytes`), JSON nests at most 32 deep and holds at most 100,000
   values, and an OTLP protobuf holds at most 10,000 resources, scopes and
   records, counted on the wire, and repeats no singular message field (such
-  as a resource or an attribute value) within one message.
+  as a resource or an attribute value) within one message. An OTLP protobuf
+  resource, scope or record that nests too deep or holds over 10,000
+  elements of its own is left out and counted as rejected in the
+  partial-success answer; the rest of the export is kept. OTLP JSON that
+  nests too deep is still refused whole. A refused or trimmed export is
+  logged with its sender.
 
 Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
 exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
@@ -151,7 +157,8 @@ batches carry at most 1 MiB. Only the Go link, which heal-k8s uses, also
 bounds the bytes it holds: its buffer to 4 MiB and its unacknowledged batches
 to 8 MiB, dropping and counting the oldest. A message from the healer may be
 at most 4 MiB; the kill switch never waits for a running step and is read
-again right before a remedy runs. A plaintext healer name must resolve only
+again right before a remedy runs, after the remedy's own last validation,
+together with whether the step's session is still live. A plaintext healer name must resolve only
 to loopback addresses, and the probe dials that address. The healer takes at
 most `signals_per_second` (200) signals from one sender, in bursts up to
 `signals_burst` (1000), across all its sessions, so reconnecting doesn't
@@ -161,9 +168,17 @@ signals, one patient's take at most `patient_signals_per_second` (50, bursts
 of `patient_signals_burst`, 250), so one patient's pods can't use up what the
 others need. Signals over a bucket are rejected in the `BatchAck`, which asks
 the probe to send the batch again later (signals already stored are ignored
-by id). A sender may have at most `max_sessions_per_sender`
-(1000) sessions open, for all its patients together; a `Hello` past that is
-refused (`too_many_sessions`). A `Hello` may carry at most 64 remedies of
+by id). A multi-patient probe's certificate may have at most
+`max_sessions_per_sender` (1000) sessions open, for all its patients together,
+and any other certificate at most `max_sessions_per_patient` (128); a `Hello`
+past that is refused (`too_many_sessions`). A probe-link message is at most
+1.25 MiB, and one must finish arriving within `message_timeout_ms` (5 s): a
+stream that stalls mid-message is closed (`deadline_exceeded`). A TLS
+handshake must end within `handshake_timeout_ms` (3 s), one address (an
+IPv6 /64) may have at most `max_handshakes_per_address` (128) unfinished at
+once, and a certificate's connections past `max_connections_per_peer` are
+closed, newest first, once they are `handshake_proof_ms` old. A stream the
+healer refuses still takes a token of the sender's stream-open rate. A `Hello` may carry at most 64 remedies of
 16 KiB each, 64 queries, names of 255 bytes, and 64 KiB of remedies and
 names in all (`hello_too_large`). The `Hello` data one sender's sessions keep
 together is at most `max_hello_bytes_per_sender` (16 MiB); a `Hello` past that
@@ -178,7 +193,13 @@ within `late_result_ms` (60 s) is undone, and with no answer the treatment
 ends `interrupted` and the patient is frozen for that executor. The freeze,
 the treatment budget and the proposal cap count one executor's treatments of
 the patient (`patient`, `probe`, or one probe's principal): a patient's own
-app can't use them up for heal-k8s, or heal-k8s for the app. The BEAM probe and heal-k8s
+app can't use them up for heal-k8s, or heal-k8s for the app. So do the
+flapping budget of a problem (`per_fingerprint`), an incident's cooldown
+and the pending approval requests of a patient (`:approvals`
+`max_pending_per_patient`). The gate's verdict counts only the readings of
+the treatment's runbook senders and executor, as verification does: a
+sender the runbook leaves out can't make the patient look degraded, nor
+healthy. The BEAM probe and heal-k8s
 send no answer for a step whose outcome they don't know (it overran their
 deadline, or a Kubernetes call timed out), so it ends this way too, never
 as a failure that would be recorded as rolled back.
@@ -201,14 +222,30 @@ isn't a loopback name. After ten failed tokens in a minute from one address,
 further wrong tokens from it get `429` for the rest of that minute; a valid
 token still gets through. Each sender (a token, or tokenless loopback ingest) has its own
 rate: 50 requests and 200 signals a second, with bursts of 200 and 2000
-(`:http_ingest` `rate_limit`). Signals over it are rejected; a request with
-nothing but such signals, or over the request rate, gets `429` with
+(`:http_ingest` `rate_limit`). A sender allowed for several patients (a
+shared collector's token) also has a share for each patient,
+`patient_signals_per_second` 50 with bursts of 500, so one app behind it
+can't use up what the others need. Signals over it are rejected; a request
+with nothing but such signals, or over the request rate, gets `429` with
 `Retry-After`.
+
+Both HTTP listeners (ingest and the approvals API) count connections per
+remote address (an IPv6 /64) as they accept them, before TLS:
+`max_connections_per_address` 128 for ingest and 32 for the API; one past
+it is closed. A request (headers and body) must be in within
+`request_timeout_ms` (60 s ingest, 30 s API) of the connection or of the
+previous answer, a connection serves at most `max_requests_per_connection`
+(100), and HTTP/2 isn't served. An answer sent before the body was read
+(401, 403, 404, 413, 415, 429) closes the connection, so a refused body is
+never read. Behind a local proxy every client shares one address's
+connections.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated (spaces around
 entries are ignored; an entry that isn't a `spiffe://` URI or hex stops the
-healer from starting). A patient has
+healer from starting). A denied certificate fails the TLS handshake, and the
+connections it already has close once a stream on them finds it denied or
+expired. A patient has
 at most 100 incidents open, one sender (an ingest token, or a multi-patient
 probe's certificate) at most 500, and
 all patients together at most 5000 (`:triage` `max_open_per_patient`,
@@ -229,7 +266,11 @@ at most 1,000,000 per sender for all its patients (`max_rows_per_sender`). A
 closed incident that no treatment refers to is deleted `max_age_days` after it
 closed. Treatments, treated incidents, reports and the intent log are never
 pruned; an incident that had no treatment gets a report only within
-`:learning` `untreated_reports_per_hour` (100, all patients together).
+`:learning` `untreated_reports_per_hour` (100 for each patient) and
+`untreated_reports_per_hour_total` (1000, all patients together). A report
+an operator asks for (`mix healer.learning report`) is outside that budget,
+and on start the healer writes every treated incident's missing report
+before any untreated one's.
 
 Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
 which kind of probe runs their treatment, by its certificate, not by the
@@ -239,7 +280,10 @@ or one probe's principal, `"probe:<id>"`. A treatment binds only to a session
 of that kind. A runbook matches only an incident with a signal in the health
 window from its `senders:` (`:patient`, `:probe`, `:ingest` or exact
 principals; default `[executor]`), so a patient's own app can't make heal-k8s
-roll back its deployment by reporting a crash for `deployment/<name>`. A
+roll back its deployment by reporting a crash for `deployment/<name>`. The
+incident must hold a signal from one of them, and a symptom's namespace
+(`namespace:`, `{{namespace}}`) is that of their newest signal, however many
+signals other senders add to the incident. A
 runbook that drives an infrastructure remedy names the exact operator
 principal as executor and sender: the shipped
 `checkout/crash_loop_after_deploy` runbook is `executor: "probe:k8s"`,
@@ -250,14 +294,28 @@ certificate names another id, change both to its `probe:<id>`. On a plaintext
 loopback link a probe proves nothing and counts as any kind or principal for
 its patient (principal `loopback:<patient>`), so the local kind demo works.
 
+A treatment that applied a containment step (`:healing`
+`containment_remedies`, default `isolate_workload`) is kept whatever the
+verdict after the settle window, with a `contained` entry and the verdict: a
+workload cut off because it may be compromised, or its siblings, crashing is
+no reason to let it out again. A person lifts it (heal-k8s: delete its
+`heals-isolate-<id>` NetworkPolicy). A final approval the gate refuses is
+written to the intent log once per request, approver and reason, and a
+report reads approvals and the verdict from their own entries, however many
+others the treatment has.
+
 Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
 `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384
-chain), and `HEALS_DB_CA` for a database that isn't on loopback. The intent
+chain), and `HEALS_DB_CA` for a database that isn't on loopback. The check
+reads `DATABASE_URL` as Ecto does, query included, so `?ssl=false` or
+`?hostname=` can't get around it. The intent
 log is append-only in the database too; keep its head (logged on every append
 as `intent log head seq=... hash=...`) somewhere outside Postgres and check it
 with `Healer.Healing.IntentLog.verify(anchor: ...)`. Entries from before the key
 (`alg: "sha384"`) verify only up to `:intent_log, legacy_unkeyed_until:`
-(default 0), so a chain rewritten without the key never verifies.
+(default 0), so a chain rewritten without the key never verifies. A signing
+key file that isn't JSON is reported by its error's position
+(`{:invalid_json, position}`), never with its contents.
 
 Ask a running app what's going on (read-only):
 
@@ -267,7 +325,12 @@ tools/dev/ask.sh                  # starts the healer; run patient zero alongsid
 
 It answers `vm`, `top_processes` (by memory, mailbox or reductions),
 `process_info` and `supervision_tree`: counters and names only, never process
-state or messages.
+state or messages. A `supervision_tree` answer holds at most 100 children a
+supervisor and 1000 in all, ids cut to 200 characters, and says
+`"truncated": true` when it left some out. `restart_child` refuses a
+supervisor whose children have no ids (DynamicSupervisor, Task.Supervisor,
+`:simple_one_for_one`) and the child `:undefined`, before it asks the
+supervisor anything (`{:dynamic_children, sup}`).
 
 Learning down the ladder (`Healer.Learning`; `heals-dev/docs`: `19-learning.md`):
 

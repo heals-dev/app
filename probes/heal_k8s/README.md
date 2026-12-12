@@ -135,7 +135,12 @@ inspection. In `assist` mode it waits for approval.
   `heals.dev/patient=<patient>`; its pod template must carry that label. For
   `pod/<name>`: the pod gets `heals.dev/isolation=<id>` and the policy
   selects that and the patient label. Host-network pods are refused: a
-  NetworkPolicy doesn't apply to them.
+  NetworkPolicy doesn't apply to them. A deployment's isolation is also
+  refused while any of its pods that hasn't finished (listed with the
+  deployment's own selector, older revisions of an unfinished rollout
+  included) uses the host network or lacks `heals.dev/patient=<patient>`:
+  the policy couldn't reach that pod, so the workload would be reported
+  isolated while it isn't.
 - **What stays open.** Nothing, except DNS to kube-dns in kube-system (unless
   `dns: false`), each `--isolation-keep-egress` entry (such as the healer's
   address, so the patient's own probe keeps reporting), and the params' allow
@@ -149,7 +154,8 @@ inspection. In `assist` mode it waits for approval.
   before the create) heal-k8s lists the namespace's NetworkPolicies (at most
   500; more is refused) and refuses the isolation, naming them, if any of
   them selects the target's pods (for a deployment, its pod template's
-  labels and those of its running pods, at most 500; more is refused) and
+  labels and those of every pod its selector matches, at most 500; more is
+  refused) and
   has an allow rule. Remove or narrow those policies first. A policy that
   only denies is no obstacle, but a direction it closes stays closed: the
   isolation then adds no allow rule there (no DNS, kept egress or params
