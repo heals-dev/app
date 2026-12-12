@@ -32,7 +32,7 @@ Erlang and Elixir versions are pinned in `.tool-versions`. With [mise](https://m
 
 ```sh
 mise install
-docker compose -f tools/dev/compose.yml up -d   # Postgres for the healer
+(source tools/dev/env.sh && dev_db_up)   # Postgres for the healer (random password, tools/dev/keys)
 tools/ci.sh                  # format, compile, credo and tests for every project
 tools/dev/patient_zero.sh    # patient_zero in IEx, with background traffic
 ```
