@@ -205,8 +205,9 @@ config :healer, :triage,
   max_open_per_principal: 500,
   # A signal's stored data (Healer.Triage.normalize): at most this many entries
   # in any one map or list, values in all, and bytes of JSON. The excess is
-  # dropped (map keys in sorted order) and counted under "_truncated".
-  data_max_entries: 64,
+  # dropped (map keys in sorted order) and counted under "_truncated". 65
+  # entries keep every bucket of a histogram with the most bounds (64).
+  data_max_entries: 65,
   data_max_elements: 512,
   data_max_bytes: 16_384,
   # The probe link's Welcome announces at most the sender's signal burst

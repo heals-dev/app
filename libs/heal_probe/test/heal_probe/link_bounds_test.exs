@@ -498,7 +498,7 @@ defmodule HealProbe.LinkBoundsTest do
 
       assert clean.source == :"Elixir.Mod"
       assert String.length(clean.data.reason) == 1_000
-      assert map_size(clean.data.wide) == 64
+      assert map_size(clean.data.wide) == 65
       assert depth(clean.data.deep) <= 8
     end
 
