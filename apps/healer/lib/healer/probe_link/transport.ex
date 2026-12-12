@@ -28,11 +28,18 @@ defmodule Healer.ProbeLink.Transport do
   certificates have limits of their own, `Healer.ProbeLink.Connections`,
   checked here once the handshake is done).
 
+  Before any of that, a new connection takes its tokens from the rate of
+  new handshakes (`Healer.HandshakeRate`: from one address, as
+  `max_handshakes_per_address` counts it, and in all); past either it is
+  closed before its handshake starts, and no other handshake is ended for
+  it.
+
   Every other function is `:ranch_ssl`'s.
   """
 
   import Bitwise, only: [>>>: 2, <<<: 2, &&&: 2, |||: 2]
 
+  alias Healer.HandshakeRate
   alias Healer.ProbeLink.Connections
 
   @registry Healer.HandshakeRegistry
@@ -50,16 +57,25 @@ defmodule Healer.ProbeLink.Transport do
 
   @doc false
   def handshake(socket, opts, timeout) do
-    keys =
+    peer =
       case :ranch_ssl.peername(socket) do
-        {:ok, {ip, _port}} -> admit(ip)
-        _ -> []
+        {:ok, {ip, _port}} -> ip
+        _ -> nil
       end
 
-    result = :ranch_ssl.handshake(socket, opts, timeout)
-    Enum.each(keys, &Registry.unregister(@registry, &1))
-    finished(result)
+    if HandshakeRate.take(:probe_link, peer && address(peer, ipv6_prefix())) do
+      keys = if peer, do: admit(peer), else: []
+      result = :ranch_ssl.handshake(socket, opts, timeout)
+      Enum.each(keys, &Registry.unregister(@registry, &1))
+      finished(result)
+    else
+      # Ranch closes the socket (`close/1`) and ends the process quietly.
+      {:error, :too_many_handshakes}
+    end
   end
+
+  defp ipv6_prefix,
+    do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :handshake_ipv6_prefix, 64)
 
   # The client has proved its key: its certificate's share is checked now.
   # Past it, Ranch closes the connection.

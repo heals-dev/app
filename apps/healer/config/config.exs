@@ -117,6 +117,16 @@ config :healer, :probe_link,
   handshake_ipv6_prefix: 64,
   max_handshakes_per_ipv6_prefix: [{56, 256}, {48, 512}],
   max_handshakes: nil,
+  # New TLS handshakes, before any of that: a token bucket per address
+  # (counted as max_handshakes_per_address counts it) and one for the
+  # endpoint (Healer.HandshakeRate); a connection past either is closed
+  # before its handshake starts. The bursts let a thousand probes behind
+  # one SNAT address, and a quarter of max_connections in all, reconnect at
+  # once after a healer restart.
+  handshakes_per_second_per_address: 50,
+  handshakes_burst_per_address: 1_000,
+  handshakes_per_second: 500,
+  handshakes_burst: 4_096,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a
