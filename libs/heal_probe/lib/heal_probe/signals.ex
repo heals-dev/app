@@ -8,7 +8,15 @@ defmodule HealProbe.Signals do
   | `{:supervisor, :child_terminated}` | `:crash`, source = the child id, subject = the supervisor; not for a temporary child shut down or killed on purpose |
   | `{:supervisor, :shutdown}`, reason `:reached_max_restart_intensity` | `:supervisor_gave_up`, source = the supervisor, severity `:critical` |
 
-  Everything else is ignored. A child id or supervisor name may be text from
+  Everything else is ignored. A name is an atom's text (`"Elixir.MyApp.Worker"`,
+  `"worker"`); text (a binary child id, a binary `:global` or `:via` name) in
+  double quotes (`"\"room-7\""`), so text can never give a module-named
+  component's source; any other term as `inspect/1` writes it, with every
+  pid, ref and port in it as `:unnamed`. An unnamed supervisor (`{pid,
+  Module}` in OTP's reports) is named by its module; a bare pid, `nil` and
+  `:undefined` (dynamic children) are `"unnamed"`.
+
+  A child id or supervisor name may be text from
   the app's users: its control characters become U+FFFD and it is cut to 200
   bytes, so it always makes a signal (`HealCore.Signal` refuses 0x1F). A
   report that still makes no signal is counted as dropped
@@ -24,6 +32,10 @@ defmodule HealProbe.Signals do
   alias HealProbe.Clean
 
   @max_name 200
+  # Of a term that is neither an atom nor text: the items of a collection
+  # and the levels shown.
+  @limit 5
+  @max_depth 20
   @controls ~r/[\x00-\x1f\x7f]/
 
   @doc "A signal for `event`, or `:ignore`."
@@ -107,28 +119,71 @@ defmodule HealProbe.Signals do
       {:local, name} -> name
       {:global, name} -> name
       {:via, _, name} -> name
+      # An unnamed supervisor reports itself as {pid, Module}: its module is
+      # the stable part.
+      {pid, module} when is_pid(pid) and is_atom(module) -> module
       other -> other
     end
   end
 
-  # A stable name for fingerprints. Pids and refs change on every restart, so
-  # they never become part of a name.
+  # A stable name for fingerprints. Pids, refs and ports change on every
+  # restart, so they never become part of a name: alone they are "unnamed",
+  # inside another term they become :unnamed.
+  #
+  # A name is the atom's text ("Elixir.MyApp.Worker", "worker"), and text
+  # (a binary id or :global/:via name, which may come from the app's users)
+  # is always in double quotes ("\"room-7\""), so no text can name an atom:
+  # an atom whose own text starts with a double quote is written as
+  # inspect/1 writes it (:"\"x"). Any other term is written as inspect/1
+  # writes it ("{:worker, 7}"), never starting with a double quote either.
   # Dynamic children all have the id :undefined.
   defp name(:undefined), do: "unnamed"
-  defp name(atom) when is_atom(atom) and not is_nil(atom), do: atom |> Atom.to_string() |> text()
-  defp name(binary) when is_binary(binary) and binary != "", do: text(binary)
-  defp name(other) when is_pid(other) or is_reference(other) or is_nil(other), do: "unnamed"
-  defp name(other), do: other |> inspect(limit: 5) |> Clean.text(100)
+  defp name(nil), do: "unnamed"
+
+  defp name(atom) when is_atom(atom) do
+    case Atom.to_string(atom) do
+      "\"" <> _ -> atom |> inspect() |> text()
+      string -> text(string)
+    end
+  end
+
+  defp name(binary) when is_binary(binary), do: "\"" <> text(binary, @max_name - 2) <> "\""
+  defp name(other) when is_pid(other) or is_reference(other) or is_port(other), do: "unnamed"
+
+  defp name(other),
+    do: other |> scrub(@max_depth) |> inspect(limit: @limit, structs: false) |> Clean.text(100)
+
+  # Pids, refs and ports anywhere in a term become :unnamed. Only what
+  # inspect/1 shows is walked: @limit + 1 items of a collection (so it still
+  # ends in "..." when there were more) and @max_depth levels.
+  defp scrub(_term, 0), do: :etc
+  defp scrub(t, _) when is_pid(t) or is_reference(t) or is_port(t), do: :unnamed
+
+  defp scrub(t, d) when is_tuple(t),
+    do: t |> Tuple.to_list() |> scrub_list(d - 1, @limit + 1) |> List.to_tuple()
+
+  defp scrub(t, d) when is_list(t), do: scrub_list(t, d - 1, @limit + 1)
+
+  defp scrub(t, d) when is_map(t),
+    do: t |> Enum.take(@limit + 1) |> Map.new(fn {k, v} -> {scrub(k, d - 1), scrub(v, d - 1)} end)
+
+  defp scrub(t, _), do: t
+
+  defp scrub_list([], _d, _n), do: []
+  defp scrub_list(_rest, _d, 0), do: []
+  defp scrub_list([h | t], d, n), do: [scrub(h, d) | scrub_list(t, d, n - 1)]
+  # The tail of an improper list.
+  defp scrub_list(tail, d, _n), do: scrub(tail, d)
 
   # A child id or supervisor name can be text from the app's users. Control
   # characters (0x1F, the fingerprint's separator, which HealCore.Signal
   # refuses, among them) become U+FFFD, so such a name still makes a signal;
   # and a name is at most @max_name bytes.
-  defp text(name) do
+  defp text(name, max \\ @max_name) do
     name
-    |> Clean.text(@max_name)
+    |> Clean.text(max)
     |> String.replace(@controls, "\uFFFD")
-    |> Clean.text(@max_name)
+    |> Clean.text(max)
   end
 
   # Only the type of a reason (`HealProbe.Clean.reason_type/1`).

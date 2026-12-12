@@ -280,6 +280,103 @@ defmodule HealProbe.CollectorTest do
     end
   end
 
+  describe "per group (kind and subject: a supervisor, a telemetry rule)" do
+    defp crash(source, subject) do
+      {:ok, s} = HealCore.Signal.new(patient: "p", kind: :crash, source: source, subject: subject)
+      s
+    end
+
+    defp sources_sink do
+      test = self()
+
+      fn s, d ->
+        send(test, {:batch, Enum.map(s, &{&1.source, &1.subject}), d})
+        :ok
+      end
+    end
+
+    test "a supervisor adds at most group_limit fingerprints; the rest fold under one source" do
+      start(sources_sink(),
+        max_buffer: 100,
+        batch_size: 100,
+        fingerprint_limit: 2,
+        group_limit: 3
+      )
+
+      for i <- 1..10, do: Collector.push(crash(~s("user-#{i}"), "Elixir.Rooms"))
+      Collector.push(crash("Elixir.Billing.Worker", "Elixir.Billing"))
+      :ok = Collector.flush()
+
+      assert_receive {:batch, batch, 5}
+
+      assert batch == [
+               {~s("user-1"), "Elixir.Rooms"},
+               {~s("user-2"), "Elixir.Rooms"},
+               {~s("user-3"), "Elixir.Rooms"},
+               {"heals.folded", "Elixir.Rooms"},
+               {"heals.folded", "Elixir.Rooms"},
+               {"Elixir.Billing.Worker", "Elixir.Billing"}
+             ]
+    end
+
+    test "at most max_groups groups count; past that, a new one folds with no subject" do
+      start(sources_sink(), max_buffer: 100, batch_size: 100, max_groups: 2)
+
+      for i <- 1..4, do: Collector.push(crash("w", ~s("room-#{i}")))
+      Collector.push(crash("w", ~s("room-1")))
+      :ok = Collector.flush()
+
+      assert_receive {:batch, batch, 0}
+
+      assert batch == [
+               {"w", ~s("room-1")},
+               {"w", ~s("room-2")},
+               {"heals.folded", nil},
+               {"heals.folded", nil},
+               {"w", ~s("room-1")}
+             ]
+    end
+
+    test "the group limit starts again in the next group window" do
+      start(sources_sink(), max_buffer: 100, batch_size: 100, group_limit: 1, group_window_ms: 50)
+
+      Collector.push(crash("a", "S"))
+      Collector.push(crash("b", "S"))
+      Process.sleep(100)
+      Collector.push(crash("c", "S"))
+      :ok = Collector.flush()
+
+      assert_receive {:batch, [{"a", "S"}, {"heals.folded", "S"}, {"c", "S"}], 0}
+    end
+
+    test "a full buffer drops from the supervisor with the most signals, not another's oldest" do
+      {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+      test = self()
+
+      start(
+        fn s, d ->
+          r = Agent.get(agent, & &1)
+          if r == :ok, do: send(test, {:batch, Enum.map(s, &{&1.source, &1.subject}), d})
+          r
+        end,
+        max_buffer: 5,
+        batch_size: 10
+      )
+
+      Collector.push(crash("Elixir.Billing.Worker", "Elixir.Billing"))
+      # Every room crash has a fingerprint of its own, under one supervisor.
+      for i <- 1..6, do: Collector.push(crash(~s("room-#{i}"), "Elixir.Rooms"))
+      assert %{buffered: 5, dropped: 2} = Collector.stats()
+
+      Agent.update(agent, fn _ -> :ok end)
+      :ok = Collector.flush()
+
+      assert_receive {:batch, batch, 2}
+      assert {"Elixir.Billing.Worker", "Elixir.Billing"} in batch
+      assert Enum.map(tl(batch), &elem(&1, 0)) == Enum.map(3..6, &~s("room-#{&1}"))
+    end
+  end
+
   test "flushes on its timer" do
     test = self()
 
@@ -420,7 +517,7 @@ defmodule HealProbe.CollectorTest do
           "p"
         )
 
-      assert {s.subject, s.source, s.data.reason} == {"named", "child", "killed"}
+      assert {s.subject, s.source, s.data.reason} == {~s("named"), ~s("child"), "killed"}
 
       bare = [supervisor: {:local, S}, reason: %RuntimeError{message: "m"}, offender: [id: :c]]
 
@@ -431,6 +528,84 @@ defmodule HealProbe.CollectorTest do
         )
 
       assert s.data.reason == "RuntimeError"
+    end
+
+    test "text never gives the name of an atom, so a text id can't pose as a module" do
+      crash = fn sup, id ->
+        report = [supervisor: sup, reason: :boom, offender: [id: id]]
+
+        {:ok, s} =
+          Signals.from_log_event(
+            %{
+              msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+              meta: %{}
+            },
+            "p"
+          )
+
+        s
+      end
+
+      atom = crash.({:local, MyApp.Sup}, MyApp.Worker)
+      text = crash.({:global, "Elixir.MyApp.Sup"}, "Elixir.MyApp.Worker")
+      via = crash.({:via, Registry, "Elixir.MyApp.Sup"}, "")
+      assert {atom.source, atom.subject} == {"Elixir.MyApp.Worker", "Elixir.MyApp.Sup"}
+      assert {text.source, text.subject} == {~s("Elixir.MyApp.Worker"), ~s("Elixir.MyApp.Sup")}
+      assert {via.source, via.subject} == {~s(""), ~s("Elixir.MyApp.Sup")}
+      refute HealCore.Signal.fingerprint(atom) == HealCore.Signal.fingerprint(text)
+
+      # An atom whose own text is quoted is written as inspect/1 writes it.
+      quoted = crash.({:local, :"\"x\""}, :"\"y\"")
+      assert {quoted.source, quoted.subject} == {~s(:"\\"y\\""), ~s(:"\\"x\\"")}
+      assert crash.({:local, S}, "\"y\"").source == ~s(""y"")
+
+      # Long text keeps both quotes within the name bound.
+      long = crash.({:local, S}, String.duplicate("x", 500))
+      assert byte_size(long.source) == 200 and String.ends_with?(long.source, "x\"")
+    end
+
+    test "no pid, ref or port inside any name: they never make fingerprints" do
+      crash = fn sup, id ->
+        report = [supervisor: sup, reason: :boom, offender: [id: id]]
+
+        {:ok, s} =
+          Signals.from_log_event(
+            %{
+              msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+              meta: %{}
+            },
+            "p"
+          )
+
+        s
+      end
+
+      [port, port2] = for _ <- 1..2, do: Port.open({:spawn, "true"}, [])
+      on_exit(fn -> for p <- [port, port2], Port.info(p), do: Port.close(p) end)
+      other = spawn(fn -> :ok end)
+
+      for {sup, id} <- [
+            {{self(), MyApp.Sup}, {:room, self()}},
+            {{other, MyApp.Sup}, {:room, other}},
+            {{:global, {:room, make_ref()}}, [port, %{at: make_ref()}]},
+            {{:global, {:room, make_ref()}}, [port2, %{at: make_ref()}]}
+          ] do
+        s = crash.(sup, id)
+        refute s.source =~ ~r/PID|Reference|Port/
+        refute s.subject =~ ~r/PID|Reference|Port/
+      end
+
+      a = crash.({self(), MyApp.Sup}, {:room, self()})
+      b = crash.({other, MyApp.Sup}, {:room, other})
+      assert {a.source, a.subject} == {"{:room, :unnamed}", "Elixir.MyApp.Sup"}
+      assert HealCore.Signal.fingerprint(a) == HealCore.Signal.fingerprint(b)
+
+      # Improper lists, deep and wide terms are walked only as far as shown.
+      assert crash.({:local, S}, [self() | self()]).source == "[:unnamed | :unnamed]"
+      wide = crash.({:local, S}, Enum.to_list(1..1_000) |> List.to_tuple())
+      assert wide.source == "{1, 2, 3, 4, 5, ...}"
+      deep = Enum.reduce(1..50, self(), &{&1, &2})
+      assert crash.({:local, S}, deep).source =~ "{50, {49,"
     end
 
     test "a child id or supervisor name with control characters still makes a signal, bounded" do
@@ -448,7 +623,8 @@ defmodule HealProbe.CollectorTest do
       assert {:ok, s} = Signals.from_log_event(event, "p")
       refute s.source =~ <<0x1F>>
       refute s.source =~ "\n"
-      assert String.starts_with?(s.source, "user\uFFFDid\uFFFD")
+      assert String.starts_with?(s.source, "\"user\uFFFDid\uFFFD")
+      assert String.ends_with?(s.source, "\"")
       assert byte_size(s.source) <= 200
       assert s.subject == "sup\uFFFDname"
 
@@ -547,9 +723,60 @@ defmodule HealProbe.CollectorTest do
       assert_receive {:batch, [s]}
       assert s.kind == :telemetry
       assert s.source == "shop.charge"
+      assert s.subject == "rule-0"
       assert s.severity == :error
       assert s.data == %{"duration" => 1500, "result" => "timeout", "region" => "eu-1"}
       refute_receive {:batch, _}, 50
+    end
+
+    test "rules on one event have fingerprints of their own: one's flood doesn't drop the other's" do
+      test = self()
+
+      start(
+        fn s, d ->
+          send(test, {:batch, Enum.map(s, & &1.subject), d})
+          :ok
+        end,
+        max_buffer: 100,
+        batch_size: 100,
+        fingerprint_window_ms: 60_000
+      )
+
+      rules = [
+        %{event: [:shop, :pay], when: fn _m, meta -> meta.slow end},
+        %{event: [:shop, :pay], when: fn _m, meta -> meta.failed end, severity: :critical},
+        %{event: [:shop, :pay], when: fn _m, meta -> meta.failed end, name: :pay_failed}
+      ]
+
+      ids = TelemetryRules.attach(rules, "p")
+      on_exit(fn -> TelemetryRules.detach(ids) end)
+
+      for _ <- 1..50, do: :telemetry.execute([:shop, :pay], %{}, %{slow: true, failed: false})
+      for i <- 1..3, do: :telemetry.execute([:shop, :pay], %{i: i}, %{slow: true, failed: true})
+
+      :ok = Collector.flush()
+      assert_receive {:batch, batch, dropped}
+      counts = Enum.frequencies(batch)
+      assert counts == %{"rule-0" => 10, "rule-1" => 3, "pay_failed" => 3}
+      assert dropped == 43
+    end
+
+    test "two rules on one event with the same subject are refused" do
+      rule = %{event: [:shop, :dup], when: fn _, _ -> true end}
+
+      assert_raise ArgumentError, ~r/both "x"/, fn ->
+        TelemetryRules.attach([Map.put(rule, :name, :x), Map.put(rule, :name, "x")], "p")
+      end
+
+      assert_raise ArgumentError, fn ->
+        TelemetryRules.attach([rule, Map.put(rule, :name, "rule-0")], "p")
+      end
+
+      # The same name on different events is fine.
+      ids =
+        TelemetryRules.attach([%{rule | event: [:shop, :a]}, %{rule | event: [:shop, :b]}], "p")
+
+      TelemetryRules.detach(ids)
     end
 
     test "an event that makes the rule raise is skipped; the rule stays attached" do

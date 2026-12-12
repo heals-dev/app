@@ -163,17 +163,24 @@ defmodule HealProbe.Queries do
 
   # A supervisor's children (%{"children" => ...}), or only their counts
   # (%{"counts" => ...}) when it has more than @max_listed, which sets cut?.
+  # A :simple_one_for_one supervisor counts one spec whatever its number of
+  # children, so the largest of the counts is the one compared.
   defp listing(pid, depth, {left, bytes, _cut?} = budget) do
-    case count_children(pid) do
-      %{specs: specs} = counts when specs > @max_listed ->
-        counts = Map.new(counts, fn {k, v} -> {Atom.to_string(k), v} end)
-        {%{"counts" => counts}, {left, bytes, true}}
+    counts = count_children(pid)
 
-      _ ->
-        {children, budget} = children(pid, depth, budget)
-        {%{"children" => children}, budget}
+    if many?(counts) do
+      counts = Map.new(counts, fn {k, v} -> {Atom.to_string(k), v} end)
+      {%{"counts" => counts}, {left, bytes, true}}
+    else
+      {children, budget} = children(pid, depth, budget)
+      {%{"children" => children}, budget}
     end
   end
+
+  defp many?(%{specs: specs, active: active, supervisors: sups, workers: workers}),
+    do: Enum.max([specs, active, sups + workers]) > @max_listed
+
+  defp many?(_counts), do: false
 
   # Walks the tree depth first with {nodes left, bytes left, cut?}: every
   # child described spends one of the @max_nodes and its size of the
