@@ -72,6 +72,7 @@ defmodule Healer.Approvals do
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Runbooks, Treatment}
   alias Healer.Incidents.Incident
+  alias Healer.Learning.Library
   alias Healer.LogText
   alias Healer.Repo
 
@@ -741,7 +742,13 @@ defmodule Healer.Approvals do
     end
   end
 
+  # Without a list (an answer, which may start the treatment): a database
+  # runbook's state is read again from the database, not the runbook cache,
+  # which can hold one retired from another process for up to `cache_ms`
+  # (as Healer.Healing.commit/2 does before an automatic start). The sweep
+  # passes the list it read once for all requests.
   defp runbook_changed(%Treatment{origin: "runbook"} = t, runbooks) do
+    fresh? = runbooks == nil
     runbooks = runbooks || Runbooks.all()
 
     case Enum.find(runbooks, &(&1.name == t.runbook)) do
@@ -749,11 +756,22 @@ defmodule Healer.Approvals do
         "runbook #{t.runbook} is gone"
 
       rb ->
-        if same_plan?(rb, t), do: nil, else: "runbook #{t.runbook} changed"
+        cond do
+          fresh? and retired?(rb) -> "runbook #{t.runbook} is gone"
+          same_plan?(rb, t) -> nil
+          true -> "runbook #{t.runbook} changed"
+        end
     end
   end
 
   defp runbook_changed(_t, _runbooks), do: nil
+
+  # A database runbook (a config runbook of that name wins it, as in
+  # Runbooks.all/0) no longer in assist or auto.
+  defp retired?(%{name: name}) do
+    config? = Enum.any?(Application.get_env(:healer, :runbooks, []), &(&1.name == name))
+    not config? and Library.state(name) == nil
+  end
 
   # Without its incident a plan can't be filled in again: taken as unchanged
   # (the steps hash still holds the treatment to what was shown). Filled

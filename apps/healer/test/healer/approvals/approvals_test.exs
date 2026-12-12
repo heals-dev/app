@@ -12,6 +12,7 @@ defmodule Healer.ApprovalsTest do
   alias Healer.Approvals.{Approvers, Channel, Request, Webhook}
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
+  alias Healer.Learning.{Library, Runbook}
   alias Healer.ProbeLink.Session
   alias Healer.TestRemedies
   alias HealProtocol.Convert
@@ -340,6 +341,56 @@ defmodule Healer.ApprovalsTest do
       # Gone.
       {t2, r2} = waiting(p, TestRemedies.Risky, origin: "runbook", runbook: "test/none")
       assert Approvals.changed(r2, t2) == "runbook test/none is gone"
+    end
+
+    test "the final approval reads a learned runbook's state from the database, not the cache",
+         %{patient: p} do
+      learning = Application.get_env(:healer, :learning)
+      on_exit(fn -> Application.put_env(:healer, :learning, learning) end)
+      Application.put_env(:healer, :learning, Keyword.put(learning, :cache_ms, 60_000))
+
+      approver!("alice")
+      i = Healer.LearningFixtures.incident(p, %{status: "open", source: "src"})
+
+      rb =
+        Repo.insert!(%Runbook{
+          name: "learned/#{p}/rb",
+          patient: p,
+          kind: "crash",
+          source: "src",
+          steps: [%{"remedy" => "risky", "params" => %{"n" => "src"}}],
+          executor: "patient",
+          senders: ["patient"],
+          origin: "learned",
+          state: "assist",
+          state_changed_at: DateTime.utc_now()
+        })
+
+      Library.invalidate()
+      degraded(p)
+
+      {t, r} =
+        waiting(p, TestRemedies.Risky,
+          origin: "runbook",
+          runbook: rb.name,
+          params: %{"n" => "src"}
+        )
+
+      Repo.update!(Ecto.Changeset.change(t, incident_id: i.id))
+      t = Repo.get!(Treatment, t.id)
+      r = Repo.update!(Ecto.Changeset.change(r, steps_hash: Approvals.steps_hash(t)))
+      assert Approvals.changed(r, t) == nil
+
+      # Retired from another process (mix healer.learning): the cache still
+      # holds it.
+      Repo.update_all(from(x in Runbook, where: x.id == ^rb.id),
+        set: [state: "retired"]
+      )
+
+      assert [%{state: "assist"}] = Library.active()
+      assert {:error, :void} = Healing.approve(t.id, by: "alice")
+      assert %{state: "void", reason: "runbook " <> _} = req(r)
+      assert state(t) == "void"
     end
 
     test "a crash in another namespace of the patient doesn't void a pending request",
