@@ -37,12 +37,19 @@ import (
 //
 // patients is how many patients are configured: the global lookup budget is
 // sized from it (LookupBudget).
+//
+// podCap bounds how many pods are cached, per patient and namespace and in
+// all (PodCap); nil means DefaultPodsPerShare a share, as if every patient
+// lived in every namespace.
 func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []string, patients int,
-	allow func(patient, namespace string) bool, emit func(detect.Symptom)) error {
+	allow func(patient, namespace string) bool, podCap *PodCap, emit func(detect.Symptom)) error {
 	if len(namespaces) == 0 {
 		return errors.New("no namespace to watch")
 	}
 	now := time.Now
+	if podCap == nil {
+		podCap = NewPodCap(DefaultPodsPerShare, len(namespaces)*(1+patients), allow, nil)
+	}
 
 	api := NewAPIOwners(ctx, lookups, patients)
 	owners := func(p *corev1.Pod) detect.Owners {
@@ -92,11 +99,10 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 
 	var synced []cache.InformerSynced
 	for _, ns := range namespaces {
-		pods := informers.NewSharedInformerFactoryWithOptions(cs, 0,
-			informers.WithNamespace(ns),
-			informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = detect.PatientLabel }),
-			informers.WithTransform(stubPod(allow)),
-		).Core().V1().Pods().Informer()
+		pods := cache.NewSharedIndexInformer(podListWatch{cs, ns, podCap}, &corev1.Pod{}, 0, cache.Indexers{})
+		if err := pods.SetTransform(stubPod(allow)); err != nil {
+			return err
+		}
 		deps := informers.NewSharedInformerFactoryWithOptions(cs, 0,
 			informers.WithNamespace(ns),
 			informers.WithTransform(slimDeployment),

@@ -89,8 +89,17 @@ labels (past that only the patient label), only the controller reference
 (an oversized one is blanked) and at most 64 containers; a pod that the
 namespace's patient mapping refuses is kept as a stub, and expired owner
 answers are dropped on every insert (at most 1024 held). The number of
-cached pods has no bound of its own: it follows what the patient may
-create in its namespaces.
+cached pods is bounded too: each patient has a share in each of its
+namespaces, and each watched namespace one more for pods labelled with a
+patient it doesn't allow, of `--max-pods` pods each (default 1000); all
+shares together hold at most `--max-pods` times their number, so a full
+share never takes another's room. A pod past its share is not cached and
+reports no symptom: its events are dropped before the informer sees them,
+the first refusal of each share is logged, and the 30-second report counts
+them. A cached pod keeps its place until it is deleted; the room it leaves
+goes to the next pod of that share the API lists or changes, and a relist
+keeps the pods cached before. Pods are listed and watched without the API's
+watch-list streaming, so the cap sees every relist.
 
 The operator lists and watches pods and deployments only in the namespaces
 `--patients` names, with one pair of informers per namespace, and caches only
@@ -216,6 +225,7 @@ inspection. In `assist` mode it waits for approval.
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` refuses |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
+| `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |
 | `--kubeconfig`, `--namespace`, `-v` | cluster access, one patient namespace to watch (default all of `--patients`' namespaces), debug logs |
 
 Local demo: `tools/dev/kind.sh`, then `tools/dev/k8s-probe.sh` (it passes
