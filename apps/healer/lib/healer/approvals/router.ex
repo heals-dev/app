@@ -235,16 +235,16 @@ defmodule Healer.Approvals.Router do
   # this API already proved (its hash kept on sign-in) is not checked again
   # (its claims are). Any other's failed check is charged to a bucket of
   # its address (of the identity it claims at that address, when that
-  # identity signed in since the start, so forged tokens naming others
-  # don't use up the approver's) and to one bucket for all addresses
-  # (`failed_proofs_*`). While those have room, the token is checked
-  # outright; once they are empty, it is still checked, but only a few such
-  # checks run at once in all (`unproven_checks_at_once`, waiting up to
-  # `unproven_checks_wait_ms` for a turn). So forged tokens can't make the
-  # healer verify signatures without bound, and draining the buckets
-  # (chosen from claims no one has checked yet) doesn't refuse a valid
-  # token: it waits its turn, and only a token whose signature holds gets
-  # through.
+  # identity signed in since the start or an active OIDC link names it,
+  # so forged tokens naming others don't use up the approver's) and to one
+  # bucket for all addresses (`failed_proofs_*`). While those have room,
+  # the token is checked outright; once they are empty, it is still
+  # checked, but only a few such checks run at once in all
+  # (`unproven_checks_at_once`, waiting up to `unproven_checks_wait_ms` for
+  # a turn). So forged tokens can't make the healer verify signatures
+  # without bound, and draining the buckets (chosen from claims no one has
+  # checked yet) doesn't refuse a valid token: it waits its turn, and only
+  # a token whose signature holds gets through.
   defp oidc_key(bearer, addr) do
     proved = {:approvals_proved, :crypto.hash(:sha256, bearer)}
 
@@ -288,7 +288,7 @@ defmodule Healer.Approvals.Router do
 
     own =
       with {:ok, identity} <- claimed,
-           true <- Throttle.known?({:approvals_signed_in, identity}, :approvals) do
+           true <- signed_in_or_linked?(identity) do
         {:approvals_proofs, identity, addr}
       else
         _ -> {:approvals_proofs, addr}
@@ -300,6 +300,15 @@ defmodule Healer.Approvals.Router do
        rate(:failed_proofs_total_burst)}
     ]
   end
+
+  # An identity that signed in since the start, or that an active OIDC link
+  # names (Healer.Approvals.ActiveTokens): its failed proofs are its own, so
+  # forged tokens naming nobody can't use up what a linked approver needs,
+  # also before that approver's first sign-in.
+  defp signed_in_or_linked?(identity),
+    do:
+      Throttle.known?({:approvals_signed_in, identity}, :approvals) or
+        ActiveTokens.oidc_linked?(identity)
 
   # An approver signed in with an OIDC token: the token's hash and its
   # identity are kept (in the approvals API's own bucket table, which only

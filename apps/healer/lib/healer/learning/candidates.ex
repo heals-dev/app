@@ -261,12 +261,18 @@ defmodule Healer.Learning.Candidates do
   @doc "A human promotes a pending candidate to a learned runbook in `assist`."
   @spec promote(Ecto.UUID.t(), keyword()) ::
           {:ok, Runbook.t()}
-          | {:error, :invalid_by | :not_found | {:not_pending, String.t()} | :name_taken}
+          | {:error,
+             :invalid_by
+             | :not_found
+             | {:not_pending, String.t()}
+             | :name_taken
+             | :contract_namespace}
   def promote(id, opts) do
     with {:ok, by} <- human(opts[:by]),
          {:ok, c} <- pending_candidate(id),
          name = name(c, c.steps_hash),
-         :ok <- free(name) do
+         :ok <- free(name),
+         :ok <- contract_without_namespace(c, name) do
       {:ok, _} =
         IntentLog.append(nil, "runbook_promoted", %{
           candidate: c.id,
@@ -323,6 +329,62 @@ defmodule Healer.Learning.Candidates do
       promoted_by: by,
       state_changed_at: now
     })
+  end
+
+  # A contract rule has no namespace (Runbooks.check/1): a candidate learned
+  # from a contract breach whose steps name one is not promoted.
+  defp contract_without_namespace(c, name) do
+    rb = %Runbook{
+      name: name,
+      patient: c.patient,
+      kind: c.kind,
+      source: c.source,
+      subject: c.subject,
+      steps: c.steps,
+      executor: c.executor,
+      senders: c.senders,
+      origin: "learned",
+      state: "assist"
+    }
+
+    case Runbooks.check([Library.to_runbook(rb)]) do
+      :ok -> :ok
+      {:error, _why} -> {:error, :contract_namespace}
+    end
+  end
+
+  @doc false
+  # Started after Healer.Repo: as Runbooks.check/1 does for the config
+  # runbooks, the healer refuses to start while a database runbook that can
+  # match (assist or auto) treats a contract rule and names a namespace,
+  # stored before the database refused them. Retire it with `mix
+  # healer.learning retire <name>`. A database that can't be read stops
+  # nothing: no database runbook matches until it can be.
+  @spec check_stored() :: :ignore | {:error, {:stored_runbook, String.t()}}
+  def check_stored do
+    stored =
+      Repo.all(
+        from r in Runbook,
+          where: r.state in ["assist", "auto"] and r.kind == "vital",
+          where: like(r.source, "contract/%")
+      )
+
+    case Runbooks.check(Enum.map(stored, &Library.to_runbook/1)) do
+      :ok ->
+        :ignore
+
+      {:error, why} ->
+        why = "database #{why}; retire it: mix healer.learning retire <name>"
+        Logger.error("learning: #{why}")
+        {:error, {:stored_runbook, why}}
+    end
+  rescue
+    e ->
+      Logger.warning(
+        "learning: database runbooks not checked: #{LogText.quoted(Exception.message(e))}"
+      )
+
+      :ignore
   end
 
   # The candidate was decided by someone else between the read and the write.

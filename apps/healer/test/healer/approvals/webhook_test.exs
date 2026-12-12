@@ -624,6 +624,32 @@ defmodule Healer.Approvals.WebhookTest do
       assert %{"remaining" => 1} = Approvals.present(Repo.get!(Request, r.id))
     end
 
+    test "a relayed approval stops counting once its webhook is removed or no longer covers the patient",
+         %{patient: p} do
+      approver!("carol", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Purge)
+
+      assert %{"remaining" => 1} =
+               callback(params(r, "carol")) |> Map.get(:resp_body) |> Jason.decode!()
+
+      approvals = Application.get_env(:healer, :approvals)
+      [h] = approvals[:webhooks]
+      on_exit(fn -> Webhook.load() end)
+
+      for withdrawn <- [[], [%{h | callback_secret: nil}], [Map.put(h, :patients, ["elsewhere"])]] do
+        Application.put_env(:healer, :approvals, Keyword.put(approvals, :webhooks, withdrawn))
+        :ok = Webhook.load()
+
+        assert %{"remaining" => 2} = Approvals.present(Repo.get!(Request, r.id)),
+               inspect(withdrawn)
+      end
+
+      Application.put_env(:healer, :approvals, approvals)
+      :ok = Webhook.load()
+      assert %{"remaining" => 1} = Approvals.present(Repo.get!(Request, r.id))
+    end
+
     test "nonces are bounded per webhook, and old ones pruned", %{patient: p} do
       approver!("carol", ["*=approve"], ["oncall"])
       {_t, r} = waiting(p, TestRemedies.Risky)

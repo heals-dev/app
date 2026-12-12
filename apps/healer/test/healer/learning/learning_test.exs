@@ -242,6 +242,54 @@ defmodule Healer.Learning.LearningTest do
       assert {:error, :name_taken} = Learning.promote(c.id, by: "bob")
     end
 
+    test "a contract runbook naming a namespace is refused when stored, and one stored before stops the start",
+         %{patient: p} do
+      {{:ok, c}, _, _} = kept_candidate(p)
+      steps = [%{"remedy" => "scale", "params" => %{"namespace" => "prod", "replicas" => 2}}]
+
+      Repo.update_all(from(x in Candidate, where: x.id == ^c.id),
+        set: [kind: "vital", source: "contract/latency", steps: steps]
+      )
+
+      assert {:error, :contract_namespace} = Learning.promote(c.id, by: "bob")
+      assert %Candidate{state: "pending"} = Repo.get!(Candidate, c.id)
+
+      bad = %Runbook{
+        name: "bad-#{p}",
+        patient: p,
+        kind: "vital",
+        source: "contract/latency",
+        steps: steps,
+        executor: "probe:#{p}",
+        senders: ["probe:#{p}"],
+        origin: "human",
+        state: "assist",
+        state_changed_at: DateTime.utc_now()
+      }
+
+      # The database refuses one that can match, inserted or updated to it.
+      assert_raise Ecto.ConstraintError, ~r/runbooks_contract_without_namespace/, fn ->
+        Repo.insert!(bad)
+      end
+
+      retired = Repo.insert!(%{bad | state: "retired"})
+
+      assert_raise Postgrex.Error, ~r/runbooks_contract_without_namespace/, fn ->
+        Repo.update_all(from(r in Runbook, where: r.id == ^retired.id), set: [state: "auto"])
+      end
+
+      assert :ignore = Candidates.check_stored()
+
+      # One stored before the constraint stops the healer at start, until
+      # it is retired.
+      Repo.query!("ALTER TABLE runbooks DROP CONSTRAINT runbooks_contract_without_namespace")
+      Repo.update_all(from(r in Runbook, where: r.id == ^retired.id), set: [state: "auto"])
+      assert {:error, {:stored_runbook, why}} = Candidates.check_stored()
+      assert why =~ "bad-#{p}" and why =~ "mix healer.learning retire"
+      {:ok, _} = Learning.retire("bad-#{p}", by: "bob")
+      assert :ignore = Candidates.check_stored()
+    end
+
     test "rejected candidates stay rejected", %{patient: p} do
       {{:ok, c}, _, _} = kept_candidate(p)
       assert {:error, :invalid_by} = Learning.reject(c.id, [])

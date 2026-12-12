@@ -7,6 +7,7 @@ source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../.."
 dev_db_up >/dev/null
 cd apps/healer
+dev_db_ready
 # patient_zero's probe link is plaintext on loopback, and this healer's
 # ingest takes no token (DEV ONLY): explicit opt-ins, as in healer.sh.
 [ -n "${HEALS_TLS_CERT:-}" ] || export HEALS_INSECURE_LOOPBACK=1

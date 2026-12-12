@@ -354,6 +354,17 @@ defmodule Healer.Healing.UnitsTest do
   end
 
   describe "intent log" do
+    # The dev scripts ask this of the tests' published key to find a dev
+    # database written with it (tools/dev/intent_log_key.exs).
+    test "tells which key its first keyed entry was chained with" do
+      key = Application.fetch_env!(:healer, :intent_log)[:key]
+      tamper(fn -> Repo.delete_all(IntentEntry) end)
+      assert IntentLog.first_keyed_with?(key) == :empty
+      {:ok, _} = IntentLog.append(nil, "proposed", %{why: :level_2})
+      assert IntentLog.first_keyed_with?(key) == true
+      assert IntentLog.first_keyed_with?(String.duplicate("k", 32)) == false
+    end
+
     test "entries chain; any edit breaks verification at that entry" do
       {:ok, a} = IntentLog.append(nil, "proposed", %{steps: [%{remedy: :bump}], why: :level_2})
       {:ok, b} = IntentLog.append(nil, "applied", %{step: 0})

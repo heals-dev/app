@@ -1020,7 +1020,7 @@ defmodule Healer.Approvals.OIDCTest do
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
     end
 
-    test "past the address's limit, failed signature checks are bounded; valid tokens are still checked" do
+    test "past the address's limit, failed signature checks are bounded; linked approvers keep theirs; valid tokens are still checked" do
       idp = FakeIdP.start!()
       configure(idp)
       :ok = linked(idp, "alice", "u")
@@ -1053,12 +1053,58 @@ defmodule Healer.Approvals.OIDCTest do
         )
       end
 
-      # Forged tokens naming nobody who signed in: their failed checks use
-      # up the address's room for checks...
+      # Forged tokens naming nobody linked: their failed checks use up the
+      # address's room for checks...
       for _ <- 1..20, do: assert(%{status: 429} = call(:get, "/v1/whoami", forged.("x")))
 
-      # ...yet bob, who never signed in since the start, holds a valid
-      # token: it is still checked (a few at a time), and gets through.
+      # ...so, while checks past the buckets are all held (as checks that
+      # take long would), a valid token of someone unlinked waits at most
+      # 50 ms for one and is refused without being checked...
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [
+          per_address_per_second: 0.001,
+          per_address_burst: 2,
+          failed_proofs_per_second: 0.001,
+          failed_proofs_burst: 3,
+          unproven_checks_at_once: 1,
+          unproven_checks_wait_ms: 50
+        ]
+      )
+
+      test_pid = self()
+
+      early =
+        spawn(fn ->
+          Throttle.slot(:approvals_unproven_checks, 1, 0, fn ->
+            send(test_pid, :held)
+            receive do: (:go -> :ok)
+          end)
+        end)
+
+      assert_receive :held
+      :ok = linked(idp, "carol", "c")
+      :ok = Approvers.disable("carol", by: "test")
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "c"))
+
+      # ...but bob, linked and never signed in since the start, has a bucket
+      # of his own, and is checked outright.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "b"))
+
+      # Once a check is free, carol's valid token is checked too (and her
+      # disabled approver refused), not refused for the drained buckets.
+      Process.exit(early, :kill)
+      assert %{status: 401} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "c"))
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [
+          per_address_per_second: 0.001,
+          per_address_burst: 2,
+          failed_proofs_per_second: 0.001,
+          failed_proofs_burst: 3
+        ]
+      )
+
+      # Bob, from his own bucket, gets through again.
       assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "b"))
 
       # So do alice's token and a fresh one of hers.

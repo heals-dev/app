@@ -630,8 +630,12 @@ defmodule Healer.MTLSTest do
 
       started = System.monotonic_time(:millisecond)
       # One past the share closes the oldest at once; the others wait...
+      # (oldest as the healer accepted them, which needn't be the order of
+      # the connects)
       outcomes = Enum.map(stalled, &tcp_recv(&1, 400))
-      assert [{:error, :closed}, {:error, :timeout}, {:error, :timeout}] = outcomes
+
+      assert Enum.sort(outcomes) ==
+               Enum.sort([{:error, :closed}, {:error, :timeout}, {:error, :timeout}])
 
       # ...until the handshake timeout, well before Ranch's default 5 s.
       for {sock, {:error, :timeout}} <- Enum.zip(stalled, outcomes) do

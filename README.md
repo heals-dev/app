@@ -80,11 +80,22 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
 - **Alertmanager:** add a webhook receiver pointing at
   `http://<healer>:7480/ingest/alertmanager`; label alerts with
   `heals_patient: <name>` (optional `heals_subject`, `heals_kind`). An
-  Alertmanager shared by several patients groups its route by
-  `heals_patient`: a notification from a token for several patients must
-  hold one patient's alerts, or it gets `400`, so one patient's alerts past
-  a bound refuse only that patient's notification. A refused notification
-  is logged with its sender, within its log budget.
+  Alertmanager shared by several patients needs no special route: a
+  notification is split by each alert's `heals_patient`. Each alert is
+  checked (32 levels, 50,000 values) and decoded on its own, so one past a
+  bound or with a field of the wrong type is left out alone; an alert for a
+  patient the token may not report for is refused; and the alerts kept
+  share 50,000 values by patient (fair share, at most twice that in all),
+  so one patient's flood leaves the others theirs. Each patient's signals
+  are charged to its own bucket, and alerts left out past a patient's share
+  are logged within that patient's log budget; refused and malformed alerts
+  within the sender's. The 4 MB body limit is still the whole
+  notification's: if one patient's alerts can be very large (long label or
+  annotation values), bound them at the source (Prometheus
+  `label_value_length_limit`, `sample_limit`), or still group the route by
+  `heals_patient`. A body that isn't a JSON object with a well-formed
+  `alerts` array is refused whole (`400`), and one over 4 MB with `413`,
+  both logged with the sender.
 - **OpenTelemetry:** export OTLP/HTTP to `http://<healer>:7480`, protobuf
   (the default) or JSON, gzip allowed (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`;
   OTLP/gRPC isn't served). Error logs and error spans become signals; the
@@ -271,7 +282,8 @@ as a failure that would be recorded as rolled back. An applied step keeps
 the probe's detail (at most 1,024 bytes) in the treatment, the intent log
 and the incident report; heal-k8s's `isolate_workload` uses it to say that
 connections established before the policy may survive, depending on the
-network plugin. A BEAM probe's event vital drops a measurement beyond
+network plugin (unless heal-k8s runs with `--networkpolicy-ends-established`,
+when its plugin ends them). A BEAM probe's event vital drops a measurement beyond
 1e15 (milliseconds for times) instead of crashing its reporter; an event
 whose `error:` function raises, exits or throws counts nothing, and the
 vital stays attached. A BEAM probe takes at most `fingerprint_limit` (10)
@@ -398,8 +410,12 @@ placeholder is inserted as it is; a filled step with more than 4,096
 bytes of params proposes nothing, and a namespace over 253 bytes counts
 as none (a runbook that needs one doesn't match). A contract breach has
 no namespace: a `contract:` runbook with `namespace:` or a `"namespace"`
-step param stops the healer at start (one from the database never
-matches). A
+step param stops the healer at start. One learned into the database is
+refused when stored (`mix healer.learning promote` says
+`:contract_namespace`, and a database constraint refuses an insert or
+update of a row that isn't retired); one stored before stops the healer at
+start, with a log line naming it, until it is retired (`mix
+healer.learning retire <name>`). A
 runbook that drives an infrastructure remedy names the exact operator
 principal as executor and sender: the shipped
 `checkout/crash_loop_after_deploy` runbook is `executor: "probe:k8s"`,
@@ -455,7 +471,8 @@ in-memory set of active token ids (read at start, at most 100,000, and
 kept on issue, revoke and disable), so made-up ids can't drain anything a
 real token needs. Failed OIDC checks past that limit are
 charged per approver identity and address for an identity that signed in
-since the start, else per address (`failed_proofs_per_second`,
+since the start or that an active OIDC link names (by subject; the same
+in-memory set holds them), else per address (`failed_proofs_per_second`,
 `failed_proofs_burst`), and always for all addresses
 (`failed_proofs_total_per_second`, `failed_proofs_total_burst`). When those
 buckets are empty a token is still checked, but only
@@ -520,8 +537,10 @@ Production (`MIX_ENV=prod`) settings the healer refuses to start without:
 intent log's HMAC-SHA-384 chain; also needed in dev, where the dev scripts
 make a random one in `tools/dev/keys/intent_log.key`, and the tests'
 published key stops the healer anywhere else; a dev database whose intent
-log was written with the old fixed dev key no longer verifies, so its kill
-switch stays on until that database is dropped), and `HEALS_DB_CA` for a database that isn't on loopback. The check
+log was written with the old fixed dev key wouldn't verify, so
+`tools/dev/healer.sh` and `tools/dev/ask.sh` find one, and drop and make
+the dev database `heals_dev` again with a one-line notice; no other
+database is touched), and `HEALS_DB_CA` for a database that isn't on loopback. The check
 reads `DATABASE_URL` as Ecto does, query included, so `?ssl=false` or
 `?hostname=` can't get around it. With no host configured, the
 check reads `PGHOST` (else `localhost`) as Postgrex would and pins it; a Unix

@@ -61,6 +61,5 @@ fi
 cd "$root"
 dev_db_up
 cd apps/healer
-mix ecto.create --quiet
-mix ecto.migrate --quiet
+dev_db_ready
 mix run --no-halt

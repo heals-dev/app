@@ -107,8 +107,11 @@ defmodule Healer.Healing.Runbooks do
 
   A contract rule counts readings of every namespace of the patient, so a
   breach has no namespace: a contract runbook with `namespace:` or a
-  `"namespace"` param is refused when the healer starts (`check/1`), and
-  never matches if it comes from the database.
+  `"namespace"` param is refused when the healer starts (`check/1`). A
+  database runbook like it is refused when stored (`promote` and a
+  database constraint), and one stored before stops the healer at start
+  until it is retired (`Healer.Learning.Candidates.check_stored/0`); it
+  never matches meanwhile.
 
   ## Runbooks in the database
 

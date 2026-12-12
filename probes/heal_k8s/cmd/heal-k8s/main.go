@@ -45,8 +45,12 @@ func main() {
 	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
 	netpolEnforced := flag.Bool("networkpolicy-enforced", false,
 		"the cluster's network plugin enforces NetworkPolicy; without it isolate_workload refuses to run")
+	netpolEndsEstablished := flag.Bool("networkpolicy-ends-established", false,
+		"the network plugin also ends connections established before a new NetworkPolicy; without it an applied isolation says they may survive")
 	keepEgress := flag.String("isolation-keep-egress", "",
 		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
+	maxPods := flag.Int("max-pods", watch.DefaultPodsPerShare,
+		"pods cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
 	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
 		"patients and their namespaces, 'patient=ns[,ns...];...' (default $HEALS_PATIENTS); required")
 	flag.Parse()
@@ -67,6 +71,10 @@ func main() {
 	watched := ps.Watched(*namespace)
 	if len(watched) == 0 {
 		log.Error("--namespace is none of --patients' namespaces", "namespace", *namespace)
+		os.Exit(2)
+	}
+	if *maxPods < 1 {
+		log.Error("--max-pods must be at least 1", "max_pods", *maxPods)
 		os.Exit(2)
 	}
 	keep, err := remedy.ParseKeepEgress(*keepEgress)
@@ -113,19 +121,22 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, KeepEgress: keep}))
+	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{
 		Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg,
 		Remedies: remedy.Descriptors(catalogue), Treat: exec.Handle,
 	}, ps)
-	go report(ctx, links, log)
+	// Each patient's pods in each namespace have a share of the pod cache,
+	// and so do each namespace's pods of unconfigured patients.
+	podCap := watch.NewPodCap(*maxPods, watch.Shares(watched, ps), ps.Allows, log)
+	go report(ctx, links, podCap, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespaces", watched, "healer", *healer, "patients", ps)
 	// links.Emit logs a symptom only once admitted, within its namespace's
 	// log limit: anyone who can create pods in a watched namespace makes them.
-	if err := watch.Run(ctx, cs, lookups, watched, len(ps), ps.Allows, links.Emit); err != nil {
+	if err := watch.Run(ctx, cs, lookups, watched, len(ps), ps.Allows, podCap, links.Emit); err != nil {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
@@ -175,7 +186,7 @@ func restConfig(path string) (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
 }
 
-func report(ctx context.Context, links *link.Manager, log *slog.Logger) {
+func report(ctx context.Context, links *link.Manager, podCap *watch.PodCap, log *slog.Logger) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -188,6 +199,9 @@ func report(ctx context.Context, links *link.Manager, log *slog.Logger) {
 			}
 			if d := links.Dropped(); len(d) > 0 {
 				log.Info("symptoms ignored", "by_reason", d)
+			}
+			if n := podCap.Refused.Load(); n > 0 {
+				log.Info("pod events not watched (pod cache share full)", "total", n)
 			}
 		}
 	}

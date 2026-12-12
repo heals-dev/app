@@ -3,8 +3,9 @@ defmodule Healer.Ingest.Router do
   HTTP ingest for tools apps already run:
 
     * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`).
-      From a token for several patients, a notification holds one patient's
-      alerts (the route groups by `heals_patient`): `400` otherwise
+      A notification is split by each alert's `heals_patient`
+      (`Alertmanager.split/2`): from a token for several patients (an
+      Alertmanager they share), each patient's alerts count on their own
     * `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`: OTLP/HTTP, protobuf (`application/x-protobuf`,
       the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
       optionally gzip-compressed (`Healer.Ingest.Body`). JSON only from a
@@ -38,21 +39,12 @@ defmodule Healer.Ingest.Router do
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
   @json_hint "OTLP JSON is accepted only from a token for one patient: " <>
                "a sender for several patients exports protobuf (http/protobuf)"
-  @group_hint "an Alertmanager notification from a token for several patients holds " <>
-                "one patient's alerts: group the route by heals_patient"
-  @parsers Plug.Parsers.init(
-             parsers: [:json],
-             pass: ["*/*"],
-             json_decoder: {Healer.Ingest.Limits, :decode!, []},
-             length: 4_000_000
-           )
 
   plug Close
   plug Deadline, :http_ingest
   plug :match
   plug :authorize
   plug :slot
-  plug :parse
   plug :dispatch
 
   @slot {__MODULE__, :slot}
@@ -75,14 +67,20 @@ defmodule Healer.Ingest.Router do
     send_resp(conn, 200, "ok")
   end
 
+  # The content type is checked before the body is read, and the body is
+  # marked read only once it is all in: a refusal before that closes the
+  # connection (Healer.HTTP.Close), so Bandit never drains what is left.
   post "/ingest/alertmanager" do
     with :ok <- json_only(conn, "Alertmanager webhooks are JSON"),
-         :ok <- one_patient(conn),
-         {:ok, converted} <- convert(fn -> Alertmanager.to_signals(conn.body_params) end) do
-      respond(conn, converted)
+         {:ok, body, conn} <- alertmanager_body(conn),
+         conn = Close.read(conn),
+         {:ok, split} <- alertmanager_split(conn, body) do
+      alertmanager_left_out(conn, split)
+
+      rejected = split.refused + split.malformed + Enum.sum(Map.values(split.left_out))
+      respond(conn, {split.signals, split.skipped}, rejected)
     else
-      :malformed -> conn |> alertmanager_refused(400, @malformed) |> send_resp(400, @malformed)
-      conn -> conn
+      %Plug.Conn{} = conn -> conn
     end
   end
 
@@ -108,34 +106,69 @@ defmodule Healer.Ingest.Router do
   def handle_errors(conn, _error),
     do: conn |> Close.close() |> send_resp(conn.status, "bad request")
 
-  # An Alertmanager notification is parsed and checked whole, so for a
-  # token for several patients (an Alertmanager they share) it holds one
-  # patient's alerts: the route groups by heals_patient. One patient's alerts
-  # past a bound (or of the wrong type) then refuse its own notification,
-  # not the others' alerts with it. Like OTLP JSON (json_sender/3).
-  defp one_patient(conn) do
-    patients =
-      case conn.body_params do
-        %{"alerts" => alerts} when is_list(alerts) ->
-          alerts |> Enum.map(&alert_patient/1) |> Enum.uniq() |> length()
+  # The notification's body, within the byte limits (Healer.Ingest.Body).
+  # Past one the whole notification is refused, as an OTLP export is.
+  defp alertmanager_body(conn) do
+    case Body.read(conn, max_inflated: max_inflated()) do
+      {:error, status, why, conn} ->
+        conn |> alertmanager_refused(status, why) |> send_resp(status, why)
 
-        _ ->
-          0
-      end
-
-    if patients < 2 or Access.otlp_json?(conn.assigns.ingest_grant) do
-      :ok
-    else
-      conn |> alertmanager_refused(400, @group_hint) |> send_resp(400, @group_hint)
+      ok ->
+        ok
     end
   end
 
-  defp alert_patient(%{"labels" => %{"heals_patient" => patient}}), do: patient
-  defp alert_patient(_alert), do: nil
+  # Split by each alert's patient (Alertmanager.split/2): an alert past a
+  # bound, of the wrong type, or past its patient's fair share is left out on
+  # its own. Only a body that isn't a JSON object with a well-formed alerts
+  # array, which no patient's labels can cause, is refused whole.
+  defp alertmanager_split(conn, body) do
+    case Alertmanager.split(body, conn.assigns.ingest_grant.patients) do
+      {:ok, split} -> {:ok, split}
+      :error -> conn |> alertmanager_refused(400, @malformed) |> send_resp(400, @malformed)
+    end
+  end
 
-  defp parse_error(%Plug.Parsers.RequestTooLargeError{}), do: "body over 4000000 bytes"
-  defp parse_error(%Plug.Parsers.ParseError{exception: %{message: why}}), do: why
-  defp parse_error(_error), do: "malformed body"
+  # Alerts left out, logged. Past a patient's fair share: for a token that
+  # lists its patients (a bounded set), within that patient's own log budget
+  # under this sender; for one for any patient, whose names the alerts
+  # choose, one line within the sender's. The rest (no patient this sender
+  # may name, malformed) within the sender's too.
+  defp alertmanager_left_out(conn, split) do
+    grant = conn.assigns.ingest_grant
+    principal = grant.principal
+
+    left_out_lines(principal, is_list(grant.patients), split.left_out)
+
+    if split.refused > 0 do
+      Healer.Triage.warn(principal, fn ->
+        "ingest: Alertmanager from #{principal}: #{split.refused} alerts for patients this token may not report for refused"
+      end)
+    end
+
+    if split.malformed > 0 do
+      Healer.Triage.warn(principal, fn ->
+        "ingest: Alertmanager from #{principal}: #{split.malformed} alerts malformed or past a limit left out"
+      end)
+    end
+  end
+
+  defp left_out_lines(principal, true, left_out) do
+    for {part, n} <- left_out do
+      Healer.Triage.warn({principal, part}, fn ->
+        "ingest: Alertmanager from #{principal}: #{n} alerts of patient #{Healer.LogText.quoted(part)} past its share of the notification left out"
+      end)
+    end
+  end
+
+  defp left_out_lines(_principal, _listed, left_out) when left_out == %{}, do: :ok
+
+  defp left_out_lines(principal, false, left_out) do
+    Healer.Triage.warn(principal, fn ->
+      "ingest: Alertmanager from #{principal}: #{Enum.sum(Map.values(left_out))} alerts of " <>
+        "#{map_size(left_out)} patients past their share of the notification left out"
+    end)
+  end
 
   # Logged within the sender's log budget, like a refused OTLP export.
   defp alertmanager_refused(conn, status, why) do
@@ -147,22 +180,6 @@ defmodule Healer.Ingest.Router do
 
     conn
   end
-
-  # Only the Alertmanager route has a JSON body to parse; OTLP reads its own
-  # (protobuf or JSON, maybe gzip). Nothing else is read: /healthz skips the
-  # token check and the rate limit, so its body must never be read or decoded.
-  @doc false
-  # A notification refused here is logged with its sender, then answered
-  # by handle_errors/2.
-  def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts) do
-    conn |> Plug.Parsers.call(@parsers) |> Close.read()
-  rescue
-    e ->
-      alertmanager_refused(conn, Plug.Exception.status(e), parse_error(e))
-      reraise e, __STACKTRACE__
-  end
-
-  def parse(conn, _opts), do: conn
 
   @doc false
   # One of the sender's decode slots, before its body is read. Register
@@ -481,8 +498,9 @@ defmodule Healer.Ingest.Router do
     end
   end
 
-  defp respond(conn, {signals, skipped}) do
+  defp respond(conn, {signals, skipped}, left_out) do
     {accepted, rejected, limited} = record(conn, signals)
+    rejected = rejected + left_out
 
     if limited?(accepted, rejected, limited) do
       too_many(conn, rejected)

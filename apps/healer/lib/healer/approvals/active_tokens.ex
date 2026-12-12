@@ -1,9 +1,12 @@
 defmodule Healer.Approvals.ActiveTokens do
   @moduledoc """
-  The ids of the active personal-token credentials (of enabled approvers),
-  held in memory: the approvals API asks it whether a token past its
-  address's limit names a real credential, with no lookup that a flood of
-  made-up ids could use up (`Healer.Approvals.Router`).
+  The ids of the active personal-token credentials, and the identities
+  (`<issuer>|<sub>`) of the active OIDC links, of enabled approvers, held in
+  memory: the approvals API asks it whether a token past its address's limit
+  names a real credential, with no lookup that a flood of made-up ids could
+  use up (`Healer.Approvals.Router`), and gives an OIDC token claiming a
+  linked identity that identity's own proof bucket, also before it has
+  signed in since the start.
 
   Loaded at start, and again at once when this node issues or revokes a
   token or disables an approver (`changed/0`). A token issued by another
@@ -33,14 +36,21 @@ defmodule Healer.Approvals.ActiveTokens do
   Whether `cred` is the id of an active personal token: in the set, or in
   it after a reload (if none ran in the last second).
   """
-  @spec active?(String.t()) :: boolean()
-  def active?(cred) when is_binary(cred) do
+  @spec active?(String.t() | {:oidc, String.t()}) :: boolean()
+  def active?(cred) when is_binary(cred) or is_tuple(cred) do
     :ets.member(@table, cred) or GenServer.call(__MODULE__, {:miss, cred})
   rescue
     ArgumentError -> false
   catch
     :exit, _ -> false
   end
+
+  @doc """
+  Whether `identity` (`<issuer>|<sub>`) is that of an active OIDC link: in
+  the set, or in it after a reload (if none ran in the last second).
+  """
+  @spec oidc_linked?(String.t()) :: boolean()
+  def oidc_linked?(identity) when is_binary(identity), do: active?({:oidc, identity})
 
   @doc "Reads the set again now (a token issued or revoked here); a no-op where not running."
   @spec changed() :: :ok
@@ -77,19 +87,31 @@ defmodule Healer.Approvals.ActiveTokens do
         from c in Credential,
           join: a in Approver,
           on: a.id == c.approver_id,
-          where: c.method == "token" and is_nil(c.revoked_at) and is_nil(a.disabled_at),
+          where: c.method in ["token", "oidc"] and is_nil(c.revoked_at) and is_nil(a.disabled_at),
           limit: @max_ids,
-          select: c.id
+          select: {c.method, c.id, c.subject}
       )
 
     :ets.delete_all_objects(@table)
-    :ets.insert(@table, Enum.map(ids, &{&1}))
+
+    :ets.insert(
+      @table,
+      for(
+        {method, id, subject} <- ids,
+        method == "token" or is_binary(subject),
+        do: {key(method, id, subject)}
+      )
+    )
+
     %{s | loaded: now()}
   rescue
     # No database (yet): the set stays as it was, and a miss tries again
     # after a second.
     _ -> %{s | loaded: now()}
   end
+
+  defp key("token", id, _subject), do: id
+  defp key("oidc", _id, subject), do: {:oidc, subject}
 
   defp now, do: System.monotonic_time(:millisecond)
 end

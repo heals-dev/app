@@ -46,8 +46,9 @@ defmodule Healer.Approvals do
       before the approver's last revocation (`save` doesn't bring it back),
       or with a credential revoked since (a personal token replaced by a
       new one): `Approvers.approval_holds?/4`. A relayed approval counts
-      only while the approver still lists its webhook in `relays` and the
-      webhook channel is on.
+      only while the approver still lists its webhook in `relays`, the
+      webhook channel is on, and the webhook is still loaded with a
+      callback secret and `patients` that cover the request's patient.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -66,7 +67,7 @@ defmodule Healer.Approvals do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approvers, Channel, Decision, Request}
+  alias Healer.Approvals.{Approvers, Channel, Decision, Request, Webhook}
   alias Healer.FairShare
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Runbooks, Treatment}
@@ -581,19 +582,29 @@ defmodule Healer.Approvals do
 
         a ->
           Approvers.may?(a, :approve, r.patient) and
-            Approvers.approval_holds?(a, d.credential, d.at, d.channel) and relay_holds?(a, d)
+            Approvers.approval_holds?(a, d.credential, d.at, d.channel) and relay_holds?(a, r, d)
       end
     end)
   end
 
   # A relayed approval rests on the webhook it came through, which the
-  # approver's `relays` (and the `channels` setting) allow now, not only
-  # when the callback arrived: one the operator withdrew no longer counts.
-  defp relay_holds?(a, %Decision{relayed: true, channel: "webhook:" <> id}),
-    do: id in a.relays and Channel.on?(Healer.Approvals.Webhook)
+  # approver's `relays`, the `channels` setting and the loaded webhooks allow
+  # now, not only when the callback arrived: a webhook the operator withdrew
+  # (removed from the config, its callback secret taken away, or its
+  # `patients` narrowed past the request's patient) no longer counts.
+  defp relay_holds?(a, r, %Decision{relayed: true, channel: "webhook:" <> id}) do
+    id in a.relays and
+      case Webhook.answering(id) do
+        %{callback_secret: secret, patients: scopes} when is_binary(secret) ->
+          Enum.any?(scopes, &Approvers.scope_matches?(&1, r.patient))
 
-  defp relay_holds?(_a, %Decision{relayed: true}), do: false
-  defp relay_holds?(_a, _d), do: true
+        _ ->
+          false
+      end
+  end
+
+  defp relay_holds?(_a, _r, %Decision{relayed: true}), do: false
+  defp relay_holds?(_a, _r, _d), do: true
 
   @doc false
   # One approval that doesn't complete the request.

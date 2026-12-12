@@ -69,6 +69,11 @@ type Isolation struct {
 	// a plugin accepts a NetworkPolicy and ignores it. Without it every
 	// isolation is refused, never reported as applied while doing nothing.
 	Enforced bool
+	// EndsEstablished says the network plugin also ends connections
+	// established before a new policy (--networkpolicy-ends-established).
+	// heal-k8s can't tell either; without it, an applied isolation's detail
+	// says those connections may survive (IsolationNote).
+	EndsEstablished bool
 	// KeepEgress is egress every isolation keeps (--isolation-keep-egress),
 	// such as the link from the patient's own heals probe to the healer.
 	KeepEgress []networkingv1.NetworkPolicyEgressRule
@@ -104,8 +109,9 @@ func WithIsolation(i Isolation) Option { return func(o *options) { o.isolation =
 // It cuts new connections only: whether connections established before the
 // policy (a reverse shell already open, say) are ended depends on the network
 // plugin, and many let tracked flows go on. heal-k8s neither ends nor checks
-// them, so the applied result says so (AppliedNote); restart or delete the
-// pods to end them.
+// them, so unless the operator says the plugin ends them
+// (Isolation.EndsEstablished) the applied result says so (AppliedNote);
+// restart or delete the pods to end them.
 type IsolateWorkload struct {
 	cs  kubernetes.Interface
 	ps  patients.Set
@@ -121,7 +127,16 @@ func (r *IsolateWorkload) Describe() *healsv1.RemedyDescriptor {
 // IsolationNote is the detail of an applied isolation.
 const IsolationNote = "new connections cut; connections established before the policy may survive, depending on the network plugin: restart the pods to end them"
 
-func (r *IsolateWorkload) AppliedNote() string { return IsolationNote }
+// IsolationEndsNote is the detail of an applied isolation when the operator
+// says the network plugin ends established connections.
+const IsolationEndsNote = "new and established connections cut (the operator says the network plugin ends established connections)"
+
+func (r *IsolateWorkload) AppliedNote() string {
+	if r.cfg.EndsEstablished {
+		return IsolationEndsNote
+	}
+	return IsolationNote
+}
 
 // isolation is what Validate settles.
 type isolation struct {
