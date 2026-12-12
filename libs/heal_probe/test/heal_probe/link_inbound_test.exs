@@ -169,6 +169,16 @@ defmodule HealProbe.LinkInboundTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}
     end
 
+    test "a declared length over 64 KiB already in grpc's buffer stops it when the watch begins" do
+      {pid, ref} = response_process()
+      # A whole prefix declaring 128 KiB arrived before the watch.
+      assert :ok = StreamResponseProcess.consume(pid, :data, <<0, 0, 2, 0, 0>>)
+      assert :error = Inbound.watch(pid, Inbound.partial_tracker())
+
+      assert_receive {:DOWN, ^ref, :process, ^pid,
+                      {:shutdown, {:misbehaving_peer, :message_too_large}}}
+    end
+
     test "it records since when a message has been incomplete, and forgets once it is whole" do
       {pid, _ref} = response_process()
       partial = Inbound.partial_tracker()

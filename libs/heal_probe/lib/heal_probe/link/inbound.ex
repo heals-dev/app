@@ -95,7 +95,9 @@ defmodule HealProbe.Link.Inbound do
   :message_too_large}}`, and `partial` (from `partial_tracker/0`) records
   since when a message has been incomplete. Where the framing stands is read
   from the process's buffer, in the process, so bytes that arrived before the
-  watch began are counted too. `:error` if the process doesn't answer.
+  watch began are counted too, and a declared length over the limit among
+  them stops the process the same way. `:error` if the process doesn't
+  answer or was stopped.
   """
   @spec watch(pid() | nil, :atomics.atomics_ref()) :: :ok | :error
   def watch(pid, partial) when is_pid(pid) do
@@ -106,8 +108,18 @@ defmodule HealProbe.Link.Inbound do
       :sys.replace_state(
         pid,
         fn state ->
-          Process.put(@framing, framing(state))
-          note_partial(partial, Process.get(@framing))
+          case framing(state) do
+            {:ok, framing} ->
+              Process.put(@framing, framing)
+              note_partial(partial, framing)
+
+            # A declared length already in the buffer that is too large stops
+            # the process here, as on_event/2 would have (the exit to self
+            # ends it before this returns, so watch/2 gets an exit).
+            {:error, why} ->
+              Process.exit(self(), {:shutdown, {:misbehaving_peer, why}})
+          end
+
           state
         end,
         @watch_timeout
@@ -135,14 +147,10 @@ defmodule HealProbe.Link.Inbound do
 
   # The framing where grpc's buffer leaves it: what it holds is always the
   # start of the next message (complete ones are taken out at once).
-  defp framing(%{buffer: buffer}) when is_binary(buffer) do
-    case scan(buffer, {:prefix, <<>>, nil}, System.monotonic_time(:millisecond)) do
-      {:ok, framing} -> framing
-      {:error, _why} -> {:prefix, <<>>, nil}
-    end
-  end
+  defp framing(%{buffer: buffer}) when is_binary(buffer),
+    do: scan(buffer, {:prefix, <<>>, nil}, System.monotonic_time(:millisecond))
 
-  defp framing(_state), do: {:prefix, <<>>, nil}
+  defp framing(_state), do: {:ok, {:prefix, <<>>, nil}}
 
   # Runs in the response process for each event, before grpc handles it: a
   # DATA frame moves the framing on. A frame that declares too much stops the
