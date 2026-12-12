@@ -251,10 +251,7 @@ defmodule Healer.Healing.Runbooks do
     case contract_rule(rb) do
       nil ->
         with true <- trigger?(rb, i),
-             true <-
-               Enum.any?(senders, fn sender ->
-                 Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
-               end),
+             true <- sent_by?(rb, senders, i.patient),
              {:ok, ns} <- namespace_match(rb, i) do
           {rb, ns}
         else
@@ -267,6 +264,9 @@ defmodule Healer.Healing.Runbooks do
            do: {rb, if(rb[:exact], do: nil, else: plan_ns(rb, i))}
     end
   end
+
+  defp sent_by?(rb, senders, patient),
+    do: Enum.any?(senders, fn sender -> Enum.any?(senders(rb), &allows?(&1, sender, patient)) end)
 
   defp plan_ns(rb, i) do
     case namespace_of(rb, i) do

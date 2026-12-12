@@ -841,27 +841,26 @@ defmodule Healer.Healing do
   defp busy?(incident, executor) do
     cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
 
-    cooling =
-      if executor do
-        executor = Runbooks.dump_executor(executor)
-
-        dynamic(
-          [t],
-          t.incident_id == ^incident.id and
-            fragment("coalesce(?, 'patient')", t.executor) == ^executor and
-            (fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
-               (t.state in @unrun and t.updated_at > ^cooldown))
-        )
-      else
-        dynamic([_t], false)
-      end
-
     Repo.exists?(
       from t in Treatment,
         where:
           (t.incident_id == ^incident.id and (t.state in @active or t.state in @waiting)) or
             (t.patient == ^incident.patient and t.state in @active),
-        or_where: ^cooling
+        or_where: ^cooling(incident, executor, cooldown)
+    )
+  end
+
+  defp cooling(_incident, nil, _cooldown), do: dynamic([_t], false)
+
+  defp cooling(incident, executor, cooldown) do
+    executor = Runbooks.dump_executor(executor)
+
+    dynamic(
+      [t],
+      t.incident_id == ^incident.id and
+        fragment("coalesce(?, 'patient')", t.executor) == ^executor and
+        (fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
+           (t.state in @unrun and t.updated_at > ^cooldown))
     )
   end
 

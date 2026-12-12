@@ -112,30 +112,8 @@ defmodule Healer.Healing.Executor do
         {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept")}}
 
       %{verdict: verdict} = e ->
-        if contains?(s) do
-          log(s, "contained", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
-
-          {:stop, :normal,
-           %{
-             s
-             | t:
-                 Healing.set_state!(
-                   s.t,
-                   "kept",
-                   "containment kept (verdict #{verdict}); only a person lifts it"
-                 )
-           }}
-        else
-          log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
-          {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
-        end
+        not_healthy(s, verdict, e)
     end
-  end
-
-  # Whether an applied step is a containment remedy.
-  defp contains?(s) do
-    containment = cfg(:containment_remedies) || ["isolate_workload"]
-    Enum.any?(s.applied, &(Enum.at(s.t.steps, &1)["remedy"] in containment))
   end
 
   def handle_info(
@@ -217,6 +195,23 @@ defmodule Healer.Healing.Executor do
   def handle_info({:step_timeout, _}, s), do: {:noreply, s}
 
   def handle_info(:stop, s), do: {:stop, :normal, s}
+
+  defp not_healthy(s, verdict, e) do
+    if contains?(s) do
+      log(s, "contained", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
+      why = "containment kept (verdict #{verdict}); only a person lifts it"
+      {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept", why)}}
+    else
+      log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
+      {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
+    end
+  end
+
+  # Whether an applied step is a containment remedy.
+  defp contains?(s) do
+    containment = cfg(:containment_remedies) || ["isolate_workload"]
+    Enum.any?(s.applied, &(Enum.at(s.t.steps, &1)["remedy"] in containment))
+  end
 
   defp apply_step(%{t: t} = s, i) do
     step = Enum.at(t.steps, i)

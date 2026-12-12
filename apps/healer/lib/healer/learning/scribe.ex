@@ -225,21 +225,8 @@ defmodule Healer.Learning.Scribe do
       )
       |> Repo.all()
 
-    intent_total =
-      if length(entries) < @max_entries,
-        do: length(entries),
-        else: Repo.aggregate(from(e in IntentEntry, where: e.treatment_id == ^t.id), :count)
-
-    # Approvals and the verdict from their own entries, whatever else (refused
-    # answers, say) fills the first #{@max_entries}.
-    decisive =
-      from(e in IntentEntry,
-        where:
-          e.treatment_id == ^t.id and e.event in ["approved", "kept", "not_healthy", "contained"],
-        order_by: [asc: e.seq],
-        limit: @max_entries
-      )
-      |> Repo.all()
+    intent_total = intent_total(t, entries)
+    decisive = decisive(t)
 
     %{
       "id" => t.id,
@@ -274,6 +261,24 @@ defmodule Healer.Learning.Scribe do
           }
         end)
     }
+  end
+
+  defp intent_total(t, entries) do
+    if length(entries) < @max_entries,
+      do: length(entries),
+      else: Repo.aggregate(from(e in IntentEntry, where: e.treatment_id == ^t.id), :count)
+  end
+
+  # Approvals and the verdict from their own entries, whatever else (refused
+  # answers, say) fills the first #{@max_entries}.
+  defp decisive(t) do
+    from(e in IntentEntry,
+      where:
+        e.treatment_id == ^t.id and e.event in ["approved", "kept", "not_healthy", "contained"],
+      order_by: [asc: e.seq],
+      limit: @max_entries
+    )
+    |> Repo.all()
   end
 
   defp step(st),
