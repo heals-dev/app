@@ -41,7 +41,7 @@ defmodule Healer.Approvals.Approvers do
   the provider issues within `skew_s` of a revocation never works; sign
   in again after that); and an approval given at or before it, or with a credential
   revoked since (a personal token replaced by `issue_token/2`), no longer
-  counts (`approval_holds?/3`).
+  counts (`approval_holds?/4`).
 
   ## Identity methods
 
@@ -215,19 +215,25 @@ defmodule Healer.Approvals.Approvers do
   def relayed_after?(_nb, _signed_at), do: false
 
   @doc """
-  Whether an approval `approver` gave at `at` with `credential` (nil: none
-  of its own, such as the shell, a webhook relay or OIDC by email) still
-  counts: given after the approver's last revocation (`not_before`), and
-  its credential, if any, still active and not revoked since.
+  Whether an approval `approver` gave at `at` with `credential` through
+  `channel` still counts: given after the approver's last revocation
+  (`not_before`), and its credential, if any, still active and not revoked
+  since. No credential of its own (nil) is how the shell and webhook
+  relays sign in; an answer through the API always records one (a token's,
+  a linked OIDC subject's, or `"email"` for OIDC by email), so one through
+  the API with none was recorded by an older healer and no longer counts.
   """
-  @spec approval_holds?(Approver.t(), String.t() | nil, DateTime.t()) :: boolean()
-  def approval_holds?(%Approver{} = a, credential, %DateTime{} = at) do
-    after?(at, a.not_before) and credential_holds?(a.id, credential, at)
+  @spec approval_holds?(Approver.t(), String.t() | nil, DateTime.t(), String.t() | nil) ::
+          boolean()
+  def approval_holds?(%Approver{} = a, credential, %DateTime{} = at, channel \\ nil) do
+    after?(at, a.not_before) and credential_holds?(a.id, credential, at, channel)
   end
 
-  defp credential_holds?(_id, nil, _at), do: true
+  defp credential_holds?(_id, nil, _at, "api"), do: false
+  defp credential_holds?(_id, nil, _at, _channel), do: true
+  defp credential_holds?(_id, "email", _at, "api"), do: true
 
-  defp credential_holds?(id, cred, at) do
+  defp credential_holds?(id, cred, at, _channel) do
     case Repo.get(Credential, cred) do
       %Credential{approver_id: ^id, revoked_at: nil, not_before: nb} -> after?(at, nb)
       _ -> false

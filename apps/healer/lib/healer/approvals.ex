@@ -45,7 +45,7 @@ defmodule Healer.Approvals do
       answering no longer counts toward the request. Nor does one given
       before the approver's last revocation (`save` doesn't bring it back),
       or with a credential revoked since (a personal token replaced by a
-      new one): `Approvers.approval_holds?/3`. A relayed approval counts
+      new one): `Approvers.approval_holds?/4`. A relayed approval counts
       only while the approver still lists its webhook in `relays` and the
       webhook channel is on.
 
@@ -581,7 +581,7 @@ defmodule Healer.Approvals do
 
         a ->
           Approvers.may?(a, :approve, r.patient) and
-            Approvers.approval_holds?(a, d.credential, d.at) and relay_holds?(a, d)
+            Approvers.approval_holds?(a, d.credential, d.at, d.channel) and relay_holds?(a, d)
       end
     end)
   end
@@ -663,11 +663,15 @@ defmodule Healer.Approvals do
   end
 
   # The credential row the answer was given with: a personal token, or a
-  # linked OIDC subject (not OIDC by email, which has none).
+  # linked OIDC subject; "email" for OIDC by email, which has none (so an
+  # API answer with nil was recorded by an older healer:
+  # `Approvers.approval_holds?/4`).
   defp credential(%{auth: %{method: "token", credential: c}}) when is_binary(c), do: c
 
   defp credential(%{auth: %{method: "oidc", via: "subject", credential: c}}) when is_binary(c),
     do: c
+
+  defp credential(%{auth: %{method: "oidc", via: "email"}}), do: "email"
 
   defp credential(_answer), do: nil
 

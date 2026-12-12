@@ -875,6 +875,27 @@ defmodule Healer.Approvals.OIDCTest do
       Router.call(conn, Router.init([]))
     end
 
+    test "an approval by OIDC email through the API is recorded as such, and counts", %{
+      patient: p
+    } do
+      idp = FakeIdP.start!()
+      configure(idp, map_by: [:email], email_domains: ["example.com"])
+      approver!("alice@example.com")
+      approver!("bob")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      email = %{"email" => "alice@example.com", "email_verified" => true}
+
+      assert %{status: 200, resp_body: body} =
+               call(:post, "/v1/approvals/#{r.id}/approve", FakeIdP.id_token(idp, "u", email), %{
+                 steps_hash: r.steps_hash
+               })
+
+      assert %{"remaining" => 1} = Jason.decode!(body)
+      assert [%{credential: "email", channel: "api"}] = Healer.Approvals.decisions(r)
+      assert :ok = Healer.Healing.approve(t.id, by: "bob")
+    end
+
     test "device flow, then an OIDC token approves; the intent log names the issuer", %{
       patient: p
     } do
