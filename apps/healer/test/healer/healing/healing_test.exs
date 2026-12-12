@@ -208,6 +208,56 @@ defmodule Healer.HealingTest do
     assert t.executor == "probe"
   end
 
+  test "the app's own treatments of a problem don't hold off the operator's: cooldown and flapping are per executor",
+       %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => [p]})
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+    rb = fn name, executor ->
+      %{
+        name: name,
+        patient: p,
+        kind: "crash",
+        source: "deployment/x",
+        executor: executor,
+        steps: [%{remedy: "bump", params: %{"by" => 1}}]
+      }
+    end
+
+    Application.put_env(:healer, :runbooks, [rb.("test/op", :probe), rb.("test/app", :patient)])
+    _app = fake_session(p, TestRemedies.Bump, {:patient, p})
+    operator = fake_session(p, TestRemedies.Bump, {:probe, "k8s"})
+
+    # The app reports first; its runbook's treatment ends (no stream).
+    {:ok, _} =
+      Healer.Triage.ingest(signal(p, %{kind: :crash, source: "deployment/x"}), "patient:" <> p)
+
+    app = treatment(p, ["rolled_back"])
+    assert app.executor == "patient"
+
+    # Two acted treatments of the app for this problem: its flapping budget.
+    Repo.insert!(%{app | id: nil, state: "rolled_back"})
+
+    # The operator reports the same problem: its runbook still acts.
+    {:ok, _} =
+      Healer.Triage.ingest(
+        signal(p, %{id: "op-1", kind: :crash, source: "deployment/x"}),
+        "probe:k8s"
+      )
+
+    eventually(fn -> Enum.any?(Healing.treatments(p), &(&1.executor == "probe")) end, 5_000)
+    op = Enum.find(Healing.treatments(p), &(&1.executor == "probe"))
+    assert op.session_id == operator
+    assert op.decision == "auto", op.reason
+  end
+
   test "a degraded patient is treated, verified healthy, and the treatment is kept", %{patient: p} do
     runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
     connect(p)

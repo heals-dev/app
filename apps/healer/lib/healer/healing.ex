@@ -730,8 +730,9 @@ defmodule Healer.Healing do
   # incident, outside this process. What it finds is recorded by commit/2.
   @doc false
   def evaluate(incident) do
-    with false <- busy?(incident),
+    with false <- busy?(incident, nil),
          {:ok, plan} <- Runbooks.match(incident, senders(incident)),
+         false <- busy?(incident, plan.executor),
          false <- over_proposals?(incident.patient, plan.executor) do
       verdict = gate_verdict(incident.patient, plan.senders, plan.executor)
       {:propose, incident, Map.merge(plan, %{verdict: verdict, advice: advice(incident)})}
@@ -743,7 +744,7 @@ defmodule Healer.Healing do
   # In this process: the cheap checks again (another proposal may have been
   # recorded meanwhile), then the proposal.
   defp commit(incident, plan) do
-    if not busy?(incident) and not over_proposals?(incident.patient, plan.executor),
+    if not busy?(incident, plan.executor) and not over_proposals?(incident.patient, plan.executor),
       do: propose(incident, plan)
   end
 
@@ -791,17 +792,35 @@ defmodule Healer.Healing do
     Health.verdict(patient, senders: verifiers)
   end
 
-  defp busy?(incident) do
+  # Whether the incident must wait: a treatment of it in flight or waiting
+  # for people, one of the patient in flight, or (`executor` given) one of
+  # it by that executor in the cooldown. The cooldown is per executor, like
+  # the flapping budget: treatments by the patient's own app can't hold off
+  # the operator probe's.
+  defp busy?(incident, executor) do
     cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
+
+    cooling =
+      if executor do
+        executor = Runbooks.dump_executor(executor)
+
+        dynamic(
+          [t],
+          t.incident_id == ^incident.id and
+            fragment("coalesce(?, 'patient')", t.executor) == ^executor and
+            (fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
+               (t.state in @unrun and t.updated_at > ^cooldown))
+        )
+      else
+        dynamic([_t], false)
+      end
 
     Repo.exists?(
       from t in Treatment,
         where:
-          (t.incident_id == ^incident.id and
-             (t.state in @active or t.state in @waiting or
-                fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
-                (t.state in @unrun and t.updated_at > ^cooldown))) or
-            (t.patient == ^incident.patient and t.state in @active)
+          (t.incident_id == ^incident.id and (t.state in @active or t.state in @waiting)) or
+            (t.patient == ^incident.patient and t.state in @active),
+        or_where: ^cooling
     )
   end
 
@@ -968,8 +987,9 @@ defmodule Healer.Healing do
   # The freeze and the treatment budget are the patient's per executor
   # (`patient`, `probe`, or one probe): treatments a patient's own app makes
   # fail, or never answers, can't stop the operator probe from rolling it
-  # back. The flapping budget stays per problem (fingerprint). A treatment
-  # stored without an executor is the patient's (Runbooks.load_executor/1).
+  # back. The flapping budget is per problem (fingerprint) and executor, for
+  # the same reason. A treatment stored without an executor is the
+  # patient's (Runbooks.load_executor/1).
   defp context(incident, descriptors, scope) do
     limits = cfg(:limits)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
@@ -1003,7 +1023,7 @@ defmodule Healer.Healing do
                 fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
         ),
       recent_for_fingerprint:
-        recent_for_fingerprint(incident.patient, incident.fingerprint, acted, since),
+        recent_for_fingerprint(incident.patient, {incident.fingerprint, executor}, acted, since),
       limits: limits
     }
   end
@@ -1013,14 +1033,15 @@ defmodule Healer.Healing do
   # A treatment recorded without a fingerprint has no flapping budget to use.
   # The budget is the patient's own: fingerprints are 64 bits, and another
   # patient's treatments must not use it up, collision or not.
-  defp recent_for_fingerprint(_patient, nil, _acted, _since), do: 0
+  defp recent_for_fingerprint(_patient, {nil, _executor}, _acted, _since), do: 0
 
-  defp recent_for_fingerprint(patient, fingerprint, acted, since),
+  defp recent_for_fingerprint(patient, {fingerprint, executor}, acted, since),
     do:
       count(
         from t in Treatment,
           where:
-            t.patient == ^patient and t.fingerprint == ^fingerprint and t.state in ^acted and
+            t.patient == ^patient and t.fingerprint == ^fingerprint and
+              fragment("coalesce(?, 'patient')", t.executor) == ^executor and t.state in ^acted and
               fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
       )
 
