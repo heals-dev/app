@@ -4,7 +4,6 @@ defmodule Healer.Ingest do
   (`Healer.Ingest.Router`). They go through the same triage as probe signals.
   """
 
-  require Logger
   alias Healer.LogText
 
   @doc "Records signals; returns `{accepted, rejected}`. One failure never stops the rest."
@@ -17,11 +16,18 @@ defmodule Healer.Ingest do
           {ok + 1, failed}
 
         {:error, reason} ->
-          Logger.warning("ingest: signal rejected: #{LogText.quoted(reason)}")
+          rejected(principal, reason)
           {ok, failed + 1}
       end
     end)
   end
+
+  # Within the sender's log budget (Healer.Triage.warn/2).
+  defp rejected(principal, reason),
+    do:
+      Healer.Triage.warn(principal || :ingest, fn ->
+        "ingest: signal rejected: #{LogText.quoted(reason)}"
+      end)
 
   defp safe_ingest(signal, principal) do
     Healer.Triage.ingest(signal, principal)

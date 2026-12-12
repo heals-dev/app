@@ -283,7 +283,7 @@ defmodule Healer.Ingest.OTLP do
     patient = resource["heals.patient"] || service
 
     if is_binary(patient) and patient != "" do
-      {:ok, patient, Triage.field(service || patient)}
+      {:ok, :binary.copy(patient), Triage.field(service || patient)}
     else
       :skip
     end

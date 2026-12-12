@@ -1,6 +1,7 @@
 defmodule Healer.TriageTest do
   use Healer.DataCase, async: false
 
+  alias Healer.Healing.Health
   alias Healer.{Incidents, Triage}
   alias Healer.Incidents.Incident
   alias Healer.Ingest.{Router, Throttle}
@@ -27,6 +28,57 @@ defmodule Healer.TriageTest do
 
     assert length(Incidents.signals(id)) == 2
     assert [%{id: ^id}] = Incidents.for_patient(p)
+  end
+
+  test "a signal of another problem with the same fingerprint never joins its incident", %{
+    patient: p
+  } do
+    # The 64-bit fingerprint of `victim`, held by an incident of another
+    # problem (a precomputed collision).
+    victim = signal(p, %{source: "Elixir.Payments.Worker"})
+    {:ok, victim} = Triage.normalize(victim)
+    collider = signal(p, %{source: "attacker-chosen", subject: "x"})
+    key = {p, HealCore.Signal.fingerprint(victim)}
+
+    {:ok, _} =
+      DynamicSupervisor.start_child(
+        Healer.IncidentSupervisor,
+        {Healer.Incident.Case, {key, collider, "ingest:token-9"}}
+      )
+
+    {:ok, taken} = Triage.ingest(collider, "ingest:token-9")
+    {:ok, id} = Triage.ingest(victim)
+    assert id != taken
+
+    assert %{source: "Elixir.Payments.Worker", subject: nil, fingerprint: wide} =
+             Incidents.get(id)
+
+    assert wide == binary_part(HealCore.Signal.digest(victim), 0, 32)
+    assert Incidents.get(taken).signal_count == 1
+    # Its next signals join it there.
+    assert {:ok, ^id} = Triage.ingest(signal(p, %{source: "Elixir.Payments.Worker"}))
+  end
+
+  test "what triage keeps is copied out of the body it was decoded from", %{patient: p} do
+    body = String.duplicate("b", 100_000) <> p <> String.duplicate("q", 100)
+    patient = binary_part(body, 100_000, byte_size(p) + 100)
+    source = binary_part(body, 0, 200)
+    assert :binary.referenced_byte_size(patient) > 100_000
+
+    {:ok, s} = Triage.normalize(signal(patient, %{source: source, data: %{"k" => source}}))
+
+    for b <- [s.patient, s.source, s.data["k"]] do
+      assert :binary.referenced_byte_size(b) < 1_000
+    end
+
+    {:ok, _} = Triage.ingest(signal(patient, %{source: source}))
+
+    [{{key, _fp}, _pid}] =
+      Registry.select(Healer.IncidentRegistry, [
+        {{:"$1", :"$2", :_}, [{:==, {:element, 1, :"$1"}, patient}], [{{:"$1", :"$2"}}]}
+      ])
+
+    assert :binary.referenced_byte_size(key) < 1_000
   end
 
   test "a different subject, source, kind or patient is a different incident", %{patient: p} do
@@ -433,6 +485,60 @@ defmodule Healer.TriageTest do
 
       # Three of its own plus the one overflow incident.
       assert open == 4
+    end
+
+    test "the healer's contract breaches count per patient, not as one principal", %{
+      patient: p,
+      triage: triage
+    } do
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 2))
+      sender = Health.contract_sender()
+
+      ids =
+        for i <- 1..4 do
+          {:ok, id} =
+            Triage.ingest(signal("#{p}-c#{i}", %{kind: :vital, source: "contract/r"}), sender)
+
+          id
+        end
+
+      for {id, i} <- Enum.with_index(ids, 1) do
+        assert %{patient: patient, source: "contract/r"} = Incidents.get(id)
+        assert patient == "#{p}-c#{i}"
+      end
+    end
+
+    test "overflow warnings are rate limited per principal and count what was dropped", %{
+      patient: p,
+      triage: triage
+    } do
+      Application.put_env(
+        :healer,
+        :triage,
+        triage
+        |> Keyword.put(:max_open_per_patient, 1)
+        |> Keyword.put(:log_lines_per_second, 0.001)
+        |> Keyword.put(:log_lines_burst, 1)
+      )
+
+      on_exit(&Throttle.reset/0)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          for i <- 1..6,
+              do: {:ok, _} = Triage.ingest(signal(p, %{source: "src-#{i}"}), "ingest:w")
+
+          {0, 3} =
+            Healer.Ingest.record(
+              [signal(p, %{id: String.duplicate("x", 300)})]
+              |> List.duplicate(3)
+              |> List.flatten(),
+              "ingest:w2"
+            )
+        end)
+
+      assert length(Regex.scan(~r/open incidents from/, log)) == 1
+      assert length(Regex.scan(~r/signal rejected/, log)) == 1
     end
 
     test "one principal reporting for many patients can't fill the global cap for others", %{

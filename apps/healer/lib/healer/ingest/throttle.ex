@@ -20,9 +20,12 @@ defmodule Healer.Ingest.Throttle do
   """
   use GenServer
 
+  require Logger
+
   @table __MODULE__
   @buckets Module.concat(__MODULE__, Buckets)
   @open_buckets Module.concat(__MODULE__, OpenBuckets)
+  @dropped Module.concat(__MODULE__, Dropped)
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
@@ -74,6 +77,37 @@ defmodule Healer.Ingest.Throttle do
   def take(key, n, rate, burst, class \\ :principal) when class in [:principal, :open],
     do: GenServer.call(__MODULE__, {:take, table(class), key, n, rate, burst})
 
+  @doc """
+  A log line's token from the bucket `key` (`take/5`, class `:principal`):
+  `{:ok, dropped}` when the line may be written, with how many lines of
+  this key were dropped since the last one written, or `:drop` (counted).
+  """
+  @spec log_line(term(), number(), pos_integer()) :: {:ok, non_neg_integer()} | :drop
+  def log_line(key, rate, burst),
+    do: GenServer.call(__MODULE__, {:log, key, rate, burst})
+
+  @doc """
+  Writes the warning `text.()` within the log budget `key` (`log_line/3`),
+  noting how many earlier lines were dropped; returns whether it was written.
+  """
+  @spec warn(term(), (-> String.t()), number(), pos_integer()) :: boolean()
+  def warn(key, text, rate \\ 1, burst \\ 10) do
+    case log_line(key, rate, burst) do
+      {:ok, 0} ->
+        Logger.warning(text.())
+        true
+
+      {:ok, n} ->
+        Logger.warning(text.() <> " (#{n} earlier warnings dropped)")
+        true
+
+      :drop ->
+        false
+    end
+  catch
+    :exit, _ -> false
+  end
+
   defp table(:principal), do: @buckets
   defp table(:open), do: @open_buckets
 
@@ -85,7 +119,27 @@ defmodule Healer.Ingest.Throttle do
     :ets.delete_all_objects(@table)
     :ets.delete_all_objects(@buckets)
     :ets.delete_all_objects(@open_buckets)
+    :ets.delete_all_objects(@dropped)
     {:reply, true, state}
+  end
+
+  def handle_call({:log, key, rate, burst}, from, state) do
+    case handle_call({:take, @buckets, key, 1, rate, burst}, from, state) do
+      {:reply, 1, state} ->
+        dropped =
+          case :ets.take(@dropped, key) do
+            [{^key, n}] -> n
+            [] -> 0
+          end
+
+        {:reply, {:ok, dropped}, state}
+
+      {:reply, 0, state} ->
+        # Bounded like the buckets; clearing it only loses counts.
+        if :ets.info(@dropped, :size) >= @max_entries, do: :ets.delete_all_objects(@dropped)
+        :ets.update_counter(@dropped, key, 1, {key, 0})
+        {:reply, :drop, state}
+    end
   end
 
   def handle_call({:take, table, key, n, rate, burst}, _from, state) do
@@ -137,6 +191,7 @@ defmodule Healer.Ingest.Throttle do
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
     :ets.new(@buckets, [:named_table, :protected, :set])
     :ets.new(@open_buckets, [:named_table, :protected, :set])
+    :ets.new(@dropped, [:named_table, :protected, :set])
     {:ok, nil}
   end
 

@@ -48,12 +48,32 @@ defmodule Healer.Triage do
   may report for many patients can't fill the global cap and stop new
   incidents, and treatments, for everyone else: it takes ten principals at
   their cap to reach the global one, which stays as the last resort.
+
+  The healer's own contract breaches (`Healer.Healing.Health.contract_sender/0`)
+  are not one untrusted sender: they are exempt from `max_open_per_principal`
+  and count per patient only (`max_open_per_patient`; a contract has at
+  most 32 rules), so one patient's breaches never push another's into an
+  overflow.
+
+  The fingerprint is 64 bits (`HealCore.Signal.fingerprint/1`, part of the
+  protocol), so a sender could search for a signal of another problem with
+  the same one. An incident therefore takes only signals of its own problem
+  (kind, source and subject): a signal that shares the fingerprint of an open
+  incident of another problem goes to an incident keyed by 128 bits of the
+  same digest instead (`HealCore.Signal.digest/1`), never into the other.
+
+  What triage keeps (the patient as an incident key, the stored strings) is
+  copied out of the message it was decoded from (`Healer.Copy`), so a long
+  lived incident never keeps a request body alive. The warnings it writes
+  per signal are rate limited per principal (`log_lines_per_second`,
+  `log_lines_burst`, config `:triage`), and say how many were dropped.
   """
 
-  require Logger
-
   alias HealCore.Signal
+  alias Healer.Copy
+  alias Healer.Healing.Health
   alias Healer.Incident.Case
+  alias Healer.Ingest.Throttle
   alias Healer.LogText
 
   @attempts 3
@@ -68,8 +88,17 @@ defmodule Healer.Triage do
   @spec ingest(Signal.t(), String.t() | nil) :: {:ok, Ecto.UUID.t()} | {:error, term()}
   def ingest(%Signal{} = signal, principal \\ nil) do
     with {:ok, signal} <- normalize(signal) do
-      key = {to_string(signal.patient), Signal.fingerprint(signal)}
-      ingest(key, signal, principal || "patient:" <> to_string(signal.patient), @attempts)
+      key = {signal.patient, Signal.fingerprint(signal)}
+      principal = principal || "patient:" <> signal.patient
+
+      case ingest(key, signal, principal, @attempts) do
+        {:error, :fingerprint_collision} ->
+          wide = {signal.patient, binary_part(Signal.digest(signal), 0, 32)}
+          ingest(wide, signal, principal, @attempts)
+
+        other ->
+          other
+      end
     end
   end
 
@@ -90,27 +119,46 @@ defmodule Healer.Triage do
     overflowed = %{signal | source: "heals.overflow", subject: nil}
 
     cond do
-      principal_count(principal) >= per_principal ->
-        Logger.warning(
+      principal != Health.contract_sender() and principal_count(principal) >= per_principal ->
+        warn(principal, fn ->
           "triage: #{LogText.quoted(principal)} has #{per_principal} open incidents; signal goes to its overflow"
-        )
+        end)
 
         {{@global_overflow_patient, principal_overflow(principal)}, overflowed}
 
       open_total >= total ->
-        Logger.warning("triage: #{total} incidents open; signal goes to the global overflow")
+        warn(:global, fn ->
+          "triage: #{total} incidents open; signal goes to the global overflow"
+        end)
+
         {{@global_overflow_patient, @overflow}, overflowed}
 
       open_count(patient, principal) < max ->
         {key, signal}
 
       true ->
-        Logger.warning(
+        warn(principal, fn ->
           "triage: #{LogText.quoted(patient)} has #{max} open incidents from #{LogText.quoted(principal)}; signal goes to its overflow"
-        )
+        end)
 
         {{patient, principal_overflow(principal)}, overflowed}
     end
+  end
+
+  @doc """
+  A warning about a principal's signals (or `:global`), within its log
+  budget (`log_lines_per_second`, `log_lines_burst`, config `:triage`).
+  """
+  @spec warn(term(), (-> String.t())) :: boolean()
+  def warn(principal, text) do
+    cfg = Application.fetch_env!(:healer, :triage)
+
+    Throttle.warn(
+      {:triage_log, principal},
+      text,
+      Keyword.get(cfg, :log_lines_per_second, 1),
+      Keyword.get(cfg, :log_lines_burst, 10)
+    )
   end
 
   defp principal_count(principal) do
@@ -151,13 +199,17 @@ defmodule Healer.Triage do
         {:error, {:invalid_signal, :patient}}
 
       true ->
+        # Copied: the patient becomes an incident key, and every string here
+        # may be a slice of a request body or probe message.
         {:ok,
-         %{
+         Copy.deep(%{
            s
-           | source: field(s.source),
+           | id: s.id,
+             patient: to_string(s.patient),
+             source: field(s.source),
              subject: s.subject && field(s.subject),
              data: data(s.data)
-         }}
+         })}
     end
   end
 

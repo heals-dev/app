@@ -58,6 +58,12 @@ defmodule Healer.Incident.Case do
 
   @impl true
   def handle_call({:record, signal, sender}, _from, state) do
+    if collides?(state.incident, signal),
+      do: {:reply, {:error, :fingerprint_collision}, state},
+      else: record_new(signal, sender, state)
+  end
+
+  defp record_new(signal, sender, state) do
     case safe_store(state.incident, signal, sender) do
       {:ok, :new, incident} ->
         emit(:updated, incident)
@@ -69,6 +75,16 @@ defmodule Healer.Incident.Case do
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
+  end
+
+  # A signal of another problem (kind, source, subject) whose 64-bit
+  # fingerprint is the same: it never joins this incident (Healer.Triage).
+  # An overflow incident takes signals of any problem.
+  defp collides?(%Incident{fingerprint: "heals-overflow" <> _}, _signal), do: false
+
+  defp collides?(incident, signal) do
+    incident.kind != Atom.to_string(signal.kind) or incident.source != to_string(signal.source) or
+      incident.subject != (signal.subject && to_string(signal.subject))
   end
 
   @impl true
