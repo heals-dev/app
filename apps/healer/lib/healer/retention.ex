@@ -5,12 +5,21 @@ defmodule Healer.Retention do
 
     * a signal is kept at most `max_age_days` (default 30) after it arrived;
     * a patient keeps at most `max_rows_per_patient` signals (default
-      100_000); past that its oldest go first.
+      100_000). Past that the senders with the most rows give them up
+      first, their oldest first, down to a level that fits: a sender that
+      floods a patient evicts its own signals, not the other senders' (an
+      operator probe's evidence);
+    * a sender keeps at most `max_rows_per_sender` signals for all its
+      patients together (default 1_000_000), its oldest go first: a sender
+      allowed for any patient can't spread a flood over made-up patient
+      names to pass the per-patient bound;
+    * a closed incident that no treatment refers to is deleted
+      `max_age_days` after it closed (with any signals it still has).
 
   Every `interval_ms` (default 10 minutes; nil: never, tests prune by hand)
   the pruner deletes what is past either bound, in batches of `batch`
-  rows, so one round never holds a long lock. Incidents, treatments, their
-  reports and the intent log are never touched: the intent log is
+  rows, so one round never holds a long lock. Treated incidents, treatments,
+  their reports and the intent log are never touched: the intent log is
   append-only (a database trigger refuses deletes) and is the record of
   what the healer did; an incident keeps its signal count and times when
   its signals go.
@@ -24,7 +33,8 @@ defmodule Healer.Retention do
 
   require Logger
 
-  alias Healer.Incidents.SignalEvent
+  alias Healer.Healing.Treatment
+  alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.{LogText, Repo}
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -32,7 +42,7 @@ defmodule Healer.Retention do
   @doc "Prunes now; returns how many signals were deleted."
   @spec prune(DateTime.t()) :: non_neg_integer()
   def prune(now \\ DateTime.utc_now()) do
-    by_age(now) + by_count()
+    by_age(now) + by_count() + by_sender() + old_incidents(now)
   end
 
   @impl true
@@ -81,31 +91,110 @@ defmodule Healer.Retention do
       )
 
     Enum.reduce(over, 0, fn patient, n ->
-      # The newest max rows stay; everything older than the oldest of them goes.
-      keep_from =
-        Repo.one(
+      senders =
+        Repo.all(
           from e in SignalEvent,
             where: e.patient == ^patient,
-            order_by: [desc: e.received_at, desc: e.id],
-            offset: ^(max - 1),
-            limit: 1,
-            select: {e.received_at, e.id}
+            group_by: e.sender,
+            select: {e.sender, count(e.id)}
         )
 
-      n + older(patient, keep_from)
+      level = level(Enum.map(senders, &elem(&1, 1)), max)
+
+      Enum.reduce(senders, n, fn
+        {sender, rows}, n when rows > level ->
+          n + keep_newest(dynamic([e], e.patient == ^patient and e.sender == ^sender), level)
+
+        _, n ->
+          n
+      end)
     end)
   end
 
-  defp older(_patient, nil), do: 0
+  # The most rows each sender may keep so that all of them fit in `max`: the
+  # largest level L with the sum of min(rows, L) at most max.
+  defp level(counts, max) do
+    fits? = fn l -> Enum.reduce(counts, 0, &(min(&1, l) + &2)) <= max end
+    search(0, Enum.max(counts, fn -> 0 end), fits?)
+  end
 
-  defp older(patient, {at, id}) do
+  defp search(lo, hi, _fits?) when lo >= hi, do: lo
+
+  defp search(lo, hi, fits?) do
+    mid = div(lo + hi + 1, 2)
+    if fits?.(mid), do: search(mid, hi, fits?), else: search(lo, mid - 1, fits?)
+  end
+
+  defp by_sender do
+    max = cfg(:max_rows_per_sender, 1_000_000)
+
+    Repo.all(
+      from e in SignalEvent,
+        group_by: e.sender,
+        having: count(e.id) > ^max,
+        select: e.sender
+    )
+    |> Enum.reduce(0, fn sender, n -> n + keep_newest(dynamic([e], e.sender == ^sender), max) end)
+  end
+
+  # Of the rows `where` selects, the newest `keep` stay; the older ones go.
+  defp keep_newest(where, keep) do
+    keep_from =
+      if keep > 0,
+        do:
+          Repo.one(
+            from e in SignalEvent,
+              where: ^where,
+              order_by: [desc: e.received_at, desc: e.id],
+              offset: ^(keep - 1),
+              limit: 1,
+              select: {e.received_at, e.id}
+          ),
+        else: :all
+
+    older(where, keep_from)
+  end
+
+  defp older(_where, nil), do: 0
+
+  defp older(where, :all),
+    do: batches(fn -> from(e in SignalEvent, where: ^where, select: e.id) end)
+
+  defp older(where, {at, id}) do
     batches(fn ->
       from e in SignalEvent,
-        where:
-          e.patient == ^patient and
-            (e.received_at < ^at or (e.received_at == ^at and e.id < ^id)),
+        where: ^where,
+        where: e.received_at < ^at or (e.received_at == ^at and e.id < ^id),
         select: e.id
     end)
+  end
+
+  # Closed incidents past max_age_days that no treatment refers to. Their
+  # signals go with them (the foreign key deletes them); the count is of
+  # incidents.
+  defp old_incidents(now) do
+    cutoff = DateTime.add(now, -cfg(:max_age_days, 30) * 86_400, :second)
+    batch = cfg(:batch, 10_000)
+
+    ids =
+      Repo.all(
+        from i in Incident,
+          as: :i,
+          where:
+            i.status == "closed" and i.closed_at < ^cutoff and
+              not exists(from t in Treatment, where: t.incident_id == parent_as(:i).id),
+          select: i.id,
+          limit: ^batch
+      )
+
+    case ids do
+      [] ->
+        0
+
+      ids ->
+        {n, _} = Repo.delete_all(from i in Incident, where: i.id in ^ids)
+        if length(ids) < batch, do: n, else: n + old_incidents(now)
+    end
   end
 
   # Deletes the rows `query` selects, a batch at a time.

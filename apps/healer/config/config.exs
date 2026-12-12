@@ -235,12 +235,16 @@ config :healer, :contract_watch,
   round_ms: 30_000
 
 # Stored signals (Healer.Retention): kept at most max_age_days after they
-# arrived, and at most max_rows_per_patient per patient (the oldest go
-# first); pruned every interval_ms (nil: never; tests prune by hand). The
-# intent log, incidents and treatments are never pruned.
+# arrived, at most max_rows_per_patient per patient (the senders with the
+# most rows give theirs up first, oldest first) and max_rows_per_sender per
+# sender for all its patients; closed incidents no treatment refers to go
+# max_age_days after closing. Pruned every interval_ms (nil: never; tests
+# prune by hand). The intent log, treatments and treated incidents are
+# never pruned.
 config :healer, :retention,
   max_age_days: 30,
   max_rows_per_patient: 100_000,
+  max_rows_per_sender: 1_000_000,
   batch: 10_000,
   interval_ms: if(config_env() == :test, do: nil, else: 600_000)
 

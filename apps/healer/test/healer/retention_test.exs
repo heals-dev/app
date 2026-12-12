@@ -52,6 +52,68 @@ defmodule Healer.RetentionTest do
     assert count(p <> "-other") == 1
   end
 
+  test "past the patient's bound, the sender with the most rows gives them up first", %{
+    patient: p,
+    cfg: cfg
+  } do
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_rows_per_patient: 4))
+
+    # The operator probe's evidence first, then a flood from another sender.
+    for i <- 1..2, do: {:ok, _} = Triage.ingest(signal(p, %{id: "k#{i}"}), "probe:k8s")
+    for i <- 1..6, do: {:ok, _} = Triage.ingest(signal(p, %{id: "f#{i}"}), "ingest:flood")
+
+    assert Retention.prune() == 4
+    kept = Repo.all(from e in SignalEvent, where: e.patient == ^p, select: e.signal_id)
+    assert Enum.sort(kept) == ["f5", "f6", "k1", "k2"]
+  end
+
+  test "a sender keeps at most max_rows_per_sender for all its patients", %{
+    patient: p,
+    cfg: cfg
+  } do
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_rows_per_sender: 3))
+
+    for i <- 1..5,
+        do: {:ok, _} = Triage.ingest(signal("#{p}-#{i}", %{id: "s#{i}"}), "ingest:spread")
+
+    {:ok, _} = Triage.ingest(signal(p, %{id: "other"}), "probe:k8s")
+
+    assert Retention.prune() == 2
+
+    kept =
+      Repo.all(from e in SignalEvent, where: e.sender == "ingest:spread", select: e.signal_id)
+
+    assert Enum.sort(kept) == ["s3", "s4", "s5"]
+    assert count(p) == 1
+  end
+
+  test "closed incidents no treatment refers to go after max_age_days", %{patient: p} do
+    {:ok, untreated} = Triage.ingest(signal(p, %{source: "a"}))
+    {:ok, treated} = Triage.ingest(signal(p, %{source: "b"}))
+    {:ok, open} = Triage.ingest(signal(p, %{source: "c"}))
+    old = DateTime.add(DateTime.utc_now(), -31 * 86_400, :second)
+
+    Repo.update_all(
+      from(i in Healer.Incidents.Incident, where: i.id in ^[untreated, treated]),
+      set: [status: "closed", closed_at: old]
+    )
+
+    Repo.insert!(%Healer.Healing.Treatment{
+      patient: p,
+      incident_id: treated,
+      runbook: "r",
+      level: 1,
+      steps: [],
+      state: "kept",
+      decision: "auto"
+    })
+
+    Retention.prune()
+    refute Healer.Incidents.get(untreated)
+    assert Healer.Incidents.get(treated)
+    assert Healer.Incidents.get(open)
+  end
+
   test "the pruner runs on its own every interval_ms", %{patient: p, cfg: cfg} do
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_age_days: 0))
     {:ok, _} = Triage.ingest(signal(p))
