@@ -210,6 +210,59 @@ defmodule Healer.HTTP.ListenerTest do
     assert opts[:http_2_options] == [enabled: false]
   end
 
+  # Admits a connection from `ip` in a process of its own, which holds it.
+  defp hold(listener, ip) do
+    test = self()
+
+    pid =
+      spawn(fn ->
+        send(test, {:admitted, self(), Listener.admit(listener, ip)})
+        Process.sleep(:infinity)
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+
+    receive do
+      {:admitted, ^pid, result} -> result
+    end
+  end
+
+  test "IPv6 /64s also count together by their /56 and /48" do
+    set(:approvals_api,
+      max_connections_per_address: 2,
+      max_connections_per_ipv6_prefix: [{56, 3}, {48, 4}]
+    )
+
+    # Four /64s of one /56: the /56 takes three in all.
+    assert for(n <- 0..3, do: hold(:approvals_api, {0x2001, 0xDB8, 1, n, 0, 0, 0, 1})) ==
+             [:ok, :ok, :ok, {:error, :too_many_connections}]
+
+    assert Listener.count_prefix(:approvals_api, {0x2001, 0xDB8, 1, 9, 0, 0, 0, 1}, 56) == 3
+
+    # Another /56 of the same /48: the /48 takes four in all.
+    assert hold(:approvals_api, {0x2001, 0xDB8, 1, 0x100, 0, 0, 0, 1}) == :ok
+
+    assert hold(:approvals_api, {0x2001, 0xDB8, 1, 0x101, 0, 0, 0, 1}) ==
+             {:error, :too_many_connections}
+
+    # A refused one holds nothing; another /48, and IPv4, have their own.
+    assert Listener.count_prefix(:approvals_api, {0x2001, 0xDB8, 1, 0, 0, 0, 0, 0}, 48) == 4
+    assert hold(:approvals_api, {0x2001, 0xDB9, 0, 0, 0, 0, 0, 1}) == :ok
+    assert hold(:approvals_api, {0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001}) == :ok
+  end
+
+  test "the listener's total is well above one address's share, and each IPv6 prefix's" do
+    for listener <- [:approvals_api, :http_ingest] do
+      cfg = Application.fetch_env!(:healer, listener)
+      assert cfg[:max_connections] >= 32 * Listener.max(listener)
+
+      for {bits, max} <- cfg[:max_connections_per_ipv6_prefix] do
+        assert bits in [48, 56]
+        assert max * 8 <= cfg[:max_connections]
+      end
+    end
+  end
+
   test "IPv6 addresses count by their /64; mapped IPv4 as IPv4" do
     assert Listener.address({0x2001, 0xDB8, 1, 2, 3, 4, 5, 6}) ==
              {0x2001, 0xDB8, 1, 2, 0, 0, 0, 0}

@@ -466,7 +466,7 @@ defmodule Healer.Approvals.RouterTest do
       # A real bound on connections, divided among the acceptors.
       for o <- [opts, tls] do
         ti = o[:thousand_island_options]
-        assert ti[:num_acceptors] * ti[:num_connections] <= 256
+        assert ti[:num_acceptors] * ti[:num_connections] <= 1_024
         assert ti[:read_timeout] == 15_000
       end
     end
