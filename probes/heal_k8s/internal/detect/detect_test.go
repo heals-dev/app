@@ -231,6 +231,56 @@ func TestAPodNotRunningItsOwnersTemplateKeepsItsOwnName(t *testing.T) {
 	}
 }
 
+// The caches keep a digest of each container's image, command and args
+// (Digested): a digested pod and template compare as the full ones do, and
+// the digest tells apart what the full comparison does.
+func TestTheContainerDigestComparesAsTheFullSpec(t *testing.T) {
+	digested := func(cs []corev1.Container) []corev1.Container {
+		out := make([]corev1.Container, len(cs))
+		for i, c := range cs {
+			out[i] = Digested(c)
+		}
+		return out
+	}
+	o := newOwners()
+	rs := *o.rs["checkout-7f9c"]
+	rs.Spec.Template.Spec.Containers = digested(rs.Spec.Template.Spec.Containers)
+	o.rs = map[string]*appsv1.ReplicaSet{"checkout-7f9c": &rs}
+	for _, ow := range []Owners{newOwners(), o} {
+		p := pod()
+		if got := Workload(p, ow); got != "deployment/checkout" {
+			t.Errorf("full pod: %q", got)
+		}
+		p.Spec.Containers = digested(p.Spec.Containers)
+		if got := Workload(p, ow); got != "deployment/checkout" {
+			t.Errorf("digested pod: %q", got)
+		}
+		p.Spec.Containers = digested([]corev1.Container{{Name: "app", Image: "shop/checkout:2", Args: []string{"--crash"}}})
+		if got := Workload(p, ow); got != "pod/checkout-7f9c-bcdfg" {
+			t.Errorf("digested pod with other args: %q", got)
+		}
+	}
+
+	distinct := []corev1.Container{
+		{Image: "a", Command: []string{"x y"}},
+		{Image: "a", Command: []string{"x", "y"}},
+		{Image: "a", Args: []string{"x y"}},
+		{Image: "a", Command: []string{"x"}, Args: []string{"y"}},
+		{Image: "ax", Command: []string{"y"}},
+	}
+	seen := map[string]bool{}
+	for _, c := range distinct {
+		d := SpecDigest(c)
+		if seen[d] || SpecDigest(Digested(c)) != d || len(d) != len(digestPrefix)+64 {
+			t.Errorf("digest of %+v: %q", c, d)
+		}
+		seen[d] = true
+	}
+	if SpecDigest(corev1.Container{Image: "a", Command: []string{}}) != SpecDigest(corev1.Container{Image: "a"}) {
+		t.Error("an empty command differs from none")
+	}
+}
+
 // A container the template doesn't have (one added to a forged pod, or a
 // sidecar) speaks only for the pod, as does readiness it alone lost; the
 // template's own containers still speak for the workload.

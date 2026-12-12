@@ -95,7 +95,7 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 		pods := informers.NewSharedInformerFactoryWithOptions(cs, 0,
 			informers.WithNamespace(ns),
 			informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = detect.PatientLabel }),
-			informers.WithTransform(slimPod),
+			informers.WithTransform(stubPod(allow)),
 		).Core().V1().Pods().Informer()
 		deps := informers.NewSharedInformerFactoryWithOptions(cs, 0,
 			informers.WithNamespace(ns),
@@ -116,9 +116,24 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 	return nil
 }
 
+// Bounds on what the caches keep of an object, whatever its size: past
+// them detect sees less and confirms less (a pod keeps its own name as its
+// source), never more.
+const (
+	maxLabels        = 32  // more, and only the patient label is kept
+	maxContainers    = 64  // more, and none is kept (a template confirms nothing)
+	maxSelectorTerms = 64  // match labels plus expression values; more, and no selector
+	maxRefKind       = 63  // an owner reference's fields past these are blanked,
+	maxRefName       = 253 // so it names nothing
+	maxRefUID        = 128
+	maxStatusesKept  = 64 // container statuses kept per pod
+)
+
 // slimPod keeps only the pod fields detect reads, so the cache holds no
 // managedFields, annotations, volumes, env or messages, whatever their size.
-// Other objects (a tombstone) pass unchanged.
+// Containers keep their name and a digest of image, command and args
+// (detect.Digested); labels, the controller reference, containers and
+// statuses are bounded. Other objects (a tombstone) pass unchanged.
 func slimPod(obj any) (any, error) {
 	p, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -127,17 +142,17 @@ func slimPod(obj any) (any, error) {
 	out := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: p.Name, Namespace: p.Namespace, UID: p.UID, ResourceVersion: p.ResourceVersion,
-			Labels: p.Labels, OwnerReferences: p.OwnerReferences, DeletionTimestamp: p.DeletionTimestamp,
+			Labels: boundLabels(p.Labels), OwnerReferences: controllerRef(p.OwnerReferences), DeletionTimestamp: p.DeletionTimestamp,
 		},
+		Spec:   corev1.PodSpec{Containers: slimContainers(p.Spec.Containers)},
 		Status: corev1.PodStatus{Phase: p.Status.Phase},
 	}
-	for _, c := range p.Spec.Containers {
-		out.Spec.Containers = append(out.Spec.Containers, corev1.Container{Name: c.Name, Image: c.Image, Command: c.Command, Args: c.Args})
-	}
 	for _, c := range p.Status.Conditions {
-		out.Status.Conditions = append(out.Status.Conditions, corev1.PodCondition{Type: c.Type, Status: c.Status})
+		if c.Type == corev1.PodReady {
+			out.Status.Conditions = append(out.Status.Conditions, corev1.PodCondition{Type: c.Type, Status: c.Status})
+		}
 	}
-	for _, c := range p.Status.ContainerStatuses {
+	for _, c := range p.Status.ContainerStatuses[:min(len(p.Status.ContainerStatuses), maxStatusesKept)] {
 		cs := corev1.ContainerStatus{Name: c.Name, Image: c.Image, Ready: c.Ready, RestartCount: c.RestartCount}
 		if w := c.State.Waiting; w != nil {
 			cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: w.Reason}
@@ -150,26 +165,151 @@ func slimPod(obj any) (any, error) {
 	return out, nil
 }
 
-// slimDeployment keeps only the deployment fields detect reads: its labels,
-// its template's labels, its revision and its conditions' type and reason.
+// stubPod is slimPod, then, for a pod allow refuses, without what only owner
+// lookups read (they never run for it): containers, owner references, and
+// labels but the patient's.
+func stubPod(allow func(patient, namespace string) bool) func(any) (any, error) {
+	return func(obj any) (any, error) {
+		out, err := slimPod(obj)
+		p, ok := out.(*corev1.Pod)
+		if err != nil || !ok {
+			return out, err
+		}
+		if patient, ok := detect.Patient(p.Labels); !ok || !allow(patient, p.Namespace) {
+			p.Spec.Containers, p.OwnerReferences = nil, nil
+			p.Labels = onlyPatient(p.Labels)
+		}
+		return p, nil
+	}
+}
+
+// boundLabels is l, or only its patient label past maxLabels.
+func boundLabels(l map[string]string) map[string]string {
+	if len(l) <= maxLabels {
+		return l
+	}
+	return onlyPatient(l)
+}
+
+func onlyPatient(l map[string]string) map[string]string {
+	if v, ok := l[detect.PatientLabel]; ok {
+		return map[string]string{detect.PatientLabel: v}
+	}
+	return nil
+}
+
+// controllerRef keeps only the controller reference, the one detect follows,
+// with its kind, name and UID; a field past its bound is blanked, so the
+// reference names nothing detect can confirm.
+func controllerRef(refs []metav1.OwnerReference) []metav1.OwnerReference {
+	for _, r := range refs {
+		if r.Controller == nil || !*r.Controller {
+			continue
+		}
+		out := metav1.OwnerReference{Kind: r.Kind, Name: r.Name, UID: r.UID, Controller: r.Controller}
+		if len(out.Kind) > maxRefKind || len(out.Name) > maxRefName || len(out.UID) > maxRefUID {
+			out.Kind, out.Name, out.UID = "", "", ""
+		}
+		return []metav1.OwnerReference{out}
+	}
+	return nil
+}
+
+// slimContainers keeps each container's name and digest (detect.Digested);
+// none past maxContainers.
+func slimContainers(cs []corev1.Container) []corev1.Container {
+	if len(cs) > maxContainers {
+		return nil
+	}
+	var out []corev1.Container
+	for _, c := range cs {
+		out = append(out, detect.Digested(c))
+	}
+	return out
+}
+
+// slimSelector is sel, or nil (it selects nothing) past maxSelectorTerms.
+func slimSelector(sel *metav1.LabelSelector) *metav1.LabelSelector {
+	if sel == nil {
+		return nil
+	}
+	terms := len(sel.MatchLabels)
+	for _, e := range sel.MatchExpressions {
+		terms += 1 + len(e.Values)
+	}
+	if terms > maxSelectorTerms {
+		return nil
+	}
+	return sel
+}
+
+// slimTemplate keeps a pod template's labels and containers, bounded.
+func slimTemplate(t corev1.PodTemplateSpec) corev1.PodTemplateSpec {
+	return corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: boundLabels(t.Labels)},
+		Spec:       corev1.PodSpec{Containers: slimContainers(t.Spec.Containers)},
+	}
+}
+
+// revision keeps only the revision annotation.
+func revision(annotations map[string]string) map[string]string {
+	if r, ok := annotations[detect.RevisionAnnotation]; ok {
+		return map[string]string{detect.RevisionAnnotation: r}
+	}
+	return nil
+}
+
+// slimDeployment keeps only the deployment fields detect reads, for the
+// informer and owner lookups alike: its labels, selector and replicas, its
+// template's labels and containers (bounded, as slimPod's), its revision and
+// its conditions' type and reason.
 func slimDeployment(obj any) (any, error) {
 	d, ok := obj.(*appsv1.Deployment)
-	if !ok {
+	if !ok || d == nil {
 		return obj, nil
 	}
 	out := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: d.Name, Namespace: d.Namespace, UID: d.UID, ResourceVersion: d.ResourceVersion, Labels: d.Labels,
+			Name: d.Name, Namespace: d.Namespace, UID: d.UID, ResourceVersion: d.ResourceVersion,
+			Labels: boundLabels(d.Labels), Annotations: revision(d.Annotations),
 		},
-		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: d.Spec.Template.Labels}}},
-	}
-	if r, ok := d.Annotations[detect.RevisionAnnotation]; ok {
-		out.Annotations = map[string]string{detect.RevisionAnnotation: r}
+		Spec: appsv1.DeploymentSpec{Selector: slimSelector(d.Spec.Selector), Replicas: d.Spec.Replicas, Template: slimTemplate(d.Spec.Template)},
 	}
 	for _, c := range d.Status.Conditions {
 		out.Status.Conditions = append(out.Status.Conditions, appsv1.DeploymentCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
 	}
 	return out, nil
+}
+
+// slimReplicaSet, slimStatefulSet and slimDaemonSet keep only the fields
+// detect reads of an owner the API returns, so the owner cache holds no more
+// than that, whatever the object's size.
+func slimReplicaSet(rs *appsv1.ReplicaSet) *appsv1.ReplicaSet {
+	return &appsv1.ReplicaSet{
+		ObjectMeta: slimOwnerMeta(rs.ObjectMeta),
+		Spec:       appsv1.ReplicaSetSpec{Selector: slimSelector(rs.Spec.Selector), Template: slimTemplate(rs.Spec.Template)},
+	}
+}
+
+func slimStatefulSet(ss *appsv1.StatefulSet) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: slimOwnerMeta(ss.ObjectMeta),
+		Spec:       appsv1.StatefulSetSpec{Selector: slimSelector(ss.Spec.Selector), Template: slimTemplate(ss.Spec.Template)},
+	}
+}
+
+func slimDaemonSet(ds *appsv1.DaemonSet) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		ObjectMeta: slimOwnerMeta(ds.ObjectMeta),
+		Spec:       appsv1.DaemonSetSpec{Selector: slimSelector(ds.Spec.Selector), Template: slimTemplate(ds.Spec.Template)},
+	}
+}
+
+func slimOwnerMeta(m metav1.ObjectMeta) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name: m.Name, Namespace: m.Namespace, UID: m.UID,
+		Annotations: revision(m.Annotations), OwnerReferences: controllerRef(m.OwnerReferences),
+	}
 }
 
 // APIOwners reads a pod's controller chain from the API server (detect.Owners).
@@ -185,8 +325,9 @@ func slimDeployment(obj any) (any, error) {
 // global one (LookupBudget) that holds every configured patient's share at
 // once, so patients that use up their own shares leave the others theirs.
 // Past either a lookup is skipped and counts as "not there", so the symptom
-// keeps the pod's own name as its source. At most ownerCacheSize answers are
-// kept; past it the oldest goes.
+// keeps the pod's own name as its source. Answers keep only the fields
+// detect reads (slimDeployment, slimReplicaSet, ...); expired ones go on
+// every insert, and at most ownerCacheSize are kept: past it the oldest goes.
 type APIOwners struct {
 	ctx    context.Context
 	client kubernetes.Interface
@@ -312,7 +453,9 @@ func (p patientOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
 	return p.o.daemonSet(p.patient, ns, name)
 }
 
-func lookup[T any](o *APIOwners, patient, kind, ns, name string, get func(context.Context) (*T, error)) (*T, bool) {
+// lookup answers from the cache, or gets the object and keeps slim of it
+// (only the fields detect reads).
+func lookup[T any](o *APIOwners, patient, kind, ns, name string, get func(context.Context) (*T, error), slim func(*T) *T) (*T, bool) {
 	key := ownerKey{kind, ns, name}
 	o.mu.Lock()
 	a, hit := o.cache[key]
@@ -331,19 +474,23 @@ func lookup[T any](o *APIOwners, patient, kind, ns, name string, get func(contex
 	ctx, cancel := context.WithTimeout(o.ctx, ownerLookup)
 	defer cancel()
 	v, err := get(ctx)
-	ok := err == nil
+	ok := err == nil && v != nil
+	if ok {
+		v = slim(v)
+	} else {
+		v = nil
+	}
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if len(o.cache) >= ownerCacheSize {
-		o.evict()
-	}
+	o.evict()
 	o.cache[key] = ownerAnswer{obj: v, ok: ok, at: o.now()}
 	return v, ok
 }
 
-// evict drops expired answers, or the oldest if none has expired, so a flood
-// of new names never wipes the answers still in use. Called with o.mu held.
+// evict drops expired answers, on every insert, and then the oldest if the
+// cache is still full, so a flood of new names never wipes the answers still
+// in use. Called with o.mu held.
 func (o *APIOwners) evict() {
 	now := o.now()
 	var oldest ownerKey
@@ -381,23 +528,26 @@ func (o *APIOwners) DaemonSet(ns, name string) (*appsv1.DaemonSet, bool) {
 func (o *APIOwners) replicaSet(patient, ns, name string) (*appsv1.ReplicaSet, bool) {
 	return lookup(o, patient, "ReplicaSet", ns, name, func(ctx context.Context) (*appsv1.ReplicaSet, error) {
 		return o.client.AppsV1().ReplicaSets(ns).Get(ctx, name, metav1.GetOptions{})
-	})
+	}, slimReplicaSet)
 }
 
 func (o *APIOwners) deployment(patient, ns, name string) (*appsv1.Deployment, bool) {
 	return lookup(o, patient, "Deployment", ns, name, func(ctx context.Context) (*appsv1.Deployment, error) {
 		return o.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	}, func(d *appsv1.Deployment) *appsv1.Deployment {
+		out, _ := slimDeployment(d)
+		return out.(*appsv1.Deployment)
 	})
 }
 
 func (o *APIOwners) statefulSet(patient, ns, name string) (*appsv1.StatefulSet, bool) {
 	return lookup(o, patient, "StatefulSet", ns, name, func(ctx context.Context) (*appsv1.StatefulSet, error) {
 		return o.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
-	})
+	}, slimStatefulSet)
 }
 
 func (o *APIOwners) daemonSet(patient, ns, name string) (*appsv1.DaemonSet, bool) {
 	return lookup(o, patient, "DaemonSet", ns, name, func(ctx context.Context) (*appsv1.DaemonSet, error) {
 		return o.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
-	})
+	}, slimDaemonSet)
 }

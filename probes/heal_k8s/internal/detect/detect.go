@@ -6,6 +6,9 @@
 package detect
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -221,12 +224,46 @@ func runsTemplate(pod *corev1.Pod, tmpl *corev1.PodTemplateSpec) bool {
 		if i < 0 {
 			return false
 		}
-		got := pod.Spec.Containers[i]
-		if got.Image != want.Image || !slices.Equal(got.Command, want.Command) || !slices.Equal(got.Args, want.Args) {
+		if SpecDigest(pod.Spec.Containers[i]) != SpecDigest(want) {
 			return false
 		}
 	}
 	return true
+}
+
+// digestPrefix starts a SpecDigest.
+const digestPrefix = "heals-sha256:"
+
+// SpecDigest is a fixed-size digest of a container's image, command and
+// args, so the caches can keep it in place of them, whatever their size
+// (Digested); runsTemplate compares digests. A container already Digested
+// gives its digest back. The API refuses a container without an image, so
+// no container read from it looks Digested.
+func SpecDigest(c corev1.Container) string {
+	if c.Image == "" && len(c.Args) == 0 && len(c.Command) == 1 &&
+		strings.HasPrefix(c.Command[0], digestPrefix) && len(c.Command[0]) == len(digestPrefix)+2*sha256.Size {
+		return c.Command[0]
+	}
+	h := sha256.New()
+	field := func(s string) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(s)))
+		h.Write([]byte(s))
+	}
+	list := func(l []string) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(l)))
+		for _, s := range l {
+			field(s)
+		}
+	}
+	field(c.Image)
+	list(c.Command)
+	list(c.Args)
+	return digestPrefix + hex.EncodeToString(h.Sum(nil))
+}
+
+// Digested is c reduced to its name and its SpecDigest (in Command).
+func Digested(c corev1.Container) corev1.Container {
+	return corev1.Container{Name: c.Name, Command: []string{SpecDigest(c)}}
 }
 
 // fromTemplate reports whether container name is one of the template's.

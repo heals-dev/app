@@ -586,3 +586,125 @@ func TestTheCachesKeepOnlyWhatDetectReads(t *testing.T) {
 		t.Error("a tombstone must pass through")
 	}
 }
+
+// bigChain is a Deployment, its current ReplicaSet and a crashing pod of it
+// whose container runs args of about 1 MB, and whose objects carry 1 MB of
+// annotations and labels besides.
+func bigChain() (*appsv1.Deployment, *appsv1.ReplicaSet, *corev1.Pod) {
+	big := strings.Repeat("x", 1<<20)
+	ctrl := true
+	podLabels := map[string]string{detect.PatientLabel: "checkout", "pod-template-hash": "7f9c"}
+	containers := []corev1.Container{{Name: "app", Image: "shop/checkout:2", Command: []string{big}, Args: []string{big}}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", UID: "dep-uid",
+			Annotations: map[string]string{detect.RevisionAnnotation: "3", "big": big}},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{detect.PatientLabel: "checkout"}},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: map[string]string{"big": big}},
+				Spec: corev1.PodSpec{Containers: containers}},
+		},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c", Namespace: "shop", UID: "rs-uid",
+			Annotations:     map[string]string{detect.RevisionAnnotation: "3", "big": big},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", UID: "dep-uid", Controller: &ctrl}}},
+		Spec: appsv1.ReplicaSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: podLabels},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: map[string]string{"big": big}},
+				Spec: corev1.PodSpec{Containers: containers}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-bcdfg", Namespace: "shop", UID: "p1", Labels: podLabels,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "checkout-7f9c", UID: "rs-uid", Controller: &ctrl}}},
+		Spec: corev1.PodSpec{Containers: containers},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+		}},
+	}
+	return dep, rs, pod
+}
+
+// What a pod's creator controls is bounded in the pod cache: a container's
+// image, command and args are kept as a digest (and still confirm the
+// template), labels past the bound leave only the patient label, only the
+// controller reference is kept and a reference too large names nothing, and
+// a pod allow refuses is cut to a stub.
+func TestThePodCacheBoundsWhatThePodsCreatorControls(t *testing.T) {
+	dep, rs, pod := bigChain()
+	slim := func(p *corev1.Pod) *corev1.Pod {
+		out, err := slimPod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(*corev1.Pod)
+	}
+	sp := slim(pod)
+	if size := len(fmt.Sprint(sp)); size > 4096 {
+		t.Fatalf("slim pod with 2 MB of command and args still %d bytes", size)
+	}
+	owners := NewAPIOwners(context.Background(), fake.NewClientset(dep, rs), 1)
+	if got := detect.PodSymptoms(nil, sp, owners, time.Now()); len(got) != 1 || got[0].Source != "deployment/checkout" {
+		t.Fatalf("slim pod running the template: %+v", got)
+	}
+
+	many := pod.DeepCopy()
+	big := strings.Repeat("y", 1<<16)
+	for i := range 1000 {
+		many.Labels[fmt.Sprint("l", i)] = "v"
+		many.OwnerReferences = append(many.OwnerReferences, metav1.OwnerReference{Kind: big, Name: big, UID: types.UID(big)})
+	}
+	s := slim(many)
+	if size := len(fmt.Sprint(s)); size > 4096 {
+		t.Fatalf("slim pod with 1000 labels and owner references still %d bytes", size)
+	}
+	if len(s.Labels) != 1 || s.Labels[detect.PatientLabel] != "checkout" || len(s.OwnerReferences) != 1 || s.OwnerReferences[0].Name != "checkout-7f9c" {
+		t.Fatalf("labels %v, owner references %v", s.Labels, s.OwnerReferences)
+	}
+
+	huge := pod.DeepCopy()
+	huge.OwnerReferences[0].UID = types.UID(big)
+	if refs := slim(huge).OwnerReferences; len(refs) != 1 || refs[0].UID != "" || refs[0].Name != "" {
+		t.Fatalf("oversized controller reference kept: %d bytes", len(fmt.Sprint(refs)))
+	}
+
+	refuse := func(string, string) bool { return false }
+	out, _ := stubPod(refuse)(many)
+	stub := out.(*corev1.Pod)
+	if len(stub.Spec.Containers) != 0 || len(stub.OwnerReferences) != 0 || len(stub.Labels) != 1 || len(stub.Status.ContainerStatuses) != 1 {
+		t.Fatalf("stub of a refused pod: %+v", stub)
+	}
+	if got := detect.PodSymptoms(nil, stub, nil, time.Now()); len(got) != 1 || got[0].Source != "pod/checkout-7f9c-bcdfg" {
+		t.Fatalf("stub symptoms: %+v", got)
+	}
+	if out, _ := stubPod(allowAll)(pod); len(out.(*corev1.Pod).Spec.Containers) != 1 {
+		t.Fatal("an allowed pod lost its containers")
+	}
+}
+
+// The owner cache keeps only what detect reads of each answer, whatever the
+// object's size, and drops expired answers on every insert, not only when
+// full.
+func TestTheOwnerCacheKeepsSlimAnswersAndDropsExpiredOnes(t *testing.T) {
+	dep, rs, pod := bigChain()
+	owners := NewAPIOwners(context.Background(), fake.NewClientset(dep, rs), 1)
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+	if got := detect.PodSymptoms(nil, pod, owners, now); len(got) != 1 || got[0].Source != "deployment/checkout" {
+		t.Fatalf("chain: %+v", got)
+	}
+	if len(owners.cache) != 2 {
+		t.Fatalf("cache holds %d answers, want 2", len(owners.cache))
+	}
+	for k, a := range owners.cache {
+		if size := len(fmt.Sprint(a.obj)); size > 4096 {
+			t.Errorf("%v kept at %d bytes", k, size)
+		}
+	}
+
+	now = now.Add(ownerTTL)
+	owners.ReplicaSet("shop", "other")
+	if n := len(owners.cache); n != 1 {
+		t.Fatalf("after an insert past the TTL the cache holds %d answers, want 1", n)
+	}
+}
