@@ -35,6 +35,30 @@ defmodule HealProtocol.KeysTest do
     assert {:ok, {"healer-2", _}} = Keys.read_private(priv)
   end
 
+  test "a descriptor opened on the old file never reads the new key", %{priv: priv, pub: pub} do
+    File.mkdir_p!(Path.dirname(priv))
+    File.write!(priv, "old")
+    File.chmod!(priv, 0o644)
+    {:ok, early} = File.open(priv, [:read, :binary])
+
+    assert :ok = Keys.generate(priv, pub, "healer-3")
+
+    # The key went to a new file renamed into place, not into this inode.
+    assert IO.binread(early, :eof) == "old"
+    File.close(early)
+    assert {:ok, {"healer-3", _}} = Keys.read_private(priv)
+
+    # Nothing is left of the private folder it was written in.
+    assert Enum.sort(File.ls!(Path.dirname(priv))) == ["healer.key.json", "healer.pub.json"]
+  end
+
+  test "a missing folder for the private key is made the owner's only", %{priv: priv, pub: pub} do
+    priv = Path.join([Path.dirname(priv), "new", "healer.key.json"])
+    assert :ok = Keys.generate(priv, pub, "healer-4")
+    assert {:ok, %{mode: mode}} = File.stat(Path.dirname(priv))
+    assert Bitwise.band(mode, 0o077) == 0
+  end
+
   test "a private file in a directory that can't be written is an error", %{pub: pub} do
     assert {:error, _} = Keys.generate("/proc/heals-no/healer.key.json", pub, "k")
   rescue
