@@ -111,6 +111,34 @@ defmodule Healer.Healing.LateResultTest do
              ~w(apply_intent step_unknown rollback_intent late_result applied_late undone rolled_back)
   end
 
+  test "a containment step applied after its timeout is kept, not undone", %{patient: p} do
+    healing = Application.fetch_env!(:healer, :healing)
+    Application.put_env(:healer, :healing, Keyword.put(healing, :containment_remedies, ["bump"]))
+
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+    eventually(fn -> "step_unknown" in events(t.id) end, 2_000)
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_APPLIED,
+         undo_ref: "late-ref"
+       }}
+    )
+
+    t = wait_state(t.id, "kept")
+    refute_receive {:sent, _undo}, 200
+    assert t.reason =~ "containment kept"
+    assert [%{"outcome" => "applied_late", "undo_ref" => "late-ref"}] = t.steps
+
+    assert events(t.id) ==
+             ~w(apply_intent step_unknown rollback_intent late_result applied_late containment_kept rolled_back)
+  end
+
   test "a late answer from another session is ignored", %{patient: p} do
     {t, pid} = start(p)
     assert_receive {:sent, _}, 1_000

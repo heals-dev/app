@@ -313,6 +313,46 @@ defmodule Healer.HealingTest do
     assert t.reason =~ "containment kept"
   end
 
+  defp contain(remedies) do
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.put(Application.fetch_env!(:healer, :healing), :containment_remedies, remedies)
+    )
+  end
+
+  test "a later step refused doesn't lift an applied containment step", %{patient: p} do
+    contain(["bump"])
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "picky", params: %{}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["kept", "rolled_back"])
+    assert t.state == "kept"
+    assert t.reason =~ "containment kept (step 1 rejected"
+    assert t.reason =~ "only a person lifts it"
+    assert [%{"outcome" => "applied"}, %{"outcome" => "rejected:invalid_params"}] = t.steps
+    assert TestRemedies.count() == 1
+    assert "containment_kept" in events(t)
+    refute "undone" in events(t)
+  end
+
+  test "the kill switch between steps doesn't lift an applied containment step",
+       %{patient: p} do
+    contain(["bump"])
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "picky", params: %{}}])
+    connect(p)
+    TestRemedies.on_bump(fn -> :ok = Healing.kill_switch(true, by: "boss") end)
+    crash(p)
+
+    t = treatment(p, ["kept", "rolled_back"])
+    assert t.state == "kept"
+    assert t.reason =~ "containment kept (kill switch on before step 1)"
+    assert TestRemedies.count() == 1
+    assert "stopped_by_kill_switch" in events(t)
+    assert "containment_kept" in events(t)
+  end
+
   test "a failure from a principal the runbook's senders leave out doesn't undo the treatment",
        %{patient: p} do
     settle(2_000)
