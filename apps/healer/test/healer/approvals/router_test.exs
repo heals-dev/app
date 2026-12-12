@@ -92,6 +92,67 @@ defmodule Healer.Approvals.RouterTest do
     assert ms < 300, "locked-out unknown id took #{ms} ms"
   end
 
+  test "a proven token past its credential's bucket costs no key derivation, from any address" do
+    approvals = Application.get_env(:healer, :approvals, [])
+    on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+    # A derivation slow enough to see (about a second).
+    Application.put_env(:healer, :approvals, Keyword.put(approvals, :token_iterations, 5_000_000))
+
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_token_per_second: 0.001, per_token_burst: 1]
+    )
+
+    t = token("alice")
+
+    from = fn last ->
+      {us, conn} =
+        :timer.tc(fn ->
+          conn(:get, "/v1/whoami")
+          |> Map.put(:remote_ip, {10, 0, 0, last})
+          |> put_req_header("authorization", "Bearer " <> t)
+          |> Router.call(@opts)
+        end)
+
+      {div(us, 1000), conn.status}
+    end
+
+    assert {_, 200} = from.(1)
+
+    for last <- 2..4 do
+      assert {ms, 429} = from.(last)
+      assert ms < 300, "a proven token past its bucket took #{ms} ms"
+    end
+  end
+
+  test "personal-token derivations run a few at once for all addresses" do
+    approvals = Application.get_env(:healer, :approvals, [])
+    on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+    Application.put_env(:healer, :approvals, Keyword.put(approvals, :token_iterations, 5_000_000))
+
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [token_checks_at_once: 1, token_checks_wait_ms: 100]
+    )
+
+    tokens = [token("alice"), token("bob")]
+
+    statuses =
+      tokens
+      |> Enum.with_index(1)
+      |> Enum.map(fn {t, last} ->
+        Task.async(fn ->
+          conn(:get, "/v1/whoami")
+          |> Map.put(:remote_ip, {10, 0, 1, last})
+          |> put_req_header("authorization", "Bearer " <> t)
+          |> Router.call(@opts)
+          |> Map.fetch!(:status)
+        end)
+      end)
+      |> Task.await_many(30_000)
+
+    # One derives (about a second); the other finds no slot within 100 ms.
+    assert Enum.sort(statuses) == [200, 429]
+  end
+
   test "wrong tokens from a locked-out address don't spend the approver's own bucket" do
     Application.put_env(:healer, :approvals_api,
       rate_limit: [

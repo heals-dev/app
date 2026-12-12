@@ -225,6 +225,17 @@ defmodule Healer.Approvals.OIDCTest do
       assert {:error, :wrong_audience} = bad.(%{"aud" => ["a", "b"]})
       assert {:ok, _, _} = bad.(%{"aud" => ["other", idp.client_id], "azp" => idp.client_id})
       assert {:error, :wrong_azp} = bad.(%{"aud" => [idp.client_id], "azp" => "other"})
+      # Another client's token that also names this one, without azp.
+      assert {:error, :untrusted_audience} = bad.(%{"aud" => ["other", idp.client_id]})
+      assert {:error, :untrusted_audience} = bad.(%{"aud" => [idp.client_id, 5]})
+      assert {:ok, _, _} = bad.(%{"aud" => [idp.client_id]})
+      assert {:ok, _, _} = bad.(%{"aud" => idp.client_id, "azp" => idp.client_id})
+
+      # An access token's claims on a token taken as an ID token.
+      for claim <- ~w(scp appid cid) do
+        assert {:error, :access_token_claims} = bad.(%{claim => "x"}), claim
+      end
+
       assert {:error, :unknown_issuer} = bad.(%{"iss" => "https://evil.example"})
       assert {:error, :no_issuer} = bad.(%{"iss" => :drop})
       assert {:error, :expired} = bad.(%{"exp" => now - 61})
