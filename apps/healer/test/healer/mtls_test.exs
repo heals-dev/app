@@ -583,7 +583,7 @@ defmodule Healer.MTLSTest do
     end
 
     test "stalled handshakes on a probe's address don't keep it out", %{pki: pki, patient: p} do
-      with_probe_link(handshake_timeout_ms: 5_000, max_handshakes_per_address: 2)
+      with_probe_link(handshake_timeout_ms: 15_000, max_handshakes_per_address: 2)
       start_tls_healer(pki)
 
       # The address's share, held by connections that never send a ClientHello.
@@ -600,8 +600,11 @@ defmodule Healer.MTLSTest do
       client = TestPKI.client(pki, "shared", "spiffe://heals.dev/patient/#{p}")
       assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 1_000)
       assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
-      assert {:error, :closed} = tcp_recv(hd(stalled), 300)
-      assert {:error, :timeout} = tcp_recv(List.last(stalled), 100)
+      # One stalled connection (the first the listener accepted, which needn't
+      # be the first the test opened) is closed, well before the handshake
+      # timeout; the other is left alone.
+      outcomes = Enum.map(stalled, &tcp_recv(&1, 2_000))
+      assert Enum.sort(outcomes) == [{:error, :closed}, {:error, :timeout}]
     end
 
     test "unfinished handshakes: bounded by wider IPv6 prefixes and in all, the oldest giving way" do
