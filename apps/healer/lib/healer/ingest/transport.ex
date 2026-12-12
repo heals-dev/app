@@ -79,6 +79,8 @@ defmodule Healer.Ingest.Transport do
   defaults (100 acceptors of 16,384 connections each) are no bound at all:
   they let unauthenticated clients use up the sockets the whole healer
   shares. Its limit is per acceptor, so the total is divided among them.
+  Under TLS, OTP's own line for each failed handshake (`notice`, before
+  any authentication) is off: `log_level: :error`.
   """
   @spec limits(keyword(), atom(), keyword() | nil) :: keyword()
   def limits(cfg, listener, tls_opts \\ nil) do
@@ -90,7 +92,8 @@ defmodule Healer.Ingest.Transport do
       num_connections: max(div(total, acceptors), 1),
       read_timeout: cfg[:read_timeout_ms] || 15_000,
       transport_module: if(tls_opts, do: Listener.SSL, else: Listener.TCP),
-      transport_options: Listener.options(listener) ++ (tls_opts || [])
+      transport_options:
+        Listener.options(listener) ++ if(tls_opts, do: [log_level: :error] ++ tls_opts, else: [])
     ]
   end
 

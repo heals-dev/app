@@ -48,7 +48,10 @@ defmodule Healer.ProbeLink.TLS do
             fail_if_no_peer_cert: true,
             # OTP's own checks, and at most max_connections_per_peer
             # connections per certificate (Healer.ProbeLink.Connections).
-            verify_fun: Connections.verify_fun()
+            verify_fun: Connections.verify_fun(),
+            # OTP logs each failed handshake (notice), before any
+            # authentication: anyone could fill the log at the rate they fail.
+            log_level: :error
           ] ++ HealProtocol.TLS.ssl_opts()
 
         {:ok, [ip: ip, cred: GRPC.Credential.new(ssl: ssl)]}
