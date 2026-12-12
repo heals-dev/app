@@ -150,8 +150,10 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   4 MB included. The 4 MB bound holds for the whole body, before it is
   shared by patient: a collector shared by several patients bounds its
   batches below it (or batches per patient), or one app's large records
-  get the whole batch refused with `413`. Sharing measures at most four
-  times the item and element totals: an export past that is refused whole.
+  get the whole batch refused with `413`. Within the body bound, one
+  patient past the item or element totals, however far, is levelled to its
+  share and its excess counted as rejected in `partial_success`; the other
+  patients' records are kept.
 
 Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
 exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
@@ -228,8 +230,13 @@ past that is refused (`too_many_sessions`). A probe-link message is at most
 1.25 MiB, and one must finish arriving within `message_timeout_ms` (5 s): a
 stream that stalls mid-message is closed (`deadline_exceeded`). Of one
 certificate's streams, at most `max_incomplete_per_peer` (16) may be
-found inside a message at a check; one found past it is closed, so one
+inside a message at once, counted from a message's length prefix to its
+last byte; a stream past it is refused (`too_many_incomplete`), so one
 certificate can't make the healer hold many incomplete messages at once.
+New TLS handshakes on the probe-link, ingest and approvals listeners take a
+token per address (burst 1,000, then 50 a second) and per listener (burst
+4,096, then 500 a second) before they start; past either, the connection is
+closed before its handshake.
 The probe-link and ingest TLS listeners set OTP's `log_level` to `:error`,
 so a client that fails handshakes writes no log line for each. A TLS
 handshake must end within `handshake_timeout_ms` (3 s). One address (an
@@ -288,9 +295,16 @@ when its plugin ends them). A BEAM probe's event vital drops a measurement beyon
 whose `error:` function raises, exits or throws counts nothing, and the
 vital stays attached. A BEAM probe takes at most `fingerprint_limit` (10)
 signals of one fingerprint (one crash, one telemetry rule) per
-`fingerprint_window_ms` (1000) and counts the rest as dropped, and a full
-buffer sheds the most frequent fingerprint's oldest signal first, so one
-repeated failure can't push out the patient's others. Its reconnects keep
+`fingerprint_window_ms` (1000) and counts the rest as dropped. One
+supervisor or telemetry rule adds at most `group_limit` (20) fingerprints per
+`group_window_ms` (5 min); past that its signals are folded under source
+`heals.folded`. A full buffer sheds from the supervisor or rule holding the
+most signals first, so one repeated failure can't push out the patient's
+others. Crash names never carry a pid (an unnamed supervisor is named by its
+module), and a text child id or supervisor name is written in double quotes,
+so it can't pose as a module. Each telemetry rule has its own subject (its
+`:name`, else `rule-<n>`); two rules on one event with one subject are
+refused at start. Its reconnects keep
 one timer, so they never come faster than the backoff.
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
@@ -393,7 +407,9 @@ signals are pruned by `Healer.Retention` (`config :healer, :retention`), in
 batches: at most 30 days (`max_age_days`); at most 100,000 per patient
 (`max_rows_per_patient`), and past that the senders with the most rows give
 theirs up first, oldest first, so a flood evicts its own sender's signals; and
-at most 1,000,000 per sender for all its patients (`max_rows_per_sender`). A
+at most 1,000,000 per sender for all its patients (`max_rows_per_sender`),
+levelled between that sender's patients, so a patient flooding a shared
+sender gives up its own rows first. A
 closed incident that no treatment refers to is deleted `max_age_days` after it
 closed, and past `max_closed_incidents_per_patient` (10,000) for its patient
 or `max_closed_incidents` (1,000,000) in all: the senders that opened the

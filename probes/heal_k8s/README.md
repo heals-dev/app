@@ -99,8 +99,15 @@ reports no symptom: its events are dropped before the informer sees them,
 the first refusal of each share is logged, and the 30-second report counts
 them. A cached pod keeps its place until it is deleted; the room it leaves
 goes to the next pod of that share the API lists or changes, and a relist
-keeps the pods cached before. Pods are listed and watched without the API's
-watch-list streaming, so the cap sees every relist.
+keeps the pods cached before. Deployments are capped the same way, at
+`--max-deployments` per share (default 100), and a deployment with no
+patient label on itself or its template is never cached. Pods and
+deployments are listed and watched without the API's watch-list streaming,
+in pages of 10 read from etcd, each page capped and slimmed before the next,
+so the cap sees every relist and a list never holds more than a page of
+whole objects. Every string a cached object keeps is bounded (the status
+image to 512 bytes, reasons and phase to 128, a revision only as up to 20
+digits).
 
 The operator lists and watches pods and deployments only in the namespaces
 `--patients` names, with one pair of informers per namespace, and caches only
@@ -149,7 +156,8 @@ from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
   refuse a template that lacks the `heals.dev/patient` label the current
   pods carry, or that uses the host network when the current pods don't, so
   a rollback can't take an isolated deployment's pods out of its
-  `heals-isolate-<id>` policy.
+  `heals-isolate-<id>` policy. Both also refuse a deployment that a
+  heal-k8s isolation policy isolates now: undo the isolation first.
 
 ## Isolation
 
@@ -236,6 +244,7 @@ inspection. In `assist` mode it waits for approval.
 | `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |
+| `--max-deployments` | deployments cached per patient and namespace, and per namespace for unconfigured patients (default 100); more are not watched |
 | `--kubeconfig`, `--namespace`, `-v` | cluster access, one patient namespace to watch (default all of `--patients`' namespaces), debug logs |
 
 Local demo: `tools/dev/kind.sh`, then `tools/dev/k8s-probe.sh` (it passes
