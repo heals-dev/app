@@ -58,7 +58,7 @@ defmodule Healer.Approvals.Approvers do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{ActiveTokens, Approver, Credential, OIDC}
+  alias Healer.Approvals.{ActiveTokens, Approver, Credential, OIDC, Webhook}
   alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
@@ -128,6 +128,17 @@ defmodule Healer.Approvals.Approvers do
 
   def current(id, %{method: "token"} = auth, extra), do: current_with_credential(id, auth, extra)
 
+  # A webhook relay: also signed after the approver's last revocation.
+  def current(id, %{method: "webhook_signature"} = auth, extra) do
+    case unrevoked(id) do
+      %Approver{not_before: nb} = a ->
+        if relayed_after?(nb, auth[:issued_at]), do: with_roles(a, extra)
+
+      nil ->
+        nil
+    end
+  end
+
   def current(id, _auth, extra), do: id |> unrevoked() |> with_roles(extra)
 
   defp current_with_credential(id, %{method: method, credential: cred} = auth, extra)
@@ -184,6 +195,24 @@ defmodule Healer.Approvals.Approvers do
       ) == :lt
 
   def issued_after?(_nb, _iat), do: false
+
+  @doc """
+  Like `issued_after?/2`, for a webhook callback signed at `signed_at`
+  (unix seconds, the webhook's clock): newer than `not_before` by more
+  than the callback skew (`callback_skew_s`), as a callback is let in that
+  far from the healer's clock.
+  """
+  @spec relayed_after?(DateTime.t() | nil, term()) :: boolean()
+  def relayed_after?(nil, _signed_at), do: true
+
+  def relayed_after?(%DateTime{} = nb, signed_at) when is_integer(signed_at),
+    do:
+      DateTime.compare(
+        DateTime.add(nb, Webhook.skew(), :second),
+        DateTime.from_unix!(signed_at)
+      ) == :lt
+
+  def relayed_after?(_nb, _signed_at), do: false
 
   @doc """
   Whether an approval `approver` gave at `at` with `credential` (nil: none

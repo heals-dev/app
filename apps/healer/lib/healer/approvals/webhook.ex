@@ -265,7 +265,7 @@ defmodule Healer.Approvals.Webhook do
          :ok <- signed(secret, id, p, signature),
          :ok <- fresh(p["timestamp"]),
          :ok <- spend(id, p["nonce"]),
-         {:ok, approver} <- relayed_by(p["approver"], id) do
+         {:ok, approver} <- relayed_by(p["approver"], id, p["timestamp"]) do
       {:ok,
        %{
          request_id: p["request_id"],
@@ -275,7 +275,7 @@ defmodule Healer.Approvals.Webhook do
          reason: p["reason"],
          channel: "webhook:#{id}",
          relayed: true,
-         auth: %{method: "webhook_signature"},
+         auth: %{method: "webhook_signature", issued_at: p["timestamp"]},
          scopes: h.patients
        }}
     else
@@ -327,7 +327,9 @@ defmodule Healer.Approvals.Webhook do
     if abs(System.os_time(:second) - ts) <= skew(), do: :ok, else: {:error, :stale}
   end
 
-  defp skew, do: Application.get_env(:healer, :approvals, [])[:callback_skew_s] || @skew_s
+  @doc "How far a callback's signed timestamp may be from now (`callback_skew_s`), in seconds."
+  @spec skew() :: pos_integer()
+  def skew, do: Application.get_env(:healer, :approvals, [])[:callback_skew_s] || @skew_s
 
   # Each nonce once per webhook, kept until no answer with it could be
   # fresh. The table is bounded: past it, answers wait (nothing is cleared).
@@ -348,11 +350,22 @@ defmodule Healer.Approvals.Webhook do
     end
   end
 
-  defp relayed_by(approver_id, webhook_id) do
-    # Revoked approvers too: a relay is sign-in without a credential row.
+  # Revoked approvers too: a relay is sign-in without a credential row. And
+  # the callback must be signed after the approver's last revocation
+  # (`not_before`) by more than the skew allowed (`Approvers.relayed_after?/2`):
+  # one signed before it, delivered late, doesn't count once the approver
+  # is restored.
+  defp relayed_by(approver_id, webhook_id, signed_at) do
     case Approvers.unrevoked(approver_id) do
-      nil -> {:error, :unknown_approver}
-      a -> if webhook_id in a.relays, do: {:ok, a}, else: {:error, :not_relayed}
+      nil ->
+        {:error, :unknown_approver}
+
+      a ->
+        cond do
+          webhook_id not in a.relays -> {:error, :not_relayed}
+          not Approvers.relayed_after?(a.not_before, signed_at) -> {:error, :unknown_approver}
+          true -> {:ok, a}
+        end
     end
   end
 end

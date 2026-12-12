@@ -459,6 +459,29 @@ defmodule Healer.Approvals.WebhookTest do
       refused.(callback(good), 409, "replayed")
     end
 
+    test "a callback signed before the approver's revocation doesn't count once it is restored",
+         %{patient: p} do
+      approver!("carol", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Risky)
+
+      # Signed now, then carol is revoked and restored before it arrives.
+      early = params(r, "carol")
+      :ok = Approvers.revoke("carol", by: "test")
+      approver!("carol", ["*=approve"], ["oncall"])
+
+      conn = callback(early)
+      assert conn.status == 403
+      assert conn.resp_body =~ "unknown_approver"
+
+      # The answer's sign-in carries the signed time, checked again when decided.
+      nb = Approvers.get("carol").not_before
+      auth = %{method: "webhook_signature", issued_at: DateTime.to_unix(nb)}
+      assert Approvers.current("carol", auth) == nil
+      later = %{auth | issued_at: DateTime.to_unix(nb) + Webhook.skew() + 1}
+      assert %{id: "carol"} = Approvers.current("carol", later)
+    end
+
     test "a signed callback gets through an address flooded by unsigned requests", %{
       patient: p
     } do
