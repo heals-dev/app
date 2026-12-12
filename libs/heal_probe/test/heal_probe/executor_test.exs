@@ -142,6 +142,40 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Passes admission, then (on its second validation, inside the run) turns
+  # the kill switch on or ends the session: the executor must read both again
+  # after that validation, right before the remedy is applied.
+  defmodule LateFlipper do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :late_flipper,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Turns the kill switch on, or ends the session, while validated again."
+      }
+
+    def validate(%{"then" => what}) do
+      %{calls: calls, live: live} = :persistent_term.get(__MODULE__)
+
+      if :counters.get(calls, 1) == 1 do
+        case what do
+          "kill" -> :ok = HealProbe.Executor.kill_switch(true)
+          "end" -> :atomics.put(live, 1, 0)
+        end
+      end
+
+      :counters.add(calls, 1, 1)
+      {:ok, %{}}
+    end
+
+    def apply(_), do: raise("must not run once the switch is on or the session ended")
+    def rollback(_), do: :ok
+  end
+
   setup do
     start_supervised!(%{id: Tally, start: {Agent, :start_link, [fn -> 0 end, [name: Tally]]}})
     pair = Envelope.generate_keypair(:ml_dsa_87)
@@ -149,7 +183,16 @@ defmodule HealProbe.ExecutorTest do
 
     start_supervised!(
       {HealProbe.Remedies,
-       [Tally, Stuck, Sleepy, SlowUndo, Flipper, Picky, HealProbe.Remedy.RestartChild]}
+       [
+         Tally,
+         Stuck,
+         Sleepy,
+         SlowUndo,
+         Flipper,
+         LateFlipper,
+         Picky,
+         HealProbe.Remedy.RestartChild
+       ]}
     )
 
     start_supervised!(
@@ -621,6 +664,33 @@ defmodule HealProbe.ExecutorTest do
              send_step(pair, remedy: "flipper", params: JSON.to_struct(%{}))
 
     :ok = Executor.kill_switch(false)
+  end
+
+  test "the kill switch and the session are read again after the run's own validation",
+       %{pair: pair} do
+    live = :atomics.new(1, [])
+    :persistent_term.put(LateFlipper, %{calls: :counters.new(1, []), live: live})
+
+    on_exit(fn ->
+      :persistent_term.erase(LateFlipper)
+      HealProbe.kill_switch(false)
+    end)
+
+    :atomics.put(live, 1, 1)
+    live? = fn -> :atomics.get(live, 1) == 1 end
+    params = JSON.to_struct(%{"then" => "kill"})
+    envelope = Envelope.sign(step(remedy: "late_flipper", params: params), "healer-1", pair)
+
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_KILL_SWITCH} =
+             Executor.handle(envelope, "sess", live?)
+
+    :ok = Executor.kill_switch(false)
+    :persistent_term.put(LateFlipper, %{calls: :counters.new(1, []), live: live})
+    params = JSON.to_struct(%{"then" => "end"})
+    envelope = Envelope.sign(step(remedy: "late_flipper", params: params), "healer-1", pair)
+
+    assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
+             Executor.handle(envelope, "sess", live?)
   end
 
   test "a step still queued when its session ends, or its caller gave up, is refused, not run",

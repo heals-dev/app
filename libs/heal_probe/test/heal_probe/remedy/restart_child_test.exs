@@ -34,6 +34,17 @@ defmodule HealProbe.Remedy.RestartChildTest do
     end
   end
 
+  # A :simple_one_for_one supervisor, through OTP's own API (Elixir's
+  # Supervisor warns that the strategy is deprecated).
+  defmodule Sofo do
+    @moduledoc false
+    @behaviour :supervisor
+
+    @impl true
+    def init([]),
+      do: {:ok, {%{strategy: :simple_one_for_one}, [%{id: :w, start: {Agent, :start_link, []}}]}}
+  end
+
   # Takes a while to stop, like a listener draining its connections.
   defmodule SlowStop do
     @moduledoc false
@@ -193,6 +204,38 @@ defmodule HealProbe.Remedy.RestartChildTest do
              HealProbe.run(:restart_child, %{supervisor: HealProbe.Remedies, child: :x})
 
     assert {:error, {:invalid_params, %{}}} = HealProbe.run(:restart_child, %{})
+  end
+
+  # DynamicSupervisor has no clause for get_childspec: sent one, it would
+  # crash and take its children with it. Such supervisors are refused first.
+  test "refuses supervisors whose children have no ids, and never crashes them" do
+    dyn = start_supervised!({DynamicSupervisor, name: __MODULE__.Dyn, strategy: :one_for_one})
+    {:ok, child} = DynamicSupervisor.start_child(dyn, {Agent, fn -> :ok end})
+    tasks = start_supervised!({Task.Supervisor, name: __MODULE__.Tasks})
+    {:ok, task} = Task.Supervisor.start_child(tasks, fn -> Process.sleep(:infinity) end)
+
+    sofo =
+      start_supervised!(%{
+        id: :sofo,
+        start: {:supervisor, :start_link, [{:local, __MODULE__.Sofo}, __MODULE__.Sofo, []]},
+        type: :supervisor
+      })
+
+    {:ok, _} = :supervisor.start_child(sofo, [fn -> :ok end])
+
+    for {sup, pid} <- [{__MODULE__.Dyn, dyn}, {__MODULE__.Tasks, tasks}, {__MODULE__.Sofo, sofo}],
+        id <- ["undefined", "Elixir.Agent"] do
+      assert {:error, {:dynamic_children, ^sup}} =
+               RestartChild.validate(%{"supervisor" => Atom.to_string(sup), "child" => id})
+
+      assert Process.alive?(pid)
+    end
+
+    assert Process.alive?(child) and Process.alive?(task)
+
+    # The id :undefined is refused whatever the supervisor.
+    assert {:error, {:dynamic_children, Sup}} =
+             RestartChild.validate(%{supervisor: Sup, child: :undefined})
   end
 
   test "brings back a transient child that stopped with :shutdown" do

@@ -24,7 +24,12 @@ defmodule HealProbe.Remedy.RestartChild do
     * when the application configures a list, only those:
       `config :heal_probe, HealProbe.Remedy.RestartChild, supervisors: [MyApp.Sup]`;
     * never a `:temporary` child: its spec goes with it, so it could not be
-      started again.
+      started again;
+    * never a supervisor whose children have no ids (`DynamicSupervisor`,
+      `Task.Supervisor`, a `:simple_one_for_one` one), nor the child id
+      `:undefined`: such a supervisor has no spec to restart a child from,
+      and `DynamicSupervisor` does not handle the call that asks for one
+      (it would crash, taking its children with it).
 
   The stop and the start run in a process of their own, which the
   executor's deadline does not kill: a child whose shutdown outlasts the
@@ -109,10 +114,24 @@ defmodule HealProbe.Remedy.RestartChild do
   # process that isn't a supervisor could crash it.
   defp supervisor?(pid), do: match?({:supervisor, _, _}, :proc_lib.initial_call(pid))
 
+  # Dynamic children (all of a DynamicSupervisor's, Task.Supervisor's or
+  # :simple_one_for_one supervisor's) have the id :undefined and no spec by
+  # id; DynamicSupervisor crashes on get_childspec. Refused here, before it
+  # is ever sent.
+  defp find_child(_sup_pid, sup, :undefined), do: {:error, {:dynamic_children, sup}}
+
   defp find_child(sup_pid, sup, child) do
-    case Enum.find(Supervisor.which_children(sup_pid), &match?({^child, _, _, _}, &1)) do
-      {_, child_pid, _, _} -> {:ok, child_pid}
-      nil -> {:error, {:unknown_child, sup, child}}
+    children = Supervisor.which_children(sup_pid)
+
+    cond do
+      Enum.any?(children, &match?({:undefined, _, _, _}, &1)) ->
+        {:error, {:dynamic_children, sup}}
+
+      found = Enum.find(children, &match?({^child, _, _, _}, &1)) ->
+        {:ok, elem(found, 1)}
+
+      true ->
+        {:error, {:unknown_child, sup, child}}
     end
   end
 

@@ -31,13 +31,28 @@ defmodule HealProbe.Remedies do
   @doc """
   Validates `params` with the remedy's own `validate/1`, then applies it.
   Returns `{:ok, token}`; keep the token to roll back.
+
+  `guard` runs after the validation and right before the remedy is applied:
+  an answer of `{:error, reason}` stops the step there, unapplied, as
+  `{:error, {:refused, reason}}`.
+  The executor reads its kill switch and the session in it, since a
+  validation can take a while.
   """
-  @spec run(atom(), map()) :: {:ok, token()} | {:error, term()}
-  def run(name, params \\ %{}) when is_atom(name) and is_map(params) do
+  @spec run(atom(), map(), (-> :ok | {:error, term()})) :: {:ok, token()} | {:error, term()}
+  def run(name, params \\ %{}, guard \\ fn -> :ok end)
+      when is_atom(name) and is_map(params) and is_function(guard, 0) do
     with {:ok, module} <- lookup(name),
          {:ok, params} <- module.validate(params),
+         :ok <- guarded(guard),
          {:ok, undo} <- module.apply(params) do
       {:ok, {name, undo}}
+    end
+  end
+
+  defp guarded(guard) do
+    case guard.() do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:refused, reason}}
     end
   end
 

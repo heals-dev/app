@@ -305,6 +305,57 @@ func TestIsolateRefusesWhatAPolicyCantIsolate(t *testing.T) {
 	}
 }
 
+// A pod of the deployment that hasn't finished must be one the policy
+// isolates: on the host network, or without the patient label (an older
+// revision's, left by an unfinished rollout), it would keep its network
+// while the deployment is reported isolated. Validate and Apply refuse it.
+func TestIsolateDeploymentRefusesRunningPodsThePolicyMisses(t *testing.T) {
+	ctx := context.Background()
+	params := map[string]any{"workload": "deployment/checkout"}
+	old := func(mutate func(*corev1.Pod)) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "checkout-old", Namespace: "shop", UID: "p-old", Labels: map[string]string{"app": "checkout", PatientLabel: "checkout"}}}
+		mutate(p)
+		return p
+	}
+	for name, tc := range map[string]struct {
+		pod  *corev1.Pod
+		want string
+	}{
+		"host network":     {old(func(p *corev1.Pod) { p.Spec.HostNetwork = true }), "host network"},
+		"no patient label": {old(func(p *corev1.Pod) { delete(p.Labels, PatientLabel) }), "isn't labelled"},
+		"other patient":    {old(func(p *corev1.Pod) { p.Labels[PatientLabel] = "payments" }), "isn't labelled"},
+	} {
+		cs := netCluster()
+		r := isolator(cs, testPatients)
+		target, err := r.Validate(ctx, "checkout", params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Appears after validation: Apply's own check refuses it.
+		if _, err := cs.CoreV1().Pods("shop").Create(ctx, tc.pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Apply(ctx, target); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: apply: want a refusal (%s), got %v", name, tc.want, err)
+		}
+		if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: validate: want a refusal (%s), got %v", name, tc.want, err)
+		}
+		if len(policies(t, cs, "shop")) != 1 {
+			t.Errorf("%s: a policy was made", name)
+		}
+
+		// Once that pod has finished, it no longer holds anything open.
+		tc.pod.Status.Phase = corev1.PodSucceeded
+		if _, err := cs.CoreV1().Pods("shop").Update(ctx, tc.pod, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Validate(ctx, "checkout", params); err != nil {
+			t.Errorf("%s: a finished pod: %v", name, err)
+		}
+	}
+}
+
 func TestIsolateOnceAtATimeAndListsBounded(t *testing.T) {
 	ctx, cs := context.Background(), netCluster()
 	var lists []metav1.ListOptions
