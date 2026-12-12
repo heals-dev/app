@@ -179,6 +179,86 @@ defmodule Healer.Healing.EdgesTest do
     assert {:error, {:policy, :frozen}} = Healing.approve(t2.id, by: "operator")
   end
 
+  test "a patient's own treatment in flight doesn't hold off the operator probe's",
+       %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+    runbooks = Application.get_env(:healer, :runbooks)
+
+    on_exit(fn ->
+      Application.put_env(:healer, :probe_link, link)
+      Application.put_env(:healer, :runbooks, runbooks)
+    end)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => :any})
+    )
+
+    {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Bump)
+
+    hello = %V1.Hello{
+      probe_nonce: :crypto.strong_rand_bytes(16),
+      patient: p,
+      probe_kind: "k8s",
+      protocol_version: HealProtocol.version(),
+      remedies: [Convert.descriptor_to_wire(d)]
+    }
+
+    {:cont, [%{body: {:welcome, w}}], _} =
+      Session.handle(%V1.ProbeMessage{body: {:hello, hello}}, Session.new(nil, {:probe, "k8s"}))
+
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    bump = [%{remedy: "bump", params: %{}}]
+    # The failure as the app and the operator probe both report it.
+    {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}))
+    {:ok, id} = Healer.Triage.ingest(signal(p, %{kind: :crash}), "probe:k8s")
+    i = Repo.get!(Healer.Incidents.Incident, id)
+
+    # The app's own runbook comes first; its treatment of the patient is in
+    # flight (answering slowly).
+    Application.put_env(:healer, :runbooks, [
+      %{name: "own", patient: p, kind: "crash", steps: bump},
+      %{name: "op", patient: p, kind: "crash", executor: "probe:k8s", steps: bump}
+    ])
+
+    own = treatment(p, steps, "applying")
+
+    # A runbook of the operator probe is still considered and proposed.
+    assert {:propose, _, %{name: "op"}} = Healing.evaluate(i)
+
+    # A person's final approval of the operator probe's treatment starts it.
+    op =
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(
+        session_id: w.session_id,
+        executor: "probe:k8s",
+        senders: ["probe:k8s"],
+        fingerprint: "fp-#{System.unique_integer()}"
+      )
+      |> Repo.update!()
+
+    assert :ok = Healing.approve(op.id, by: "operator")
+
+    # The operator probe's in flight holds off everyone else: the app's own,
+    # and a second outside treatment.
+    op |> Repo.reload!() |> Ecto.Changeset.change(state: "applying") |> Repo.update!()
+    own |> Ecto.Changeset.change(state: "kept") |> Repo.update!()
+    assert Healing.evaluate(i) == :skip
+
+    again =
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(
+        session_id: w.session_id,
+        executor: "probe:k8s",
+        senders: ["probe:k8s"],
+        fingerprint: "fp-#{System.unique_integer()}"
+      )
+      |> Repo.update!()
+
+    assert {:error, {:policy, :busy}} = Healing.approve(again.id, by: "operator")
+  end
+
   test "approval runs the policy gate's checks again", %{patient: p} do
     steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
     {id, _} = register_session(p, TestRemedies.Bump)

@@ -16,9 +16,12 @@ defmodule Healer.Healing.Contract.Watch do
   senders of each runbook that treats it
   (`Healer.Healing.Runbooks.contract_senders/2`), and over each of the
   last #{8} principals that sent the patient signals in the rules' window,
-  alone: it is breached if any of these says so. Readings from one principal
+  and #{8} more of the others in turn (a different #{8} each round, in name
+  order, of at most #{1_000} senders), alone: it is breached if any of these
+  says so. Readings from one principal
   therefore can't hide a breach another reports, whether or not a runbook
-  treats it (a runbook still matches only while its own senders breach the
+  treats it, nor can newer readings from many principals keep an older
+  sender out of every round (a runbook still matches only while its own senders breach the
   rule). Nor can they fill a window that the rule's senders left empty: a
   heartbeat the patient stopped sending is a breach even while another
   principal sends one in its name.
@@ -61,7 +64,7 @@ defmodule Healer.Healing.Contract.Watch do
   @impl true
   def init(_opts) do
     schedule()
-    {:ok, %{last: %{}, cursor: nil}}
+    {:ok, %{last: %{}, cursor: nil, turn: 0}}
   end
 
   @impl true
@@ -90,10 +93,11 @@ defmodule Healer.Healing.Contract.Watch do
     repeat = cfg(:repeat_ms, 30_000)
     runbooks = Runbooks.all()
     {round, all} = patients(s.cursor)
+    turn = s.turn
 
     {sent, last, cursor, seen} =
       round
-      |> Task.async_stream(&{&1, evaluated(&1, runbooks)},
+      |> Task.async_stream(&{&1, evaluated(&1, runbooks, turn)},
         max_concurrency: cfg(:concurrency, 4),
         timeout: cfg(:patient_timeout_ms, 15_000),
         on_timeout: :kill_task,
@@ -115,7 +119,8 @@ defmodule Healer.Healing.Contract.Watch do
 
     # Connected patients this round didn't reach keep their repeat timers.
     kept = for {p, _} = k <- Map.keys(s.last), p in all, p not in seen, do: k
-    {Enum.reverse(sent), %{s | last: Map.merge(Map.take(s.last, kept), last), cursor: cursor}}
+    last = Map.merge(Map.take(s.last, kept), last)
+    {Enum.reverse(sent), %{s | last: last, cursor: cursor, turn: turn + 1}}
   rescue
     e ->
       Logger.warning(
@@ -140,13 +145,19 @@ defmodule Healer.Healing.Contract.Watch do
          now,
          repeat,
          s,
-         {sent, last, _, seen}
+         {sent, last, _, seen} = acc
        ) do
     {sent, last} = patient(patient, rules, breached, now, repeat, s, {sent, last})
     {sent, last, patient, MapSet.put(seen, patient)}
+  rescue
+    # A raise while signalling one patient's breaches skips that patient
+    # only: it counts as seen and the cursor moves past it, so the next
+    # round doesn't fail at the same name before reaching the others.
+    e ->
+      skipped(patient, Exception.message(e), acc)
   end
 
-  defp consume(other, patient, _now, _repeat, _s, {sent, last, _, seen}) do
+  defp consume(other, patient, _now, _repeat, _s, acc) do
     why =
       case other do
         {:ok, {_, {:error, why}}} -> why
@@ -154,6 +165,10 @@ defmodule Healer.Healing.Contract.Watch do
         {:exit, reason} -> Exception.format_exit(reason)
       end
 
+    skipped(patient, why, acc)
+  end
+
+  defp skipped(patient, why, {sent, last, _, seen}) do
     Logger.warning(
       "healer: contract watch: #{LogText.quoted(patient)} skipped: #{LogText.quoted(why)}"
     )
@@ -162,11 +177,11 @@ defmodule Healer.Healing.Contract.Watch do
   end
 
   # In a task: the patient's rules and those breached now.
-  defp evaluated(patient, runbooks) do
+  defp evaluated(patient, runbooks, turn) do
     contract = Contracts.for_patient(patient)
     rules = contract.rules |> Enum.reject(& &1.builtin) |> Map.new(&{&1.name, &1})
     by_rule = Runbooks.contract_senders(patient, runbooks)
-    reporters = reporters(patient, Map.values(rules))
+    reporters = reporters(patient, Map.values(rules), turn)
     {:ok, rules, breached(patient, rules, by_rule, reporters)}
   rescue
     e -> {:error, Exception.message(e)}
@@ -188,18 +203,20 @@ defmodule Healer.Healing.Contract.Watch do
   end
 
   # The principals that sent the patient signals in the longest window of
-  # its rules, newest first, at most @max_reporters: each is also a set of its
-  # own (breached/4), so one sender's healthy readings can't hide another's
-  # breach even when no runbook names the other.
+  # its rules: the @max_reporters newest, and @max_reporters of the others
+  # (in name order, of the @max_senders newest) in turn, a different slice
+  # each round. Each is also a set of its own (breached/4), so one sender's
+  # healthy readings can't hide another's breach even when no runbook names
+  # the other, and many senders' newer readings can't keep an older one out
+  # of every round: it is evaluated within a few rounds.
   @max_reporters 8
+  @max_senders 1_000
 
-  defp reporters(_patient, []), do: []
-
-  defp reporters(patient, rules) do
+  defp reporters(patient, rules, turn) do
     window =
       rules
       |> Enum.map(&(&1.window_ms || Application.fetch_env!(:healer, :healing)[:window_ms]))
-      |> Enum.max()
+      |> Enum.max(fn -> 0 end)
 
     since = DateTime.add(DateTime.utc_now(), -window, :millisecond)
 
@@ -210,9 +227,22 @@ defmodule Healer.Healing.Contract.Watch do
             e.sender != ^Health.contract_sender(),
         group_by: e.sender,
         order_by: [desc: max(e.received_at)],
-        limit: @max_reporters,
+        limit: @max_senders,
         select: e.sender
     )
+    |> Enum.split(@max_reporters)
+    |> then(fn {newest, others} -> newest ++ in_turn(Enum.sort(others), turn) end)
+  end
+
+  defp in_turn([], _turn), do: []
+
+  defp in_turn(others, turn) do
+    n = length(others)
+
+    others
+    |> Stream.cycle()
+    |> Stream.drop(rem(turn * @max_reporters, n))
+    |> Enum.take(min(@max_reporters, n))
   end
 
   # The rules degraded over some sender set (everyone's readings, the
@@ -255,28 +285,29 @@ defmodule Healer.Healing.Contract.Watch do
   defp set_budget(sets),
     do: max(div(cfg(:patient_timeout_ms, 15_000) * 4, 5 * max(sets, 1)), 1)
 
+  # A signal Signal.new refuses (a patient name it can't take, such as one
+  # holding 0x1F) is that breach's failure, never the round's.
   defp signal(patient, rule, evidence) do
-    {:ok, s} =
-      Signal.new(%{
-        patient: patient,
-        kind: :vital,
-        source: "contract/" <> rule.name,
-        severity: rule.severity,
-        data: data(rule, evidence)
-      })
+    with {:ok, s} <-
+           Signal.new(%{
+             patient: patient,
+             kind: :vital,
+             source: "contract/" <> rule.name,
+             severity: rule.severity,
+             data: data(rule, evidence)
+           }),
+         {:ok, _incident} <- safe_ingest(s) do
+      Logger.info(
+        "healer: #{LogText.quoted(patient)} contract rule #{LogText.quoted(rule.name)} breached: " <>
+          LogText.quoted(Rule.describe(rule))
+      )
 
-    case safe_ingest(s) do
-      {:ok, _incident} ->
-        Logger.info(
-          "healer: #{LogText.quoted(patient)} contract rule #{LogText.quoted(rule.name)} breached: " <>
-            LogText.quoted(Rule.describe(rule))
-        )
-
-        true
-
+      true
+    else
       {:error, why} ->
         Logger.warning(
-          "healer: breach of #{LogText.quoted(rule.name)} not recorded: #{LogText.quoted(why)}"
+          "healer: #{LogText.quoted(patient)} breach of #{LogText.quoted(rule.name)} not recorded: " <>
+            LogText.quoted(why)
         )
 
         false

@@ -207,7 +207,11 @@ defmodule Healer.Healing.Health do
   # `max_samples` in the window, oldest first. Each field is fetched only in
   # a shape and size the engine can use (a number, a short array, a short
   # string), so a reading costs at most about 4 KiB however big its data:
-  # one sender's heavy readings can't make an evaluation slow.
+  # one sender's heavy readings can't make an evaluation slow. Sizes are of
+  # the text form, as the healer receives and decodes it, not of the stored
+  # form: jsonb keeps 1e308 in a few bytes but prints it as 309 digits. So a
+  # number whose text is over 32 bytes (beyond about ±1e31, or a very small
+  # fraction) is no reading.
   defp readings(q, vital, subject) do
     q
     |> events(["vital"], vital, subject, nil)
@@ -219,11 +223,11 @@ defmodule Healer.Healing.Health do
       fragment(
         """
         jsonb_build_object(
-          'value', CASE WHEN jsonb_typeof(?->'value') = 'number' AND pg_column_size(?->'value') <= 32 THEN ?->'value' END,
-          'count', CASE WHEN jsonb_typeof(?->'count') = 'number' AND pg_column_size(?->'count') <= 32 THEN ?->'count' END,
-          'errors', CASE WHEN jsonb_typeof(?->'errors') = 'number' AND pg_column_size(?->'errors') <= 32 THEN ?->'errors' END,
-          'bounds', CASE WHEN jsonb_typeof(?->'bounds') = 'array' AND pg_column_size(?->'bounds') <= 2048 THEN ?->'bounds' END,
-          'buckets', CASE WHEN jsonb_typeof(?->'buckets') = 'array' AND pg_column_size(?->'buckets') <= 2048 THEN ?->'buckets' END,
+          'value', CASE WHEN jsonb_typeof(?->'value') = 'number' AND octet_length((?->'value')::text) <= 32 THEN ?->'value' END,
+          'count', CASE WHEN jsonb_typeof(?->'count') = 'number' AND octet_length((?->'count')::text) <= 32 THEN ?->'count' END,
+          'errors', CASE WHEN jsonb_typeof(?->'errors') = 'number' AND octet_length((?->'errors')::text) <= 32 THEN ?->'errors' END,
+          'bounds', CASE WHEN jsonb_typeof(?->'bounds') = 'array' AND octet_length((?->'bounds')::text) <= 2048 THEN ?->'bounds' END,
+          'buckets', CASE WHEN jsonb_typeof(?->'buckets') = 'array' AND octet_length((?->'buckets')::text) <= 2048 THEN ?->'buckets' END,
           'cumulative', CASE WHEN jsonb_typeof(?->'cumulative') = 'boolean' THEN ?->'cumulative' END,
           'series', CASE WHEN jsonb_typeof(?->'series') = 'string' AND octet_length(?->>'series') <= 64 THEN ?->'series' END)
         """,

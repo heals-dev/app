@@ -4,7 +4,9 @@ defmodule Healer.Healing do
   (`[:healer, :incident, :opened | :updated]` telemetry) and, one at a time:
 
   1. skips the incident if a treatment for it is running or was proposed
-     within the cooldown, or if the patient already has one running;
+     within the cooldown, or if the patient already has one running (one
+     run by the patient's own app holds off only the app's own: see
+     "In flight" below);
   2. asks the runbooks for a plan (`Healer.Healing.Runbooks`), given who
      sent the incident's signals in the health window; no plan, no
      treatment;
@@ -63,6 +65,18 @@ defmodule Healer.Healing do
   Budgets and the cooldown count a treatment from when it was approved
   (`started_at`), not from when it was proposed.
 
+  In flight: a patient has at most one treatment running at a time, with
+  one exception. A treatment run by the patient's own app (executor
+  `patient`) doesn't hold off one by another executor (the operator probe,
+  `probe`, an ingest-driven runbook): otherwise the app could delay its own
+  isolation or rollback, even one a person approved, by answering its own
+  steps slowly. The two may then run side by side, each through its own
+  session and verified over its own senders; the outside one acts on the
+  workload (pods, network) and the app's own may fail its verification and
+  roll back, which is the safe way round. A treatment by any other executor
+  still holds off every other, the app's own included, so two outside
+  executors never act on a patient at once.
+
   Config: `config :healer, :healing` (window, settle and step timings,
   `mode`, per-patient `modes`, `kill_switch`, `limits`, `cooldown_ms`,
   `max_considering`).
@@ -112,8 +126,9 @@ defmodule Healer.Healing do
 
   When this approval completes the request, the policy gate's checks run
   again first (`Healer.Healing.Policy.recheck/2`): it is refused with
-  `{:policy, why}` when the patient has another treatment in flight
-  (`:busy`), is frozen, is past its budget, or its verdict is no longer
+  `{:policy, why}` when the patient has another treatment in flight that
+  holds this one off (`:busy`; one run by the patient's own app doesn't hold
+  off another executor's, see the moduledoc), is frozen, is past its budget, or its verdict is no longer
   degraded, and nothing is recorded. Otherwise the treatment starts (`:ok`).
   When more approvals are needed: `{:waiting, n}`.
   """
@@ -668,7 +683,7 @@ defmodule Healer.Healing do
          {:ok, steps} <- operator_steps(steps),
          {:ok, executor, senders} <- scope(opts),
          {:ok, incident} <- open_incident(incident_id) do
-      if active_for_patient?(incident.patient) do
+      if in_flight?(incident.patient, executor) do
         {:error, :busy}
       else
         plan = %{
@@ -702,9 +717,6 @@ defmodule Healer.Healing do
         {:error, :not_found}
     end
   end
-
-  defp active_for_patient?(patient),
-    do: Repo.exists?(from t in Treatment, where: t.patient == ^patient and t.state in @active)
 
   # Steps as a runbook writes them, bounded.
   defp operator_steps(steps)
@@ -776,9 +788,9 @@ defmodule Healer.Healing do
   end
 
   # In this process: the cheap checks again (another proposal may have been
-  # recorded meanwhile), and a learned runbook's state read again (retired
-  # or demoted while the task evaluated: gone, or held to its new state),
-  # then the proposal.
+  # recorded meanwhile), and a learned runbook's state read again from the
+  # database, not the runbook cache (retired or demoted while the task
+  # evaluated: gone, or held to its new state), then the proposal.
   @doc false
   def commit(incident, plan) do
     with {:ok, plan} <- current(plan),
@@ -791,10 +803,10 @@ defmodule Healer.Healing do
   end
 
   defp current(%{state: state, name: name} = plan) when is_binary(state) do
-    case Enum.find(Runbooks.all(), &(&1.name == name)) do
-      nil -> :gone
-      rb -> {:ok, %{plan | state: rb[:state]}}
-    end
+    # A config runbook of that name wins it (Runbooks.all/0).
+    config = Enum.find(Application.get_env(:healer, :runbooks, []), &(&1.name == name))
+    state = if config, do: config[:state], else: Learning.Library.state(name)
+    if state, do: {:ok, %{plan | state: state}}, else: :gone
   end
 
   defp current(plan), do: {:ok, plan}
@@ -907,19 +919,34 @@ defmodule Healer.Healing do
     Health.verdict(patient, senders: verifiers)
   end
 
-  # Whether the incident must wait: a treatment of the patient in flight,
-  # or (`executor` given) one of the incident by that executor waiting for
-  # people or in the cooldown. Waiting and the cooldown are per executor,
-  # like the flapping budget: treatments by the patient's own app, even one
-  # it holds waiting for approval, can't hold off the operator probe's.
+  # Whether the incident must wait: a treatment of the patient in flight
+  # that holds off the executor (in_flight?/2; `executor` nil: one that
+  # holds off every executor), or (`executor` given) one of the incident by
+  # that executor waiting for people or in the cooldown. Waiting and the
+  # cooldown are per executor, like the flapping budget: treatments by the
+  # patient's own app, even one it holds waiting for approval or running,
+  # can't hold off the operator probe's.
   defp busy?(incident, executor) do
     cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
 
-    Repo.exists?(
-      from t in Treatment,
-        where: t.patient == ^incident.patient and t.state in @active,
-        or_where: ^held(incident, executor, cooldown)
-    )
+    in_flight?(incident.patient, executor) or
+      Repo.exists?(from t in Treatment, where: ^held(incident, executor, cooldown))
+  end
+
+  # Whether a treatment of the patient in flight (other than `except`) holds
+  # off one by `executor` (nil: holds off any executor). One run by the
+  # patient's own app holds off only the app's own (moduledoc, "In flight").
+  defp in_flight?(patient, executor, except \\ nil) do
+    own_only? = executor != nil and Runbooks.dump_executor(executor) != "patient"
+
+    from(t in Treatment, where: t.patient == ^patient and t.state in @active)
+    |> then(&if(except, do: where(&1, [t], t.id != ^except), else: &1))
+    |> then(fn q ->
+      if executor == nil or own_only?,
+        do: where(q, [t], fragment("coalesce(?, 'patient')", t.executor) != "patient"),
+        else: q
+    end)
+    |> Repo.exists?()
   end
 
   defp held(_incident, nil, _cooldown), do: dynamic([_t], false)
@@ -945,14 +972,16 @@ defmodule Healer.Healing do
   end
 
   # The runbooks whose executor holds no treatment of the incident (waiting
-  # or cooling down): the first of the others that matches is considered, so
-  # one executor's runbook listed first can't keep another's from it.
+  # or cooling down), nor (the patient's own app) a treatment of the patient
+  # in flight: the first of the others that matches is considered, so one
+  # executor's runbook listed first can't keep another's from it.
   defp free_runbooks(incident) do
     cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
 
     held =
       from(t in Treatment,
         where: ^held(incident, cooldown),
+        or_where: t.patient == ^incident.patient and t.state in @active,
         select: fragment("coalesce(?, 'patient')", t.executor),
         distinct: true
       )
@@ -1239,16 +1268,11 @@ defmodule Healer.Healing do
   end
 
   # The gate's checks at approval: no other treatment of the patient in
-  # flight, then the kill switch and the guards of Policy.decide (frozen,
-  # budgets, verdict) with the current context.
+  # flight that holds this one off (in_flight?/3: the app's own doesn't
+  # hold off another executor's), then the kill switch and the guards of
+  # Policy.decide (frozen, budgets, verdict) with the current context.
   defp recheck(%Treatment{} = t) do
-    busy? =
-      Repo.exists?(
-        from o in Treatment,
-          where: o.patient == ^t.patient and o.state in @active and o.id != ^t.id
-      )
-
-    if busy? do
+    if in_flight?(t.patient, Runbooks.load_executor(t.executor), t.id) do
       {:deny, :busy}
     else
       session = Enum.find(sessions(t.patient), &(&1[:session_id] == t.session_id))

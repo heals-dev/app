@@ -223,6 +223,28 @@ defmodule Healer.Healing.ContractHealthTest do
       assert e =~ ~s("cumulative" => true)
     end
 
+    test "a reading's size is its text's: short numbers that print long are no reading",
+         %{patient: p} do
+      contract!(p, [%{name: "f", adapter: __MODULE__.Adapter, args: %{"answer" => "fetched"}}])
+      connected(p)
+
+      # 1.0e308 is a few bytes in jsonb but 309 digits as text.
+      vital(p, "x", %{
+        "value" => 1.0e308,
+        "count" => 1.0e-300,
+        "errors" => 12.5,
+        "bounds" => List.duplicate(1.0e308, 64),
+        "buckets" => List.duplicate(1.0e30, 8)
+      })
+
+      assert %{verdict: :healthy, evidence: e} = rules(Health.evaluate(p))["f"]
+      assert e =~ ~s("value" => nil)
+      assert e =~ ~s("count" => nil)
+      assert e =~ ~s("errors" => 12.5)
+      assert e =~ ~s("bounds" => nil)
+      assert e =~ ~s("buckets" => 8)
+    end
+
     test "an evaluation past its deadline is unknown", %{patient: p} do
       prev = Application.get_env(:healer, :contract_eval)
       Application.put_env(:healer, :contract_eval, timeout_ms: 100)
@@ -399,6 +421,20 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {p, "pods"} in Watch.check()
     end
 
+    test "many senders' newer healthy readings can't keep an older sender's breach out",
+         %{patient: p} do
+      contract!(p, [%{name: "pods", vital: "pods", above: 5}])
+      connected(p)
+      before = DateTime.add(DateTime.utc_now(), -2, :second)
+
+      # The operator probe reports the breach; 20 ingest tokens report
+      # healthy readings after it, so it is never among the newest 8.
+      vital(p, "pods", %{"value" => 9}, at: before, sender: "probe:k8s")
+      for i <- 1..20, do: vital(p, "pods", %{"value" => 1}, sender: "ingest:noisy-#{i}")
+
+      assert Enum.any?(1..3, fn _ -> {p, "pods"} in Watch.check() end)
+    end
+
     test "the gate's verdict counts the runbook's senders too: excluded readings hide nothing",
          %{patient: p} do
       runbooks = Application.get_env(:healer, :runbooks)
@@ -524,6 +560,41 @@ defmodule Healer.Healing.ContractHealthTest do
       after
         :sys.resume(case_pid)
       end
+    end
+
+    test "a patient whose signal fails doesn't stop the others' breaches, now or later",
+         %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :repeat_ms, 0))
+      contract!("#{p}-*", [%{name: "hb", absent: "heartbeat", window_ms: 60_000}])
+
+      # A name Signal.new refuses (0x1F) sorts before the other's.
+      [bad, good] = ["#{p}-\x1F", "#{p}-a"]
+      connected(bad)
+      connected(good)
+
+      for _ <- 1..2 do
+        sent = Watch.check()
+        assert {good, "hb"} in sent
+        refute {bad, "hb"} in sent
+      end
+    end
+
+    test "a patient whose evaluation fails is skipped and logged", %{patient: p} do
+      runbooks = Application.get_env(:healer, :runbooks)
+      on_exit(fn -> Application.put_env(:healer, :runbooks, runbooks) end)
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}])
+      connected(p)
+      vital(p, "charge", %{"value" => 900})
+
+      # A runbook its evaluation can't read (no patient:).
+      Application.put_env(:healer, :runbooks, [%{name: "odd", contract: "lat", exact: true}])
+      log = ExUnit.CaptureLog.capture_log(fn -> refute {p, "lat"} in Watch.check() end)
+      assert log =~ "contract watch: #{inspect(p)} skipped"
+
+      Application.put_env(:healer, :runbooks, runbooks)
+      assert {p, "lat"} in Watch.check()
     end
 
     test "a round stops at its deadline and the next carries on", %{patient: p} do
