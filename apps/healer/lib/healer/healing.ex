@@ -906,6 +906,7 @@ defmodule Healer.Healing do
         runbook: plan.name,
         executor: Runbooks.dump_executor(plan.executor),
         senders: Enum.map(plan.senders, &Runbooks.dump_executor/1),
+        namespace: plan[:namespace],
         level: Policy.level(known),
         steps:
           Enum.map(steps, fn st ->

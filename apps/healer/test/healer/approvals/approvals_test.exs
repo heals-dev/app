@@ -342,6 +342,56 @@ defmodule Healer.ApprovalsTest do
       assert Approvals.changed(r2, t2) == "runbook test/none is gone"
     end
 
+    test "a crash in another namespace of the patient doesn't void a pending request",
+         %{patient: p} do
+      crash = fn ns ->
+        s = Healer.DataCase.signal(p, %{source: "deployment/api", data: %{"namespace" => ns}})
+        {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+        id
+      end
+
+      id = crash.("shop-a")
+
+      rb = %{
+        name: "test/ns-#{p}",
+        patient: p,
+        kind: "crash",
+        executor: "probe:k8s",
+        steps: [%{remedy: "risky", params: %{"n" => "{{namespace}}"}}]
+      }
+
+      Application.put_env(:healer, :runbooks, [rb])
+      degraded(p)
+
+      {t, r} =
+        waiting(p, TestRemedies.Risky,
+          origin: "runbook",
+          runbook: rb.name,
+          executor: "probe:k8s",
+          params: %{"n" => "shop-a"}
+        )
+
+      t = Repo.update!(Ecto.Changeset.change(t, incident_id: id, namespace: "shop-a"))
+      r = Repo.update!(Ecto.Changeset.change(r, steps_hash: Approvals.steps_hash(t)))
+
+      Approvals.sweep()
+      assert req(r).state == "pending"
+
+      # The newest signal now comes from shop-b: the plan for shop-a stands.
+      ^id = crash.("shop-b")
+      assert Approvals.changed(r, t) == nil
+      Approvals.sweep()
+      assert req(r).state == "pending"
+
+      # A runbook that now fills the param otherwise is still a change.
+      Application.put_env(:healer, :runbooks, [
+        %{rb | steps: [%{remedy: "risky", params: %{"n" => "x-{{namespace}}"}}]}
+      ])
+
+      Approvals.sweep()
+      assert %{state: "void", reason: "runbook " <> _} = req(r)
+    end
+
     test "nothing applies because nobody answered", %{patient: p} do
       approver!("alice")
       degraded(p)

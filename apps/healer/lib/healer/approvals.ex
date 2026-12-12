@@ -667,11 +667,14 @@ defmodule Healer.Approvals do
   defp runbook_changed(_t, _runbooks), do: nil
 
   # Without its incident a plan can't be filled in again: taken as unchanged
-  # (the steps hash still holds the treatment to what was shown).
+  # (the steps hash still holds the treatment to what was shown). Filled
+  # for the namespace the treatment was proposed for, not the newest
+  # signal's: a crash in another namespace of the patient is not a changed
+  # runbook (older rows, with none stored: the newest signal's).
   defp same_plan?(rb, t) do
     case t.incident_id && Repo.get(Incident, t.incident_id) do
       %Incident{} = i ->
-        {executor, steps} = Runbooks.plan_of(rb, i)
+        {executor, steps} = Runbooks.plan_of(rb, i, t.namespace || :newest)
         Runbooks.dump_executor(executor) == t.executor and normal(steps) == normal(t.steps)
 
       _ ->

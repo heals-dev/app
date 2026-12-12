@@ -130,7 +130,8 @@ defmodule Healer.Healing.Runbooks do
           executor: principals(),
           senders: [principals()],
           origin: String.t(),
-          state: String.t() | nil
+          state: String.t() | nil,
+          namespace: String.t()
         }
 
   @doc """
@@ -154,6 +155,7 @@ defmodule Healer.Healing.Runbooks do
            senders: senders(rb),
            origin: "runbook",
            state: rb[:state],
+           namespace: if(rb[:exact], do: "", else: ns || ""),
            steps: steps
          }}
     end
@@ -161,12 +163,23 @@ defmodule Healer.Healing.Runbooks do
 
   @doc """
   What a runbook would do for an incident, whatever sent its signals: its
-  executor and its steps with params filled. An approval request compares
-  this with its treatment's, so a changed runbook voids the request.
+  executor and its steps with params filled, for namespace `ns` (the plan's
+  `namespace:` when its treatment was proposed, `""` for none), or with
+  `:newest` for the namespace of the newest signal of its senders. An
+  approval request compares this with its treatment's, so a changed
+  runbook voids the request; a signal from another namespace doesn't.
   """
-  @spec plan_of(map(), Incident.t()) :: {principals(), [step()]}
-  def plan_of(rb, %Incident{} = incident) do
-    plan(rb, incident, if(rb[:exact], do: nil, else: plan_ns(rb, incident)))
+  @spec plan_of(map(), Incident.t(), String.t() | :newest) :: {principals(), [step()]}
+  def plan_of(rb, %Incident{} = incident, ns \\ :newest) when is_binary(ns) or ns == :newest do
+    ns =
+      cond do
+        rb[:exact] -> nil
+        ns == :newest -> plan_ns(rb, incident)
+        ns == "" -> nil
+        true -> ns
+      end
+
+    plan(rb, incident, ns)
   end
 
   defp plan(rb, incident, ns) do
