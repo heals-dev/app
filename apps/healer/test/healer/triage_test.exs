@@ -314,6 +314,58 @@ defmodule Healer.TriageTest do
       assert {:ok, _} = Triage.ingest(signal(p))
     end
 
+    test "a time, kind or severity the database can't store is rejected before the open lock",
+         %{patient: p} do
+      # Another sender holds the open lock: a rejected signal never waits on it.
+      test = self()
+
+      holder =
+        spawn(fn ->
+          :global.set_lock({{Triage, :open}, self()}, [node()])
+          send(test, :locked)
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive :locked
+      on_exit(fn -> Process.exit(holder, :kill) end)
+
+      ancient = DateTime.new!(Date.new!(-9999, 1, 1), ~T[00:00:00], "Etc/UTC")
+
+      for {bad, field} <- [
+            {%{signal(p) | at: ancient}, :at},
+            {%{signal(p) | at: ~U[1969-12-31 23:59:59Z]}, :at},
+            {%{signal(p) | at: ~N[2026-12-10 12:00:00]}, :at},
+            {%{signal(p) | at: nil}, :at},
+            {%{signal(p) | kind: :made_up}, :kind},
+            {%{signal(p) | severity: "error"}, :severity}
+          ] do
+        task = Task.async(fn -> Triage.ingest(bad, "ingest:old-clock") end)
+        assert {:error, {:invalid_signal, ^field}} = Task.await(task, 2_000)
+      end
+
+      Process.exit(holder, :kill)
+      assert {:ok, _} = Triage.ingest(signal(p, %{at: ~U[1970-01-01 00:00:00Z]}))
+    end
+
+    test "a time in another zone is stored as the same instant in UTC", %{patient: p} do
+      berlin = %DateTime{
+        year: 2026,
+        month: 12,
+        day: 10,
+        hour: 13,
+        minute: 0,
+        second: 0,
+        microsecond: {0, 0},
+        time_zone: "Europe/Berlin",
+        zone_abbr: "CET",
+        utc_offset: 3600,
+        std_offset: 0
+      }
+
+      assert {:ok, id} = Triage.ingest(signal(p, %{at: berlin}))
+      assert Incidents.get(id).first_seen_at == ~U[2026-12-10 12:00:00.000000Z]
+    end
+
     test "NUL bytes, invalid UTF-8 and overlong strings are made storable", %{patient: p} do
       bad = %{
         signal(p)

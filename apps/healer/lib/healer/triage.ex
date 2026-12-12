@@ -6,9 +6,12 @@ defmodule Healer.Triage do
 
   Every signal, from a probe or from HTTP ingest, comes through here, so this
   is where it is made safe to store (`normalize/1`): an id or patient that
-  doesn't fit its column or holds a NUL byte is rejected; source and subject
-  are cut to #{255} bytes; NUL bytes and invalid UTF-8 in any string become
-  U+FFFD; data strings are capped.
+  doesn't fit its column or holds a NUL byte is rejected, and so is a kind or
+  severity that isn't one of the protocol's, or a time (`at`) that isn't a
+  date-time on or after the Unix epoch (1970); the time is kept as UTC
+  microseconds. So an incident's opening insert never fails on what a
+  sender chose. Source and subject are cut to #{255} bytes; NUL bytes and
+  invalid UTF-8 in any string become U+FFFD; data strings are capped.
 
   A signal's data is bounded too, whoever sent it: at most `data_max_entries`
   entries in any one map or list (default 64), `data_max_elements` values in
@@ -207,12 +210,23 @@ defmodule Healer.Triage do
   @doc "The signal made safe to store, or why it can't be."
   @spec normalize(Signal.t()) :: {:ok, Signal.t()} | {:error, {:invalid_signal, atom()}}
   def normalize(%Signal{} = s) do
+    at = time(s.at)
+
     cond do
       not key?(s.id) ->
         {:error, {:invalid_signal, :id}}
 
       not key?(to_string(s.patient)) ->
         {:error, {:invalid_signal, :patient}}
+
+      s.kind not in Signal.kinds() ->
+        {:error, {:invalid_signal, :kind}}
+
+      s.severity not in Signal.severities() ->
+        {:error, {:invalid_signal, :severity}}
+
+      at == nil ->
+        {:error, {:invalid_signal, :at}}
 
       true ->
         # Copied: the patient becomes an incident key, and every string here
@@ -222,12 +236,30 @@ defmodule Healer.Triage do
            s
            | id: s.id,
              patient: to_string(s.patient),
+             at: at,
              source: field(s.source),
              subject: s.subject && field(s.subject),
              data: data(s.data)
          })}
     end
   end
+
+  # The time as UTC microseconds, or nil when no clock could have meant it:
+  # not a DateTime, or before the Unix epoch. Checked here, before any lock,
+  # with the kind and severity: every column an incident's opening insert
+  # writes is storable once normalize/1 has passed, so an open under the
+  # shared open lock never fails on what the sender chose. (Later times are
+  # clamped to the arrival, Healer.Incident.Case.occurred_at/2.)
+  defp time(%DateTime{} = at) do
+    case DateTime.from_unix(DateTime.to_unix(at, :microsecond), :microsecond) do
+      {:ok, utc} when utc.year >= 1970 -> utc
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp time(_at), do: nil
 
   # Ids and patients are keys: changing them would merge or misroute, so a bad
   # one is refused, not repaired.
