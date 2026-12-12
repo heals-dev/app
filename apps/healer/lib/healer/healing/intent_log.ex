@@ -226,6 +226,18 @@ defmodule Healer.Healing.IntentLog do
     end
   end
 
+  @doc false
+  # Whether the log's first keyed entry was chained with `key`: `:empty`
+  # without one. The dev scripts ask it of the tests' published key, to find
+  # a dev database written with it (tools/dev/intent_log_key.exs).
+  @spec first_keyed_with?(binary()) :: boolean() | :empty
+  def first_keyed_with?(key) when is_binary(key) do
+    case Repo.one(from e in IntentEntry, where: e.alg == @keyed, order_by: e.seq, limit: 1) do
+      nil -> :empty
+      e -> hash_ok?(key, e.prev_hash, e)
+    end
+  end
+
   @doc "The head of the chain, to keep outside the database: `%{seq: n, hash: bytes}`."
   @spec head() :: %{seq: non_neg_integer(), hash: binary()}
   def head do

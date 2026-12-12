@@ -69,5 +69,27 @@ dev_intent_log_key() {
   export HEALS_INTENT_LOG_KEY
 }
 dev_db_up() { dev_db_password && docker compose -f "$HEALS_DEV_DIR/compose.yml" up -d --wait "$@"; }
+
+# dev_db_ready (DEV ONLY), from apps/healer once dev_db_up has run: creates
+# and migrates the default dev database (heals_dev). One whose intent log was
+# chained with the tests' published key (what the dev healer used before
+# tools/dev/keys/intent_log.key) can't be verified with the dev key, so the
+# healer wouldn't start on it: it is dropped and made again, with a one-line
+# notice. Only heals_dev, never a database DATABASE_URL names or another
+# MIX_ENV's (tools/dev/intent_log_key.exs checks that too).
+dev_db_ready() {
+  mix ecto.create --quiet
+  if [ -z "${DATABASE_URL:-}" ] && [ "${MIX_ENV:-dev}" = dev ]; then
+    local rc=0
+    mix run --no-start "$HEALS_DEV_DIR/intent_log_key.exs" || rc=$?
+    if [ "$rc" = 3 ]; then
+      echo "dev: heals_dev's intent log was written with the old published key: dropping and recreating the dev database" >&2
+      mix ecto.drop --quiet --force-drop && mix ecto.create --quiet
+    elif [ "$rc" != 0 ]; then
+      return "$rc"
+    fi
+  fi
+  mix ecto.migrate --quiet
+}
 # dev_database_url DB: the URL of a database in the dev Postgres.
 dev_database_url() { echo "ecto://heals:${HEALS_DB_PASSWORD:?run dev_db_password first}@localhost:5433/$1"; }
