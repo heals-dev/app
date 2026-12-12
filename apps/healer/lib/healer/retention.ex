@@ -14,7 +14,14 @@ defmodule Healer.Retention do
       allowed for any patient can't spread a flood over made-up patient
       names to pass the per-patient bound;
     * a closed incident that no treatment refers to is deleted
-      `max_age_days` after it closed (with any signals it still has).
+      `max_age_days` after it closed (with any signals it still has);
+    * of those closed untreated incidents, a patient keeps at most
+      `max_closed_incidents_per_patient` (default 10_000) and all patients
+      together at most `max_closed_incidents` (default 1_000_000), the
+      oldest (by first seen) going first: a sender that opens incident
+      after incident with ever new sources can't fill the table for 30
+      days. The per-patient bound reads an index on (patient,
+      first_seen_at).
 
   Every `interval_ms` (default 10 minutes; nil: never, tests prune by hand)
   the pruner deletes what is past either bound, in batches of `batch`
@@ -50,7 +57,9 @@ defmodule Healer.Retention do
       by_age: fn -> by_age(now) end,
       by_count: &by_count/0,
       by_sender: &by_sender/0,
-      old_incidents: fn -> old_incidents(now) end
+      old_incidents: fn -> old_incidents(now) end,
+      closed_by_count: &closed_by_count/0,
+      closed_total: &closed_total/0
     ]
     |> Enum.map(fn {name, step} -> step(name, step) end)
     |> Enum.sum()
@@ -209,20 +218,80 @@ defmodule Healer.Retention do
   # incidents.
   defp old_incidents(now) do
     cutoff = DateTime.add(now, -cfg(:max_age_days, 30) * 86_400, :second)
-    batch = cfg(:batch, 10_000)
+    delete_untreated(dynamic([i], i.closed_at < ^cutoff))
+  end
 
-    ids =
-      Repo.all(
-        from(i in Incident,
-          as: :i,
-          where:
-            i.status == "closed" and i.closed_at < ^cutoff and
-              not exists(from t in Treatment, where: t.incident_id == parent_as(:i).id),
-          select: i.id,
-          limit: ^batch
-        ),
-        opts()
+  # A patient's closed untreated incidents past max_closed_incidents_per_patient,
+  # oldest first.
+  defp closed_by_count do
+    max = cfg(:max_closed_incidents_per_patient, 10_000)
+
+    Repo.all(
+      from(i in untreated(dynamic(true)),
+        group_by: i.patient,
+        having: count(i.id) > ^max,
+        select: i.patient
+      ),
+      opts()
+    )
+    |> Enum.reduce(0, fn patient, n ->
+      n + keep_newest_untreated(dynamic([i], i.patient == ^patient), max)
+    end)
+  end
+
+  # All closed untreated incidents past max_closed_incidents, oldest first.
+  defp closed_total do
+    max = cfg(:max_closed_incidents, 1_000_000)
+
+    if Repo.aggregate(untreated(dynamic(true)), :count, opts()) > max,
+      do: keep_newest_untreated(dynamic(true), max),
+      else: 0
+  end
+
+  # Of the closed untreated incidents `where` selects, the newest `keep` (by
+  # first seen) stay; the older ones go.
+  defp keep_newest_untreated(where, keep) do
+    keep_from =
+      if keep > 0,
+        do:
+          Repo.one(
+            from(i in untreated(where),
+              order_by: [desc: i.first_seen_at, desc: i.id],
+              offset: ^(keep - 1),
+              limit: 1,
+              select: {i.first_seen_at, i.id}
+            ),
+            opts()
+          )
+
+    case keep_from do
+      nil ->
+        if keep > 0, do: 0, else: delete_untreated(where)
+
+      {at, id} ->
+        delete_untreated(
+          dynamic(
+            [i],
+            ^where and (i.first_seen_at < ^at or (i.first_seen_at == ^at and i.id < ^id))
+          )
+        )
+    end
+  end
+
+  defp untreated(where),
+    do:
+      from(i in Incident,
+        as: :i,
+        where:
+          i.status == "closed" and
+            not exists(from t in Treatment, where: t.incident_id == parent_as(:i).id),
+        where: ^where
       )
+
+  # Deletes the closed untreated incidents `where` selects, a batch at a time.
+  defp delete_untreated(where) do
+    batch = cfg(:batch, 10_000)
+    ids = Repo.all(from(i in untreated(where), select: i.id, limit: ^batch), opts())
 
     case ids do
       [] ->
@@ -230,7 +299,7 @@ defmodule Healer.Retention do
 
       ids ->
         {n, _} = Repo.delete_all(from(i in Incident, where: i.id in ^ids), opts())
-        if length(ids) < batch, do: n, else: n + old_incidents(now)
+        if length(ids) < batch, do: n, else: n + delete_untreated(where)
     end
   end
 

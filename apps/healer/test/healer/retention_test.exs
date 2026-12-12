@@ -144,6 +144,75 @@ defmodule Healer.RetentionTest do
     assert Healer.Incidents.get(open)
   end
 
+  defp closed_incidents(p, sources) do
+    for {src, n} <- Enum.with_index(sources) do
+      {:ok, id} = Triage.ingest(signal(p, %{source: src}))
+      at = DateTime.add(DateTime.utc_now(), n - 100, :second)
+
+      Repo.update_all(from(i in Healer.Incidents.Incident, where: i.id == ^id),
+        set: [status: "closed", closed_at: at, first_seen_at: at]
+      )
+
+      id
+    end
+  end
+
+  defp sources(p) do
+    Repo.all(from i in Healer.Incidents.Incident, where: i.patient == ^p, select: i.source)
+    |> Enum.sort()
+  end
+
+  test "a patient keeps at most max_closed_incidents_per_patient closed untreated incidents",
+       %{patient: p, cfg: cfg} do
+    Application.put_env(
+      :healer,
+      :retention,
+      Keyword.merge(cfg, max_closed_incidents_per_patient: 2, batch: 1)
+    )
+
+    [a, _, _, _] = closed_incidents(p, ~w(a b c d))
+    closed_incidents(p <> "-other", ~w(x y))
+    {:ok, _open} = Triage.ingest(signal(p, %{source: "open"}))
+
+    # The oldest, treated, stays and counts for nothing.
+    Repo.insert!(%Healer.Healing.Treatment{
+      patient: p,
+      incident_id: a,
+      runbook: "r",
+      level: 1,
+      steps: [],
+      state: "kept",
+      decision: "auto"
+    })
+
+    Retention.prune()
+    assert sources(p) == ~w(a c d open)
+    assert sources(p <> "-other") == ~w(x y)
+  end
+
+  test "all patients together keep at most max_closed_incidents, the oldest go first",
+       %{patient: p, cfg: cfg} do
+    Repo.delete_all(from(i in Healer.Incidents.Incident, where: i.status == "closed"))
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 3))
+    closed_incidents(p <> "-1", ~w(a b))
+    closed_incidents(p <> "-2", ~w(c d))
+
+    Retention.prune()
+    assert sources(p <> "-1") == ~w(b)
+    assert sources(p <> "-2") == ~w(c d)
+
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 0))
+    Retention.prune()
+    assert sources(p <> "-2") == []
+  end
+
+  test "the per-patient incident bound reads an index" do
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "SELECT 1 FROM pg_indexes WHERE tablename = 'incidents' AND indexdef LIKE '%(patient, first_seen_at)%'"
+             )
+  end
+
   test "the pruner runs on its own every interval_ms", %{patient: p, cfg: cfg} do
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_age_days: 0))
     {:ok, _} = Triage.ingest(signal(p))

@@ -295,6 +295,10 @@ config :healer, :retention,
   max_age_days: 30,
   max_rows_per_patient: 100_000,
   max_rows_per_sender: 1_000_000,
+  # Closed incidents no treatment refers to, besides max_age_days: at most
+  # this many per patient and in all, the oldest go first.
+  max_closed_incidents_per_patient: 10_000,
+  max_closed_incidents: 1_000_000,
   batch: 10_000,
   interval_ms: if(config_env() == :test, do: nil, else: 600_000)
 
