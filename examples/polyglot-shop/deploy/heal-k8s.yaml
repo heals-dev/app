@@ -83,7 +83,7 @@ subjects:
     namespace: heals
 ---
 # What the remedies need: rollback_rollout, restart_rollout and scale update
-# a Deployment (rollback reads its ReplicaSets); set_flag updates a ConfigMap
+# a Deployment (rollback reads its ReplicaSets and checks NetworkPolicies); set_flag updates a ConfigMap
 # labelled for the patient. Bound only in the shop's namespaces.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -99,6 +99,11 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "update"]
+  # rollback_rollout first checks that no NetworkPolicy isolates the
+  # deployment (it refuses to roll back an isolated one).
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
