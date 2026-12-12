@@ -82,7 +82,14 @@ defmodule Heals.CLITest do
   # The person at the terminal: shown text goes to the test, and they say yes.
   defp yes(answer \\ true) do
     me = self()
-    %{say: &send(me, {:said, &1}), confirm: fn q -> send(me, {:asked, q}) && answer end}
+
+    %{
+      say: &send(me, {:said, &1}),
+      confirm: fn q ->
+        send(me, {:asked, q})
+        answer
+      end
+    }
   end
 
   test "main prints, and halts with 1 on an error" do
