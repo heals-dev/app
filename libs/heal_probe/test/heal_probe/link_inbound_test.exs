@@ -179,6 +179,24 @@ defmodule HealProbe.LinkInboundTest do
                       {:shutdown, {:misbehaving_peer, :message_too_large}}}
     end
 
+    test "more than a few headers, trailers or errors (interim responses) stop it" do
+      {pid, ref} = response_process()
+      assert :ok = Inbound.watch(pid, Inbound.partial_tracker())
+
+      interim =
+        GRPC.RPCError.exception(GRPC.Status.internal(), "status got is 103 instead of 200")
+
+      assert :ok = StreamResponseProcess.consume(pid, :headers, [{":status", "200"}])
+
+      for _ <- 1..7, do: assert(:ok = StreamResponseProcess.consume(pid, :error, interim))
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :too_many_headers}}} =
+               StreamResponseProcess.consume(pid, :error, interim)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid,
+                      {:shutdown, {:misbehaving_peer, :too_many_headers}}}
+    end
+
     test "it records since when a message has been incomplete, and forgets once it is whole" do
       {pid, _ref} = response_process()
       partial = Inbound.partial_tracker()
