@@ -78,12 +78,13 @@ the owner lookups its pods cause have a budget of their own (1 a second,
 bursts of 10) within the operator's global one, which holds every configured
 patient's share at once (1 a second and bursts of 10 per patient, at least 2
 a second and bursts of 20), so misbehaving patients can't use up the lookups
-of the others. Each patient may also send only 20 symptoms a second, bursts of 100;
-the rest are dropped and counted (`rate_limited`). The healer takes the
+of the others. Each patient may also send only 20 symptoms a second, bursts of 100,
+and with more than ten configured patients 200/n a second and bursts of
+1000/n (at least 1), so all of them together fit the healer's budget; the
+rest are dropped and counted (`rate_limited`). The healer takes the
 signals of every patient of the operator's certificate from one budget (200 a
 second) and refuses the excess for good, so without this one patient's pods
-could crowd out the others' symptoms. More than ten patients flooding at once
-can still exceed the healer's budget. The pod and owner caches keep a
+could crowd out the others' symptoms. The pod and owner caches keep a
 fixed-size digest of each container's image, command and args, at most 32
 labels (past that only the patient label), only the controller reference
 (an oversized one is blanked) and at most 64 containers; a pod that the
@@ -135,6 +136,11 @@ from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
   (which marks that revision only), refuses `rollback_rollout`. Mark a
   security fix this way: a crash that a client can provoke in the new
   revision must not bring back the vulnerable one without a person.
+- **A rollback keeps the pods isolable.** `rollback_rollout`, and its undo,
+  refuse a template that lacks the `heals.dev/patient` label the current
+  pods carry, or that uses the host network when the current pods don't, so
+  a rollback can't take an isolated deployment's pods out of its
+  `heals-isolate-<id>` policy.
 
 ## Isolation
 

@@ -139,7 +139,8 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   4 MB included. The 4 MB bound holds for the whole body, before it is
   shared by patient: a collector shared by several patients bounds its
   batches below it (or batches per patient), or one app's large records
-  get the whole batch refused with `413`.
+  get the whole batch refused with `413`. Sharing measures at most four
+  times the item and element totals: an export past that is refused whole.
 
 Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
 exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
@@ -232,7 +233,10 @@ completes, and one past it is closed then. The endpoint serves only HTTP/2
 POST with content-type `application/grpc` or `application/grpc+proto` and
 no `grpc-encoding`, and a `grpc-timeout`, if any, of 1 to 8 digits and a
 unit that fits a timer; anything else (gRPC-Web and JSON included) is
-refused without a log line. Every stream takes a token of the sender's
+refused without a log line. Log lines about streams (refusals, closes,
+errors) are budgeted per peer (`log_lines_per_second`, `log_lines_burst`)
+and for all peers (`stream_log_lines_per_second` 10, `stream_log_lines_burst`
+100), and the next line written says how many were dropped. Every stream takes a token of the sender's
 stream-open rate at that gate; one past the rate is answered
 `RESOURCE_EXHAUSTED` (`too_many_streams`) and its connection is closed. A
 connection carries at most `max_streams_per_connection` (16) streams at once.
@@ -268,7 +272,14 @@ the probe's detail (at most 1,024 bytes) in the treatment, the intent log
 and the incident report; heal-k8s's `isolate_workload` uses it to say that
 connections established before the policy may survive, depending on the
 network plugin. A BEAM probe's event vital drops a measurement beyond
-1e15 (milliseconds for times) instead of crashing its reporter.
+1e15 (milliseconds for times) instead of crashing its reporter; an event
+whose `error:` function raises, exits or throws counts nothing, and the
+vital stays attached. A BEAM probe takes at most `fingerprint_limit` (10)
+signals of one fingerprint (one crash, one telemetry rule) per
+`fingerprint_window_ms` (1000) and counts the rest as dropped, and a full
+buffer sheds the most frequent fingerprint's oldest signal first, so one
+repeated failure can't push out the patient's others. Its reconnects keep
+one timer, so they never come faster than the backoff.
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
 development, loopback only); without either the link refuses to start.
@@ -306,8 +317,12 @@ the API), and the listener's total (`max_connections`, 4,096 for ingest and
 previous answer, a connection serves at most `max_requests_per_connection`
 (100), and HTTP/2 isn't served. An answer sent before the body was read
 (401, 403, 404, 413, 415, 429) closes the connection, so a refused body is
-never read. Behind a local proxy every client shares one address's
-connections.
+never read. Behind a local proxy or tunnel every client shares one
+address's connections, so one client can hold them all and lock the others
+out (the approvals API's approve, deny and kill switch included); raising
+`max_connections_per_address` doesn't help. A proxy that less-trusted
+clients can reach must limit connections per client and buffer each
+request itself.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated (spaces around
@@ -337,7 +352,8 @@ the row open until its next signal or the next start; incident processes
 aren't restarted, so one that fails can't stop the others.
 
 Each signal's data, from a probe or from HTTP ingest, is stored bounded: at
-most 64 entries in any one map or list, 512 values in all, and 16 KiB of JSON
+most 65 entries in any one map or list (a histogram's 64 bounds and 65
+buckets), 512 values in all, and 16 KiB of JSON
 (`:triage` `data_max_entries`, `data_max_elements`, `data_max_bytes`), with
 strings cut to 4096 bytes. The rest is dropped, keeping a map's keys in sorted
 order, and counted under a `"_truncated"` key in the stored data. Stored
@@ -348,7 +364,11 @@ theirs up first, oldest first, so a flood evicts its own sender's signals; and
 at most 1,000,000 per sender for all its patients (`max_rows_per_sender`). A
 closed incident that no treatment refers to is deleted `max_age_days` after it
 closed, and past `max_closed_incidents_per_patient` (10,000) for its patient
-or `max_closed_incidents` (1,000,000) in all, oldest first. Each bound is pruned on its own, so one that fails is logged and the
+or `max_closed_incidents` (1,000,000) in all: the senders that opened the
+most give theirs up first, oldest first (the `incidents.opener` column;
+incidents from before it count as one sender), and an incident that also
+holds another sender's signals isn't deleted on its opener's account, so a
+flood of new incidents evicts only its own sender's. Each bound is pruned on its own, so one that fails is logged and the
 others still run, and pruning queries may take `query_timeout_ms` (5
 minutes). Treatments, treated incidents, reports and the intent log are never
 pruned; an incident that had no treatment gets a report only within
@@ -394,7 +414,13 @@ Health contract rules take `senders:` in the same form (default the
 patient's own probe, `[:patient]`; at most 8). A rule that an empty window
 breaches (`absent:`, a count that 0 breaches, `missing: degraded`) is
 evaluated over those senders' readings, so another sender's readings of the
-vital can't hide the breach. Upgrading: a heartbeat sent through an ingest
+vital can't hide the breach. Each round evaluates the 8 senders that
+reported most recently alone, and 8 of the others in turn (of at most
+1,000), so a flood of healthy readings can't hide an older sender's breach
+for long. A patient whose evaluation or signal fails is skipped with a
+log line, and the round goes on to the others. A vital reading whose
+`value`, `count` or `errors` is over 32 bytes as text, or whose `bounds` or
+`buckets` are over 2048 bytes as text, is no reading. Upgrading: a heartbeat sent through an ingest
 token or an operator probe needs that sender named, for example
 `senders: ["ingest:collector"]`, or the rule is breached.
 
@@ -412,7 +438,12 @@ written to the intent log once per request, approver and reason, and a
 report reads approvals and the verdict from their own entries, however many
 others the treatment has. A treatment waiting for approval holds its
 incident only against runbooks of its own executor; the next runbook whose
-executor is free is still considered.
+executor is free is still considered. A treatment that the patient's own
+app runs doesn't hold off one by another executor (heal-k8s isolating or
+rolling it back), at evaluation or at a person's final approval; a
+treatment by any other executor still holds off every other, so two outside
+executors never act on a patient at once. The last check before a learned
+runbook runs reads its state from the database, not the runbook cache.
 
 Approvals (`Healer.Approvals`, the `heals` CLI and the approvals API): the
 API's rate limits and its failed-token lockout count an IPv6 client by its
@@ -422,11 +453,16 @@ healer already holds (never fetched on that path), charged to its own
 issuer and subject; a personal token whose id is in the healer's
 in-memory set of active token ids (read at start, at most 100,000, and
 kept on issue, revoke and disable), so made-up ids can't drain anything a
-real token needs. An OIDC token past that limit is checked only while
-failed checks have room: per approver identity that signed in since the
-start, else per address (`failed_proofs_per_second`, `failed_proofs_burst`)
-and for all addresses (`failed_proofs_total_per_second`,
-`failed_proofs_total_burst`); a token already proved isn't checked
+real token needs. Failed OIDC checks past that limit are
+charged per approver identity and address for an identity that signed in
+since the start, else per address (`failed_proofs_per_second`,
+`failed_proofs_burst`), and always for all addresses
+(`failed_proofs_total_per_second`, `failed_proofs_total_burst`). When those
+buckets are empty a token is still checked, but only
+`unproven_checks_at_once` (1) at a time, each waiting at most
+`unproven_checks_wait_ms` (1000) for its turn before `429`, so forged
+tokens can't lock an approver out of deny and the kill switch; only a token
+whose signature holds gets through. A token already proved isn't checked
 again. The OIDC issuers' keys are read at start. The approvals API's
 buckets have a table of their own, apart from ingest's. An OIDC subject is UTF-8 text of at
 most 255 bytes with no control characters. `revoke` and `disable` record a
@@ -453,7 +489,11 @@ queue's per-sender share (`max_queue_per_principal`) between patients and
 a patient's (`max_queue_per_patient`) between executors, a person's
 proposals apart; and the proposal cap (`proposals_per_patient`) of a
 patient and executor between the senders whose signals proposed them
-(the `treatments.principal` column; older rows count as one sender). Each
+(the `treatments.principal` column; older rows count as one sender). A
+sender is also charged at most `proposals_per_principal` (100) proposals in
+the budget window across all its patients, shared fairly between them, so
+made-up patient names get no proposal room of their own (the healer's own
+contract sender is exempt). Each
 admits past its cap a party below its fair share, up to twice the cap;
 `max_pending_total`, `max_queue` and `max_queue_per_webhook` stay hard.
 An OIDC token counts as issued after a revocation only when its `iat` is
@@ -507,8 +547,8 @@ tools/dev/ask.sh                  # starts the healer; run patient zero alongsid
 It answers `vm`, `top_processes` (by memory, mailbox or reductions),
 `process_info` and `supervision_tree`: counters and names only, never process
 state or messages. A `supervision_tree` answer holds at most 100 children a
-supervisor and 1000 in all, ids cut to 200 characters, and says
-`"truncated": true` when it left some out; a supervisor of more than 1000
+supervisor and 1000 in all, ids cut to 200 bytes, at most about 128 KiB in
+all, and says `"truncated": true` when it left some out; a supervisor of more than 1000
 children is answered with its counts only, and one `supervision_tree`
 query runs at a time. Control characters in a child id or supervisor name
 are replaced (U+FFFD) and names cut to 200 bytes, and a signal the probe
