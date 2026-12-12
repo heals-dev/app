@@ -594,3 +594,23 @@ func TestOnePatientCantEvictAnothersBallots(t *testing.T) {
 		t.Errorf("a's first ballot was evicted: %+v", s)
 	}
 }
+
+// A pod being deleted drains and fails its readiness probe: that is the
+// deletion, not a symptom, so deleting pods can't reach a Deployment's
+// quorum. Anything else it reports speaks only for the pod.
+func TestATerminatingPodNeverSpeaksForItsDeployment(t *testing.T) {
+	deleting := func(p *corev1.Pod) *corev1.Pod {
+		p.DeletionTimestamp = ptr(metav1.NewTime(now))
+		return p
+	}
+	old := withReady(pod(running("app", 0)), true)
+	cur := deleting(withReady(pod(running("app", 0)), false))
+	if got := PodSymptoms(old, cur, owners, now); len(got) != 0 {
+		t.Fatalf("a draining pod's readiness is not a symptom, got %v", got)
+	}
+
+	s := one(t, PodSymptoms(pod(running("app", 2)), deleting(pod(lastTerminated(running("app", 3), "Error", 1))), owners, now))
+	if s.Source != "pod/"+cur.Name || s.Vote != nil {
+		t.Fatalf("a terminating pod's symptom spoke for its owner: %+v", s)
+	}
+}
