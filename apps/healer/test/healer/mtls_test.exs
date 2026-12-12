@@ -28,6 +28,23 @@ defmodule Healer.MTLSTest do
     start_supervised!(Healer.Application.probe_link_server(@port, adapter_opts))
   end
 
+  # A process whose handshake from `ip` is under way (Transport.admit/1),
+  # once it is counted.
+  defp handshaking(ip) do
+    me = self()
+
+    pid =
+      spawn(fn ->
+        Transport.admit(ip)
+        send(me, {:admitted, self()})
+        Process.sleep(:infinity)
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    assert_receive {:admitted, ^pid}, 2_000
+    pid
+  end
+
   defp start_probe(patient, client) do
     start_supervised!(
       {HealProbe,
@@ -571,7 +588,7 @@ defmodule Healer.MTLSTest do
           sock
         end
 
-      eventually(fn -> Registry.count(Healer.HandshakeRegistry) == 2 end)
+      eventually(fn -> Registry.count_match(Healer.HandshakeRegistry, :all, :_) == 2 end)
 
       # A probe on the same address connects long before they time out: the
       # oldest stalled one gives way.
@@ -580,6 +597,34 @@ defmodule Healer.MTLSTest do
       assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
       assert {:error, :closed} = tcp_recv(hd(stalled), 300)
       assert {:error, :timeout} = tcp_recv(List.last(stalled), 100)
+    end
+
+    test "unfinished handshakes: bounded by wider IPv6 prefixes and in all, the oldest giving way" do
+      with_probe_link(
+        max_handshakes_per_address: 100,
+        max_handshakes_per_ipv6_prefix: [{56, 3}, {48, 4}],
+        max_handshakes: 6
+      )
+
+      # Four /64s of one /56: the oldest gives way.
+      [a1, a2, a3, a4] = for x <- 1..4, do: handshaking({0x2001, 0xDB8, 1, x, 0, 0, 0, 1})
+      eventually(fn -> not Process.alive?(a1) end)
+      assert Enum.all?([a2, a3, a4], &Process.alive?/1)
+
+      # Another /56 of the same /48: the /48's oldest gives way.
+      b1 = handshaking({0x2001, 0xDB8, 1, 0x100, 0, 0, 0, 1})
+      assert Enum.all?([a2, a3, a4, b1], &Process.alive?/1)
+      b2 = handshaking({0x2001, 0xDB8, 1, 0x200, 0, 0, 0, 1})
+      eventually(fn -> not Process.alive?(a2) end)
+      assert Enum.all?([a3, a4, b1, b2], &Process.alive?/1)
+
+      # Separate addresses: at most max_handshakes in all, the oldest giving way.
+      c = for x <- 1..2, do: handshaking({10, 0, 0, x})
+      assert Enum.all?([a3, a4, b1, b2 | c], &Process.alive?/1)
+      c3 = handshaking({10, 0, 0, 3})
+      eventually(fn -> not Process.alive?(a3) end)
+      assert Enum.all?([a4, b1, b2, c3 | c], &Process.alive?/1)
+      eventually(fn -> Registry.count_match(Healer.HandshakeRegistry, :all, :_) == 6 end)
     end
 
     test "the listener's child spec: any other shape stops the healer" do

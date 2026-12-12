@@ -1,22 +1,32 @@
 defmodule Healer.ProbeLink.Transport do
   @moduledoc """
-  The probe link's Ranch transport under TLS: `:ranch_ssl`, with a bound on
-  the TLS handshakes one remote address may have unfinished at a time.
+  The probe link's Ranch transport under TLS: `:ranch_ssl`, with bounds on
+  the TLS handshakes left unfinished at a time.
 
   Until its handshake is done, a connection takes one of the endpoint's
   `max_connections` slots, and anyone who can reach the port can open one
   and send nothing. Ranch ends a handshake not done within
-  `handshake_timeout_ms` (config `:probe_link`, default #{3_000}), and one
-  address may have at most `max_handshakes_per_address` (default #{128})
-  unfinished at once. A connection past it closes that address's oldest
-  unfinished handshake, not itself: a probe's handshake takes a few round
+  `handshake_timeout_ms` (config `:probe_link`, default #{3_000}), and at
+  once there may be unfinished at most:
+
+    * `max_handshakes_per_address` (default #{128}) from one remote
+      address. An IPv6 address counts by its first `handshake_ipv6_prefix`
+      bits (default #{64}; 128 counts each address alone, for nodes whose
+      pods share a /64);
+    * for each `{bits, max}` in `max_handshakes_per_ipv6_prefix` (default
+      a /56 and a /48: `[{56, 256}, {48, 512}]`), `max` from one IPv6
+      prefix of `bits` bits, so one client's ordinary /56 or /48
+      delegation can't take the endpoint;
+    * `max_handshakes` (default an eighth of `max_connections`) in all, so
+      many addresses together can't take every slot either.
+
+  A connection past any of them closes the oldest unfinished handshake
+  under that bound, not itself: a probe's handshake takes a few round
   trips, so stalled connections sharing its address (pods behind one SNAT
-  address or one node prefix) can't keep it out. An IPv6 address counts by
-  its first `handshake_ipv6_prefix` bits (default #{64}; 128 counts each
-  address alone, for nodes whose pods share a /64). Finished connections
-  don't count: probes behind one NAT address share it (their certificates
-  have limits of their own, `Healer.ProbeLink.Connections`, checked here
-  once the handshake is done).
+  address or one node prefix), or anywhere, can't keep it out. Finished
+  connections don't count: probes behind one NAT address share it (their
+  certificates have limits of their own, `Healer.ProbeLink.Connections`,
+  checked here once the handshake is done).
 
   Every other function is `:ranch_ssl`'s.
   """
@@ -40,9 +50,14 @@ defmodule Healer.ProbeLink.Transport do
 
   @doc false
   def handshake(socket, opts, timeout) do
-    key = admit(socket)
+    keys =
+      case :ranch_ssl.peername(socket) do
+        {:ok, {ip, _port}} -> admit(ip)
+        _ -> []
+      end
+
     result = :ranch_ssl.handshake(socket, opts, timeout)
-    if key, do: Registry.unregister(@registry, key)
+    Enum.each(keys, &Registry.unregister(@registry, &1))
     finished(result)
   end
 
@@ -74,23 +89,42 @@ defmodule Healer.ProbeLink.Transport do
     :ok
   end
 
-  # Register first, then count: past the share, the oldest of the others
-  # are ended (`{:shutdown, _}`: Ranch doesn't log it). Concurrent ones
-  # pick the same oldest, so the count comes back to the share. The entry
-  # goes with the process.
-  defp admit(socket) do
-    case :ranch_ssl.peername(socket) do
-      {:ok, {ip, _port}} ->
-        cfg = Application.fetch_env!(:healer, :probe_link)
-        key = address(ip, Keyword.get(cfg, :handshake_ipv6_prefix, 64))
-        {:ok, _} = Registry.register(@registry, key, :erlang.unique_integer([:monotonic]))
-        evict(key, Keyword.get(cfg, :max_handshakes_per_address, 128))
-        key
+  @doc false
+  # Counts the calling process's handshake from `ip` under each of its
+  # bounds (`handshake/3`), and returns the keys. Register first, then
+  # count: past a bound, the oldest of the others under it are ended
+  # (`{:shutdown, _}`: Ranch doesn't log it). Concurrent ones pick the same
+  # oldest, so the count comes back to the bound. The entries go with the
+  # process.
+  @spec admit(:inet.ip_address()) :: [term()]
+  def admit(ip) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
 
-      _ ->
-        nil
-    end
+    limits =
+      [
+        {address(ip, Keyword.get(cfg, :handshake_ipv6_prefix, 64)),
+         Keyword.get(cfg, :max_handshakes_per_address, 128)},
+        {:all, max_handshakes(cfg)}
+      ] ++ for {bits, max} <- prefix_limits(cfg, ip), do: {{:prefix, address(ip, bits)}, max}
+
+    at = :erlang.unique_integer([:monotonic])
+    Enum.each(limits, fn {key, _} -> {:ok, _} = Registry.register(@registry, key, at) end)
+    Enum.each(limits, fn {key, max} -> evict(key, max) end)
+    Enum.map(limits, &elem(&1, 0))
   end
+
+  defp max_handshakes(cfg) do
+    cfg[:max_handshakes] || max(div(Keyword.get(cfg, :max_connections, 16_384), 8), 1)
+  end
+
+  # The wider IPv6 prefixes `ip` also counts under (none for IPv4, mapped
+  # or not), as `Healer.HTTP.Listener` counts them.
+  defp prefix_limits(_cfg, {0, 0, 0, 0, 0, 0xFFFF, _, _}), do: []
+
+  defp prefix_limits(cfg, {_, _, _, _, _, _, _, _}),
+    do: Keyword.get(cfg, :max_handshakes_per_ipv6_prefix, [{56, 256}, {48, 512}])
+
+  defp prefix_limits(_cfg, _ip), do: []
 
   defp evict(key, max) do
     entries = Registry.lookup(@registry, key)
@@ -101,11 +135,15 @@ defmodule Healer.ProbeLink.Transport do
 
       entries
       |> Enum.reject(fn {pid, _} -> pid == me end)
-      |> Enum.sort_by(fn {_pid, at} -> at end)
-      |> Enum.take(over)
+      |> oldest(over)
       |> Enum.each(fn {pid, _} -> Process.exit(pid, {:shutdown, :handshake_evicted}) end)
     end
   end
+
+  # Usually one: no need to sort them all.
+  defp oldest([], _n), do: []
+  defp oldest(entries, 1), do: [Enum.min_by(entries, fn {_pid, at} -> at end)]
+  defp oldest(entries, n), do: entries |> Enum.sort_by(fn {_pid, at} -> at end) |> Enum.take(n)
 
   @doc false
   # The key an address counts under: an IPv4 address, or the first

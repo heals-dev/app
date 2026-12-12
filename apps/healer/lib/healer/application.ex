@@ -8,7 +8,7 @@ defmodule Healer.Application do
       ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
       ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
       ├── Healer.ConnectionRegistry   open probe link TLS connections, by client certificate
-      ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by remote address
+      ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by address, prefix, in all
       ├── Healer.HTTP.ConnectionRegistry  open API and ingest connections, by remote address
       ├── Healer.HTTP.DeadlineRegistry    their request deadlines (Healer.HTTP.Watchdog)
       ├── Healer.HTTP.Watchdog        closes connections whose request is late
@@ -220,7 +220,8 @@ defmodule Healer.Application do
   # Under TLS a connection holds its slot of max_connections while its
   # handshake runs, before anything proves who it is: Ranch ends a handshake
   # not done in handshake_timeout_ms, and Healer.ProbeLink.Transport (ranch_ssl
-  # with a bound on one address's unfinished handshakes) is the transport.
+  # with bounds on unfinished handshakes: per address, per wider IPv6 prefix,
+  # in all) is the transport.
   # GRPC.Server.Supervisor takes neither option, so its listener's child spec
   # is changed here; any other shape stops the healer rather than run
   # without them.
