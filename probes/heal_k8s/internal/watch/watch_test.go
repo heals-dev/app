@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	appsv1 "k8s.io/api/apps/v1"
@@ -706,5 +707,64 @@ func TestTheOwnerCacheKeepsSlimAnswersAndDropsExpiredOnes(t *testing.T) {
 	owners.ReplicaSet("shop", "other")
 	if n := len(owners.cache); n != 1 {
 		t.Fatalf("after an insert past the TTL the cache holds %d answers, want 1", n)
+	}
+}
+
+// Every string a slim object keeps is bounded, whatever the object's size:
+// status text (image, reasons, phase, condition status, names) is cut, cut
+// copies hold none of the rest, only the condition detect reads is kept, and
+// a revision that isn't a short decimal number is dropped.
+func TestSlimObjectsBoundEveryStringTheyKeep(t *testing.T) {
+	big := strings.Repeat("é", 1<<15) // 64 KB, so a cut must find a whole character
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "shop", Labels: map[string]string{detect.PatientLabel: "checkout"}},
+		Status:     corev1.PodStatus{Phase: corev1.PodPhase(big)},
+	}
+	for range 10 {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionStatus(big)})
+	}
+	for range 2 {
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: big, Image: big,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: big}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: big}}})
+	}
+	out, _ := slimPod(pod)
+	sp := out.(*corev1.Pod)
+	if size := len(fmt.Sprint(sp)); size > 8192 {
+		t.Errorf("slim pod with 64 KB status strings still %d bytes", size)
+	}
+	if len(sp.Status.Conditions) != 1 {
+		t.Errorf("%d conditions kept, want 1", len(sp.Status.Conditions))
+	}
+	if img := sp.Status.ContainerStatuses[0].Image; len(img) == 0 || len(img) > maxImage || !utf8.ValidString(img) {
+		t.Errorf("image cut to %d bytes, valid UTF-8 %v", len(img), utf8.ValidString(img))
+	}
+
+	dep := func(rev string) *appsv1.Deployment {
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "shop",
+			Labels: map[string]string{detect.PatientLabel: "checkout"}, Annotations: map[string]string{detect.RevisionAnnotation: rev}}}
+		for range 10 {
+			d.Status.Conditions = append(d.Status.Conditions,
+				appsv1.DeploymentCondition{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionStatus(big), Reason: big},
+				appsv1.DeploymentCondition{Type: appsv1.DeploymentConditionType(big), Reason: big})
+		}
+		out, _ := slimDeployment(d)
+		return out.(*appsv1.Deployment)
+	}
+	for _, rev := range []string{strings.Repeat("7", 1<<16), "12a", "-1", "", " 3", strings.Repeat("9", maxRevision+1)} {
+		sd := dep(rev)
+		if size := len(fmt.Sprint(sd)); size > 4096 {
+			t.Errorf("slim deployment with revision of %d bytes still %d bytes", len(rev), size)
+		}
+		if sd.Annotations != nil {
+			t.Errorf("revision %.30q kept", rev)
+		}
+	}
+	if sd := dep("12"); sd.Annotations[detect.RevisionAnnotation] != "12" || len(sd.Status.Conditions) != 1 {
+		t.Errorf("revision 12: annotations %v, %d conditions", sd.Annotations, len(sd.Status.Conditions))
+	}
+	rs := slimReplicaSet(&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{detect.RevisionAnnotation: big}}})
+	if rs.Annotations != nil {
+		t.Error("an owner's oversized revision kept")
 	}
 }
