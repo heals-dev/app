@@ -277,6 +277,27 @@ defmodule Healer.Ingest.LimitsTest do
       assert :ets.member(buckets, {:new, 2})
     end
 
+    test "a key holds no slice and no long name, whatever the caller" do
+      body = :binary.copy("b", 100_000)
+      slice = binary_part(body, 10, 200)
+      long = binary_part(body, 0, 50_000)
+      assert 1 = Throttle.take({:signals, "sender", slice}, 1, 0.001, 1)
+      assert 1 = Throttle.take({:signals, "sender", long}, 1, 0.001, 1)
+      # The same name finds the same bucket.
+      assert 0 = Throttle.take({:signals, "sender", long}, 1, 0.001, 1)
+
+      for {key, _, _, _, _} <- :ets.tab2list(Throttle.Buckets), part <- Tuple.to_list(key) do
+        if is_binary(part), do: assert(:binary.referenced_byte_size(part) <= 255)
+      end
+
+      assert :ets.member(Throttle.Buckets, {:signals, "sender", slice})
+      hashed = {:signals, "sender", {:sha256, :crypto.hash(:sha256, long)}}
+      assert :ets.member(Throttle.Buckets, hashed)
+
+      Throttle.failed({:peer, long})
+      assert [{{:peer, {:sha256, _}}, 1, _}] = :ets.tab2list(Throttle)
+    end
+
     test "keys anyone can make never push out a sender's bucket" do
       assert 5 = Throttle.take({:requests, "sender"}, 5, 0.001, 5)
       for i <- 1..10_001, do: Throttle.take({:addr, i}, 1, 0.001, 1, :open)

@@ -17,6 +17,11 @@ defmodule Healer.Ingest.Throttle do
   key first evicts the buckets that have refilled (forgetting them loses
   nothing), then the least recently used ones, a tenth of the table at a
   time; it is never cleared, so filling it never resets every bucket.
+
+  A key may hold names an outside party chose (a patient, a credential): a
+  binary in it is copied, so the table never keeps the request body it was
+  sliced from alive, and one longer than #{255} bytes is kept as its SHA-256,
+  so the tables are bounded in bytes as well as in keys, whatever the caller.
   """
   use GenServer
 
@@ -29,6 +34,7 @@ defmodule Healer.Ingest.Throttle do
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
+  @key_bytes 255
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
@@ -36,6 +42,7 @@ defmodule Healer.Ingest.Throttle do
   @spec blocked?(term()) :: boolean()
   def blocked?(peer) do
     now = now()
+    peer = key(peer)
 
     case :ets.lookup(@table, peer) do
       [{^peer, count, since}] when now - since < @window_ms -> count >= @max_failures
@@ -49,6 +56,7 @@ defmodule Healer.Ingest.Throttle do
   @spec failed(term()) :: :ok
   def failed(peer) do
     now = now()
+    peer = key(peer)
     if :ets.info(@table, :size) >= @max_entries, do: :ets.delete_all_objects(@table)
 
     case :ets.lookup(@table, peer) do
@@ -75,7 +83,7 @@ defmodule Healer.Ingest.Throttle do
   @spec take(term(), non_neg_integer(), number(), pos_integer(), :principal | :open) ::
           non_neg_integer()
   def take(key, n, rate, burst, class \\ :principal) when class in [:principal, :open],
-    do: GenServer.call(__MODULE__, {:take, table(class), key, n, rate, burst})
+    do: GenServer.call(__MODULE__, {:take, table(class), key(key), n, rate, burst})
 
   @doc """
   A log line's token from the bucket `key` (`take/5`, class `:principal`):
@@ -84,7 +92,7 @@ defmodule Healer.Ingest.Throttle do
   """
   @spec log_line(term(), number(), pos_integer()) :: {:ok, non_neg_integer()} | :drop
   def log_line(key, rate, burst),
-    do: GenServer.call(__MODULE__, {:log, key, rate, burst})
+    do: GenServer.call(__MODULE__, {:log, key(key), rate, burst})
 
   @doc """
   Writes the warning `text.()` within the log budget `key` (`log_line/3`),
@@ -107,6 +115,17 @@ defmodule Healer.Ingest.Throttle do
   catch
     :exit, _ -> false
   end
+
+  # The key as it is kept (see the module doc); in the caller, so a slice
+  # is never even sent to this process.
+  @doc false
+  @spec key(term()) :: term()
+  def key(b) when is_binary(b) and byte_size(b) > @key_bytes,
+    do: {:sha256, :crypto.hash(:sha256, b)}
+
+  def key(b) when is_binary(b), do: :binary.copy(b)
+  def key(t) when is_tuple(t), do: t |> Tuple.to_list() |> Enum.map(&key/1) |> List.to_tuple()
+  def key(other), do: other
 
   defp table(:principal), do: @buckets
   defp table(:open), do: @open_buckets

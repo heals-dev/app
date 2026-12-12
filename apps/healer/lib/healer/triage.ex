@@ -230,7 +230,9 @@ defmodule Healer.Triage do
 
   # Ids and patients are keys: changing them would merge or misroute, so a bad
   # one is refused, not repaired.
-  defp key?(v),
+  @doc "Whether `v` may be a key (an id, a patient): at most #{@column} bytes of UTF-8, no NUL."
+  @spec key?(term()) :: boolean()
+  def key?(v),
     do:
       is_binary(v) and v != "" and byte_size(v) <= @column and String.valid?(v) and
         not String.contains?(v, <<0>>)

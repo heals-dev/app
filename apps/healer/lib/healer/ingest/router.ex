@@ -206,11 +206,16 @@ defmodule Healer.Ingest.Router do
   # below its own (`patient_signals_per_second`, `patient_signal_burst`),
   # and what the shared bucket holds goes to the patients in turn: one
   # patient's flood can't take the whole of it from the others.
+  #
+  # A signal whose patient isn't a name Triage would store (`Triage.key?/1`:
+  # at most 255 bytes of UTF-8) is rejected first, before its patient names
+  # a bucket.
   defp record(conn, signals) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
     grant = conn.assigns.ingest_grant
     principal = grant.principal
-    {allowed, refused} = Access.admit(signals, grant, cfg)
+    {named, unnamed} = Enum.split_with(signals, &Healer.Triage.key?(to_string(&1.patient)))
+    {allowed, refused} = Access.admit(named, grant, cfg)
     {shares, over_patient} = patient_shares(allowed, grant)
 
     got =
@@ -227,7 +232,7 @@ defmodule Healer.Ingest.Router do
     {within, over} = Enum.split(shares, got)
     {accepted, rejected} = Healer.Ingest.record(within, principal)
     limited = length(over) + over_patient
-    {accepted, rejected + refused + limited, limited}
+    {accepted, rejected + refused + length(unnamed) + limited, limited}
   end
 
   defp patient_shares(allowed, %{patients: patients})

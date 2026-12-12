@@ -45,9 +45,11 @@ defmodule Healer.Ingest.Alertmanager do
        when is_binary(patient) and patient != "" do
     with {:ok, kind} <- kind(labels["heals_kind"]),
          {:ok, at} <- time(alert["startsAt"]) do
+      # Copied: Jason's strings are slices of the request body, and the
+      # patient may name a bucket before Triage copies the signal.
       Signal.new(%{
         id: id(alert, labels),
-        patient: patient,
+        patient: :binary.copy(patient),
         kind: kind,
         source: labels["alertname"] || "unnamed",
         subject: blank_to_nil(labels["heals_subject"]),
