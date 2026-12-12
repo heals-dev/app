@@ -140,6 +140,10 @@ config :healer, :probe_link,
   # and counted.
   log_lines_per_second: 1,
   log_lines_burst: 10,
+  # Lines about streams the healer refuses or closes: each peer's within the
+  # budget above, then all peers' together within this one.
+  stream_log_lines_per_second: 10,
+  stream_log_lines_burst: 100,
   start: config_env() != :test
 
 config :healer, :http_ingest,

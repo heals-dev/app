@@ -339,6 +339,57 @@ defmodule Healer.ProbeLinkTest do
     assert Server.log_exception?(%{reason: %RuntimeError{}})
   end
 
+  test "the streams' log budget is per peer, with a cap on all peers behind it" do
+    with_probe_link(
+      log_lines_per_second: 0.001,
+      log_lines_burst: 1,
+      stream_log_lines_per_second: 0.001,
+      stream_log_lines_burst: 3
+    )
+
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+
+    ended = fn peer, cert ->
+      %{
+        reason: GRPC.RPCError.exception(status: :deadline_exceeded, message: "x"),
+        adapter_extra: [req: %{peer: {peer, 4_000}, cert: cert}]
+      }
+    end
+
+    flood = ended.({10, 0, 0, 1}, :undefined)
+    assert Server.log_exception?(flood)
+    for _ <- 1..20, do: refute(Server.log_exception?(flood))
+
+    # One peer past its budget leaves the others theirs; a certificate is a
+    # peer of its own, whatever its address.
+    assert Server.log_exception?(ended.({10, 0, 0, 2}, :undefined))
+    assert Server.log_exception?(ended.({10, 0, 0, 1}, "der"))
+
+    # All peers' budget (3) is used up: another peer's line is dropped too.
+    refute Server.log_exception?(ended.({10, 0, 0, 3}, :undefined))
+  end
+
+  test "dropped stream log lines are counted, and the next line written says so" do
+    with_probe_link(log_lines_per_second: 20, log_lines_burst: 1)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+
+    ended = %{
+      reason: GRPC.RPCError.exception(status: :deadline_exceeded, message: "x"),
+      adapter_extra: [req: %{peer: {{10, 0, 0, 9}, 4_000}, cert: :undefined}]
+    }
+
+    assert Server.log_exception?(ended)
+    refute Server.log_exception?(ended)
+    refute Server.log_exception?(ended)
+    # A token is back after 50 ms.
+    Process.sleep(500)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert Server.log_exception?(ended) end)
+    assert log =~ "2 earlier lines about this peer's streams dropped"
+  end
+
   test "a connection that sends nothing is closed, with or without streams" do
     with_probe_link(connection_idle_timeout_ms: 300)
     port = @port
