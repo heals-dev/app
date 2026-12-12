@@ -346,6 +346,28 @@ defmodule Healer.Approvals.OIDCTest do
       assert {:error, {:status, 503}} = OIDC.verify(FakeIdP.id_token(idp, "u"))
     end
 
+    test "a slow issuer delays only its own callers, not another issuer's" do
+      # An issuer that takes connections and never answers.
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      slow = %{issuer: "http://127.0.0.1:#{port}"}
+
+      idp = FakeIdP.start!()
+      configure(idp, [], http_timeout_ms: 1_500)
+      :ok = linked(idp, "alice", "u")
+
+      waiting = Task.async(fn -> Keys.key(slow, "k", "RS256") end)
+      Process.sleep(100)
+
+      {us, result} = :timer.tc(fn -> OIDC.verify(FakeIdP.id_token(idp, "u")) end)
+      assert {:ok, %{id: "alice"}, _} = result
+      assert us < 1_000_000, "waited #{div(us, 1000)} ms behind the slow issuer"
+
+      # The slow one ends within its deadline, as an error, not an exit.
+      assert {:error, _} = Task.await(waiting, 5_000)
+    end
+
     test "discovery must name the configured issuer; the JWKS is bounded" do
       idp = FakeIdP.start!(discovery_issuer: "https://someone-else.example")
       configure(idp)

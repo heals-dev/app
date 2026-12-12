@@ -17,8 +17,12 @@ defmodule Healer.Approvals.OIDC.Keys do
       for `jwks_max_stale_ms` (24 hours) after they were fetched, then
       nothing does.
 
-  One process fetches, so a burst of tokens with an unknown `kid` makes one
-  fetch, not many.
+  One process starts the fetches, so a burst of tokens with an unknown `kid`
+  makes one fetch per issuer, not many. Each fetch runs in a task of its own,
+  within one deadline (twice `http_timeout_ms`, shorter than a caller
+  waits): a slow issuer delays only the callers that need its keys, never
+  those of another issuer. A caller whose fetch fails or runs out of time
+  gets the keys already held, while not too old.
   """
   use GenServer
 
@@ -61,14 +65,24 @@ defmodule Healer.Approvals.OIDC.Keys do
 
   def key(_provider, _kid, _alg), do: {:error, :bad_kid}
 
-  defp refresh_pick(provider, kid, alg) do
-    timeout = 2 * cfg(:http_timeout_ms) + 1_000
+  defp refresh_pick(%{issuer: issuer} = provider, kid, alg) do
+    timeout = deadline_ms() + 1_000
 
-    case GenServer.call(__MODULE__, {:refresh, provider}, timeout) do
+    reply =
+      try do
+        GenServer.call(__MODULE__, {:refresh, provider}, timeout)
+      catch
+        :exit, _ -> held(issuer, now(), :timeout)
+      end
+
+    case reply do
       {:ok, keys} -> pick(keys, kid, alg) || {:error, :unknown_key}
       {:error, _} = error -> error
     end
   end
+
+  # One fetch (discovery, then JWKS) may take this long in all.
+  defp deadline_ms, do: 2 * cfg(:http_timeout_ms)
 
   defp pick(keys, nil, alg) do
     case Enum.filter(keys, &JWT.fits?(&1, alg)) do
@@ -91,7 +105,7 @@ defmodule Healer.Approvals.OIDC.Keys do
   @impl true
   def init(nil) do
     :ets.new(@table, [:named_table, :protected, read_concurrency: true])
-    {:ok, %{tries: %{}}}
+    {:ok, %{tries: %{}, fetching: %{}}}
   end
 
   @impl true
@@ -100,19 +114,64 @@ defmodule Healer.Approvals.OIDC.Keys do
     {:reply, :ok, %{s | tries: %{}}}
   end
 
-  def handle_call({:refresh, %{issuer: issuer} = p}, _from, s) do
+  def handle_call({:refresh, %{issuer: issuer} = p}, from, s) do
     now = now()
     last = s.tries[issuer]
 
-    if last && now - last < cfg(:jwks_min_refresh_ms) do
-      {:reply, held(issuer, now, :refresh_too_soon), s}
-    else
-      s = put_in(s.tries[issuer], now)
+    cond do
+      Map.has_key?(s.fetching, issuer) ->
+        {:noreply, update_in(s.fetching[issuer].waiting, &[from | &1])}
 
-      case fetch(p) do
+      last && now - last < cfg(:jwks_min_refresh_ms) ->
+        {:reply, held(issuer, now, :refresh_too_soon), s}
+
+      true ->
+        {pid, ref} = spawn_monitor(fn -> exit({:fetched, safe_fetch(p)}) end)
+        timer = Process.send_after(self(), {:deadline, ref}, deadline_ms())
+        fetch = %{pid: pid, ref: ref, timer: timer, started: now, waiting: [from]}
+
+        {:noreply,
+         %{s | tries: Map.put(s.tries, issuer, now), fetching: Map.put(s.fetching, issuer, fetch)}}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, s) do
+    case Enum.find(s.fetching, fn {_issuer, f} -> f.ref == ref end) do
+      nil ->
+        {:noreply, s}
+
+      {issuer, f} ->
+        Process.cancel_timer(f.timer)
+
+        result =
+          case reason do
+            {:fetched, result} -> result
+            other -> {:error, {:fetch_failed, other}}
+          end
+
+        {:noreply, done(s, issuer, f, result)}
+    end
+  end
+
+  def handle_info({:deadline, ref}, s) do
+    case Enum.find(s.fetching, fn {_issuer, f} -> f.ref == ref end) do
+      nil ->
+        {:noreply, s}
+
+      {issuer, f} ->
+        Process.demonitor(ref, [:flush])
+        Process.exit(f.pid, :kill)
+        {:noreply, done(s, issuer, f, {:error, :timeout})}
+    end
+  end
+
+  defp done(s, issuer, f, result) do
+    reply =
+      case result do
         {:ok, keys} ->
-          :ets.insert(@table, {issuer, keys, now})
-          {:reply, {:ok, keys}, s}
+          :ets.insert(@table, {issuer, keys, f.started})
+          {:ok, keys}
 
         {:error, why} ->
           Logger.warning(
@@ -120,9 +179,17 @@ defmodule Healer.Approvals.OIDC.Keys do
               LogText.quoted(inspect(why))
           )
 
-          {:reply, held(issuer, now, why), s}
+          held(issuer, now(), why)
       end
-    end
+
+    Enum.each(f.waiting, &GenServer.reply(&1, reply))
+    %{s | fetching: Map.delete(s.fetching, issuer)}
+  end
+
+  defp safe_fetch(p) do
+    fetch(p)
+  rescue
+    e -> {:error, {:fetch_failed, Exception.message(e)}}
   end
 
   # The keys already held, while not too old.
