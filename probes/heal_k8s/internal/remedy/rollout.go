@@ -149,14 +149,24 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	if d.Annotations[NoRollbackAnnotation] == "true" || d.Spec.Template.Annotations[NoRollbackAnnotation] == "true" {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s is marked %s; not rolled back", d.Namespace, d.Name, NoRollbackAnnotation)
 	}
+	// Like `kubectl rollout undo`, a paused deployment is not rolled back,
+	// nor one whose spec its controller hasn't seen yet: the revision
+	// annotation would not name the template in the spec, and an owner's
+	// pending change would be overwritten.
+	if d.Spec.Paused {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s is paused; not rolled back", d.Namespace, d.Name)
+	}
+	if d.Status.ObservedGeneration < d.Generation {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has a change not rolled out yet; not rolled back", d.Namespace, d.Name)
+	}
 	current := revision(d.Annotations)
 	type rev struct {
 		n   int
 		set appsv1.ReplicaSet
 	}
 	var older []rev
-	var rolledOut time.Time
-	for _, rs := range sets.Items {
+	var now *appsv1.ReplicaSet
+	for i, rs := range sets.Items {
 		if !metav1.IsControlledBy(&rs, d) {
 			continue
 		}
@@ -165,11 +175,14 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 			older = append(older, rev{n, rs})
 		}
 		if n > 0 && n == current {
-			rolledOut = rs.CreationTimestamp.Time
+			now = &sets.Items[i]
 		}
 	}
-	if rolledOut.IsZero() || time.Since(rolledOut) > window {
+	if now == nil || time.Since(now.CreationTimestamp.Time) > window {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: no rollout within the last %s, so a crash loop isn't the deploy's; not rolled back", d.Namespace, d.Name, window)
+	}
+	if !sameTemplate(d.Spec.Template, now.Spec.Template) {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has a template not rolled out yet; not rolled back", d.Namespace, d.Name)
 	}
 	if len(older) == 0 {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no previous revision", d.Namespace, d.Name)
@@ -178,6 +191,15 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	tmpl := *older[0].set.Spec.Template.DeepCopy()
 	delete(tmpl.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
 	return tmpl, nil
+}
+
+// sameTemplate compares two pod templates ignoring the pod-template-hash
+// label, as the deployment controller does.
+func sameTemplate(a, b corev1.PodTemplateSpec) bool {
+	a, b = *a.DeepCopy(), *b.DeepCopy()
+	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	return equality.Semantic.DeepEqual(a, b)
 }
 
 func revision(annotations map[string]string) int {
