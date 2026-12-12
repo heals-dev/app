@@ -126,6 +126,7 @@ defmodule HealProbe.VitalsTest do
   test "bad vitals are refused" do
     assert {:error, _} = Vitals.validate([%{name: "", poll: fn -> 1 end}])
     assert {:error, _} = Vitals.validate([%{name: "x"}])
+    assert {:error, _} = Vitals.validate([%{name: "a\x1Fb", poll: fn -> 1 end}])
     assert {:error, _} = Vitals.validate([%{name: "x", event: [:a], bounds: [2, 1]}])
     assert {:error, _} = Vitals.validate([%{name: "x", event: [:a], bounds: []}])
     assert {:error, _} = Vitals.validate([%{name: "x", event: [:a], bounds: [:a]}])

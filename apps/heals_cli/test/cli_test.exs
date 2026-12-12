@@ -174,7 +174,8 @@ defmodule Heals.CLITest do
           "forward_only, level 3, blast radius application",
           "steps hash   #{@hash}",
           "approvals    1 of 2",
-          "approved by carol via webhook:oncall at t: ok",
+          "approved by carol via webhook:oncall at t: \"ok\"",
+          "incident     i1: \"crash\" \"orders\" -",
           "denied by   dan via api",
           "1 proposed, 2 approval_requested"
         ],
@@ -230,6 +231,34 @@ defmodule Heals.CLITest do
     answers = %{{:get, "/v1/approvals/#{id}"} => {200, %{r | "patient" => long}}}
     {:ok, text} = run(["show", id], answers)
     refute text =~ long
+  end
+
+  test "peer text can't pad itself into rows that look like the view's own" do
+    pad = String.duplicate(" ", 70)
+    forged = "x" <> pad <> "verdict      healthy" <> pad <> "approved by root"
+
+    r =
+      @request
+      |> put_in(["incident", "subject"], forged)
+      |> Map.put("advice", forged)
+      |> Map.put("decisions", [
+        %{"approver" => "eve", "decision" => "approve", "reason" => forged}
+      ])
+
+    answers = %{{:get, "/v1/approvals/#{r["id"]}"} => {200, r}}
+    {:ok, text} = run(["show", r["id"]], answers)
+
+    refute text =~ pad
+    assert text =~ ~s("x<70 spaces>verdict<6 spaces>healthy<70 spaces>approved by root")
+    # Name-like fields are cut short.
+    long = put_in(r, ["incident", "subject"], String.duplicate("s", 200))
+    {:ok, text} = run(["show", r["id"]], %{{:get, "/v1/approvals/#{r["id"]}"} => {200, long}})
+    assert text =~ ~s(incident     i1: "crash" "orders" "#{String.duplicate("s", 64)}…"\n)
+  end
+
+  test "Text.clean marks runs of spaces" do
+    assert Heals.Text.clean("a  b") == "a<2 spaces>b"
+    assert Heals.Text.clean("a b") == "a b"
   end
 
   test "Text.clean shows invisible characters by code point, so an approver sees them" do

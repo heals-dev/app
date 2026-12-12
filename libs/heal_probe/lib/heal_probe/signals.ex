@@ -8,7 +8,11 @@ defmodule HealProbe.Signals do
   | `{:supervisor, :child_terminated}` | `:crash`, source = the child id, subject = the supervisor; not for a temporary child shut down or killed on purpose |
   | `{:supervisor, :shutdown}`, reason `:reached_max_restart_intensity` | `:supervisor_gave_up`, source = the supervisor, severity `:critical` |
 
-  Everything else is ignored. Of a crash reason only its type leaves the app:
+  Everything else is ignored. A child id or supervisor name may be text from
+  the app's users: its control characters become U+FFFD and it is cut to 200
+  bytes, so it always makes a signal (`HealCore.Signal` refuses 0x1F). A
+  report that still makes no signal is counted as dropped
+  (`HealProbe.Collector.drop/0`), never lost silently. Of a crash reason only its type leaves the app:
   the exception module (`"RuntimeError"`) or the leading atom tag
   (`"badarg"`, `"bad_return_value"`), never the rest of the term or an
   exception message, which can quote process state, arguments or returned
@@ -18,6 +22,9 @@ defmodule HealProbe.Signals do
 
   alias HealCore.Signal
   alias HealProbe.Clean
+
+  @max_name 200
+  @controls ~r/[\x00-\x1f\x7f]/
 
   @doc "A signal for `event`, or `:ignore`."
   @spec from_log_event(:logger.log_event(), String.t()) :: {:ok, Signal.t()} | :ignore
@@ -108,10 +115,21 @@ defmodule HealProbe.Signals do
   # they never become part of a name.
   # Dynamic children all have the id :undefined.
   defp name(:undefined), do: "unnamed"
-  defp name(atom) when is_atom(atom) and not is_nil(atom), do: Atom.to_string(atom)
-  defp name(binary) when is_binary(binary) and binary != "", do: binary
+  defp name(atom) when is_atom(atom) and not is_nil(atom), do: atom |> Atom.to_string() |> text()
+  defp name(binary) when is_binary(binary) and binary != "", do: text(binary)
   defp name(other) when is_pid(other) or is_reference(other) or is_nil(other), do: "unnamed"
   defp name(other), do: other |> inspect(limit: 5) |> Clean.text(100)
+
+  # A child id or supervisor name can be text from the app's users. Control
+  # characters (0x1F, the fingerprint's separator, which HealCore.Signal
+  # refuses, among them) become U+FFFD, so such a name still makes a signal;
+  # and a name is at most @max_name bytes.
+  defp text(name) do
+    name
+    |> Clean.text(@max_name)
+    |> String.replace(@controls, "\uFFFD")
+    |> Clean.text(@max_name)
+  end
 
   # Only the type of a reason (`HealProbe.Clean.reason_type/1`).
   defp short(reason), do: Clean.reason_type(reason)

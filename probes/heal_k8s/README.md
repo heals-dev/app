@@ -75,9 +75,10 @@ don't map namespaces where untrusted principals create pods to a patient in
 What one patient's pods can cost the others is bounded: each patient has a
 quorum table of its own (a full one makes room within that patient only), and
 the owner lookups its pods cause have a budget of their own (1 a second,
-bursts of 10) within the operator's global one (2 a second, bursts of 20).
-Several misbehaving patients together can still use up the global lookup
-budget. Each patient may also send only 20 symptoms a second, bursts of 100;
+bursts of 10) within the operator's global one, which holds every configured
+patient's share at once (1 a second and bursts of 10 per patient, at least 2
+a second and bursts of 20), so misbehaving patients can't use up the lookups
+of the others. Each patient may also send only 20 symptoms a second, bursts of 100;
 the rest are dropped and counted (`rate_limited`). The healer takes the
 signals of every patient of the operator's certificate from one budget (200 a
 second) and refuses the excess for good, so without this one patient's pods

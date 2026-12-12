@@ -20,11 +20,20 @@ defmodule HealProbe.Executor do
 
   A remedy (or rollback) still running at its deadline is stopped, and its
   step is not answered (`handle/3` returns `:unknown`): what it changed
-  before it was stopped is unknown. A failure would tell the healer that
+  before it was stopped is unknown. So is a remedy that fails after it
+  changed something and returns `{:error, {:partial, reason}}` (a restart
+  that stopped a child but couldn't start it again). A failure would tell the healer that
   nothing changed, and it would record the treatment as rolled back while
   the change may be in place. Without an answer the healer times the step
   out and ends the treatment interrupted, freezing the patient until a
   person looks.
+
+  A step refused without its signature being checked (past the
+  bad-signature cutoff, or by the link past its limit in flight) can't spend
+  its nonce, so its envelope is remembered for the session instead: sent
+  again, it is refused as a replay, and a step the healer was told didn't run
+  never runs later. At most 1000 are remembered for a session; past that
+  every step of the session is refused.
 
   Undo data is bounded: at most 1000 entries (`:max_undo`), each kept for
   at most 24 hours (`:undo_ttl_ms`). Past either bound the oldest is
@@ -51,6 +60,7 @@ defmodule HealProbe.Executor do
   # without a signature check until the minute has passed, so a flood of
   # forged envelopes costs no verifying. The same bound as the SDKs.
   @max_bad_signatures 10
+  @max_refused 1_000
   @run_timeout 10_000
   @skew_seconds 30
   @max_undo 1_000
@@ -139,6 +149,8 @@ defmodule HealProbe.Executor do
            undo_ttl_ms: Keyword.get(opts, :undo_ttl_ms, @undo_ttl_ms),
            recent: [],
            bad_signatures: [],
+           # {session_id, digests of envelopes refused unverified on it}.
+           refused: {nil, MapSet.new()},
            refusal_logs: [],
            refusals_unlogged: 0
          }}
@@ -159,14 +171,38 @@ defmodule HealProbe.Executor do
       else: {:reply, rejected(envelope, :replay), log_refusal(s, :replay)}
   end
 
+  # Past the bad-signature cutoff a step is refused unverified, so its nonce
+  # can't be spent: its envelope (its payload's digest) is remembered for
+  # the session instead, and sent again it is a replay, so a step the healer
+  # was told didn't run never runs later. At most @max_refused are kept for a
+  # session; past that every step of the session is refused.
   defp admit_and_run(envelope, session_id, live?, s) do
     now = DateTime.utc_now()
     s = prune(s, now)
+    refused = refused(s, session_id)
+    digest = :crypto.hash(:sha256, envelope.payload || "")
 
-    if length(s.bad_signatures) >= @max_bad_signatures,
-      do: {:reply, rejected(envelope, :rate_limited), log_refusal(s, :rate_limited)},
-      else: admit_and_run(envelope, session_id, live?, s, now)
+    cond do
+      MapSet.member?(refused, digest) ->
+        {:reply, rejected(envelope, :replay), log_refusal(s, :replay)}
+
+      MapSet.size(refused) >= @max_refused ->
+        {:reply, rejected(envelope, :rate_limited), log_refusal(s, :rate_limited)}
+
+      length(s.bad_signatures) >= @max_bad_signatures ->
+        s = %{s | refused: {session_id, MapSet.put(refused, digest)}}
+        {:reply, rejected(envelope, :rate_limited), log_refusal(s, :rate_limited)}
+
+      true ->
+        s = %{s | refused: {session_id, refused}}
+        admit_and_run(envelope, session_id, live?, s, now)
+    end
   end
+
+  # The envelopes refused unverified on this session; a new session starts
+  # with none (a step of another session is refused as a replay anyway).
+  defp refused(%{refused: {session_id, refused}}, session_id), do: refused
+  defp refused(_s, _session_id), do: MapSet.new()
 
   defp admit_and_run(envelope, session_id, live?, s, now) do
     case Admission.check(envelope, Map.put(context(s, now), :session_id, session_id)) do
@@ -282,6 +318,10 @@ defmodule HealProbe.Executor do
         ref = 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
         {result(step, :OUTCOME_APPLIED, ms, undo_ref: ref), keep_undo(s, ref, token)}
+
+      # It failed after it changed something: not "nothing changed".
+      {{:error, {:partial, _reason}}, _ms} ->
+        {:unknown, s}
 
       {{:error, reason}, ms} ->
         {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
@@ -468,8 +508,8 @@ defmodule HealProbe.Executor do
   defp audit(step, :unknown) do
     Logger.warning(
       "heal_probe: treatment #{HealProbe.Clean.quoted(step.treatment_id)} step #{step.step_index} " <>
-        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline, outcome unknown; " <>
-        "not answered, so the healer ends it interrupted"
+        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline or failed part way, " <>
+        "outcome unknown; not answered, so the healer ends it interrupted"
     )
   end
 

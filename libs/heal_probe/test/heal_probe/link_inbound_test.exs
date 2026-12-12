@@ -134,6 +134,67 @@ defmodule HealProbe.LinkInboundTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}
     end
 
+    test "a declared length over 64 KiB stops it at the prefix, before the body comes" do
+      {pid, ref} = response_process()
+      partial = Inbound.partial_tracker()
+      assert :ok = Inbound.watch(pid, partial)
+
+      # A whole message first, then the next one's prefix split over frames.
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(heartbeat()))
+      assert :ok = StreamResponseProcess.consume(pid, :data, <<0, 0, 1>>)
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :message_too_large}}} =
+               StreamResponseProcess.consume(pid, :data, <<0, 1, 0xAB>>)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid,
+                      {:shutdown, {:misbehaving_peer, :message_too_large}}}
+    end
+
+    test "a message of 64 KiB still passes the prefix check" do
+      {pid, _ref} = response_process()
+      assert :ok = Inbound.watch(pid, Inbound.partial_tracker())
+      assert :ok = StreamResponseProcess.consume(pid, :data, <<0, 64 * 1024::32>>)
+      assert Process.alive?(pid)
+    end
+
+    test "bytes that came before the watch count: the framing is read from grpc's buffer" do
+      {pid, ref} = response_process()
+      # Half a prefix is in grpc's buffer already.
+      assert :ok = StreamResponseProcess.consume(pid, :data, <<0, 0, 2>>)
+      assert :ok = Inbound.watch(pid, Inbound.partial_tracker())
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :message_too_large}}} =
+               StreamResponseProcess.consume(pid, :data, <<0, 0>>)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    end
+
+    test "it records since when a message has been incomplete, and forgets once it is whole" do
+      {pid, _ref} = response_process()
+      partial = Inbound.partial_tracker()
+      assert :ok = Inbound.watch(pid, partial)
+      assert Inbound.partial_since(partial) == nil
+
+      whole = frame(heartbeat())
+      before = System.monotonic_time(:millisecond)
+      assert :ok = StreamResponseProcess.consume(pid, :data, binary_part(whole, 0, 3))
+      since = Inbound.partial_since(partial)
+      assert is_integer(since) and since >= before
+
+      assert :ok =
+               StreamResponseProcess.consume(
+                 pid,
+                 :data,
+                 binary_part(whole, 3, byte_size(whole) - 3)
+               )
+
+      assert Inbound.partial_since(partial) == nil
+
+      # A frame that ends one message and begins the next: the next one's time.
+      assert :ok = StreamResponseProcess.consume(pid, :data, whole <> <<0>>)
+      assert Inbound.partial_since(partial) >= since
+    end
+
     test "bytes that aren't protobuf stop it" do
       {pid, _ref} = response_process()
 
@@ -231,6 +292,48 @@ defmodule HealProbe.LinkInboundTest do
 
       # And it reconnects.
       assert_receive {:hello, _healer, _hello}, 5_000
+    end
+  end
+
+  describe "a message that stays incomplete" do
+    setup do
+      :persistent_term.put({FakeHealer, :test}, self())
+
+      start_supervised!(
+        {GRPC.Server.Supervisor,
+         servers: [FakeHealer],
+         port: @port,
+         start_server: true,
+         adapter_opts: [ip: {127, 0, 0, 1}]}
+      )
+
+      start_supervised!(
+        {Link, patient: "p", healer: "127.0.0.1:#{@port}", insecure_loopback: true}
+      )
+
+      assert_receive {:hello, _healer, _hello}, 5_000
+      :ok
+    end
+
+    test "closes the stream after 5 s: the link reconnects" do
+      %{inbound_partial: partial} = :sys.get_state(Link)
+      assert partial != nil
+
+      # As the watch records it: a message begun 6 s ago and still incomplete.
+      :atomics.put(partial, 2, System.monotonic_time(:millisecond) - 6_000)
+      :atomics.put(partial, 1, 1)
+
+      assert_receive {:hello, _healer, _hello}, 5_000
+      refute :sys.get_state(Link).inbound_partial == partial
+    end
+
+    test "a message incomplete for less than that is left alone" do
+      %{inbound_partial: partial} = :sys.get_state(Link)
+      :atomics.put(partial, 2, System.monotonic_time(:millisecond) - 1_000)
+      :atomics.put(partial, 1, 1)
+
+      refute_receive {:hello, _healer, _hello}, 1_500
+      assert :sys.get_state(Link).inbound_partial == partial
     end
   end
 

@@ -49,6 +49,17 @@ defmodule HealProbe.Collector do
     :ok
   end
 
+  @doc """
+  Counts one signal the probe could not make (`HealCore.Signal.new/1`
+  refused it) as dropped: it is reported with the next batch like any other
+  drop. A no-op when the probe isn't running.
+  """
+  @spec drop() :: :ok
+  def drop do
+    if Process.whereis(__MODULE__), do: :atomics.add(counters(), @shed, 1)
+    :ok
+  end
+
   defp counters do
     case :persistent_term.get(__MODULE__, nil) do
       nil ->

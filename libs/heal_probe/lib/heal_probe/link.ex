@@ -36,7 +36,7 @@ defmodule HealProbe.Link do
   batches of at most 1 MiB.
 
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
-  at once, at most #{60} queries a minute, and refusals are logged at most
+  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals are logged at most
   #{10} times a minute (the rest are counted in the next log line).
 
   **Inbound messages** are handed from the reader to the link one at a time:
@@ -52,7 +52,9 @@ defmodule HealProbe.Link do
   wire before it is decoded (a repeated singular message field, which the
   decoder would merge in quadratic time, is refused, and so is one over
   #{64} KiB) and bounds that queue (#{64} messages, #{1} MiB): past either, the stream is reset and the link
-  reconnects.
+  reconnects. A message that is still arriving is bounded too: one whose
+  length prefix declares more than #{64} KiB is refused at the prefix, and
+  one that stays incomplete for more than #{5} s closes the stream.
   """
   use GenServer
 
@@ -85,6 +87,11 @@ defmodule HealProbe.Link do
   @send_timeout 15_000
   @handoff_timeout 30_000
   @max_inbound_per_minute 1200
+  @max_refused 1_000
+  # A message from the healer that has begun to arrive must be complete
+  # within this (checked every @partial_check_ms), as on the healer's side.
+  @message_timeout 5_000
+  @partial_check_ms 1_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -159,6 +166,7 @@ defmodule HealProbe.Link do
        stream: nil,
        reader: nil,
        session_id: nil,
+       inbound_partial: nil,
        # An atomic, 1 while the session lives: a treatment checks it before it
        # runs, so one still queued when the session ends never does.
        session_live: nil,
@@ -172,7 +180,11 @@ defmodule HealProbe.Link do
        refusal_logs: [],
        refusals_unlogged: 0,
        queries: %{},
+       # The id of the supervision_tree query running, if any.
+       tree_query: nil,
        treatments: MapSet.new(),
+       # Digests of the envelopes refused here this session (handle_info/2).
+       refused: MapSet.new(),
        backoff: @min_backoff,
        # Delivery acknowledgements (see moduledoc).
        acks?: false,
@@ -231,12 +243,15 @@ defmodule HealProbe.Link do
   def handle_info(:connect, %{status: :disconnected} = s) do
     nonce = :crypto.strong_rand_bytes(16)
 
+    partial = Inbound.partial_tracker()
+
     with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
-         {:ok, stream} <- open_stream(channel, s, nonce) |> closing_on_error(channel) do
+         {:ok, stream} <- open_stream(channel, s, nonce, partial) |> closing_on_error(channel) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
       tag = make_ref()
       Process.send_after(self(), {:welcome_deadline, tag}, @welcome_timeout)
+      Process.send_after(self(), {:partial_check, partial}, @partial_check_ms)
 
       {:noreply,
        %{
@@ -246,7 +261,8 @@ defmodule HealProbe.Link do
            stream: stream,
            reader: reader,
            probe_nonce: nonce,
-           welcome_tag: tag
+           welcome_tag: tag,
+           inbound_partial: partial
        }}
     else
       error ->
@@ -267,6 +283,26 @@ defmodule HealProbe.Link do
   end
 
   def handle_info({:welcome_deadline, _tag}, s), do: {:noreply, s}
+
+  # A message from the healer that has begun to arrive and stayed incomplete
+  # for longer than @message_timeout: its bytes are held, and grpc does work
+  # for each frame of it, so the stream is closed (`HealProbe.Link.Inbound`).
+  def handle_info({:partial_check, partial}, %{inbound_partial: partial} = s) do
+    since = Inbound.partial_since(partial)
+
+    if since != nil and System.monotonic_time(:millisecond) - since > @message_timeout do
+      Logger.warning(
+        "heal_probe: healer #{s.addr} misbehaved (a message stayed incomplete for #{@message_timeout} ms); reconnecting"
+      )
+
+      {:noreply, s |> disconnect() |> retry()}
+    else
+      Process.send_after(self(), {:partial_check, partial}, @partial_check_ms)
+      {:noreply, s}
+    end
+  end
+
+  def handle_info({:partial_check, _partial}, s), do: {:noreply, s}
 
   def handle_info({:reply, {:welcome, w}}, s) do
     if own_session?(w.session_id, s.probe_nonce),
@@ -313,6 +349,12 @@ defmodule HealProbe.Link do
       map_size(s.queries) >= @max_queries ->
         {:noreply, answer(s, q.query_id, {:error, "busy"})}
 
+      # One supervision_tree at a time: each makes an application
+      # supervisor answer, and one it is still answering isn't stopped by
+      # the query's deadline.
+      q.name == "supervision_tree" and Map.has_key?(s.queries, Map.get(s, :tree_query)) ->
+        {:noreply, answer(s, q.query_id, {:error, "busy"})}
+
       true ->
         now = System.monotonic_time(:millisecond)
         recent = Enum.filter(s.query_times, &(now - &1 < @minute_ms))
@@ -340,23 +382,37 @@ defmodule HealProbe.Link do
     {:noreply, log_refusal(s, :bad_signature)}
   end
 
+  #
+  # A step refused here was never verified, so its nonce isn't spent; the
+  # envelope is remembered instead (its payload's digest, for the session),
+  # and sent again it is refused as a replay: the healer was told it didn't
+  # run, so it never runs later. Past @max_refused such envelopes in one
+  # session the session ends, so what is remembered stays bounded.
   def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s) do
-    if MapSet.size(s.treatments) >= @max_treatments do
-      send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
-      {:noreply, log_refusal(s, :rate_limited)}
-    else
-      link = self()
-      # The step must have been issued for this session (protocol 1.3).
-      session_id = s.session_id
-      live = s.session_live
-      live? = fn -> live != nil and :atomics.get(live, 1) == 1 and Process.alive?(link) end
+    refused = Map.get(s, :refused, MapSet.new())
+    digest = :crypto.hash(:sha256, envelope.payload || "")
 
-      {pid, _ref} =
-        spawn_monitor(fn ->
-          send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
-        end)
+    cond do
+      MapSet.member?(refused, digest) ->
+        send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :replay)})
+        {:noreply, log_refusal(s, :replay)}
 
-      {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
+      MapSet.size(s.treatments) >= @max_treatments ->
+        send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
+        s = s |> Map.put(:refused, MapSet.put(refused, digest)) |> log_refusal(:rate_limited)
+
+        if MapSet.size(s.refused) > @max_refused do
+          Logger.warning(
+            "heal_probe: healer #{s.addr} sent #{@max_refused} steps past the limit in flight; reconnecting"
+          )
+
+          {:noreply, s |> disconnect() |> retry()}
+        else
+          {:noreply, s}
+        end
+
+      true ->
+        run_treatment(envelope, s)
     end
   end
 
@@ -458,6 +514,21 @@ defmodule HealProbe.Link do
     %{s | heartbeat_timer: nil, heartbeat_tag: nil}
   end
 
+  defp run_treatment(envelope, s) do
+    link = self()
+    # The step must have been issued for this session (protocol 1.3).
+    session_id = s.session_id
+    live = s.session_live
+    live? = fn -> live != nil and :atomics.get(live, 1) == 1 and Process.alive?(link) end
+
+    {pid, _ref} =
+      spawn_monitor(fn ->
+        send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
+      end)
+
+    {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
+  end
+
   # Refusals are logged at most @max_refusal_logs_per_minute times a minute;
   # the rest are counted and reported with the next line that is logged.
   defp log_refusal(s, reason) do
@@ -479,6 +550,7 @@ defmodule HealProbe.Link do
     link = self()
     worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, q.args)}) end)
     Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
+    s = if q.name == "supervision_tree", do: Map.put(s, :tree_query, q.query_id), else: s
     {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
   end
 
@@ -511,7 +583,8 @@ defmodule HealProbe.Link do
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
     }
 
-    {:noreply, resend_pending(s)}
+    # A new session: nothing it refused is remembered yet.
+    {:noreply, s |> Map.put(:refused, MapSet.new()) |> resend_pending()}
   end
 
   defp foreign_welcome(w, s) do
@@ -557,7 +630,9 @@ defmodule HealProbe.Link do
 
   defp adapter_opts, do: [transport_opts: [timeout: @connect_timeout, nodelay: true]]
 
-  defp open_stream(channel, s, nonce) do
+  # The stream's framing is watched (HealProbe.Link.Inbound.watch/2) before
+  # the Hello goes out, so before the healer has any reason to answer.
+  defp open_stream(channel, s, nonce, partial) do
     hello = %V1.Hello{
       probe_nonce: nonce,
       patient: s.patient,
@@ -569,7 +644,11 @@ defmodule HealProbe.Link do
     }
 
     stream = V1.ProbeLink.Stub.connect(channel, codec: HealProbe.Link.Inbound)
-    {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
+
+    case Inbound.watch(response_pid(stream), partial) do
+      :ok -> {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
+      :error -> {:error, :stream_not_watched}
+    end
   rescue
     e -> {:error, e}
   catch

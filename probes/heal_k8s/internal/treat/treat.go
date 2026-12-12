@@ -17,6 +17,12 @@
 // answer the healer times the step out and ends the treatment interrupted,
 // freezing the patient until a person looks.
 //
+// A step refused without a signature check (past the bad-signature cutoff)
+// can't spend its nonce, so its envelope is remembered for the patient's
+// session (MaxRefused) and, sent again, refused as a replay: a step the
+// healer was told didn't run never runs later. Refusals are logged at most
+// MaxRefusalLogs times a minute for each patient.
+//
 // Undo data is bounded: at most MaxUndo entries, each kept for at most
 // UndoTTL. Past either bound the oldest is forgotten, and a rollback of a
 // forgotten undo_ref is refused (invalid_params), like any unknown one.
@@ -25,6 +31,7 @@ package treat
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -55,6 +62,15 @@ const (
 	// has passed, so a flood of forged envelopes costs no signature checks.
 	// The same bound as the SDKs.
 	MaxBadSignatures = 10
+	// MaxRefused is how many envelopes refused unverified (past the
+	// bad-signature cutoff) are remembered for a patient's session: such a
+	// step can't spend its nonce, so its envelope is remembered instead and,
+	// sent again in the session, refused as a replay. Past it every step of
+	// that session is refused. The same bound as the BEAM probe.
+	MaxRefused = 1000
+	// MaxRefusalLogs is how many refusals are logged a minute for each
+	// patient; the rest are counted in the next line that is logged.
+	MaxRefusalLogs = 10
 )
 
 // Config for the executor.
@@ -82,12 +98,27 @@ type Executor struct {
 	nonces  map[string]time.Time
 	recent  map[string][]time.Time
 	badSigs map[string][]time.Time // per patient, the last minute's bad signatures
+	refused map[string]*refusedSteps
+	logs    map[string]*refusalLog
 	undo    map[string]undoEntry
 	undoSeq uint64
 	// killing is the local kill switch. It is atomic so turning it on never
 	// waits for a running step; Handle reads it at admission and again right
 	// before the remedy runs.
 	killing atomic.Bool
+}
+
+// refusedSteps are the digests of the envelopes a patient's session had
+// refused without a signature check.
+type refusedSteps struct {
+	session string
+	digests map[[sha256.Size]byte]struct{}
+}
+
+// refusalLog limits a patient's refusal log lines to MaxRefusalLogs a minute.
+type refusalLog struct {
+	times    []time.Time
+	unlogged int
 }
 
 type undoEntry struct {
@@ -124,7 +155,7 @@ func New(cfg Config) *Executor {
 	if cfg.UndoTTL <= 0 {
 		cfg.UndoTTL = UndoTTL
 	}
-	e := &Executor{cfg: cfg, started: cfg.Now(), turns: map[string]*turn{}, nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, badSigs: map[string][]time.Time{}, undo: map[string]undoEntry{}}
+	e := &Executor{cfg: cfg, started: cfg.Now(), turns: map[string]*turn{}, nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, badSigs: map[string][]time.Time{}, refused: map[string]*refusedSteps{}, logs: map[string]*refusalLog{}, undo: map[string]undoEntry{}}
 	e.killing.Store(cfg.KillSwitch)
 	return e
 }
@@ -144,17 +175,36 @@ func (e *Executor) SetKillSwitch(on bool) { e.killing.Store(on) }
 func (e *Executor) Handle(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	release, ok := e.take(ctx, patient)
 	if !ok {
-		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", admission.RateLimited)
+		e.logRefusal(patient, admission.RateLimited)
 		return rejected(env, nil, admission.RateLimited)
 	}
 	defer release()
 
+	// Past the bad-signature cutoff a step is refused unverified, so it
+	// can't spend its nonce: its envelope is remembered for the session, and
+	// sent again it is a replay (MaxRefused).
 	e.mu.Lock()
 	now := e.cfg.Now()
 	e.prune(now)
+	digest := sha256.Sum256(env.GetPayload())
+	r := e.refused[patient]
+	if r == nil || r.session != session {
+		r = &refusedSteps{session: session, digests: map[[sha256.Size]byte]struct{}{}}
+		e.refused[patient] = r
+	}
+	_, again := r.digests[digest]
+	full := len(r.digests) >= MaxRefused
 	flooded := len(e.badSigs[patient]) >= MaxBadSignatures
+	if flooded && !again && !full {
+		r.digests[digest] = struct{}{}
+	}
 	e.mu.Unlock()
-	if flooded {
+	switch {
+	case again:
+		e.logRefusal(patient, admission.Replay)
+		return rejected(env, nil, admission.Replay)
+	case full || flooded:
+		e.logRefusal(patient, admission.RateLimited)
 		return rejected(env, nil, admission.RateLimited)
 	}
 
@@ -193,19 +243,19 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		e.mu.Unlock()
 	}
 	if reason != "" {
-		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", reason)
+		e.logRefusal(patient, reason)
 		return rejected(env, step, reason)
 	}
 
 	// Validation may have taken a while: the switch is read again right
 	// before the remedy (or rollback) runs.
 	if e.killing.Load() {
-		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", admission.KillSwitch)
+		e.logRefusal(patient, admission.KillSwitch)
 		return rejected(env, step, admission.KillSwitch)
 	}
 	// So may the session have ended.
 	if ctx.Err() != nil {
-		e.cfg.Log.Warn("treatment refused: its session ended", "patient", patient, "reason", admission.Replay)
+		e.logRefusal(patient, admission.Replay)
 		return rejected(env, step, admission.Replay)
 	}
 	result := e.run(ctx, patient, step, target)
@@ -219,6 +269,36 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", probelink.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", probelink.LogString(step.GetRemedy()), "outcome", result.GetOutcome(), "detail", result.GetDetail())
 	return result
+}
+
+// logRefusal logs a refused step, at most MaxRefusalLogs times a minute for
+// each patient: a peer replaying envelopes can't flood the operator's log.
+// The rest are counted and reported with the next line that is logged.
+func (e *Executor) logRefusal(patient string, reason admission.Reason) {
+	e.mu.Lock()
+	now := e.cfg.Now()
+	l := e.logs[patient]
+	if l == nil {
+		l = &refusalLog{}
+		e.logs[patient] = l
+	}
+	kept := l.times[:0]
+	for _, t := range l.times {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	l.times = kept
+	if len(l.times) >= MaxRefusalLogs {
+		l.unlogged++
+		e.mu.Unlock()
+		return
+	}
+	l.times = append(l.times, now)
+	unlogged := l.unlogged
+	l.unlogged = 0
+	e.mu.Unlock()
+	e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", reason, "not_logged", unlogged)
 }
 
 // take waits for patient's turn, or for ctx to end (false). The returned

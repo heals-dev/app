@@ -82,7 +82,10 @@ defmodule HealProbe.LoggerHandler do
   defp push(event, %{patient: patient}) do
     case HealProbe.Signals.from_log_event(event, patient) do
       {:ok, signal} -> HealProbe.Collector.push(signal)
-      _ -> :ok
+      :ignore -> :ok
+      # A report the probe meant to send but couldn't make a signal of: lost,
+      # so counted and reported as dropped, never silently.
+      {:error, _} -> HealProbe.Collector.drop()
     end
   end
 

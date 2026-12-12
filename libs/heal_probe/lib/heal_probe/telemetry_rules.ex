@@ -42,8 +42,11 @@ defmodule HealProbe.TelemetryRules do
   # off, so whatever the rule or the push does wrong is dropped here.
   def handle(event, measurements, metadata, %{rule: rule, patient: patient}) do
     if rule.when.(measurements, metadata) do
-      {:ok, signal} = to_signal(event, measurements, metadata, rule, patient)
-      HealProbe.Collector.push(signal)
+      case to_signal(event, measurements, metadata, rule, patient) do
+        {:ok, signal} -> HealProbe.Collector.push(signal)
+        # A matching event that makes no valid signal is counted as dropped.
+        {:error, _} -> HealProbe.Collector.drop()
+      end
     end
 
     :ok

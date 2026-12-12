@@ -30,7 +30,10 @@ import (
 // lookups is the client owner lookups use (APIOwners): one of their own, so
 // they never wait on the rate limiter of the client remedies use, however
 // many owners pods name.
-func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string,
+//
+// patients is how many patients are configured: the global lookup budget is
+// sized from it (LookupBudget).
+func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string, patients int,
 	allow func(patient, namespace string) bool, emit func(detect.Symptom)) error {
 	now := time.Now
 
@@ -42,7 +45,7 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 	deps := informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithNamespace(namespace)).
 		Apps().V1().Deployments().Informer()
 
-	api := NewAPIOwners(ctx, lookups)
+	api := NewAPIOwners(ctx, lookups, patients)
 	owners := func(p *corev1.Pod) detect.Owners {
 		if patient, ok := detect.Patient(p.Labels); ok && allow(patient, p.Namespace) {
 			return api.For(patient)
@@ -109,12 +112,12 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 // flapping costs at most one lookup per owner per ownerTTL. Lookups have
 // budgets too, token buckets: each patient's pods (For) one of
 // PatientLookupsPerSecond with bursts of PatientLookupBurst, so one patient's
-// pods can't use up the lookups of the others, and all of them together one
-// of OwnerLookupsPerSecond with bursts of OwnerLookupBurst. Past either a
-// lookup is skipped and counts as "not there", so the symptom keeps the pod's
-// own name as its source. Several patients' pods together can still use up
-// the global budget. At most ownerCacheSize answers are kept; past it the
-// oldest goes.
+// pods can't use up the lookups of the others, and all of them together a
+// global one (LookupBudget) that holds every configured patient's share at
+// once, so patients that use up their own shares leave the others theirs.
+// Past either a lookup is skipped and counts as "not there", so the symptom
+// keeps the pod's own name as its source. At most ownerCacheSize answers are
+// kept; past it the oldest goes.
 type APIOwners struct {
 	ctx    context.Context
 	client kubernetes.Interface
@@ -123,6 +126,8 @@ type APIOwners struct {
 	mu       sync.Mutex
 	cache    map[ownerKey]ownerAnswer
 	global   bucket
+	perSec   float64 // the global budget's refill (LookupBudget)
+	burst    float64 // and its bursts
 	patients map[string]*bucket
 
 	// Skipped counts lookups skipped over the budget.
@@ -142,16 +147,27 @@ const (
 	ownerTTL       = 10 * time.Second
 	ownerCacheSize = 1024
 
-	// OwnerLookupsPerSecond and OwnerLookupBurst are the global lookup
-	// budget; the lookup client's own rate limit is set to match (main).
+	// OwnerLookupsPerSecond and OwnerLookupBurst are the least global
+	// lookup budget (LookupBudget); the lookup client's own rate limit is
+	// set to match (main).
 	OwnerLookupsPerSecond = 2
 	OwnerLookupBurst      = 20
 
 	// PatientLookupsPerSecond and PatientLookupBurst are each patient's
-	// share: half the global budget.
+	// share.
 	PatientLookupsPerSecond = 1
 	PatientLookupBurst      = 10
 )
+
+// LookupBudget is the global owner-lookup budget for patients configured
+// patients: the sum of their shares, and at least OwnerLookupsPerSecond with
+// bursts of OwnerLookupBurst. Every patient using its whole share at once
+// still fits, so no patient's lookups are skipped because others' pods
+// flooded theirs.
+func LookupBudget(patients int) (perSecond float64, burst int) {
+	return max(OwnerLookupsPerSecond, float64(patients*PatientLookupsPerSecond)),
+		max(OwnerLookupBurst, patients*PatientLookupBurst)
+}
 
 // bucket is a token bucket.
 type bucket struct {
@@ -167,17 +183,19 @@ func (b *bucket) refill(now time.Time, perSecond, burst float64) {
 	b.filled = now
 }
 
-// NewAPIOwners returns owners that look up with client until ctx is done.
-func NewAPIOwners(ctx context.Context, client kubernetes.Interface) *APIOwners {
+// NewAPIOwners returns owners that look up with client until ctx is done,
+// with the global budget for patients configured patients (LookupBudget).
+func NewAPIOwners(ctx context.Context, client kubernetes.Interface, patients int) *APIOwners {
+	perSec, burst := LookupBudget(patients)
 	return &APIOwners{ctx: ctx, client: client, now: time.Now, cache: map[ownerKey]ownerAnswer{},
-		global: bucket{tokens: OwnerLookupBurst}, patients: map[string]*bucket{}}
+		global: bucket{tokens: float64(burst)}, perSec: perSec, burst: float64(burst), patients: map[string]*bucket{}}
 }
 
 // take spends a token of the global budget and one of patient's, if both
 // have one; "" spends from the global budget only. Called with o.mu held.
 func (o *APIOwners) take(patient string) bool {
 	now := o.now()
-	o.global.refill(now, OwnerLookupsPerSecond, OwnerLookupBurst)
+	o.global.refill(now, o.perSec, o.burst)
 	var own *bucket
 	if patient != "" {
 		own = o.patients[patient]

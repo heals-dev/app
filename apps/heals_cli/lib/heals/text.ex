@@ -16,6 +16,10 @@ defmodule Heals.Text do
   then sees that `admin<U+200B>` is not `admin`, and which character it
   holds. Other characters, accented letters included, are kept.
 
+  A run of two or more spaces is shown as its length, `<12 spaces>`: padding
+  could otherwise push the rest of a string to the start of a new terminal
+  row, where it would look like a row of its own.
+
   Strings are cut to `max` characters (default #{2_048}), marked with `…`.
   """
 
@@ -41,6 +45,7 @@ defmodule Heals.Text do
       |> String.replace_invalid("?")
       |> String.replace(@controls, "?")
       |> String.replace(@invisible, &code_point/1)
+      |> String.replace(~r/ {2,}/, &"<#{byte_size(&1)} spaces>")
 
     if String.length(text) > max, do: String.slice(text, 0, max) <> "…", else: text
   end
