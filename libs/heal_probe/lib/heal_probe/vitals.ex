@@ -27,6 +27,7 @@ defmodule HealProbe.Vitals do
 
   Counting is lock-free (ETS counters updated in the process that emits the
   event), and a handler that fails counts nothing rather than detaching. A
+  measurement beyond 1.0e15 (in milliseconds for times) is dropped. A
   `poll` function runs in a task with a 1 s limit; a result that isn't a
   number is skipped. Only numbers leave the app.
   """
@@ -40,6 +41,9 @@ defmodule HealProbe.Vitals do
   @poll_timeout_ms 1_000
   # Sums are kept in thousandths, as ETS counters are integers.
   @scale 1_000
+  # A measurement beyond this (in the vital's unit, ms for times) is dropped:
+  # the sum must still turn into a float when it is read.
+  @max_measurement 1.0e15
 
   @type vital :: map()
 
@@ -151,8 +155,9 @@ defmodule HealProbe.Vitals do
 
   @doc false
   def handle(_event, measurements, metadata, %{vital: v, table: table}) do
-    with value when is_number(value) <- Map.get(measurements, v[:measurement] || :duration) do
-      ms = to_unit(value, v[:unit])
+    with value when is_number(value) <- Map.get(measurements, v[:measurement] || :duration),
+         ms = to_unit(value, v[:unit]),
+         true <- abs(ms) <= @max_measurement do
       name = v.name
       bucket = Enum.find_index(v.bounds, &(ms <= &1)) || length(v.bounds)
       bump(table, {name, :count}, 1)
