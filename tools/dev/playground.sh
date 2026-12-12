@@ -38,6 +38,12 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+# dev_db_password and the dev intent-log key (tools/dev/env.sh). Its mix and
+# iex wrappers are dropped: here the healer must run as a plain process
+# (mise_env below puts mise's tools on PATH instead).
+# shellcheck source=tools/dev/env.sh
+source "$root/tools/dev/env.sh"
+unset -f mix iex 2>/dev/null || true
 shop="$root/examples/polyglot-shop"
 cluster=heals-playground
 export KUBECONFIG="${HEALS_PLAYGROUND_KUBECONFIG:-$HOME/.kube/heals-playground}"
