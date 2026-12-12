@@ -36,7 +36,7 @@ defmodule HealProbe.Link do
   batches of at most 1 MiB.
 
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
-  at once, at most #{60} queries a minute, and refusals are logged at most
+  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals are logged at most
   #{10} times a minute (the rest are counted in the next log line).
 
   **Inbound messages** are handed from the reader to the link one at a time:
@@ -179,6 +179,8 @@ defmodule HealProbe.Link do
        refusal_logs: [],
        refusals_unlogged: 0,
        queries: %{},
+       # The id of the supervision_tree query running, if any.
+       tree_query: nil,
        treatments: MapSet.new(),
        backoff: @min_backoff,
        # Delivery acknowledgements (see moduledoc).
@@ -342,6 +344,12 @@ defmodule HealProbe.Link do
         {:noreply, answer(s, q.query_id, {:error, "duplicate query_id"})}
 
       map_size(s.queries) >= @max_queries ->
+        {:noreply, answer(s, q.query_id, {:error, "busy"})}
+
+      # One supervision_tree at a time: each makes an application
+      # supervisor answer, and one it is still answering isn't stopped by
+      # the query's deadline.
+      q.name == "supervision_tree" and Map.has_key?(s.queries, Map.get(s, :tree_query)) ->
         {:noreply, answer(s, q.query_id, {:error, "busy"})}
 
       true ->
@@ -510,6 +518,7 @@ defmodule HealProbe.Link do
     link = self()
     worker = spawn(fn -> send(link, {:query_done, q.query_id, run_query(q.name, q.args)}) end)
     Process.send_after(self(), {:query_deadline, q.query_id}, @query_timeout)
+    s = if q.name == "supervision_tree", do: Map.put(s, :tree_query, q.query_id), else: s
     {:noreply, %{s | queries: Map.put(s.queries, q.query_id, worker)}}
   end
 

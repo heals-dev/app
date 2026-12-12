@@ -50,6 +50,23 @@ defmodule HealProbe.LinkQueriesTest do
     assert {:noreply, ^busy} = Link.handle_info(query("q5", "vm"), busy)
   end
 
+  test "one supervision_tree query at a time; another query still runs beside it" do
+    args = %{"supervisor" => "Elixir.HealProbe.Supervisor"}
+    {:noreply, s} = Link.handle_info(query("t1", "supervision_tree", args), state())
+    assert Map.has_key?(s.queries, "t1")
+
+    {:noreply, s} = Link.handle_info(query("t2", "supervision_tree", args), s)
+    refute Map.has_key?(s.queries, "t2")
+
+    {:noreply, s} = Link.handle_info(query("v1", "vm"), s)
+    assert Map.has_key?(s.queries, "v1")
+
+    # Once the first has answered, the next one runs.
+    {:noreply, s} = Link.handle_info({:query_done, "t1", {:ok, %{}}}, s)
+    {:noreply, s} = Link.handle_info(query("t3", "supervision_tree", args), s)
+    assert Map.has_key?(s.queries, "t3")
+  end
+
   test "a reused query_id is answered with an error and starts no second worker" do
     running = state(%{"q1" => self()})
     assert {:noreply, ^running} = Link.handle_info(query("q1", "vm"), running)

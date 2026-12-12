@@ -215,6 +215,27 @@ defmodule HealProbe.QueriesTest do
     assert Enum.all?(tree["children"], &(String.length(&1["id"]) <= 201))
   end
 
+  test "supervision_tree answers a supervisor of more than 1000 children with counts, never its list" do
+    {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one, name: HealsQueriesHugeSup)
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    for _ <- 1..1001,
+        do: {:ok, _} = DynamicSupervisor.start_child(sup, {Agent, fn -> :ok end})
+
+    :erlang.trace(sup, true, [:receive])
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesHugeSup"})
+
+    :erlang.trace(sup, false, [:receive])
+
+    assert tree["truncated"] == true
+    assert tree["counts"]["specs"] == 1001
+    assert tree["counts"]["active"] == 1001
+    refute Map.has_key?(tree, "children")
+    refute_received {:trace, ^sup, :receive, {:"$gen_call", _, :which_children}}
+  end
+
   test "supervision_tree refuses a process that isn't a supervisor" do
     name = :"heals_not_sup_#{System.unique_integer([:positive])}"
     {:ok, _} = start_supervised({Holder, name})

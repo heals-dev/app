@@ -8,7 +8,7 @@ defmodule HealProbe.Queries do
   | `vm` | none | OTP release, uptime, process/port/atom counts and limits, memory |
   | `top_processes` | `by`: `memory`, `message_queue_len` or `reductions`; `limit` 1-50 (10) | the top processes |
   | `process_info` | `name`: a registered name | facts about that process |
-  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested (at most 100 per supervisor and 1000 in all; `truncated` when cut short) |
+  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested (at most 100 per supervisor and 1000 in all; `truncated` when cut short). A supervisor with more than 1000 children is answered with its counts only (`counts`, and `truncated`): its children are never listed |
 
   Never returned: process state, messages or the process dictionary, which
   can hold secrets. Names from the healer are looked up as **existing** atoms
@@ -25,6 +25,11 @@ defmodule HealProbe.Queries do
   # id ends in "…".
   @max_nodes 1_000
   @max_id_chars 200
+  # A supervisor's children are listed only when it has at most this many:
+  # which_children makes the supervisor build and copy its whole list, so
+  # past this only its counts are read (Supervisor.count_children/1, which
+  # copies nothing).
+  @max_listed 1_000
 
   @doc "The queries this probe answers (sent in Hello)."
   @spec names() :: [String.t()]
@@ -144,9 +149,23 @@ defmodule HealProbe.Queries do
     with {:ok, pid} <- registered(args["supervisor"]),
          {:ok, depth} <- bounded(Map.get(args, "depth", 2), 1, 4, "depth"),
          true <- supervisor?(pid) || {:error, "not a supervisor: " <> args["supervisor"]} do
-      {children, {_left, cut?}} = children(pid, depth, {@max_nodes, false})
-      tree = %{"supervisor" => args["supervisor"], "children" => children}
+      {listing, {_left, cut?}} = listing(pid, depth, {@max_nodes, false})
+      tree = Map.put(listing, "supervisor", args["supervisor"])
       {:ok, if(cut?, do: Map.put(tree, "truncated", true), else: tree)}
+    end
+  end
+
+  # A supervisor's children (%{"children" => ...}), or only their counts
+  # (%{"counts" => ...}) when it has more than @max_listed, which sets cut?.
+  defp listing(pid, depth, {left, _cut?} = budget) do
+    case count_children(pid) do
+      %{specs: specs} = counts when specs > @max_listed ->
+        counts = Map.new(counts, fn {k, v} -> {Atom.to_string(k), v} end)
+        {%{"counts" => counts}, {left, true}}
+
+      _ ->
+        {children, budget} = children(pid, depth, budget)
+        {%{"children" => children}, budget}
     end
   end
 
@@ -174,11 +193,17 @@ defmodule HealProbe.Queries do
     # Only a real supervisor answers :which_children; a worker declared
     # with type :supervisor would crash on it (as in RestartChild).
     if type == :supervisor and is_pid(child) and depth > 1 and supervisor?(child) do
-      {nested, budget} = children(child, depth - 1, budget)
-      {Map.put(node, "children", nested), budget}
+      {listing, budget} = listing(child, depth - 1, budget)
+      {Map.merge(node, listing), budget}
     else
       {node, budget}
     end
+  end
+
+  defp count_children(pid) do
+    Supervisor.count_children(pid)
+  catch
+    :exit, _ -> nil
   end
 
   defp which_children(pid) do
