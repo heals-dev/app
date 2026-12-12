@@ -22,8 +22,9 @@ defmodule Healer.ProbeLink.Codec do
   grpc's `max_message_length` (1.25 MiB), by the streams a sender may hold
   (`max_pending_per_peer`, and `max_sessions_per_patient` or
   `max_sessions_per_sender`), in time by `message_timeout_ms`, and in
-  number by `max_incomplete_per_peer`: a stream found inside a message
-  while its peer already has that many is closed (`Healer.ProbeLink.Server`).
+  number by `max_incomplete_per_peer`: a stream whose message's length
+  prefix arrives while its peer already has that many messages arriving is
+  refused (`Healer.ProbeLink.Framing`).
 
   Once the stream's Hello is accepted (`pace/1`), each message also takes
   its token from the sender's message bucket (`messages_per_second`,
