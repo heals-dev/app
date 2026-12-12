@@ -766,11 +766,28 @@ defmodule Healer.Healing do
   end
 
   # In this process: the cheap checks again (another proposal may have been
-  # recorded meanwhile), then the proposal.
-  defp commit(incident, plan) do
-    if not busy?(incident, plan.executor) and not over_proposals?(incident.patient, plan.executor),
-      do: propose(incident, plan)
+  # recorded meanwhile), and a learned runbook's state read again (retired
+  # or demoted while the task evaluated: gone, or held to its new state),
+  # then the proposal.
+  @doc false
+  def commit(incident, plan) do
+    with {:ok, plan} <- current(plan),
+         false <- busy?(incident, plan.executor),
+         false <- over_proposals?(incident.patient, plan.executor) do
+      propose(incident, plan)
+    else
+      _ -> nil
+    end
   end
+
+  defp current(%{state: state, name: name} = plan) when is_binary(state) do
+    case Enum.find(Runbooks.all(), &(&1.name == name)) do
+      nil -> :gone
+      rb -> {:ok, %{plan | state: rb[:state]}}
+    end
+  end
+
+  defp current(plan), do: {:ok, plan}
 
   # Proposals for the patient by this executor in the budget window, denied
   # ones included: past limits.proposals_per_patient its incidents are

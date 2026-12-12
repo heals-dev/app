@@ -257,6 +257,22 @@ defmodule Healer.Learning.LearningTest do
       assert again.id == c.id and again.state == "rejected"
     end
 
+    test "a runbook retired while an incident is evaluated starts nothing", %{patient: p} do
+      healing = Application.fetch_env!(:healer, :healing)
+      on_exit(fn -> Application.put_env(:healer, :healing, healing) end)
+      Application.put_env(:healer, :healing, Keyword.put(healing, :cooldown_ms, 0))
+
+      rb = learned(p, "auto")
+      Library.invalidate()
+      i = incident(p, %{status: "open"})
+      signal_from(i, "patient:" <> p)
+      assert {:propose, _, %{state: "auto"} = plan} = Healing.evaluate(i)
+
+      {:ok, _} = Learning.retire(rb.name, by: "bob")
+      assert Healing.commit(i, plan) == nil
+      assert Healing.treatments(p) == []
+    end
+
     test "a retired runbook never matches", %{patient: p} do
       {{:ok, c}, i, _} = kept_candidate(p)
       {:ok, rb} = Learning.promote(c.id, by: "bob")
