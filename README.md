@@ -79,7 +79,12 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
 
 - **Alertmanager:** add a webhook receiver pointing at
   `http://<healer>:7480/ingest/alertmanager`; label alerts with
-  `heals_patient: <name>` (optional `heals_subject`, `heals_kind`).
+  `heals_patient: <name>` (optional `heals_subject`, `heals_kind`). An
+  Alertmanager shared by several patients groups its route by
+  `heals_patient`: a notification from a token for several patients must
+  hold one patient's alerts, or it gets `400`, so one patient's alerts past
+  a bound refuse only that patient's notification. A refused notification
+  is logged with its sender, within its log budget.
 - **OpenTelemetry:** export OTLP/HTTP to `http://<healer>:7480`, protobuf
   (the default) or JSON, gzip allowed (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`;
   OTLP/gRPC isn't served). Error logs and error spans become signals; the
@@ -117,7 +122,8 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   resource, scope or record that nests too deep, holds over 10,000
   elements of its own, holds a string that isn't UTF-8, or holds a field
   the decoder refuses (a known field of the wrong wire type, a bad field
-  number, a packed run cut short) is left out and counted as rejected in
+  number, a packed run cut short, an enum value that is negative as a
+  32-bit integer) is left out and counted as rejected in
   the partial-success answer; the rest of the export is kept. An export
   over the item or element total shares the total first between its
   patients (as named on the wire; names the token may not report for, and
@@ -129,7 +135,11 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   isn't a name the healer stores (1 to 255 bytes of UTF-8, no NUL) is
   rejected before any rate limit is charged for it. OTLP JSON over a
   bound is refused whole, which is why only a one-patient token may send
-  it. A refused or trimmed export is logged with its sender.
+  it. A refused or trimmed export is logged with its sender, a body over
+  4 MB included. The 4 MB bound holds for the whole body, before it is
+  shared by patient: a collector shared by several patients bounds its
+  batches below it (or batches per patient), or one app's large records
+  get the whole batch refused with `413`.
 
 Mutual TLS between probes and the healer (TLS 1.3, ML-KEM-1024 key
 exchange, P-384 or ML-DSA-87 certificates; see `heals-dev/docs`: `15-cryptography.md`):
@@ -141,7 +151,8 @@ tools/dev/certs.sh                # dev CA, healer, patient and operator certifi
 It prints the environment for the healer (`HEALS_TLS_CERT`, `HEALS_TLS_KEY`,
 `HEALS_TLS_CA`) and the probe options. Without TLS nothing proves who a probe
 is, so a plaintext probe link is an explicit opt-in, on loopback only
-(`HEALS_INSECURE_LOOPBACK=1`), and in that mode treatments are only suggested
+(`HEALS_INSECURE_LOOPBACK=1`, needed in dev too; only the tests have it on
+by default), and in that mode treatments are only suggested
 unless `HEALS_INSECURE_LOOPBACK_ACT=1` too. `tools/dev/healer.sh` turns on
 plaintext on loopback (suggest only); `--plaintext-act` lets it act, for the
 demos that need it.
@@ -196,12 +207,19 @@ signals, one patient's take at most `patient_signals_per_second` (50, bursts
 of `patient_signals_burst`, 250), so one patient's pods can't use up what the
 others need. Signals over a bucket are rejected in the `BatchAck`, which asks
 the probe to send the batch again later (signals already stored are ignored
-by id). A multi-patient probe's certificate may have at most
+by id). The `Welcome` asks for batches (`max_batch_size`) of at most the
+sender's burst (for a multi-patient probe, the patient burst), so a batch
+sent again whole always fits. A multi-patient probe's certificate may have at most
 `max_sessions_per_sender` (1000) sessions open, for all its patients together,
 and any other certificate at most `max_sessions_per_patient` (128); a `Hello`
 past that is refused (`too_many_sessions`). A probe-link message is at most
 1.25 MiB, and one must finish arriving within `message_timeout_ms` (5 s): a
-stream that stalls mid-message is closed (`deadline_exceeded`). A TLS
+stream that stalls mid-message is closed (`deadline_exceeded`). Of one
+certificate's streams, at most `max_incomplete_per_peer` (16) may be
+found inside a message at a check; one found past it is closed, so one
+certificate can't make the healer hold many incomplete messages at once.
+The probe-link and ingest TLS listeners set OTP's `log_level` to `:error`,
+so a client that fails handshakes writes no log line for each. A TLS
 handshake must end within `handshake_timeout_ms` (3 s). One address (an
 IPv6 prefix of `handshake_ipv6_prefix` bits, default 64) may have at most
 `max_handshakes_per_address` (128) unfinished at once, a wider IPv6 prefix
@@ -243,8 +261,14 @@ the treatment's runbook senders and executor, as verification does: a
 sender the runbook leaves out can't make the patient look degraded, nor
 healthy. The BEAM probe and heal-k8s
 send no answer for a step whose outcome they don't know (it overran their
-deadline, or a Kubernetes call timed out), so it ends this way too, never
-as a failure that would be recorded as rolled back.
+deadline, a BEAM remedy raised, exited or died once it was being applied,
+or a Kubernetes call timed out), so it ends this way too, never
+as a failure that would be recorded as rolled back. An applied step keeps
+the probe's detail (at most 1,024 bytes) in the treatment, the intent log
+and the incident report; heal-k8s's `isolate_workload` uses it to say that
+connections established before the policy may survive, depending on the
+network plugin. A BEAM probe's event vital drops a measurement beyond
+1e15 (milliseconds for times) instead of crashing its reporter.
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
 development, loopback only); without either the link refuses to start.
@@ -288,7 +312,9 @@ connections.
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
 URIs) or `HEALS_DENY_SERIALS` (hex serials), comma separated (spaces around
 entries are ignored; an entry that isn't a `spiffe://` URI or hex stops the
-healer from starting). A denied certificate fails the TLS handshake, and the
+healer from starting, and so does a `spiffe://` entry that names no identity
+this healer accepts: another trust domain, or a path other than
+`/patient/<name>` or `/probe/<id>`). A denied certificate fails the TLS handshake, and the
 connections it already has close once a stream on them finds it denied or
 expired. A patient has
 at most 100 incidents open, one sender (an ingest token, or a multi-patient
@@ -321,7 +347,8 @@ batches: at most 30 days (`max_age_days`); at most 100,000 per patient
 theirs up first, oldest first, so a flood evicts its own sender's signals; and
 at most 1,000,000 per sender for all its patients (`max_rows_per_sender`). A
 closed incident that no treatment refers to is deleted `max_age_days` after it
-closed. Each bound is pruned on its own, so one that fails is logged and the
+closed, and past `max_closed_incidents_per_patient` (10,000) for its patient
+or `max_closed_incidents` (1,000,000) in all, oldest first. Each bound is pruned on its own, so one that fails is logged and the
 others still run, and pruning queries may take `query_timeout_ms` (5
 minutes). Treatments, treated incidents, reports and the intent log are never
 pruned; an incident that had no treatment gets a report only within
@@ -349,7 +376,10 @@ signals other senders add to the incident. Placeholders
 filled in one pass over the runbook's own text, so a value that contains a
 placeholder is inserted as it is; a filled step with more than 4,096
 bytes of params proposes nothing, and a namespace over 253 bytes counts
-as none (a runbook that needs one doesn't match). A
+as none (a runbook that needs one doesn't match). A contract breach has
+no namespace: a `contract:` runbook with `namespace:` or a `"namespace"`
+step param stops the healer at start (one from the database never
+matches). A
 runbook that drives an infrastructure remedy names the exact operator
 principal as executor and sender: the shipped
 `checkout/crash_loop_after_deploy` runbook is `executor: "probe:k8s"`,
@@ -389,14 +419,31 @@ API's rate limits and its failed-token lockout count an IPv6 client by its
 /64. Past its address's limit, a request still gets through on a known
 credential: an OIDC token only if its signature verifies against keys the
 healer already holds (never fetched on that path), charged to its own
-issuer and subject; a personal token that has signed in since the healer
-started, or else within `rate_limit` `fallback_lookups_per_second` (2,
-bursts of 10) lookups per address. An OIDC subject is UTF-8 text of at
+issuer and subject; a personal token whose id is in the healer's
+in-memory set of active token ids (read at start, at most 100,000, and
+kept on issue, revoke and disable), so made-up ids can't drain anything a
+real token needs. An OIDC token past that limit is checked only while
+failed checks have room: per approver identity that signed in since the
+start, else per address (`failed_proofs_per_second`, `failed_proofs_burst`)
+and for all addresses (`failed_proofs_total_per_second`,
+`failed_proofs_total_burst`); a token already proved isn't checked
+again. The OIDC issuers' keys are read at start. The approvals API's
+buckets have a table of their own, apart from ingest's. An OIDC subject is UTF-8 text of at
 most 255 bytes with no control characters. `revoke` and `disable` record a
 time that `save` and `link_oidc` keep: OIDC tokens issued at or before it
-are refused, and approvals given before it no longer count. An approval
+are refused, and approvals given before it no longer count, a webhook
+callback included: it counts only if signed more than the callback skew
+after that time, also when it arrives after the approver is restored.
+`revoke` of an approver id that doesn't exist is refused (`not_found`). An approval
 counts only while the credential it was given with is unrevoked, so it
-stops counting when `issue_token` replaces that token. An approver who
+stops counting when `issue_token` replaces that token. An API approval
+with no credential (one an older healer recorded while the migrations ran)
+doesn't count; OIDC by email records `"email"`. `GET /v1/approvals` lists
+at most 200 pending requests, each patient's in turn, with `total` and
+`truncated`, and `heals approvals` says when it shows only some (use
+`--patient`). A proposal and its approval request are charged to a sender
+the runbook allows whose signals are in the incident and that still has
+room, the opener first; they are refused only when none has room. An approver who
 approved may still deny, which ends the request. A person's proposals have
 their own `max_pending_per_patient` room, under the shared
 `max_pending_total`. The approval queue's per-sender share
@@ -420,14 +467,21 @@ switch route doesn't depend on `channels`). Upgrading runs a repair
 migration: an approver revoked before `approvers.revoked_at` existed is
 marked revoked from the intent log, and an approval on a still pending
 request given before approvals recorded their credential no longer counts.
+A later repair sets each approver's revocation time (and its credentials')
+from the newest revoke or disable in the intent log, also for one restored
+before the upgrade.
 Approval advice names the newest similar incident that had a treatment,
 however many untreated ones came after it. A pending request is checked against its runbook as
 filled for the treatment's own namespace, so a signal from another
 namespace doesn't void it.
 
-Production settings the healer refuses to start without: `HEALS_SIGNING_KEY`,
-`HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the intent log's HMAC-SHA-384
-chain), and `HEALS_DB_CA` for a database that isn't on loopback. The check
+Production (`MIX_ENV=prod`) settings the healer refuses to start without:
+`HEALS_SIGNING_KEY`, `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the
+intent log's HMAC-SHA-384 chain; also needed in dev, where the dev scripts
+make a random one in `tools/dev/keys/intent_log.key`, and the tests'
+published key stops the healer anywhere else; a dev database whose intent
+log was written with the old fixed dev key no longer verifies, so its kill
+switch stays on until that database is dropped), and `HEALS_DB_CA` for a database that isn't on loopback. The check
 reads `DATABASE_URL` as Ecto does, query included, so `?ssl=false` or
 `?hostname=` can't get around it. With no host configured, the
 check reads `PGHOST` (else `localhost`) as Postgrex would and pins it; a Unix

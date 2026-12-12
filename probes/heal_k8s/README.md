@@ -83,7 +83,14 @@ the rest are dropped and counted (`rate_limited`). The healer takes the
 signals of every patient of the operator's certificate from one budget (200 a
 second) and refuses the excess for good, so without this one patient's pods
 could crowd out the others' symptoms. More than ten patients flooding at once
-can still exceed the healer's budget.
+can still exceed the healer's budget. The pod and owner caches keep a
+fixed-size digest of each container's image, command and args, at most 32
+labels (past that only the patient label), only the controller reference
+(an oversized one is blanked) and at most 64 containers; a pod that the
+namespace's patient mapping refuses is kept as a stub, and expired owner
+answers are dropped on every insert (at most 1024 held). The number of
+cached pods has no bound of its own: it follows what the patient may
+create in its namespaces.
 
 The operator lists and watches pods and deployments only in the namespaces
 `--patients` names, with one pair of informers per namespace, and caches only
