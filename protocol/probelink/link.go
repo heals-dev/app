@@ -23,6 +23,7 @@ package probelink
 import (
 	"context"
 	crand "crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -48,8 +49,22 @@ import (
 )
 
 // MaxTreatments is how many treatment steps may be in flight at once. A step
-// past it is answered REJECTED (rate_limited) without starting any work.
-const MaxTreatments = 4
+// past it is answered REJECTED (rate_limited) without starting any work. Its
+// signature isn't checked, so its nonce isn't spent: the envelope is
+// remembered for the session instead, and sent again it is answered as a
+// replay, so a step the healer was told didn't run never runs later. Past
+// MaxRefused such envelopes in one session the session ends (the link
+// reconnects), so what is remembered stays bounded.
+const (
+	MaxTreatments = 4
+	MaxRefused    = 1000
+)
+
+// MaxInboundPerMinute is how many messages the healer may send in a minute,
+// as in the BEAM probe: past it the session ends and the link reconnects
+// with backoff. Each treatment request costs a signature check and a log
+// line, so a peer replaying envelopes is cut off.
+const MaxInboundPerMinute = 1200
 
 // ProtocolVersion is the probe protocol version this link speaks.
 const ProtocolVersion = "1.3"
@@ -351,17 +366,29 @@ func (l *Link) session(ctx context.Context) error {
 	// be written from two goroutines.
 	results := make(chan *healsv1.TreatmentResult, 8)
 	go func() {
+		refused := refusedSteps{}
+		window, n := time.Now(), 0
 		for {
 			m, err := stream.Recv()
 			if err != nil {
 				recvErr <- err
 				return
 			}
+			if now := time.Now(); now.Sub(window) >= time.Minute {
+				window, n = now, 0
+			}
+			if n++; n > MaxInboundPerMinute {
+				recvErr <- errTooManyMessages
+				return
+			}
 			if a := m.GetBatchAck(); a != nil {
 				l.ack(a)
 			}
 			if req := m.GetTreatment(); req != nil {
-				l.dispatch(sctx, session, req.GetEnvelope(), results)
+				if err := l.dispatch(sctx, session, refused, req.GetEnvelope(), results); err != nil {
+					recvErr <- err
+					return
+				}
 			}
 		}
 	}()
@@ -521,20 +548,40 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 	l.trim()
 }
 
+var (
+	errTooManyMessages = fmt.Errorf("the healer sent more than %d messages in a minute", MaxInboundPerMinute)
+	errTooManyRefused  = fmt.Errorf("more than %d treatment steps refused in this session", MaxRefused)
+)
+
+// refusedSteps are the digests of the envelopes a session refused without
+// checking them (MaxTreatments). Only the session's receiving goroutine
+// uses it.
+type refusedSteps map[[sha256.Size]byte]struct{}
+
 // dispatch runs a treatment step when a slot is free. Otherwise it answers
-// REJECTED (rate_limited) inline, without a goroutine: if the results queue
-// is full that answer is dropped (the healer times the step out). Results are
-// handed over only while the session lives, so nothing blocks after it ends.
-func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) {
+// REJECTED (rate_limited) inline, without a goroutine, and remembers the
+// envelope in refused: sent again in the session it is answered as a replay.
+// If the results queue is full an answer is dropped (the healer times the
+// step out). Results are handed over only while the session lives, so
+// nothing blocks after it ends. The error ends the session: more than
+// MaxRefused envelopes refused in it.
+func (l *Link) dispatch(sctx context.Context, session string, refused refusedSteps, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) error {
+	digest := sha256.Sum256(env.GetPayload())
+	if _, again := refused[digest]; again {
+		l.cfg.Log.Debug("treatment refused: refused before in this session", "patient", l.cfg.Patient)
+		answer(results, refuseStep(env, healsv1.RejectReason_REJECT_REASON_REPLAY))
+		return nil
+	}
 	select {
 	case l.slots <- struct{}{}:
 	default:
 		l.cfg.Log.Debug("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments)
-		select {
-		case results <- busy(env):
-		default:
+		refused[digest] = struct{}{}
+		answer(results, refuseStep(env, healsv1.RejectReason_REJECT_REASON_RATE_LIMITED))
+		if len(refused) > MaxRefused {
+			return errTooManyRefused
 		}
-		return
+		return nil
 	}
 	go func() {
 		defer func() { <-l.slots }()
@@ -547,17 +594,27 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 		case <-sctx.Done():
 		}
 	}()
+	return nil
 }
 
-// busy answers a step refused because MaxTreatments are running. The ids
-// come from the unverified payload, as for any rejection: they only label
-// the answer.
-func busy(env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+// answer hands a refusal to the session without waiting: if the results
+// queue is full it is dropped.
+func answer(results chan<- *healsv1.TreatmentResult, r *healsv1.TreatmentResult) {
+	select {
+	case results <- r:
+	default:
+	}
+}
+
+// refuseStep answers a step the link refuses without running it. The ids come
+// from the unverified payload, as for any rejection: they only label the
+// answer.
+func refuseStep(env *healsv1.SignedEnvelope, reason healsv1.RejectReason) *healsv1.TreatmentResult {
 	step := &healsv1.TreatmentStep{}
 	_ = proto.Unmarshal(env.GetPayload(), step)
 	return &healsv1.TreatmentResult{
 		TreatmentId: step.GetTreatmentId(), StepIndex: step.GetStepIndex(),
-		Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: healsv1.RejectReason_REJECT_REASON_RATE_LIMITED,
+		Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: reason,
 	}
 }
 

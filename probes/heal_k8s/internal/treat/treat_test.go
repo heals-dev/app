@@ -653,6 +653,72 @@ func TestAFloodOfBadSignaturesIsRefusedUnverified(t *testing.T) {
 	}
 }
 
+// A step refused unverified during a flood can't spend its nonce: its
+// envelope is remembered for the session, so sent again once the flood has
+// passed it is a replay, and the healer, told it didn't run, is right.
+func TestAStepRefusedDuringAFloodNeverRunsLater(t *testing.T) {
+	f := setup(t)
+	clock := time.Now()
+	f.e.cfg.Now = func() time.Time { return clock }
+	for i := 0; i < MaxBadSignatures; i++ {
+		env := f.step(t, nil)
+		env.Signature[0] ^= 0xff
+		f.e.Handle(context.Background(), "checkout", "s1", env)
+	}
+	genuine := f.step(t, nil)
+	if r := f.e.Handle(context.Background(), "checkout", "s1", genuine); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("during the flood: %v", r)
+	}
+	clock = clock.Add(time.Minute + time.Second)
+	if r := f.e.Handle(context.Background(), "checkout", "s1", genuine); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("sent again after the flood: %v", r)
+	}
+	if f.c.n != 0 {
+		t.Fatalf("the refused step ran: %d", f.c.n)
+	}
+	// Remembered per session: a new session starts with none.
+	f.e.Handle(context.Background(), "checkout", "s2", f.step(t, nil))
+	if n := len(f.e.refused["checkout"].digests); n != 0 || f.e.refused["checkout"].session != "s2" {
+		t.Fatalf("new session remembers %d", n)
+	}
+
+	// Past MaxRefused remembered, every step of the session is refused.
+	for i := range MaxRefused {
+		f.e.refused["checkout"].digests[[32]byte{byte(i), byte(i >> 8)}] = struct{}{}
+	}
+	if r := f.e.Handle(context.Background(), "checkout", "s2", f.step(t, nil)); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("past MaxRefused: %v", r)
+	}
+}
+
+// Refusals are logged at most MaxRefusalLogs a minute for each patient: one
+// signed envelope replayed in a loop can't flood the operator's log.
+func TestRefusalLogsAreBounded(t *testing.T) {
+	f := setup(t)
+	rec := &attrs{}
+	f.e.cfg.Log = slog.New(rec)
+	env := f.step(t, nil)
+	f.e.Handle(context.Background(), "checkout", "s1", env)
+	for range 50 {
+		f.e.Handle(context.Background(), "checkout", "s1", env)
+	}
+	refused := 0
+	for _, m := range rec.recs {
+		if m["msg"] == "treatment refused" {
+			refused++
+		}
+	}
+	if refused != MaxRefusalLogs {
+		t.Fatalf("logged %d refusals, want %d", refused, MaxRefusalLogs)
+	}
+	// Another patient's refusals are still logged.
+	f.e.Handle(context.Background(), "payments", "s1", env)
+	last := rec.recs[len(rec.recs)-1]
+	if last["msg"] != "treatment refused" || last["patient"] != "payments" {
+		t.Fatalf("another patient's refusal: %v", last)
+	}
+}
+
 // A step whose outcome is unknown (it overran its deadline, or the API's
 // answer was a timeout) is not answered: a failure would have the healer
 // record the treatment as rolled back while the change may be in place.

@@ -109,10 +109,13 @@ func TestTreatmentsAreBoundedAndNeverBlockAfterTheSession(t *testing.T) {
 	results := make(chan *healsv1.TreatmentResult, 8)
 	before := runtime.NumGoroutine()
 
-	step := &healsv1.TreatmentStep{TreatmentId: "t-over", StepIndex: 3}
-	payload, _ := proto.Marshal(step)
-	for range 10 {
-		l.dispatch(sctx, "s", &healsv1.SignedEnvelope{Payload: payload}, results)
+	refused := refusedSteps{}
+	for i := range 10 {
+		step := &healsv1.TreatmentStep{TreatmentId: "t-over", StepIndex: 3, Nonce: []byte{byte(i)}}
+		payload, _ := proto.Marshal(step)
+		if err := l.dispatch(sctx, "s", refused, &healsv1.SignedEnvelope{Payload: payload}, results); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if l.running() != MaxTreatments {
 		t.Fatalf("running: got %d, want %d", l.running(), MaxTreatments)
@@ -179,5 +182,114 @@ func TestAStepWithAnUnknownOutcomeIsNotAnswered(t *testing.T) {
 	case r := <-h.result:
 		t.Fatalf("answered: %v", r)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// A step refused past MaxTreatments was never checked, so its nonce isn't
+// spent: sent again in the session it is a replay, never run. Past
+// MaxRefused such steps the session ends.
+func TestAStepRefusedInFlightNeverRunsLater(t *testing.T) {
+	release := make(chan struct{})
+	var ran atomic.Int32
+	cfg := testConfig("unused")
+	cfg.Treat = func(_ context.Context, _, _ string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		ran.Add(1)
+		<-release
+		return &healsv1.TreatmentResult{Outcome: healsv1.Outcome_OUTCOME_APPLIED}
+	}
+	l := New(cfg)
+	sctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	results := make(chan *healsv1.TreatmentResult, 8)
+	refused := refusedSteps{}
+	env := func(i int) *healsv1.SignedEnvelope {
+		payload, _ := proto.Marshal(&healsv1.TreatmentStep{TreatmentId: "t", StepIndex: uint32(i), Nonce: []byte{byte(i)}})
+		return &healsv1.SignedEnvelope{Payload: payload}
+	}
+	for i := range MaxTreatments + 1 {
+		if err := l.dispatch(sctx, "s", refused, env(i), results); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := <-results; r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED || r.GetStepIndex() != MaxTreatments {
+		t.Fatalf("refusal: %v", r)
+	}
+
+	// The slots free up; the refused envelope comes again.
+	close(release)
+	for l.running() != 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	for range MaxTreatments {
+		<-results
+	}
+	if err := l.dispatch(sctx, "s", refused, env(MaxTreatments), results); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-results; r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("sent again: %v", r)
+	}
+	if n := ran.Load(); n != MaxTreatments {
+		t.Fatalf("ran %d steps, want %d", n, MaxTreatments)
+	}
+
+	// Past MaxRefused refused steps the session ends.
+	full := refusedSteps{}
+	for i := range MaxRefused {
+		full[[32]byte{byte(i), byte(i >> 8)}] = struct{}{}
+	}
+	for range MaxTreatments {
+		l.slots <- struct{}{}
+	}
+	if err := l.dispatch(sctx, "s", full, env(99), results); err != errTooManyRefused {
+		t.Fatalf("past MaxRefused: %v", err)
+	}
+}
+
+// floodHealer welcomes the probe and then sends heartbeats without end.
+type floodHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	hellos atomic.Int32
+}
+
+func (h *floodHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	msg, err := stream.Recv()
+	if err != nil || msg.GetHello() == nil {
+		return nil
+	}
+	h.hellos.Add(1)
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-f"), MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+	if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
+		return nil
+	}
+	for i := 0; i < 5*MaxInboundPerMinute; i++ {
+		if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{}}}); err != nil {
+			return nil
+		}
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+// A healer that sends more than MaxInboundPerMinute messages in a minute
+// ends its session: the link reconnects.
+func TestAHealerFloodingMessagesIsCutOff(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &floodHealer{}
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	runLink(t, testConfig(lis.Addr().String()))
+	deadline := time.Now().Add(10 * time.Second)
+	for h.hellos.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the link never reconnected (%d Hellos)", h.hellos.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
