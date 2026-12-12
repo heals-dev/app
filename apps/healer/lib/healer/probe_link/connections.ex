@@ -22,6 +22,11 @@ defmodule Healer.ProbeLink.Connections do
   then) count against the limit: those finished their handshake, so they
   proved the key. Stalled handshakes with a copy of another probe's
   certificate never count, and can't lock that probe out.
+
+  A certificate on the deny list (`:denied`, `Healer.ProbeLink.Identity`)
+  fails the handshake: it holds no connection at all. One that expires or is
+  denied while its connections are open has them closed (`close/1`) when a
+  stream on them is refused or closed for it (`Healer.ProbeLink.Server`).
   """
 
   alias Healer.ProbeLink.Identity
@@ -37,27 +42,54 @@ defmodule Healer.ProbeLink.Connections do
 
   def verify(cert, :valid_peer, state) do
     der = :public_key.pkix_encode(:OTPCertificate, cert, :otp)
-    if admit(peer(der)), do: {:valid, state}, else: {:fail, :too_many_connections}
+
+    case peer(der) do
+      :denied -> {:fail, :certificate_denied}
+      key -> if admit(key, der), do: {:valid, state}, else: {:fail, :too_many_connections}
+    end
   end
 
-  # The certificate's identity when it has one, else the certificate itself.
+  # The certificate's identity when it has one, else the certificate itself;
+  # `:denied` for one on the deny list.
   defp peer(der) do
     case Identity.from_der(der) do
       id when is_tuple(id) -> {:identity, id}
-      _ -> {:cert, :crypto.hash(:sha256, der)}
+      :denied -> :denied
+      _ -> {:cert, hash(der)}
     end
   end
 
   # Count the proven ones, then register (the registration is this
   # connection's, and is proven only later).
-  defp admit(key) do
+  defp admit(key, der) do
     if proven(key) >= max() do
       false
     else
-      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, now())
+      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, {now(), hash(der)})
       true
     end
   end
+
+  @doc """
+  Closes every connection that presented the DER certificate `der` (one
+  that expired or was denied after its connections opened): a stream on
+  them would only be refused.
+  """
+  @spec close(binary()) :: :ok
+  def close(der) do
+    hash = der |> :public_key.pkix_decode_cert(:otp) |> otp_hash()
+
+    Healer.ConnectionRegistry
+    |> Registry.select([{{:_, :"$1", {:_, :"$2"}}, [{:==, :"$2", {:const, hash}}], [:"$1"]}])
+    |> Enum.each(&Process.exit(&1, :kill))
+  rescue
+    _ -> :ok
+  end
+
+  # As the handshake hashes it: the certificate OTP decoded, encoded again.
+  defp otp_hash(cert), do: hash(:public_key.pkix_encode(:OTPCertificate, cert, :otp))
+
+  defp hash(der), do: :crypto.hash(:sha256, der)
 
   # Connections of `key` older than the handshake timeout: they finished it.
   defp proven(key) do
@@ -65,7 +97,7 @@ defmodule Healer.ProbeLink.Connections do
 
     Healer.ConnectionRegistry
     |> Registry.lookup(key)
-    |> Enum.count(fn {_pid, at} -> at <= before end)
+    |> Enum.count(fn {_pid, {at, _hash}} -> at <= before end)
   end
 
   defp now, do: System.monotonic_time(:millisecond)

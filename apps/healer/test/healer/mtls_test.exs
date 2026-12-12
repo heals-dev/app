@@ -65,6 +65,19 @@ defmodule Healer.MTLSTest do
     channel
   end
 
+  # :ssl options for a raw client connection with `client`'s certificate.
+  defp raw_ssl(client) do
+    [
+      certfile: client[:certfile],
+      keyfile: client[:keyfile],
+      cacertfile: client[:cacertfile],
+      verify: :verify_peer,
+      active: false
+    ] ++
+      HealProtocol.TLS.probe_ssl_opts() ++
+      HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
+  end
+
   defp connected?(patient), do: Registry.lookup(Healer.SessionRegistry, patient) != []
 
   describe "identity from a certificate" do
@@ -281,20 +294,56 @@ defmodule Healer.MTLSTest do
       start_tls_healer(pki)
       with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
 
-      for client <- [
-            TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}"),
-            TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}")
-          ] do
-        channel = channel(client)
+      channel = channel(TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}"))
 
-        # No Hello sent: the healer refuses and closes without waiting for one.
-        stream = Heals.V1.ProbeLink.Stub.connect(channel)
-        {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+      # No Hello sent: the healer refuses and closes without waiting for one.
+      stream = Heals.V1.ProbeLink.Stub.connect(channel)
+      {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
 
-        assert [{:ok, %{body: {:refusal, %{reason: "not_authorized"}}}}] = Enum.to_list(replies)
-        assert Registry.count(Healer.PendingProbeRegistry) == 0
-        GRPC.Stub.disconnect(channel)
+      assert [{:ok, %{body: {:refusal, %{reason: "not_authorized"}}}}] = Enum.to_list(replies)
+      assert Registry.count(Healer.PendingProbeRegistry) == 0
+      GRPC.Stub.disconnect(channel)
+    end
+
+    test "a denied certificate fails the handshake and holds no connection", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
+      client = TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}")
+
+      [{:Certificate, der, _}] = client[:certfile] |> File.read!() |> :public_key.pem_decode()
+      otp = :public_key.pkix_decode_cert(der, :otp)
+      assert {:fail, :certificate_denied} = Connections.verify(otp, :valid_peer, nil)
+
+      # TLS 1.3: the client learns of it on its first read.
+      case :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000) do
+        {:ok, sock} -> assert {:error, _} = :ssl.recv(sock, 0, 2_000)
+        {:error, _} -> :ok
       end
+
+      assert Registry.count(Healer.ConnectionRegistry) == 0
+    end
+
+    test "streams refused for their certificate still take its stream-open tokens", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(stream_opens_per_second: 0.01, stream_opens_burst: 2)
+      start_tls_healer(pki)
+      channel = channel(TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}"))
+
+      reasons =
+        for _ <- 1..3 do
+          stream = Heals.V1.ProbeLink.Stub.connect(channel)
+          {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+          [{:ok, %{body: {:refusal, %{reason: reason}}}}] = Enum.to_list(replies)
+          reason
+        end
+
+      assert reasons == ["not_authorized", "not_authorized", "too_many_streams"]
+      GRPC.Stub.disconnect(channel)
     end
 
     test "a session is closed when its client certificate expires", %{pki: pki, patient: p} do
@@ -334,6 +383,9 @@ defmodule Healer.MTLSTest do
       assert [{:ok, %{body: {:refusal, %{reason: "certificate_expired"}}}}] =
                Enum.to_list(replies)
 
+      # And the connection is closed: it could only have streams refused.
+      assert Connections.count({:identity, {:patient, p}}) == 1
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 0 end, 3_000)
       GRPC.Stub.disconnect(channel)
     end
 
