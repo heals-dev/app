@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
@@ -599,5 +600,26 @@ func TestIsolateThroughTheExecutor(t *testing.T) {
 	}
 	if got := f.send(t, undo); got.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
 		t.Fatalf("second undo: %v", got)
+	}
+}
+
+// A long error is cut on a character boundary and made valid UTF-8, so the
+// result it goes in can always be sent.
+func TestErrorDetailIsValidUTF8AndBounded(t *testing.T) {
+	for _, msg := range []string{
+		strings.Repeat("a", 199) + "é" + strings.Repeat("b", 50), // é straddles byte 200
+		strings.Repeat("€", 100),
+		"bad \xff byte",
+	} {
+		got := short(errors.New(msg))
+		if !utf8.ValidString(got) || len(got) > 200 {
+			t.Errorf("short(%q) = %q (%d bytes)", msg, got, len(got))
+		}
+		if _, err := proto.Marshal(&healsv1.TreatmentResult{Detail: got}); err != nil {
+			t.Errorf("detail does not encode: %v", err)
+		}
+	}
+	if got := short(errors.New(strings.Repeat("a", 199) + "é")); got != strings.Repeat("a", 199) {
+		t.Errorf("cut: %q", got)
 	}
 }

@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
 	"github.com/heals-dev/app/protocol/admission"
@@ -369,10 +371,18 @@ func newRef() string {
 	return hex.EncodeToString(b)
 }
 
+// short is an error as a result detail: valid UTF-8 (proto3 refuses to
+// send anything else, and a result that can't be sent ends the session and
+// leaves the treatment interrupted) and at most 200 bytes, cut on a
+// character boundary.
 func short(err error) string {
-	s := fmt.Sprint(err)
+	s := strings.ToValidUTF8(fmt.Sprint(err), "\uFFFD")
 	if len(s) > 200 {
-		s = s[:200]
+		n := 200
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
 	}
 	return s
 }
