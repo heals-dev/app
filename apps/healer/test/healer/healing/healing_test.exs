@@ -316,7 +316,7 @@ defmodule Healer.HealingTest do
     assert [%{"outcome" => "rolled_back"}, step2] = t.steps
     refute step2["outcome"]
     assert TestRemedies.count() == 0
-    assert "kill_switch" in events(t)
+    assert "stopped_by_kill_switch" in events(t)
     assert Enum.count(events(t), &(&1 == "apply_intent")) == 1
   end
 

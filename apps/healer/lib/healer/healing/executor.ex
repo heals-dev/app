@@ -78,7 +78,9 @@ defmodule Healer.Healing.Executor do
   @impl true
   def handle_info(:next, %{index: i, t: t} = s) when i < length(t.steps) do
     if cfg(:kill_switch) == true do
-      log(s, "kill_switch", %{step: i})
+      # Not "kill_switch": that name is the operator's record of the switch,
+      # which the healer restores at boot.
+      log(s, "stopped_by_kill_switch", %{step: i})
       {:noreply, rollback(s, "kill switch on before step #{i}")}
     else
       {:noreply, apply_step(s, i)}

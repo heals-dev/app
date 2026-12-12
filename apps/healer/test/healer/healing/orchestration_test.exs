@@ -9,7 +9,7 @@ defmodule Healer.Healing.OrchestrationTest do
   import Ecto.Query
 
   alias Healer.Healing
-  alias Healer.Healing.{Health, IntentEntry, Treatment}
+  alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
   alias Healer.ProbeLink.Session
   alias Healer.TestRemedies
   alias HealProtocol.Convert
@@ -176,6 +176,22 @@ defmodule Healer.Healing.OrchestrationTest do
       )
 
       Repo.query!("ALTER TABLE intent_log ENABLE TRIGGER USER")
+      assert restart_healing() == true
+      put_healing(kill_switch: false)
+    end
+
+    test "a treatment stopped by it doesn't turn it off at the next boot" do
+      :ok = Healing.kill_switch(true, by: "boss")
+      put_healing(kill_switch: false)
+
+      # An entry of the old executor, which used the same event name for a
+      # treatment it stopped: not the operator's record.
+      {:ok, _} = IntentLog.append(Ecto.UUID.generate(), "kill_switch", %{step: 1})
+      assert restart_healing() == true
+
+      # One of the healer's own that says neither on nor off: stays on.
+      :ok = Healing.kill_switch(false, by: "boss")
+      {:ok, _} = IntentLog.append(nil, "kill_switch", %{step: 1})
       assert restart_healing() == true
       put_healing(kill_switch: false)
     end

@@ -174,14 +174,20 @@ defmodule Healer.Healing.IntentLog do
   end
 
   @doc """
-  The newest entry of `event`, if its hash holds (over its own previous
-  hash, with the key): `{:ok, entry | nil}`, or `{:error, why}` when it
-  can't be read or doesn't hold.
+  The newest entry of `event` that belongs to no treatment (the healer's
+  own records, such as the kill switch), if its hash holds (over its own
+  previous hash, with the key): `{:ok, entry | nil}`, or `{:error, why}`
+  when it can't be read or doesn't hold.
   """
   @spec last(String.t()) :: {:ok, IntentEntry.t() | nil} | {:error, term()}
   def last(event) do
     entry =
-      Repo.one(from e in IntentEntry, where: e.event == ^event, order_by: [desc: e.seq], limit: 1)
+      Repo.one(
+        from e in IntentEntry,
+          where: e.event == ^event and is_nil(e.treatment_id),
+          order_by: [desc: e.seq],
+          limit: 1
+      )
 
     cond do
       entry == nil -> {:ok, nil}

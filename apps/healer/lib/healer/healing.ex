@@ -195,12 +195,13 @@ defmodule Healer.Healing do
   end
 
   # At boot: the configured switch, or the last one set at run time (its log
-  # entry must hold); on if that can't be read.
+  # entry must hold and say on or off); on if that can't be read.
   defp restore_kill_switch do
     stored =
       case IntentLog.last("kill_switch") do
         {:ok, nil} -> false
-        {:ok, entry} -> entry.data["on"] == true
+        {:ok, %{data: %{"on" => on?}}} when is_boolean(on?) -> on?
+        {:ok, entry} -> {:unreadable, {:no_on_off, entry.seq}}
         {:error, why} -> {:unreadable, why}
       end
 
