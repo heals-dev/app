@@ -41,7 +41,9 @@ defmodule Healer.Approvals do
       answering no longer counts toward the request. Nor does one given
       before the approver's last revocation (`save` doesn't bring it back),
       or with a credential revoked since (a personal token replaced by a
-      new one): `Approvers.approval_holds?/3`.
+      new one): `Approvers.approval_holds?/3`. A relayed approval counts
+      only while the approver still lists its webhook in `relays` and the
+      webhook channel is on.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -496,7 +498,8 @@ defmodule Healer.Approvals do
   def remaining(r), do: max(r.required - length(approvals(r)), 0)
 
   # The approvals that count now: their approvers still enabled, not
-  # revoked, and holding the approve role for the patient.
+  # revoked, and holding the approve role for the patient; a relayed one
+  # only while its webhook still may relay for the approver.
   defp approvals(r) do
     approvals =
       Repo.all(
@@ -516,10 +519,19 @@ defmodule Healer.Approvals do
 
         a ->
           Approvers.may?(a, :approve, r.patient) and
-            Approvers.approval_holds?(a, d.credential, d.at)
+            Approvers.approval_holds?(a, d.credential, d.at) and relay_holds?(a, d)
       end
     end)
   end
+
+  # A relayed approval rests on the webhook it came through, which the
+  # approver's `relays` (and the `channels` setting) allow now, not only
+  # when the callback arrived: one the operator withdrew no longer counts.
+  defp relay_holds?(a, %Decision{relayed: true, channel: "webhook:" <> id}),
+    do: id in a.relays and Channel.on?(Healer.Approvals.Webhook)
+
+  defp relay_holds?(_a, %Decision{relayed: true}), do: false
+  defp relay_holds?(_a, _d), do: true
 
   @doc false
   # One approval that doesn't complete the request.

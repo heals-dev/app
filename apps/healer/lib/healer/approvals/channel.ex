@@ -65,6 +65,10 @@ defmodule Healer.Approvals.Channel do
       Application.get_env(:healer, :approvals, [])[:channels] ||
         [Healer.Approvals.Channel.API, Healer.Approvals.Webhook]
 
+  @doc "Whether `channel` is among the configured channels."
+  @spec on?(module()) :: boolean()
+  def on?(channel), do: channel in enabled()
+
   @doc """
   Tells every channel about a request event. A channel that fails is logged
   and skipped: delivery never decides anything.

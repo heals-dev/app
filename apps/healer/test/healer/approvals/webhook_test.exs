@@ -511,6 +511,28 @@ defmodule Healer.Approvals.WebhookTest do
       assert :ok = Healer.Healing.approve(t.id, by: "alice")
     end
 
+    test "a relayed approval stops counting once its webhook may no longer relay", %{
+      patient: p
+    } do
+      approver!("carol", ["*=approve"], ["oncall"])
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+
+      assert %{"remaining" => 1} =
+               callback(params(r, "carol")) |> Map.get(:resp_body) |> Jason.decode!()
+
+      # The operator withdraws the relay: carol's relayed approval is void.
+      {:ok, _} = Approvers.save("carol", by: "test", roles: ["*=approve"], relays: [])
+      assert {:waiting, 1} = Healer.Healing.approve(t.id, by: "alice")
+
+      # Listed again but with the webhook channel off: still void.
+      {:ok, _} = Approvers.save("carol", by: "test", roles: ["*=approve"], relays: ["oncall"])
+      approvals = Application.get_env(:healer, :approvals)
+      Application.put_env(:healer, :approvals, Keyword.put(approvals, :channels, []))
+      assert %{"remaining" => 1} = Approvals.present(Repo.get!(Request, r.id))
+    end
+
     test "nonces are bounded per webhook, and old ones pruned", %{patient: p} do
       approver!("carol", ["*=approve"], ["oncall"])
       {_t, r} = waiting(p, TestRemedies.Risky)
