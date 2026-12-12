@@ -83,6 +83,7 @@ defmodule HealProtocol.WireCheckTest do
     field(:sums, 2, repeated: true, type: :double)
     field(:small, 3, repeated: true, type: :fixed32)
     field(:names, 4, repeated: true, type: :string)
+    field(:blobs, 5, repeated: true, type: :bytes)
   end
 
   test "a packed run counts each value in it" do
@@ -107,6 +108,19 @@ defmodule HealProtocol.WireCheckTest do
     assert {:error, "message has a packed field" <> _} = WireCheck.check(Packed, ld(1, <<0x80>>))
     # Strings aren't packed: each occurrence is one element.
     assert {:ok, %{elements: 1}} = WireCheck.measure(Packed, ld(4, "abcdefgh"))
+  end
+
+  test "repeated scalars sent unpacked count one each; another wire type is refused" do
+    unpacked =
+      <<1 <<< 3 ||| 0, 5>> <> <<2 <<< 3 ||| 1, 0::64>> <> <<3 <<< 3 ||| 5, 0::32>> <> ld(5, "ab")
+
+    assert %Packed{counts: [5], sums: [+0.0], small: [0], blobs: ["ab"]} = Packed.decode(unpacked)
+    assert {:ok, %{elements: 4}} = WireCheck.measure(Packed, unpacked)
+
+    # A double sent as a 32-bit value, and bytes sent as a varint.
+    for bad <- [<<2 <<< 3 ||| 5, 0::32>>, <<5 <<< 3 ||| 0, 1>>] do
+      assert {:error, "message has a field of the wrong wire type"} = WireCheck.check(Packed, bad)
+    end
   end
 
   test "known scalars don't count; unknown fields do" do
@@ -267,6 +281,16 @@ defmodule HealProtocol.WireCheckTest do
         assert out == ld(1, ok) <> ld(1, ok)
         assert length(V1.SignalBatch.decode(out).signals) == 2
       end
+    end
+
+    test "with shares, bytes that aren't protobuf are refused, and an empty field shares nothing" do
+      opts = [skip: [V1.Signal], share: true, max_elements: 1]
+      assert :error = WireCheck.measure(V1.SignalBatch, <<0xFF>>, opts)
+
+      signal = ld(1, V1.Signal.encode(%V1.Signal{id: "a", data: wide(4)}))
+      bin = <<0x10, 1>> <> ld(1, "") <> signal <> signal
+      assert {:ok, %{skipped: skipped}} = WireCheck.measure(V1.SignalBatch, bin, opts)
+      assert skipped >= 1
     end
 
     test "with groups, many fields of one group share its part only" do
