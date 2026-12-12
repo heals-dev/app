@@ -33,8 +33,31 @@ defmodule Healer.Healing do
   reads. A treatment that ends (kept, rolled back, frozen) is announced with
   `[:healer, :treatment, :finished]` telemetry, for `Healer.Learning`.
 
+  The heavy part of considering an incident (matching runbooks, evaluating
+  the patient's contract, finding similar incidents) runs outside this
+  process, in tasks (`Healer.Healing.Tasks`): at most `max_considering`
+  (default 4) at a time and one per patient, so one patient's incidents never
+  hold up another's, nor the approvals and sweeps this process serves. Only
+  the short last step, re-checking and recording the proposal, runs here.
+  A patient gets at most `limits.proposals_per_patient` proposals (default
+  20, denied ones included) in `limits.window_ms`; past that its incidents
+  are skipped, so a flood of incidents can't grow the intent log without
+  bound either.
+
+  A proposal is recorded `void` first and takes its real state only once
+  its `proposed` entry is in the intent log: an append that fails or times
+  out leaves a void treatment, never one in flight that nothing runs.
+
+  The kill switch (`kill_switch/2`) is set by its caller, not through this
+  process's queue, so it applies at once; it is kept in the intent log and
+  restored at boot (`Healer.Healing.IntentLog.last/1`).
+
+  Budgets and the cooldown count a treatment from when it was approved
+  (`started_at`), not from when it was proposed.
+
   Config: `config :healer, :healing` (window, settle and step timings,
-  `mode`, per-patient `modes`, `kill_switch`, `limits`, `cooldown_ms`).
+  `mode`, per-patient `modes`, `kill_switch`, `limits`, `cooldown_ms`,
+  `max_considering`).
   """
   use GenServer
 
@@ -46,6 +69,7 @@ defmodule Healer.Healing do
   alias Healer.Approvals.{Channel, Request}
   alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
   alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Ingest.Throttle
   alias Healer.Learning
   alias Healer.LogText
   alias Healer.ProbeLink.TLS
@@ -106,18 +130,100 @@ defmodule Healer.Healing do
 
   @doc """
   Turns the healer's kill switch on or off (every patient drops to
-  `observe`), written to the intent log first. While it is on, a final
-  approval starts nothing (`{:policy, :kill_switch}`), and a treatment in
-  flight sends no further step: it rolls back what it applied. Until a restart: the
-  configured `kill_switch` (`HEALS_KILL_SWITCH`) applies again then.
+  `observe`). While it is on, a final approval starts nothing
+  (`{:policy, :kill_switch}`), and a treatment in flight sends no further
+  step: it rolls back what it applied.
+
+  It is set here, in the caller, not through the healer's queue, so it
+  applies at once whatever the healer is busy with. It is kept in the
+  intent log and restored at boot (on if `HEALS_KILL_SWITCH=1` too, or if
+  the log can't be read). Turning it on never waits for the log: if the
+  entry can't be written the switch is on anyway, until a restart, and
+  this returns `{:error, :not_recorded}`. Turning it off is written first;
+  if that fails it stays on.
   """
-  @spec kill_switch(boolean(), keyword()) :: :ok | {:error, :invalid_by}
+  @spec kill_switch(boolean(), keyword()) :: :ok | {:error, :invalid_by | :not_recorded}
   def kill_switch(on?, opts) when is_boolean(on?) do
     case who(opts[:by]) do
-      nil -> {:error, :invalid_by}
-      by -> GenServer.call(__MODULE__, {:kill_switch, on?, by, opts[:channel] || "iex"})
+      nil ->
+        {:error, :invalid_by}
+
+      by ->
+        channel = LogText.cap(opts[:channel] || "iex", 64)
+
+        :global.trans(
+          {{__MODULE__, :kill_switch}, self()},
+          fn -> set_kill_switch(on?, by, channel) end,
+          [
+            node()
+          ]
+        )
     end
   end
+
+  defp set_kill_switch(true, by, channel) do
+    put_kill_switch(true)
+    Logger.warning("healer: kill switch on, by #{LogText.quoted(by)}")
+    log_kill_switch(true, by, channel)
+  end
+
+  defp set_kill_switch(false, by, channel) do
+    with :ok <- log_kill_switch(false, by, channel) do
+      put_kill_switch(false)
+      Logger.warning("healer: kill switch off, by #{LogText.quoted(by)}")
+      :ok
+    end
+  end
+
+  defp log_kill_switch(on?, by, channel) do
+    case IntentLog.append(nil, "kill_switch", %{on: on?, by: by, channel: channel}) do
+      {:ok, _} -> :ok
+      _ -> not_recorded()
+    end
+  catch
+    :exit, _ -> not_recorded()
+  end
+
+  defp not_recorded do
+    Logger.error("healer: the kill switch change could not be written to the intent log")
+    {:error, :not_recorded}
+  end
+
+  defp put_kill_switch(on?) do
+    healing = Application.fetch_env!(:healer, :healing)
+    Application.put_env(:healer, :healing, Keyword.put(healing, :kill_switch, on?))
+  end
+
+  # At boot: the configured switch, or the last one set at run time (its log
+  # entry must hold); on if that can't be read.
+  defp restore_kill_switch do
+    stored =
+      case IntentLog.last("kill_switch") do
+        {:ok, nil} -> false
+        {:ok, entry} -> entry.data["on"] == true
+        {:error, why} -> {:unreadable, why}
+      end
+
+    case stored do
+      {:unreadable, why} ->
+        Logger.error("healer: kill switch state unreadable (#{inspect(why)}); it stays on")
+        put_kill_switch(true)
+
+      true ->
+        Logger.warning("healer: kill switch restored: on")
+        put_kill_switch(true)
+
+      false ->
+        :ok
+    end
+  end
+
+  @doc """
+  Waits until no incident is being considered or waits to be (tests, and
+  the shell).
+  """
+  @spec sync() :: :ok
+  def sync, do: GenServer.call(__MODULE__, :sync, 60_000)
 
   @max_steps 8
   @max_params_bytes 4_096
@@ -166,6 +272,12 @@ defmodule Healer.Healing do
         do: %{state: state, reason: LogText.cap(reason, @reason_bytes)},
         else: %{state: state}
 
+    # Budgets and the cooldown count a treatment from its approval.
+    changes =
+      if state == "approved" and is_nil(t.started_at),
+        do: Map.put(changes, :started_at, DateTime.utc_now()),
+        else: changes
+
     t = t |> Ecto.Changeset.change(changes) |> Repo.update!()
 
     if state in @finished,
@@ -186,6 +298,7 @@ defmodule Healer.Healing do
   def init(:ok) do
     # Entries left by a previous run of this process lost their messages.
     :ets.delete_all_objects(@pending)
+    restore_kill_switch()
     interrupt_leftovers()
     # One handler, whatever the number of restarts: a handler left by a dead
     # process would take an incident's pending slot and cast into the void.
@@ -198,7 +311,14 @@ defmodule Healer.Healing do
       __MODULE__
     )
 
-    {:ok, schedule_sweep(%{sweep: nil})}
+    {:ok,
+     schedule_sweep(%{
+       sweep: nil,
+       tasks: %{},
+       waiting: %{},
+       order: :queue.new(),
+       syncs: []
+     })}
   end
 
   # Coalescing: each signal updates its incident, but the healer only needs
@@ -242,25 +362,90 @@ defmodule Healer.Healing do
     end
   end
 
-  def handle_cast({:incident, %Incident{status: "open"} = incident}, s) do
-    consider(incident)
-    {:noreply, s}
-  rescue
-    e ->
-      Logger.error(
-        "healer: could not consider incident #{LogText.quoted(incident.id)}: #{LogText.quoted(Exception.message(e))}"
-      )
-
-      {:noreply, s}
-  end
+  def handle_cast({:incident, %Incident{status: "open"} = incident}, s),
+    do: {:noreply, s |> enqueue(incident) |> pump()}
 
   def handle_cast({:incident, _closed}, s), do: {:noreply, s}
+
+  # Incidents waiting to be considered: the newest state of each, in the
+  # order they first came.
+  defp enqueue(s, incident) do
+    order =
+      if Map.has_key?(s.waiting, incident.id),
+        do: s.order,
+        else: :queue.in(incident.id, s.order)
+
+    %{s | waiting: Map.put(s.waiting, incident.id, incident), order: order}
+  end
+
+  # Starts considering waiting incidents, within max_considering and one per
+  # patient; a patient already being considered keeps its place.
+  defp pump(s) do
+    if map_size(s.tasks) >= (cfg(:max_considering) || 4),
+      do: done?(s),
+      else: next(s, :queue.to_list(s.order), [])
+  end
+
+  defp next(s, [], skipped), do: done?(%{s | order: :queue.from_list(Enum.reverse(skipped))})
+
+  defp next(s, [id | rest], skipped) do
+    incident = s.waiting[id]
+    busy = s.tasks |> Map.values() |> Enum.any?(&(&1 == incident.patient))
+
+    cond do
+      busy ->
+        next(s, rest, [id | skipped])
+
+      map_size(s.tasks) >= (cfg(:max_considering) || 4) ->
+        next(s, [], Enum.reverse(rest, [id | skipped]))
+
+      true ->
+        task = Task.Supervisor.async_nolink(Healer.Healing.Tasks, fn -> evaluate(incident) end)
+
+        s = %{
+          s
+          | tasks: Map.put(s.tasks, task.ref, incident.patient),
+            waiting: Map.delete(s.waiting, id)
+        }
+
+        next(s, rest, skipped)
+    end
+  end
+
+  # Replies to sync/0 callers once nothing is left to consider.
+  defp done?(%{syncs: syncs} = s) when syncs != [] do
+    if map_size(s.tasks) == 0 and map_size(s.waiting) == 0 do
+      Enum.each(syncs, &GenServer.reply(&1, :ok))
+      %{s | syncs: []}
+    else
+      s
+    end
+  end
+
+  defp done?(s), do: s
 
   # The approvals sweep. One timer at most: a sweep run by hand (`:sweep`)
   # replaces the pending one, and a timer message whose ref is not the
   # current one (cancelled, or from before a config change) is ignored, so
   # turning `sweep_ms` off stops the sweeps for good.
   @impl true
+  def handle_info({ref, result}, %{tasks: tasks} = s) when is_map_key(tasks, ref) do
+    Process.demonitor(ref, [:flush])
+    s = %{s | tasks: Map.delete(tasks, ref)}
+
+    with {:propose, incident, plan} <- result do
+      guarded("could not record a proposal for #{incident.id}", fn -> commit(incident, plan) end)
+    end
+
+    {:noreply, pump(s)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{tasks: tasks} = s)
+      when is_map_key(tasks, ref) do
+    Logger.error("healer: considering an incident failed: #{LogText.quoted(inspect(reason))}")
+    {:noreply, pump(%{s | tasks: Map.delete(tasks, ref)})}
+  end
+
   def handle_info(:sweep, s), do: {:noreply, sweep(s)}
   def handle_info({:sweep, tag}, %{sweep: {tag, _timer}} = s), do: {:noreply, sweep(s)}
   def handle_info({:sweep, _stale}, s), do: {:noreply, s}
@@ -297,6 +482,18 @@ defmodule Healer.Healing do
     :exit, reason ->
       Logger.error("healer: approvals: #{LogText.quoted(Exception.format_exit(reason))}")
       {:error, :not_recorded}
+  end
+
+  # Work that must never crash this process (a restart would interrupt every
+  # treatment in flight): an error or an exit (a call that timed out, the
+  # pool gone) is logged.
+  defp guarded(what, fun) do
+    fun.()
+  rescue
+    e -> Logger.error("healer: #{what}: #{LogText.quoted(Exception.message(e))}")
+  catch
+    :exit, reason ->
+      Logger.error("healer: #{what}: #{LogText.quoted(Exception.format_exit(reason))}")
   end
 
   defp iex_answer(decision, id, opts) do
@@ -404,19 +601,7 @@ defmodule Healer.Healing do
     {:reply, reply, s}
   end
 
-  def handle_call({:kill_switch, on?, by, channel}, _from, s) do
-    {:ok, _} =
-      IntentLog.append(nil, "kill_switch", %{on: on?, by: by, channel: LogText.cap(channel, 64)})
-
-    healing = Application.fetch_env!(:healer, :healing)
-    Application.put_env(:healer, :healing, Keyword.put(healing, :kill_switch, on?))
-
-    Logger.warning(
-      "healer: kill switch #{if on?, do: "on", else: "off"}, by #{LogText.quoted(by)}"
-    )
-
-    {:reply, :ok, s}
-  end
+  def handle_call(:sync, from, s), do: {:noreply, done?(%{s | syncs: [from | s.syncs]})}
 
   # A proposal that can't be recorded is the caller's error, never a crash of
   # this process (a restart would interrupt every treatment in flight).
@@ -524,10 +709,69 @@ defmodule Healer.Healing do
     _ -> :ok
   end
 
-  defp consider(incident) do
+  # In a task (Healer.Healing.Tasks): the heavy part of considering an
+  # incident, outside this process. What it finds is recorded by commit/2.
+  @doc false
+  def evaluate(incident) do
     with false <- busy?(incident),
+         false <- over_proposals?(incident.patient),
          {:ok, plan} <- Runbooks.match(incident, senders(incident)) do
-      propose(incident, plan)
+      verdict = gate_verdict(incident.patient, plan.senders, plan.executor)
+      {:propose, incident, Map.merge(plan, %{verdict: verdict, advice: advice(incident)})}
+    else
+      _ -> :skip
+    end
+  end
+
+  # In this process: the cheap checks again (another proposal may have been
+  # recorded meanwhile), then the proposal.
+  defp commit(incident, plan) do
+    if not busy?(incident) and not over_proposals?(incident.patient),
+      do: propose(incident, plan)
+  end
+
+  # Proposals for the patient in the budget window, denied ones included:
+  # past limits.proposals_per_patient its incidents are skipped (logged
+  # within the patient's log budget).
+  defp over_proposals?(patient) do
+    limits = cfg(:limits)
+    max = Map.get(limits, :proposals_per_patient, 20)
+    since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
+
+    over? =
+      Repo.exists?(
+        from t in Treatment,
+          where: t.patient == ^patient and t.inserted_at > ^since,
+          offset: ^(max - 1),
+          select: 1
+      )
+
+    if over?,
+      do:
+        Throttle.warn({:healing_log, patient}, fn ->
+          "healer: #{LogText.quoted(patient)} had #{max} proposals in the budget window; incident skipped"
+        end)
+
+    over?
+  end
+
+  # The gate's verdict for a treatment whose runbook trusts `senders` (and its
+  # executor): degraded if every sender's readings say so, or if the
+  # runbook's own senders' readings do, so a principal the runbook leaves
+  # out can't hide a breach by reporting healthy readings.
+  defp gate_verdict(patient, senders, executor) do
+    case Health.verdict(patient) do
+      :degraded ->
+        :degraded
+
+      verdict ->
+        verifiers =
+          Runbooks.verifiers(
+            Enum.map(senders || [], &Runbooks.dump_executor/1),
+            executor && Runbooks.dump_executor(executor)
+          )
+
+        if Health.verdict(patient, senders: verifiers) == :degraded, do: :degraded, else: verdict
     end
   end
 
@@ -538,7 +782,8 @@ defmodule Healer.Healing do
       from t in Treatment,
         where:
           (t.incident_id == ^incident.id and
-             (t.state in @active or t.state in @waiting or t.inserted_at > ^cooldown or
+             (t.state in @active or t.state in @waiting or
+                fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
                 (t.state in @unrun and t.updated_at > ^cooldown))) or
             (t.patient == ^incident.patient and t.state in @active)
     )
@@ -562,9 +807,11 @@ defmodule Healer.Healing do
     descriptors = descriptors(session)
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
 
+    ctx = context(incident, descriptors, plan)
+
     {decision, why} =
       steps
-      |> Policy.decide(context(incident, descriptors))
+      |> Policy.decide(ctx)
       |> Policy.tighten(%{
         origin: plan[:origin] || "runbook",
         state: plan[:state],
@@ -572,8 +819,10 @@ defmodule Healer.Healing do
         reversible?: Enum.all?(known, &(&1.reversibility != :forward_only))
       })
 
-    advice = advice(incident)
+    advice = Map.get_lazy(plan, :advice, fn -> advice(incident) end)
 
+    # Void until its proposed entry is written: a failed append leaves
+    # nothing in flight.
     t =
       Repo.insert!(%Treatment{
         patient: incident.patient,
@@ -593,7 +842,7 @@ defmodule Healer.Healing do
               "reversibility" => d && Atom.to_string(d.reversibility)
             }
           end),
-        state: state_for(decision),
+        state: "void",
         session_id: session && session[:session_id],
         decision: Atom.to_string(decision),
         reason: LogText.cap("#{plan.reason} (#{why})", @reason_bytes),
@@ -602,8 +851,8 @@ defmodule Healer.Healing do
         advice: advice
       })
 
-    {:ok, _} =
-      IntentLog.append(t.id, "proposed", %{
+    proposed =
+      append(t.id, "proposed", %{
         incident: incident.id,
         runbook: plan.name,
         decision: decision,
@@ -615,6 +864,32 @@ defmodule Healer.Healing do
         advice: advice
       })
 
+    case proposed do
+      :ok ->
+        t = set_state!(t, state_for(decision))
+        proposed(t, incident, plan, {decision, why}, advice, {descriptors, ctx.verdict})
+
+      :error ->
+        Logger.error(
+          "healer: #{LogText.quoted(incident.patient)} #{LogText.quoted(plan.name)}: " <>
+            "the intent log refused the proposal; it is void"
+        )
+
+        set_state!(t, "void", "intent_log_unavailable")
+    end
+  end
+
+  # An intent log entry; :error if it can't be written, in time or at all.
+  defp append(treatment_id, event, data) do
+    case IntentLog.append(treatment_id, event, data) do
+      {:ok, _} -> :ok
+      _ -> :error
+    end
+  catch
+    :exit, _ -> :error
+  end
+
+  defp proposed(t, incident, plan, {decision, why}, advice, {descriptors, verdict}) do
     Logger.info(
       "healer: #{LogText.quoted(incident.patient)} #{LogText.quoted(plan.name)}: #{decision} (#{LogText.quoted(why)})"
     )
@@ -631,7 +906,7 @@ defmodule Healer.Healing do
         t
 
       d when d in [:approve, :suggest] ->
-        request(t, incident, descriptors)
+        request(t, incident, descriptors, verdict)
 
       _ ->
         t
@@ -640,8 +915,8 @@ defmodule Healer.Healing do
 
   # People decide: open the approval request. Past the bound on pending
   # requests the treatment is denied, never left waiting unseen.
-  defp request(t, incident, descriptors) do
-    case Approvals.open(t, incident, descriptors) do
+  defp request(t, incident, descriptors, verdict) do
+    case Approvals.open(t, incident, descriptors, verdict) do
       {:ok, _r} ->
         t
 
@@ -671,7 +946,9 @@ defmodule Healer.Healing do
   defp start(t),
     do: {:ok, _} = DynamicSupervisor.start_child(Healer.ExecutorSupervisor, {Executor, t})
 
-  defp context(incident, descriptors) do
+  # `scope` is the plan (or the treatment): whose readings the gate's
+  # verdict trusts (gate_verdict/3), and the verdict if already evaluated.
+  defp context(incident, descriptors, scope) do
     limits = cfg(:limits)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
     acted = ~w(approved applying verifying kept rolling_back rolled_back rollback_failed)
@@ -681,7 +958,10 @@ defmodule Healer.Healing do
       kill_switch?: cfg(:kill_switch),
       signer_ready?: Signer.ready?(),
       plaintext_link?: not TLS.acting?(Application.fetch_env!(:healer, :probe_link)),
-      verdict: Health.verdict(incident.patient),
+      verdict:
+        Map.get_lazy(scope, :verdict, fn ->
+          gate_verdict(incident.patient, scope.senders, scope.executor)
+        end),
       descriptors: descriptors,
       frozen?:
         Repo.exists?(
@@ -692,7 +972,9 @@ defmodule Healer.Healing do
       recent_for_patient:
         count(
           from t in Treatment,
-            where: t.patient == ^incident.patient and t.state in ^acted and t.inserted_at > ^since
+            where:
+              t.patient == ^incident.patient and t.state in ^acted and
+                fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
         ),
       recent_for_fingerprint:
         recent_for_fingerprint(incident.patient, incident.fingerprint, acted, since),
@@ -713,7 +995,7 @@ defmodule Healer.Healing do
         from t in Treatment,
           where:
             t.patient == ^patient and t.fingerprint == ^fingerprint and t.state in ^acted and
-              t.inserted_at > ^since
+              fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
       )
 
   # The patient's connected sessions, oldest first.
@@ -785,7 +1067,13 @@ defmodule Healer.Healing do
     else
       session = Enum.find(sessions(t.patient), &(&1[:session_id] == t.session_id))
       steps = Enum.map(t.steps, &%{remedy: &1["remedy"], params: &1["params"]})
-      Policy.recheck(steps, context(t, descriptors(session)))
+
+      scope = %{
+        senders: Enum.map(t.senders || [], &Runbooks.load_executor/1),
+        executor: Runbooks.load_executor(t.executor)
+      }
+
+      Policy.recheck(steps, context(t, descriptors(session), scope))
     end
   end
 

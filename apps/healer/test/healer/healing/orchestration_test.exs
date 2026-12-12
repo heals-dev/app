@@ -1,0 +1,192 @@
+defmodule Healer.Healing.OrchestrationTest do
+  @moduledoc """
+  The healing process under load and failure: proposals are considered
+  outside it, recorded only once logged, bounded per patient, budgeted from
+  approval; the kill switch applies at once and survives a restart.
+  """
+  use Healer.DataCase, async: false
+
+  import Ecto.Query
+
+  alias Healer.Healing
+  alias Healer.Healing.{Health, IntentEntry, Treatment}
+  alias Healer.ProbeLink.Session
+  alias Healer.TestRemedies
+  alias HealProtocol.Convert
+  alias Heals.V1
+
+  @moduletag :capture_log
+
+  setup %{patient: p} do
+    healing = Application.fetch_env!(:healer, :healing)
+    runbooks = Application.get_env(:healer, :runbooks)
+    log = Application.get_env(:healer, :intent_log)
+
+    # Observe: nothing runs, every proposal is only suggested (or denied).
+    Application.put_env(:healer, :healing, Keyword.merge(healing, enabled: true, mode: :observe))
+
+    Application.put_env(:healer, :runbooks, [
+      %{
+        name: "orch",
+        patient: p,
+        kind: "crash",
+        source: "orch",
+        steps: [%{remedy: "bump", params: %{}}]
+      }
+    ])
+
+    on_exit(fn ->
+      Application.put_env(:healer, :healing, healing)
+      Application.put_env(:healer, :runbooks, runbooks)
+      Application.put_env(:healer, :intent_log, log)
+    end)
+
+    session(p)
+    %{healing: healing}
+  end
+
+  defp session(p) do
+    {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Bump)
+
+    hello = %V1.Hello{
+      probe_nonce: :crypto.strong_rand_bytes(16),
+      patient: p,
+      probe_kind: "fake",
+      protocol_version: HealProtocol.version(),
+      remedies: [Convert.descriptor_to_wire(d)]
+    }
+
+    {:cont, [%{body: {:welcome, _}}], _} =
+      Session.handle(%V1.ProbeMessage{body: {:hello, hello}}, Session.new())
+  end
+
+  defp crash(p, subject \\ nil) do
+    {:ok, _} = Healer.Triage.ingest(signal(p, %{source: "orch", subject: subject}))
+    Healing.sync()
+  end
+
+  defp put_healing(changes),
+    do:
+      Application.put_env(
+        :healer,
+        :healing,
+        Keyword.merge(Application.fetch_env!(:healer, :healing), changes)
+      )
+
+  defp past(p, state, inserted_min_ago, started_min_ago) do
+    now = DateTime.utc_now()
+
+    Repo.insert!(%Treatment{
+      patient: p,
+      runbook: "earlier",
+      level: 2,
+      steps: [],
+      state: state,
+      decision: "auto",
+      inserted_at: DateTime.add(now, -inserted_min_ago * 60, :second),
+      started_at: started_min_ago && DateTime.add(now, -started_min_ago * 60, :second)
+    })
+  end
+
+  test "a proposal the intent log refuses is void, and the healer carries on", %{patient: p} do
+    pid = Process.whereis(Healing)
+    Application.put_env(:healer, :intent_log, key: nil)
+    crash(p)
+
+    assert [%{state: "void", reason: "intent_log_unavailable"}] = Healing.treatments(p)
+    assert Process.whereis(Healing) == pid
+    refute Repo.exists?(from t in Treatment, where: t.patient == ^p and t.state == "approved")
+  end
+
+  test "proposals per patient are bounded, denied ones included", %{patient: p} do
+    put_healing(
+      limits: %{per_patient: 3, per_fingerprint: 2, proposals_per_patient: 2, window_ms: 600_000}
+    )
+
+    past(p, "denied", 1, nil)
+    past(p, "denied", 1, nil)
+    crash(p)
+    assert length(Healing.treatments(p)) == 2
+  end
+
+  test "budgets count a treatment from its approval, not its proposal", %{patient: p} do
+    # Proposed 30 minutes ago (outside the 10-minute window), approved a
+    # minute ago: they count.
+    for _ <- 1..3, do: past(p, "kept", 30, 1)
+    crash(p)
+
+    assert [%{reason: reason} | _] = Healing.treatments(p)
+    assert reason =~ "budget"
+  end
+
+  test "the heavy part of considering runs outside the healing process", %{patient: p} do
+    pid = Process.whereis(Healing)
+    :erlang.trace_pattern({Health, :evaluate, 2}, true, [:local])
+    :erlang.trace(pid, true, [:call])
+
+    on_exit(fn -> :erlang.trace_pattern({Health, :evaluate, 2}, false, [:local]) end)
+
+    crash(p)
+    :erlang.trace(pid, false, [:call])
+    assert [_] = Healing.treatments(p)
+    refute_received {:trace, ^pid, :call, {Health, :evaluate, _}}
+  end
+
+  describe "the kill switch" do
+    test "applies at once, even while the healing process is busy" do
+      pid = Process.whereis(Healing)
+      :ok = :sys.suspend(pid)
+
+      try do
+        task = Task.async(fn -> Healing.kill_switch(true, by: "boss") end)
+        assert {:ok, :ok} = Task.yield(task, 2_000)
+        assert Application.fetch_env!(:healer, :healing)[:kill_switch] == true
+      after
+        :sys.resume(pid)
+      end
+
+      assert :ok = Healing.kill_switch(false, by: "boss")
+      assert Application.fetch_env!(:healer, :healing)[:kill_switch] == false
+    end
+
+    defp restart_healing do
+      ref = Process.monitor(Process.whereis(Healing))
+      GenServer.stop(Healing)
+      assert_receive {:DOWN, ^ref, _, _, _}
+      eventually(fn -> is_pid(Process.whereis(Healing)) end)
+      Healing.sync()
+      Application.fetch_env!(:healer, :healing)[:kill_switch]
+    end
+
+    test "is restored at boot from the intent log; on if its entry doesn't hold" do
+      :ok = Healing.kill_switch(true, by: "boss")
+      # A restart with the configured switch off.
+      put_healing(kill_switch: false)
+      assert restart_healing() == true
+
+      :ok = Healing.kill_switch(false, by: "boss")
+      assert restart_healing() == false
+
+      :ok = Healing.kill_switch(false, by: "boss")
+      last = Repo.one!(from e in IntentEntry, order_by: [desc: e.seq], limit: 1)
+      Repo.query!("ALTER TABLE intent_log DISABLE TRIGGER USER")
+
+      Repo.update_all(from(e in IntentEntry, where: e.seq == ^last.seq),
+        set: [data: %{"on" => false, "by" => "forged"}]
+      )
+
+      Repo.query!("ALTER TABLE intent_log ENABLE TRIGGER USER")
+      assert restart_healing() == true
+      put_healing(kill_switch: false)
+    end
+
+    test "turning it off is refused when it can't be logged; turning it on never is" do
+      Application.put_env(:healer, :intent_log, key: nil)
+      assert {:error, :not_recorded} = Healing.kill_switch(true, by: "boss")
+      assert Application.fetch_env!(:healer, :healing)[:kill_switch] == true
+      assert {:error, :not_recorded} = Healing.kill_switch(false, by: "boss")
+      assert Application.fetch_env!(:healer, :healing)[:kill_switch] == true
+      put_healing(kill_switch: false)
+    end
+  end
+end

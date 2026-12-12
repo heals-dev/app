@@ -173,6 +173,27 @@ defmodule Healer.Healing.IntentLog do
     end
   end
 
+  @doc """
+  The newest entry of `event`, if its hash holds (over its own previous
+  hash, with the key): `{:ok, entry | nil}`, or `{:error, why}` when it
+  can't be read or doesn't hold.
+  """
+  @spec last(String.t()) :: {:ok, IntentEntry.t() | nil} | {:error, term()}
+  def last(event) do
+    entry =
+      Repo.one(from e in IntentEntry, where: e.event == ^event, order_by: [desc: e.seq], limit: 1)
+
+    cond do
+      entry == nil -> {:ok, nil}
+      entry.alg == @keyed and hash_ok?(key!(), entry.prev_hash, entry) -> {:ok, entry}
+      true -> {:error, {:broken_at, entry.seq}}
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
   @doc "The head of the chain, to keep outside the database: `%{seq: n, hash: bytes}`."
   @spec head() :: %{seq: non_neg_integer(), hash: binary()}
   def head do

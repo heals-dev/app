@@ -44,6 +44,9 @@ defmodule Healer.Healing.Treatment do
     # Advisory notes from similar past incidents (`Healer.Learning.advice/1`).
     # The policy gate never reads them.
     field :advice, :string
+    # When it was approved (by the gate or by people): budgets and the
+    # cooldown count from here. nil: not approved (yet), or an older row.
+    field :started_at, :utc_datetime_usec
     timestamps()
   end
 end

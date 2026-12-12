@@ -16,6 +16,7 @@ defmodule Healer.Application do
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
       ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
       ├── Healer.Approvals.OIDC.Keys  OIDC issuers' signing keys, cached
+      ├── Healer.Healing.Tasks        considering incidents, outside Healer.Healing
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
       ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
       ├── Healer.Retention            prunes stored signals by age and per patient
@@ -61,6 +62,7 @@ defmodule Healer.Application do
         {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
         Healer.Approvals.Webhook.Sender,
         OIDC.Keys,
+        {Task.Supervisor, name: Healer.Healing.Tasks},
         Healer.Healing,
         Healer.Healing.Contract.Watch,
         Healer.Retention,

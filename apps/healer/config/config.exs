@@ -160,7 +160,18 @@ config :healer, :healing,
   late_result_ms: 60_000,
   # The same incident is not re-proposed within this time.
   cooldown_ms: 60_000,
-  limits: %{per_patient: 3, per_fingerprint: 2, window_ms: 10 * 60 * 1000}
+  # Treatments that acted, per patient and per fingerprint, and proposals of
+  # any outcome per patient (denied ones too), within window_ms; counted
+  # from approval.
+  limits: %{
+    per_patient: 3,
+    per_fingerprint: 2,
+    proposals_per_patient: 20,
+    window_ms: 10 * 60 * 1000
+  },
+  # Incidents considered at once (one per patient), outside the healing
+  # process.
+  max_considering: 4
 
 # Health contracts (Healer.Healing.Contracts, docs/21-health-contracts.md):
 # per patient glob, named rules over recent signals and vitals. A patient no

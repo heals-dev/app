@@ -92,6 +92,8 @@ defmodule Healer.DataCase do
       DynamicSupervisor.terminate_child(sup, pid)
     end
 
+    if Process.whereis(Healer.Healing), do: Healer.Healing.sync()
+
     for name <- [
           Healer.Healing.IntentLog,
           Healer.Healing,

@@ -129,11 +129,13 @@ defmodule Healer.Approvals do
   """
   @spec open(Treatment.t(), Incident.t() | nil, map()) ::
           {:ok, Request.t()} | {:error, :full | :not_waiting}
-  def open(%Treatment{state: state} = t, incident, descriptors \\ %{}) do
-    if state in @waiting, do: do_open(t, incident, descriptors), else: {:error, :not_waiting}
+  def open(%Treatment{state: state} = t, incident, descriptors \\ %{}, verdict \\ nil) do
+    if state in @waiting,
+      do: do_open(t, incident, descriptors, verdict),
+      else: {:error, :not_waiting}
   end
 
-  defp do_open(t, incident, descriptors) do
+  defp do_open(t, incident, descriptors, verdict) do
     reversible? = Enum.all?(t.steps, &(&1["reversibility"] != "forward_only"))
     {required, expiry_ms} = requirement(t.patient, t.level || 0, reversible?)
 
@@ -162,7 +164,7 @@ defmodule Healer.Approvals do
           required: required,
           expires_at: expires_at,
           proposed_by: t.proposed_by,
-          view: view(t, fresh(incident), descriptors, reversible?)
+          view: view(t, fresh(incident), descriptors, reversible?, verdict)
         })
 
       Channel.notify(:requested, present(req))
@@ -180,11 +182,12 @@ defmodule Healer.Approvals do
 
   # What a request shows (docs/18). Never signal data, process state or
   # message contents; every peer string capped.
-  defp view(t, incident, descriptors, reversible?) do
+  # `verdict`: the gate's, when it just decided (nil: evaluated here).
+  defp view(t, incident, descriptors, reversible?, verdict) do
     %{
       "incident" => incident_view(incident),
       "verdict" => %{
-        "verdict" => Atom.to_string(Health.verdict(t.patient)),
+        "verdict" => Atom.to_string(verdict || Health.verdict(t.patient)),
         "last_failure_at" => incident && incident.last_seen_at
       },
       "steps" =>

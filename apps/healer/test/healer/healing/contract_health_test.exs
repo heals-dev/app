@@ -296,6 +296,48 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {:ok, %{name: "k8s"}} = Runbooks.match(i, ["healer:contract"])
     end
 
+    test "the gate's verdict counts the runbook's senders too: excluded readings hide nothing",
+         %{patient: p} do
+      runbooks = Application.get_env(:healer, :runbooks)
+      healing = Application.fetch_env!(:healer, :healing)
+
+      on_exit(fn ->
+        Application.put_env(:healer, :runbooks, runbooks)
+        Application.put_env(:healer, :healing, healing)
+      end)
+
+      Application.put_env(
+        :healer,
+        :healing,
+        Keyword.merge(healing, enabled: true, mode: :observe)
+      )
+
+      Application.put_env(:healer, :runbooks, [
+        %{name: "lat", patient: p, contract: "lat", steps: [%{remedy: "bump", params: %{}}]}
+      ])
+
+      contract!(p, [%{name: "lat", vital: "charge", above: 800}])
+      {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Bump)
+
+      {:ok, _} =
+        Registry.register(Healer.SessionRegistry, p, %{
+          session_id: "s",
+          principal: "patient:" <> p,
+          descriptors: [Map.put(d, :name, "bump")]
+        })
+
+      # The patient's own reading breaches; a newer one from an ingest token
+      # (which the runbook doesn't trust) looks healthy.
+      vital(p, "charge", %{"value" => 900}, at: DateTime.add(DateTime.utc_now(), -2, :second))
+      vital(p, "charge", %{"value" => 100}, sender: "ingest:token-1")
+      assert Health.verdict(p, only: ["lat"]) == :healthy
+      assert {p, "lat"} in Watch.check()
+      Healing.sync()
+
+      assert [t] = Healing.treatments(p)
+      assert t.decision == "suggest", t.reason
+    end
+
     test "patients without rules of their own, and past max_patients, are skipped",
          %{patient: p} do
       connected(p)
