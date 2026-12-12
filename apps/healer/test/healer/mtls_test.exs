@@ -352,6 +352,19 @@ defmodule Healer.MTLSTest do
       refute connected?(p)
     end
 
+    test "a multi-patient probe's session is closed when its patient is taken away", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(recheck_ms: 200, multi_patient_probes: %{"k8s" => [p]})
+      start_tls_healer(pki)
+      start_probe(p, TestPKI.client(pki, "k8s-narrowed", "spiffe://heals.dev/probe/k8s"))
+      eventually(fn -> connected?(p) end, 5_000)
+
+      with_probe_link(multi_patient_probes: %{"k8s" => ["only-this-one"]})
+      eventually(fn -> not connected?(p) end, 3_000)
+    end
+
     test "a multi-patient probe connects only for the patients it is allowed", %{
       pki: pki,
       patient: p

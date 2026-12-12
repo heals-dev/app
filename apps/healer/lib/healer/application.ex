@@ -148,13 +148,24 @@ defmodule Healer.Application do
 
   @doc false
   # The ProbeLink endpoint's child spec (tests start it the same way).
+  # Connections: Cowboy's idle_timeout (default here: infinity) closes one
+  # that sends nothing, streams or not, and max_connections bounds them all
+  # (Healer.ProbeLink.Server).
   def probe_link_server(port, adapter_opts) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+
+    connection = [
+      idle_timeout: Keyword.get(cfg, :connection_idle_timeout_ms, 120_000),
+      max_connections: Keyword.get(cfg, :max_connections, 4_096)
+    ]
+
     {GRPC.Server.Supervisor,
      servers: [Healer.ProbeLink.Server],
      port: port,
      start_server: true,
      max_body_size: @probe_link_body_bytes,
-     adapter_opts: adapter_opts}
+     exception_log_filter: {Healer.ProbeLink.Server, :log_exception?},
+     adapter_opts: Keyword.merge(connection, adapter_opts)}
   end
 
   defp probe_link do

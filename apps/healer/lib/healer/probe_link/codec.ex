@@ -18,6 +18,12 @@ defmodule Healer.ProbeLink.Codec do
   again. So one sender's decoded messages hold at most about 128 MiB of
   heap at a time, whatever it sends and on however many streams.
 
+  Once the stream's Hello is accepted (`pace/1`), each message also takes
+  its token from the sender's message bucket (`messages_per_second`,
+  `Healer.ProbeLink.Session`) before it is decoded: a message past the rate
+  is not decoded at all, and the session sees an empty message and the
+  verdict (`paced/0`), and drops it or closes the stream.
+
   The sender is the stream's peer (`Healer.ProbeLink.Server`): its
   certificate's identity under TLS, else its address. A stream's process
   decodes its own messages, one at a time, so it holds one entry in
@@ -25,10 +31,13 @@ defmodule Healer.ProbeLink.Codec do
   """
   @behaviour GRPC.Codec
 
+  alias Healer.ProbeLink.Session
   alias HealProtocol.ProtoCodec
 
   @peer {__MODULE__, :peer}
   @taken {__MODULE__, :taken}
+  @principal {__MODULE__, :principal}
+  @paced {__MODULE__, :paced}
   # A message this large is garbage collected away once handled, before its
   # elements go back to the budget, so the budget counts heap that is held.
   @collect_over 10_000
@@ -40,7 +49,38 @@ defmodule Healer.ProbeLink.Codec do
   def encode(struct, opts \\ []), do: ProtoCodec.encode(struct, opts)
 
   @impl true
-  def decode(binary, module), do: ProtoCodec.decode(binary, module, &take/1)
+  def decode(binary, module) do
+    case Process.get(@principal) do
+      nil ->
+        ProtoCodec.decode(binary, module, &take/1)
+
+      principal ->
+        if Session.take_message(principal) do
+          Process.put(@paced, :ok)
+          ProtoCodec.decode(binary, module, &take/1)
+        else
+          Process.put(@paced, :over)
+          struct(module)
+        end
+    end
+  end
+
+  @doc """
+  From now on, this process's messages take their token from `principal`'s
+  message bucket before they are decoded.
+  """
+  @spec pace(String.t()) :: :ok
+  def pace(principal) do
+    Process.put(@principal, principal)
+    :ok
+  end
+
+  @doc """
+  Whether the last message decoded here took its token (`:ok`), was over the
+  rate and was not decoded (`:over`), or was not paced here (`nil`). Read once.
+  """
+  @spec paced() :: :ok | :over | nil
+  def paced, do: Process.delete(@paced)
 
   @doc "Charges this process's decodes to `peer`'s budget from now on."
   @spec bind(term()) :: :ok

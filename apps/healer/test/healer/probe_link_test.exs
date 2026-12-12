@@ -2,6 +2,9 @@ defmodule Healer.ProbeLinkTest do
   @moduledoc "End to end over real gRPC: a client stream into the healer's endpoint."
   use Healer.DataCase, async: false
 
+  alias Healer.Application, as: App
+  alias Healer.Ingest.Throttle
+  alias Healer.ProbeLink.Server
   alias HealProtocol.Convert
   alias Heals.V1
 
@@ -279,6 +282,92 @@ defmodule Healer.ProbeLinkTest do
       assert %V1.ProbeMessage{} = Codec.decode(batch(5), V1.ProbeMessage)
       assert Codec.name() == "proto"
       assert IO.iodata_to_binary(Codec.encode(%V1.ProbeMessage{})) == ""
+    end
+  end
+
+  test "a peer's stream opens are rate limited", %{channel: channel} do
+    with_probe_link(stream_opens_per_second: 1, stream_opens_burst: 2)
+    on_exit(&Throttle.reset/0)
+
+    _open = for _ <- 1..2, do: V1.ProbeLink.Stub.connect(channel)
+    eventually(fn -> Registry.count(Healer.PendingProbeRegistry) == 2 end)
+
+    over = V1.ProbeLink.Stub.connect(channel)
+    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_streams"}}}}] =
+             Enum.to_list(replies)
+  end
+
+  test "a message past the sender's rate is dropped before it is decoded", %{
+    channel: channel,
+    patient: p
+  } do
+    with_probe_link(messages_per_second: 0.001, messages_burst: 1)
+    stream = V1.ProbeLink.Stub.connect(channel, codec: RawCodec)
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: hello(p)})
+    stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:heartbeat, %V1.Heartbeat{}}})
+
+    # Over the rate: a message the wire check would refuse is never looked at.
+    one =
+      V1.ProbeMessage.encode(%V1.ProbeMessage{
+        body: {:signals, %V1.SignalBatch{signals: [Convert.signal_to_wire(signal(p))]}}
+      })
+
+    stream = GRPC.Stub.send_request(stream, {:raw, one <> one <> one}, end_stream: true)
+    {:ok, replies} = GRPC.Stub.recv(stream, timeout: 5_000)
+
+    assert [
+             {:ok, %V1.HealerMessage{body: {:welcome, _}}},
+             {:ok, %V1.HealerMessage{body: {:heartbeat, _}}}
+           ] = Enum.to_list(replies)
+
+    assert Healer.Incidents.for_patient(p) == []
+  end
+
+  test "the adapter's error lines for ended streams share the streams' log budget" do
+    with_probe_link(log_lines_per_second: 0.001, log_lines_burst: 1)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+
+    {GRPC.Server.Supervisor, opts} = App.probe_link_server(1, [])
+    assert opts[:exception_log_filter] == {Server, :log_exception?}
+
+    rpc = %{reason: GRPC.RPCError.exception(status: :deadline_exceeded, message: "x")}
+    assert Server.log_exception?(rpc)
+    refute Server.log_exception?(rpc)
+    # Anything else is always logged.
+    assert Server.log_exception?(%{reason: %RuntimeError{}})
+  end
+
+  test "a connection that sends nothing is closed, with or without streams" do
+    with_probe_link(connection_idle_timeout_ms: 300)
+    port = @port
+    stop_supervised!(GRPC.Server.Supervisor)
+    start_supervised!(App.probe_link_server(port, ip: {127, 0, 0, 1}))
+
+    {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    # The HTTP/2 preface and an empty SETTINGS frame, then nothing.
+    :ok = :gen_tcp.send(sock, ["PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", <<0::24, 4, 0, 0::32>>])
+    assert closed?(sock, 3_000)
+
+    {GRPC.Server.Supervisor, opts} = App.probe_link_server(port, [])
+    assert opts[:adapter_opts][:max_connections] == 4_096
+  end
+
+  defp closed?(sock, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    Stream.repeatedly(fn ->
+      :gen_tcp.recv(sock, 0, max(deadline - System.monotonic_time(:millisecond), 1))
+    end)
+    |> Enum.find(fn
+      {:ok, _frames} -> System.monotonic_time(:millisecond) > deadline
+      _ -> true
+    end)
+    |> case do
+      {:error, :closed} -> true
+      _ -> false
     end
   end
 

@@ -22,6 +22,21 @@ defmodule Healer.ProbeLink.Server do
       waiting for their Hello at a time; a peer is its certificate's identity
       under TLS, else its address. A stream past that is refused at once.
       After a Hello, `max_sessions_per_sender` applies instead.
+    * A peer may open `stream_opens_per_second` streams a second, in bursts
+      of up to `stream_opens_burst` (defaults 20 and 1000: a multi-patient
+      probe opens one per patient at once); a stream past it is refused at
+      once (`too_many_streams`), before anything is read.
+    * A stream's recheck also checks that its certificate still allows the
+      session's patient (`multi_patient_probes` may have been narrowed).
+    * A connection that sends nothing for `connection_idle_timeout_ms`
+      (default 120 s; a live session sends a heartbeat every 15 s) is
+      closed, with or without streams, and the endpoint holds at most
+      `max_connections` connections (default 4096).
+
+  After the Hello, each message takes its token from the sender's message
+  bucket before it is decoded (`Healer.ProbeLink.Codec`); one past the rate
+  is never decoded. The adapter's error lines for streams the healer ends
+  share the log budget of streams (`log_exception?/1`).
 
   Each message is checked on the wire before it is decoded
   (`HealProtocol.ProtoCodec`): a message that repeats a singular message
@@ -54,6 +69,13 @@ defmodule Healer.ProbeLink.Server do
       identity in [:denied, :unknown] ->
         refuse(stream, "not_authorized", "this probe's certificate may report for no patient")
 
+      not opened?(identity, stream) ->
+        refuse(
+          stream,
+          "too_many_streams",
+          "this probe may open #{cfg(:stream_opens_per_second, 20)} streams a second"
+        )
+
       not pending(identity, stream) ->
         refuse(
           stream,
@@ -75,7 +97,7 @@ defmodule Healer.ProbeLink.Server do
         {verdict, replies, next} = Session.handle(message, session)
         Codec.release()
         send(watchdog, :seen)
-        if session.state == :awaiting_hello and next.state == :ready, do: ready(watchdog)
+        if session.state == :awaiting_hello and next.state == :ready, do: ready(watchdog, next)
         Enum.each(replies, &GRPC.Server.send_reply(stream, &1))
         {verdict, next}
       end)
@@ -85,10 +107,38 @@ defmodule Healer.ProbeLink.Server do
 
   # The Hello was accepted: the stream no longer counts as pending, and from
   # now on only the idle timeout applies.
-  defp ready(watchdog) do
+  defp ready(watchdog, session) do
     Registry.unregister(Healer.PendingProbeRegistry, :pending)
-    send(watchdog, :ready)
+    Codec.pace(session.principal)
+    send(watchdog, {:ready, session.patient})
   end
+
+  # Takes a token from the peer's bucket of stream opens. Under TLS the peer
+  # is a certificate (only an authenticated sender makes that key); else an
+  # address, in the class of keys anyone can make.
+  defp opened?(identity, stream) do
+    {key, class} =
+      case peer(identity, stream) do
+        {:identity, _} = peer -> {{:probe_streams, peer}, :principal}
+        peer -> {{:probe_streams, peer}, :open}
+      end
+
+    rate = cfg(:stream_opens_per_second, 20)
+    burst = cfg(:stream_opens_burst, 1_000)
+    Throttle.take(key, 1, rate, burst, class) == 1
+  end
+
+  @doc false
+  # The adapter's exception_log_filter (Healer.Application.probe_link_server):
+  # the error line it writes when a stream ends with an RPCError (the codec
+  # refusing a message, the watchdog closing a stream) is charged to the log
+  # budget of streams, like the healer's own line for it; anything else is
+  # always logged.
+  @spec log_exception?(Exception.t()) :: boolean()
+  def log_exception?(%{reason: %GRPC.RPCError{}}),
+    do: take_log({cfg(:log_lines_per_second, 1), cfg(:log_lines_burst, 10)}) == 1
+
+  def log_exception?(_exception), do: true
 
   # Counts this stream among its peer's streams waiting for a Hello, within
   # the cap. Register first, then count, and take it back if over: concurrent
@@ -144,7 +194,16 @@ defmodule Healer.ProbeLink.Server do
       end
 
       deadline = System.monotonic_time(:millisecond) + hello_ms
-      loop(%{rpc: rpc, ref: ref, ready?: false, deadline: deadline, idle_ms: idle_ms, cert: cert})
+
+      loop(%{
+        rpc: rpc,
+        ref: ref,
+        ready?: false,
+        patient: nil,
+        deadline: deadline,
+        idle_ms: idle_ms,
+        cert: cert
+      })
     end)
   end
 
@@ -154,7 +213,7 @@ defmodule Healer.ProbeLink.Server do
     receive do
       :seen when w.ready? -> loop(%{w | deadline: idle_deadline(w)})
       :seen -> loop(w)
-      :ready -> loop(%{w | ready?: true, deadline: idle_deadline(w)})
+      {:ready, patient} -> loop(%{w | ready?: true, patient: patient, deadline: idle_deadline(w)})
       :recheck -> recheck(w)
       {:expire_at, at} -> if expire_at(at) == :expired, do: expired(w), else: loop(w)
       {:DOWN, ref, :process, _, _} when ref == w.ref -> :ok
@@ -168,16 +227,25 @@ defmodule Healer.ProbeLink.Server do
 
   defp idle_deadline(w), do: System.monotonic_time(:millisecond) + w.idle_ms
 
-  # The certificate checked again, as a new stream would check it: the deny
-  # list may have changed since the stream opened.
+  # The certificate checked again, as a new stream and its Hello would check
+  # it: the deny list, or the patients a multi-patient probe may report for,
+  # may have changed since the stream opened.
   defp recheck(w) do
     case Identity.from_der(w.cert) do
       id when id in [:denied, :expired, :unknown] ->
         close(w.rpc, "the client certificate may no longer report (#{id})", :unauthenticated)
 
-      _ ->
-        Process.send_after(self(), :recheck, recheck_ms())
-        loop(w)
+      id ->
+        if w.patient && not Identity.allows?(id, w.patient) do
+          close(
+            w.rpc,
+            "the client certificate may no longer report for the session's patient",
+            :unauthenticated
+          )
+        else
+          Process.send_after(self(), :recheck, recheck_ms())
+          loop(w)
+        end
     end
   end
 

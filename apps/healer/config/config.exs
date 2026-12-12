@@ -57,6 +57,14 @@ config :healer, :probe_link,
   hello_timeout_ms: 10_000,
   idle_timeout_ms: nil,
   max_pending_per_peer: 64,
+  # Streams a peer may open: a token bucket (a multi-patient probe opens one
+  # per patient at once). Past it a stream is refused before it is read.
+  stream_opens_per_second: 20,
+  stream_opens_burst: 1_000,
+  # A connection that sends nothing (not even a heartbeat) this long is
+  # closed, streams or not; the endpoint holds at most max_connections.
+  connection_idle_timeout_ms: 120_000,
+  max_connections: 4_096,
   # How often an open stream's client certificate is checked again (expired,
   # or on a deny list changed since it opened); it is closed if it fails.
   recheck_ms: 60_000,

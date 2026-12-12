@@ -57,8 +57,10 @@ defmodule Healer.ProbeLink.Session do
 
   require Logger
 
+  alias Healer.Copy
   alias Healer.Ingest.Throttle
   alias Healer.LogText
+  alias Healer.ProbeLink.Codec
   alias Healer.ProbeLink.Identity
   alias HealProtocol.Convert
   alias Heals.V1
@@ -170,14 +172,22 @@ defmodule Healer.ProbeLink.Session do
   # of more than a burst means this session keeps sending past the rate, and
   # it is closed. The Hello isn't counted: before it there is no sender, and
   # any other first message closes the stream anyway.
+  #
+  # On a real stream the codec took the token before decoding the message
+  # (Healer.ProbeLink.Codec.paced/0), and one past the rate was never decoded.
   defp pace(%{state: :awaiting_hello} = s), do: {:ok, s}
 
   defp pace(s) do
-    {rate, burst} = message_rate()
+    paced =
+      case Codec.paced() do
+        nil -> take_message(s.principal)
+        verdict -> verdict == :ok
+      end
 
-    if Throttle.take({:probe_messages, s.principal}, 1, rate, burst) == 1 do
+    if paced do
       {:ok, s}
     else
+      {rate, burst} = message_rate()
       now = System.monotonic_time(:millisecond)
       drained = if s.msg_at, do: max(s.msg_debt - (now - s.msg_at) * rate / 1000, 0), else: 0
       s = %{s | msg_debt: drained + 1, msg_at: now, messages_dropped: s.messages_dropped + 1}
@@ -191,6 +201,15 @@ defmodule Healer.ProbeLink.Session do
     if Integer.digits(n) |> tl() |> Enum.all?(&(&1 == 0)),
       do: warn(s, fn -> "over the message rate, #{n} messages dropped" end),
       else: s
+  end
+
+  @doc false
+  # Takes a token from the sender's message bucket (Healer.ProbeLink.Codec
+  # calls it before decoding).
+  @spec take_message(String.t()) :: boolean()
+  def take_message(principal) do
+    {rate, burst} = message_rate()
+    Throttle.take({:probe_messages, principal}, 1, rate, burst) == 1
   end
 
   defp message_rate do
@@ -256,7 +275,7 @@ defmodule Healer.ProbeLink.Session do
            ),
          principal = principal(s.identity, h.patient),
          {:ok, remedies} <- remedies(h.remedies),
-         remedies = Healer.Copy.deep(remedies),
+         remedies = Copy.deep(remedies),
          id = session_id(h.probe_nonce),
          :ok <- register(h, s, principal, remedies, id, bytes) do
       cfg = Application.fetch_env!(:healer, :triage)
@@ -376,21 +395,20 @@ defmodule Healer.ProbeLink.Session do
   defp bounded(h) do
     names = [h.patient, h.probe_kind, h.probe_version | h.queries]
 
-    counts_ok =
-      length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries and
-        length(h.vitals) <= @max_queries and length(h.__unknown_fields__) <= @max_queries
+    total =
+      if counts_ok?(h) do
+        sizes = Enum.map(h.remedies, &byte_size(V1.RemedyDescriptor.encode(&1)))
+        kept = Enum.sum(sizes) + Enum.sum(Enum.map(names, &byte_size/1))
 
-    sizes = if counts_ok, do: Enum.map(h.remedies, &byte_size(V1.RemedyDescriptor.encode(&1)))
-    total = if counts_ok, do: Enum.sum(sizes) + Enum.sum(Enum.map(names, &byte_size/1))
-    rest = if counts_ok, do: rest_bytes(h)
-
-    ok? =
-      counts_ok and byte_size(h.protocol_version) <= @max_version and
-        Enum.all?(names, &(byte_size(&1) <= @max_name)) and
-        Enum.all?(sizes, &(&1 <= @max_remedy_bytes)) and total + rest <= @max_hello_bytes
+        if byte_size(h.protocol_version) <= @max_version and
+             Enum.all?(names, &(byte_size(&1) <= @max_name)) and
+             Enum.all?(sizes, &(&1 <= @max_remedy_bytes)) and
+             kept + rest_bytes(h) <= @max_hello_bytes,
+           do: kept
+      end
 
     case check(
-           ok?,
+           total != nil,
            "hello_too_large",
            "a Hello may carry #{@max_remedies} remedies of #{@max_remedy_bytes} bytes, " <>
              "#{@max_queries} queries and vitals, names of #{@max_name} bytes, " <>
@@ -399,6 +417,11 @@ defmodule Healer.ProbeLink.Session do
       :ok -> {:ok, total}
       refusal -> refusal
     end
+  end
+
+  defp counts_ok?(h) do
+    length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries and
+      length(h.vitals) <= @max_queries and length(h.__unknown_fields__) <= @max_queries
   end
 
   # The bytes of a Hello the session doesn't keep: version, nonce, vitals
