@@ -139,8 +139,11 @@ inspection. In `assist` mode it waits for approval.
   before the create) heal-k8s lists the namespace's NetworkPolicies (at most
   500; more is refused) and refuses the isolation, naming them, if any of
   them selects the target's pods (for a deployment, its pod template's
-  labels) and has an allow rule. A policy that only denies is no obstacle.
-  Remove or narrow those policies first. heal-k8s can't see what lies
+  labels and those of its running pods, at most 500; more is refused) and
+  has an allow rule. Remove or narrow those policies first. A policy that
+  only denies is no obstacle, but a direction it closes stays closed: the
+  isolation then adds no allow rule there (no DNS, kept egress or params
+  rule), since that would add up with it and open what was closed. heal-k8s can't see what lies
   outside the NetworkPolicy API (a network plugin's own or cluster-wide
   policies, such as Calico's GlobalNetworkPolicy or Cilium's), nor a policy
   made after the isolation: either can open an isolated workload again.

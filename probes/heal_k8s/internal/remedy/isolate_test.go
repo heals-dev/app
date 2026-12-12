@@ -354,6 +354,11 @@ func TestIsolateApplyRechecksTheTarget(t *testing.T) {
 
 func TestIsolateAllowList(t *testing.T) {
 	ctx, cs := context.Background(), netCluster()
+	// Its default-deny closes ingress, which an isolation would keep closed
+	// (TestIsolateNeverOpensWhatAPolicyClosed).
+	if err := cs.NetworkingV1().NetworkPolicies("shop").Delete(ctx, "default-deny", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	keep, err := ParseKeepEgress("10.96.0.20/32:7443")
 	if err != nil {
 		t.Fatal(err)
@@ -606,5 +611,71 @@ func TestIsolateCleansUpAfterACreateWithNoAnswer(t *testing.T) {
 	}
 	if _, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err != nil {
 		t.Fatalf("a later isolation is blocked: %v", err)
+	}
+}
+
+// A direction that a deny-only policy already closes stays closed: the
+// isolation adds no DNS, kept egress or params allow rule there, which
+// would add up with that policy and open it.
+func TestIsolateNeverOpensWhatAPolicyClosed(t *testing.T) {
+	ctx := context.Background()
+	keep, err := ParseKeepEgress("10.96.0.20/32:7443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, workload := range []string{"deployment/checkout", "pod/checkout-7d9f-abcde"} {
+		cs := netCluster() // its default-deny closes ingress for every pod
+		denyEgress := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-egress", Namespace: "shop"},
+			Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}}}
+		if _, err := cs.NetworkingV1().NetworkPolicies("shop").Create(ctx, denyEgress, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		r := isolator(cs, testPatients, keep...)
+		target, err := r.Validate(ctx, "checkout", map[string]any{
+			"workload":      workload,
+			"allow_ingress": []any{map[string]any{"namespace": "monitoring"}},
+			"allow_egress":  []any{map[string]any{"cidr": "10.1.0.0/16"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Apply(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+		spec := ours(t, cs).Spec
+		if len(spec.Ingress) != 0 || len(spec.Egress) != 0 || len(spec.PolicyTypes) != 2 {
+			t.Errorf("%s: the isolation opened a closed direction: %+v", workload, spec)
+		}
+	}
+}
+
+// For a deployment, other policies are matched against its running pods'
+// labels too, not only its template's: a pod isolated earlier keeps its own
+// policy's openings, and a later deployment isolation must not report the
+// pod as cut off.
+func TestIsolateDeploymentSeesPoliciesThatSelectOnlyItsPods(t *testing.T) {
+	ctx, cs := context.Background(), netCluster()
+	r := isolator(cs, testPatients)
+	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "pod/checkout-7d9f-abcde"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Apply(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	podPolicy := ours(t, cs).Name
+
+	_, err = r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout", "dns": false})
+	if err == nil || !strings.Contains(err.Error(), podPolicy) {
+		t.Fatalf("want a refusal naming the pod's policy %s, got %v", podPolicy, err)
+	}
+
+	// Too many pods to tell: refused.
+	cs = netCluster()
+	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.PodList{ListMeta: metav1.ListMeta{Continue: "more"}}, nil
+	})
+	if _, err := isolator(cs, testPatients).Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil || !strings.Contains(err.Error(), "can't be told") {
+		t.Fatalf("a truncated pod list must be refused, got %v", err)
 	}
 }

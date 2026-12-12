@@ -58,13 +58,14 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, list, update]
-  # isolate_workload: the pod it isolates on its own gets a label, and the
-  # policy it makes is listed (to refuse a second isolation), read and deleted
-  # again on rollback. Never update or patch: a policy heals didn't make is
-  # never changed.
+  # isolate_workload: the pod it isolates on its own gets a label, a
+  # deployment's pods are listed (to check other policies against their own
+  # labels), and the policy it makes is listed (to refuse a second
+  # isolation), read and deleted again on rollback. Never update or patch: a
+  # policy heals didn't make is never changed.
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, patch]
+    verbs: [get, list, patch]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [list, get, create, delete]
