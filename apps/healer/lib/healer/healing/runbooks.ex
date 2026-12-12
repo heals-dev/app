@@ -19,6 +19,17 @@ defmodule Healer.Healing.Runbooks do
   Params may use `{{patient}}`, `{{kind}}`, `{{source}}` and `{{subject}}`
   from the incident. The first runbook that matches wins.
 
+  ## Namespaces
+
+  A symptom from a multi-namespace patient (heal-k8s) carries its namespace
+  in its data (`"namespace"`), not in the incident's identity. A runbook
+  sees the namespace of the newest signal of the incident from one of its
+  senders: `namespace: "<ns>"` matches only that namespace, params may use
+  `{{namespace}}`, and a runbook whose step names a fixed `"namespace"`
+  param matches only an incident from that namespace (or one whose signals
+  carry none), so a crash in one namespace never starts a remedy on the
+  same-named workload in another.
+
   ## Who carries it, and who may trigger it
 
   A remedy name is only what a probe declares in its Hello, so a runbook
@@ -103,9 +114,12 @@ defmodule Healer.Healing.Runbooks do
   `state` (`assist` or `auto`), which `Healer.Healing.Policy.tighten/2` reads.
   """
 
+  import Ecto.Query
+
   alias Healer.Healing.Health
-  alias Healer.Incidents.Incident
+  alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Learning.Library
+  alias Healer.Repo
 
   @type step :: %{remedy: String.t(), params: map()}
   @type principals :: :patient | :probe | :ingest | String.t()
@@ -152,16 +166,61 @@ defmodule Healer.Healing.Runbooks do
   """
   @spec plan_of(map(), Incident.t()) :: {principals(), [step()]}
   def plan_of(rb, %Incident{} = incident) do
+    ns = if rb[:exact], do: nil, else: namespace_of(rb, incident)
+
     steps =
       Enum.map(rb.steps, fn st ->
         %{
           remedy: st.remedy,
-          params: if(rb[:exact], do: st.params, else: fill(st.params, incident))
+          params: if(rb[:exact], do: st.params, else: fill(st.params, incident, ns))
         }
       end)
 
     {executor(rb), steps}
   end
+
+  # The namespace the runbook acts in must be the one its senders' newest
+  # signal came from: `namespace:`, and any fixed "namespace" param.
+  defp namespace?(rb, i) do
+    case namespace_of(rb, i) do
+      nil ->
+        rb[:namespace] == nil
+
+      ns ->
+        rb[:namespace] in [nil, ns] and
+          Enum.all?(rb.steps, fn st ->
+            case params(st)["namespace"] do
+              fixed when is_binary(fixed) -> String.contains?(fixed, "{{") or fixed == ns
+              _ -> true
+            end
+          end)
+    end
+  end
+
+  defp params(st), do: Map.new(st[:params] || %{}, fn {k, v} -> {to_string(k), v} end)
+
+  # The "namespace" in the data of the incident's newest signal from one of
+  # the runbook's senders (looking at the newest few), or nil.
+  defp namespace_of(rb, %Incident{id: id, patient: patient}) when is_binary(id) do
+    who = senders(rb)
+
+    Repo.all(
+      from e in SignalEvent,
+        where: e.incident_id == ^id,
+        order_by: [desc: e.received_at],
+        limit: 20,
+        select: {e.sender, fragment("?->>'namespace'", e.data)}
+    )
+    |> Enum.find_value(fn {sender, ns} ->
+      if Enum.any?(who, &allows?(&1, sender, patient)), do: ns || :none
+    end)
+    |> case do
+      :none -> nil
+      ns -> ns
+    end
+  end
+
+  defp namespace_of(_rb, _incident), do: nil
 
   @doc """
   Every runbook that may match: the config runbooks, in order, then the
@@ -181,7 +240,7 @@ defmodule Healer.Healing.Runbooks do
         trigger?(rb, i) and
           Enum.any?(senders, fn sender ->
             Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
-          end)
+          end) and namespace?(rb, i)
 
       rule ->
         contract_trigger?(rb, rule, i) and Health.contract_sender() in senders and
@@ -273,15 +332,22 @@ defmodule Healer.Healing.Runbooks do
 
   def load_executor(who), do: who
 
-  defp fill(%{} = params, i), do: Map.new(params, fn {k, v} -> {to_string(k), fill(v, i)} end)
+  defp fill(%{} = params, i, ns),
+    do: Map.new(params, fn {k, v} -> {to_string(k), fill(v, i, ns)} end)
 
-  defp fill(v, i) when is_binary(v) do
+  defp fill(v, i, ns) when is_binary(v) do
     Enum.reduce(
-      [patient: i.patient, kind: i.kind, source: i.source, subject: i.subject || ""],
+      [
+        patient: i.patient,
+        kind: i.kind,
+        source: i.source,
+        subject: i.subject || "",
+        namespace: ns || ""
+      ],
       v,
       fn {k, val}, acc -> String.replace(acc, "{{#{k}}}", val) end
     )
   end
 
-  defp fill(v, _i), do: v
+  defp fill(v, _i, _ns), do: v
 end

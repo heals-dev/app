@@ -144,6 +144,44 @@ defmodule Healer.Healing.UnitsTest do
              }
     end
 
+    test "a symptom's namespace: matched, filled in, and never crossed", %{patient: p} do
+      crash = fn ns ->
+        s = signal(p, %{source: "deployment/api", data: %{"namespace" => ns}})
+        {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+        Healer.Incidents.get(id)
+      end
+
+      rb = fn extra ->
+        Map.merge(
+          %{
+            name: "rollback",
+            patient: p,
+            kind: "crash",
+            executor: "probe:k8s",
+            steps: [%{remedy: "rollback_rollout", params: %{"workload" => "{{source}}"}}]
+          },
+          extra
+        )
+      end
+
+      i = crash.("shop-a")
+      fixed_b = %{steps: [%{remedy: "rollback_rollout", params: %{"namespace" => "shop-b"}}]}
+
+      # A step fixed on another namespace, or a runbook for another, doesn't match.
+      assert :none = Runbooks.match(i, ["probe:k8s"], [rb.(fixed_b)])
+      assert :none = Runbooks.match(i, ["probe:k8s"], [rb.(%{namespace: "shop-b"})])
+      assert {:ok, _} = Runbooks.match(i, ["probe:k8s"], [rb.(%{namespace: "shop-a"})])
+
+      templ = %{steps: [%{remedy: "rollback_rollout", params: %{"namespace" => "{{namespace}}"}}]}
+
+      assert {:ok, %{steps: [%{params: %{"namespace" => "shop-a"}}]}} =
+               Runbooks.match(i, ["probe:k8s"], [rb.(templ)])
+
+      # The newest signal of the incident decides: now it comes from shop-b.
+      _ = crash.("shop-b")
+      assert {:ok, _} = Runbooks.match(i, ["probe:k8s"], [rb.(fixed_b)])
+    end
+
     test "kind, source and subject must match" do
       rbs = [%{name: "x", patient: :any, kind: "crash", source: "a", steps: []}]
       assert :none = Runbooks.match(incident(%{}), ["patient:pz"], rbs)
