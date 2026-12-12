@@ -162,15 +162,20 @@ defmodule Healer.Approvals.OIDC do
   its own identity's, which a forged token can't (`verify/1` then decides
   whom it maps to).
   """
-  @spec proven_subject(term()) :: {:ok, String.t()} | :error
-  def proven_subject(bearer) when is_binary(bearer) do
+  #
+  # `signed: true`: the caller already proved this very token's signature
+  # (the approvals API keeps the hashes of tokens it proved): only its
+  # claims are checked again, so it can't outlive its times.
+  @spec proven_subject(term(), keyword()) :: {:ok, String.t()} | :error
+  def proven_subject(bearer, opts \\ [])
+
+  def proven_subject(bearer, opts) when is_binary(bearer) do
     with true <- __MODULE__ in identities(),
          {:ok, d} <- decode(bearer),
          {:ok, p} <- provider(d.claims["iss"]),
          {:ok, kind} <- kind(d.header, p),
          :ok <- alg_allowed(d.header["alg"], p),
-         {:ok, jwk} <- Keys.cached_key(p, d.header["kid"], d.header["alg"]),
-         true <- JWT.verify(d, jwk),
+         true <- opts[:signed] == true or signed?(d, p),
          :ok <- validate(d.claims, p, kind, System.os_time(:second)) do
       {:ok, p.issuer <> "|" <> d.claims["sub"]}
     else
@@ -178,7 +183,58 @@ defmodule Healer.Approvals.OIDC do
     end
   end
 
-  def proven_subject(_bearer), do: :error
+  def proven_subject(_bearer, _opts), do: :error
+
+  defp signed?(d, p) do
+    case cached_key(p, d.header["kid"], d.header["alg"]) do
+      {:ok, jwk} -> JWT.verify(d, jwk)
+      :error -> false
+    end
+  end
+
+  @doc """
+  The identity a JWT bearer claims (`"<issuer>|<sub>"`, as
+  `proven_subject/2` would prove it), read without checking anything but
+  its form and its issuer: `{:ok, key}` or `:error`. Only to pick the
+  bucket an unproven token's signature check is charged to.
+  """
+  @spec claimed_subject(term()) :: {:ok, String.t()} | :error
+  def claimed_subject(bearer) when is_binary(bearer) do
+    with true <- __MODULE__ in identities(),
+         {:ok, d} <- decode(bearer),
+         {:ok, p} <- provider(d.claims["iss"]),
+         sub when is_binary(sub) <- d.claims["sub"],
+         true <- subject?(sub) do
+      {:ok, p.issuer <> "|" <> sub}
+    else
+      _ -> :error
+    end
+  end
+
+  def claimed_subject(_bearer), do: :error
+
+  # A key already held; when there is none, the issuer's keys are read in
+  # the background (`Keys.warm/1`, at most once per jwks_min_refresh_ms).
+  defp cached_key(p, kid, alg) do
+    with :error <- Keys.cached_key(p, kid, alg) do
+      Keys.warm(p)
+      :error
+    end
+  end
+
+  @doc """
+  Reads every configured issuer's keys in the background, when OIDC is on
+  (at start, so approvers past their address's limit can be proven).
+  """
+  @spec warm_keys() :: :ok
+  def warm_keys do
+    with true <- __MODULE__ in identities(),
+         {:ok, list} <- providers() do
+      Enum.each(list, &Keys.warm/1)
+    end
+
+    :ok
+  end
 
   defp identities, do: Application.get_env(:healer, :approvals, [])[:identities] || []
 

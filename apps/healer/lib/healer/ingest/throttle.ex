@@ -9,11 +9,13 @@ defmodule Healer.Ingest.Throttle do
 
   It also holds the senders' token buckets (`take/5`): HTTP ingest's, and the
   probe link's signal rate, which every session of a sender shares. Buckets
-  come in two classes, each in its own bounded table (#{10_000} keys):
+  come in three classes, each in its own bounded table (#{10_000} keys):
   `:principal` for keys only an authenticated sender makes (its principal,
-  its credential), and `:open` for keys anyone can make before
-  authenticating (a remote address). Keys an unauthenticated client makes
-  therefore never push out a sender's bucket. When a table is full, a new
+  its credential), `:open` for keys anyone can make before authenticating
+  (a remote address), and `:approvals` for the approvals API's keys of
+  proven approvers and webhooks, so neither an unauthenticated client nor
+  a sender inventing names (patients, say) ever pushes out an approver's
+  bucket. When a table is full, a new
   key first evicts the buckets that have refilled (forgetting them loses
   nothing), then the least recently used ones, a tenth of the table at a
   time; it is never cleared, so filling it never resets every bucket.
@@ -30,11 +32,15 @@ defmodule Healer.Ingest.Throttle do
   @table __MODULE__
   @buckets Module.concat(__MODULE__, Buckets)
   @open_buckets Module.concat(__MODULE__, OpenBuckets)
+  @approvals_buckets Module.concat(__MODULE__, ApprovalsBuckets)
   @dropped Module.concat(__MODULE__, Dropped)
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
   @key_bytes 255
+  @classes [:principal, :open, :approvals]
+
+  @type class :: :principal | :open | :approvals
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
@@ -76,21 +82,37 @@ defmodule Healer.Ingest.Throttle do
   Takes up to `n` from the token bucket `key` (refilled at `rate` a second,
   holding at most `burst`), and returns how many it got. Serialised through
   this process, so concurrent requests can't overdraw a bucket. `class` is
-  `:principal` (the default: a key only an authenticated sender makes) or
-  `:open` (a key anyone can make, such as a remote address); each class has
-  its own bounded table (see the module doc).
+  `:principal` (the default: a key only an authenticated sender makes),
+  `:open` (a key anyone can make, such as a remote address) or `:approvals`
+  (the approvals API's proven approvers and webhooks); each class has its
+  own bounded table (see the module doc).
   """
-  @spec take(term(), non_neg_integer(), number(), pos_integer(), :principal | :open) ::
-          non_neg_integer()
-  def take(key, n, rate, burst, class \\ :principal) when class in [:principal, :open],
+  @spec take(term(), non_neg_integer(), number(), pos_integer(), class()) :: non_neg_integer()
+  def take(key, n, rate, burst, class \\ :principal) when class in @classes,
     do: GenServer.call(__MODULE__, {:take, table(class), key(key), n, rate, burst})
+
+  @doc """
+  Whether `take/5` would get at least one from the bucket `key` of `class`
+  now, read without a call and without taking anything.
+  """
+  @spec room?(term(), number(), pos_integer(), class()) :: boolean()
+  def room?(key, rate, burst, class \\ :principal) when class in @classes do
+    key = key(key)
+
+    case :ets.lookup(table(class), key) do
+      [{^key, level, at, _rate, _burst}] -> min(burst, level + (now() - at) * rate / 1000) >= 1
+      [] -> true
+    end
+  rescue
+    ArgumentError -> true
+  end
 
   @doc """
   Whether the bucket `key` of `class` is held now (`take/5` made it and it
   was not evicted since), read without a call.
   """
-  @spec known?(term(), :principal | :open) :: boolean()
-  def known?(key, class \\ :principal) when class in [:principal, :open],
+  @spec known?(term(), class()) :: boolean()
+  def known?(key, class \\ :principal) when class in @classes,
     do: :ets.member(table(class), key)
 
   @doc """
@@ -137,6 +159,7 @@ defmodule Healer.Ingest.Throttle do
 
   defp table(:principal), do: @buckets
   defp table(:open), do: @open_buckets
+  defp table(:approvals), do: @approvals_buckets
 
   @doc false
   def reset, do: GenServer.call(__MODULE__, :reset)
@@ -146,6 +169,7 @@ defmodule Healer.Ingest.Throttle do
     :ets.delete_all_objects(@table)
     :ets.delete_all_objects(@buckets)
     :ets.delete_all_objects(@open_buckets)
+    :ets.delete_all_objects(@approvals_buckets)
     :ets.delete_all_objects(@dropped)
     {:reply, true, state}
   end
@@ -218,6 +242,7 @@ defmodule Healer.Ingest.Throttle do
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
     :ets.new(@buckets, [:named_table, :protected, :set])
     :ets.new(@open_buckets, [:named_table, :protected, :set])
+    :ets.new(@approvals_buckets, [:named_table, :protected, :set])
     :ets.new(@dropped, [:named_table, :protected, :set])
     {:ok, nil}
   end

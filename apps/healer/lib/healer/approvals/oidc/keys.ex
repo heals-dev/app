@@ -119,6 +119,15 @@ defmodule Healer.Approvals.OIDC.Keys do
     end
   end
 
+  @doc """
+  Reads the issuer's keys again in the background, unless they were tried
+  within `jwks_min_refresh_ms`: at start, and when a token past its
+  address's limit finds no key held for it (`cached_key/3`), so the next
+  one can be proven.
+  """
+  @spec warm(map()) :: :ok
+  def warm(%{issuer: _} = provider), do: GenServer.cast(__MODULE__, {:warm, provider})
+
   @doc false
   # Tests: forget every key and every fetch.
   def reset, do: GenServer.call(__MODULE__, :reset)
@@ -135,23 +144,35 @@ defmodule Healer.Approvals.OIDC.Keys do
     {:reply, :ok, %{s | tries: %{}}}
   end
 
-  def handle_call({:refresh, %{issuer: issuer} = p}, from, s) do
+  def handle_call({:refresh, p}, from, s) do
+    case refresh(s, p, [from]) do
+      {:fetching, s} -> {:noreply, s}
+      {:too_soon, s} -> {:reply, held(p.issuer, now(), :refresh_too_soon), s}
+    end
+  end
+
+  @impl true
+  def handle_cast({:warm, p}, s), do: {:noreply, s |> refresh(p, []) |> elem(1)}
+
+  # A fetch of the issuer's keys for `waiting` callers: joined if one runs,
+  # refused within jwks_min_refresh_ms of the last try, else started.
+  defp refresh(s, %{issuer: issuer} = p, waiting) do
     now = now()
     last = s.tries[issuer]
 
     cond do
       Map.has_key?(s.fetching, issuer) ->
-        {:noreply, update_in(s.fetching[issuer].waiting, &[from | &1])}
+        {:fetching, update_in(s.fetching[issuer].waiting, &(waiting ++ &1))}
 
       last && now - last < cfg(:jwks_min_refresh_ms) ->
-        {:reply, held(issuer, now, :refresh_too_soon), s}
+        {:too_soon, s}
 
       true ->
         {pid, ref} = spawn_monitor(fn -> exit({:fetched, safe_fetch(p)}) end)
         timer = Process.send_after(self(), {:deadline, ref}, deadline_ms())
-        fetch = %{pid: pid, ref: ref, timer: timer, started: now, waiting: [from]}
+        fetch = %{pid: pid, ref: ref, timer: timer, started: now, waiting: waiting}
 
-        {:noreply,
+        {:fetching,
          %{s | tries: Map.put(s.tries, issuer, now), fetching: Map.put(s.fetching, issuer, fetch)}}
     end
   end

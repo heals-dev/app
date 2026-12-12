@@ -73,20 +73,20 @@ defmodule Healer.Approvals.LegacyRepairTest do
       |> DateTime.from_naive!("Etc/UTC")
       |> DateTime.add(-3_600_000_000, :microsecond)
 
-    decision = fn approver, channel, at ->
+    decision = fn approver, channel, at, credential ->
       Repo.insert!(%Decision{
         request_id: r.id,
         approver_id: approver,
         decision: "approve",
         channel: channel,
         relayed: false,
+        credential: credential,
         at: at
       })
     end
 
-    decision.("alice", "api", before)
-    decision.("bob", "iex", before)
-    assert %{"remaining" => 0} = Approvals.present(r)
+    decision.("alice", "api", before, nil)
+    decision.("bob", "iex", before, nil)
 
     migrate(m)
 
@@ -95,9 +95,34 @@ defmodule Healer.Approvals.LegacyRepairTest do
     assert %Decision{credential: "legacy"} = Repo.get_by!(Decision, approver_id: "alice")
     assert %Decision{credential: nil} = Repo.get_by!(Decision, approver_id: "bob")
 
-    # One given since (OIDC by email has no credential) is kept.
-    decision.("carol", "api", DateTime.utc_now())
+    # One given since by OIDC email (no credential row: "email") is kept.
+    decision.("carol", "api", DateTime.utc_now(), "email")
     migrate(m)
     assert %{"remaining" => 0} = Approvals.present(Repo.get!(Request, r.id))
+  end
+
+  test "an API approval with no credential, recorded by an older healer after the migration, doesn't count",
+       %{migration: m, patient: p} do
+    for a <- ~w(alice bob), do: approver!(a)
+    {_t, r} = waiting(p, TestRemedies.Purge)
+
+    # The older process, still serving while the migrations ran, leaves the
+    # new column NULL: the repair doesn't see it (after its time).
+    for {a, channel} <- [{"alice", "api"}, {"bob", "iex"}] do
+      Repo.insert!(%Decision{
+        request_id: r.id,
+        approver_id: a,
+        decision: "approve",
+        channel: channel,
+        relayed: false,
+        at: DateTime.utc_now()
+      })
+    end
+
+    migrate(m)
+    assert %Decision{credential: nil} = Repo.get_by!(Decision, approver_id: "alice")
+
+    # Only bob's (the shell has no credential by design) counts.
+    assert %{"remaining" => 1} = Approvals.present(Repo.get!(Request, r.id))
   end
 end

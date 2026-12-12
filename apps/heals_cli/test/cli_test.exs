@@ -162,6 +162,20 @@ defmodule Heals.CLITest do
 
     assert {:ok, json} = run(["approvals", "--json"], answers)
     assert %{"approvals" => [_]} = JSON.decode!(json)
+
+    # A list the healer cut says so.
+    cut = %{
+      {:get, "/v1/approvals"} =>
+        {200, %{"approvals" => [@request], "total" => 250, "truncated" => true}},
+      {:get, "/v1/approvals?patient=x"} =>
+        {200, %{"approvals" => [], "total" => 3, "truncated" => true}}
+    }
+
+    assert {:ok, text} = run(["approvals"], cut)
+    assert text =~ "(1 of 250 pending requests shown; use --patient <name> to see the others)"
+    assert {:ok, text} = run(["approvals", "--patient", "x"], cut)
+    assert text =~ "0 of 3 pending requests shown"
+    refute elem(run(["approvals"], answers), 1) =~ "shown"
   end
 
   test "show prints the request in full" do

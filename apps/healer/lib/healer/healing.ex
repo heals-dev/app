@@ -795,15 +795,19 @@ defmodule Healer.Healing do
   defp current(plan), do: {:ok, plan}
 
   # The sender a runbook's proposal is charged to: one the runbook allows
-  # whose signals are in the incident, as for its approval request
-  # (Healer.Approvals).
+  # whose signals are in the incident and that still has room for a
+  # proposal, as for its approval request (Healer.Approvals.charged/3).
   defp charged(incident, plan) do
+    counts = proposal_counts(incident.patient, plan.executor)
+    max = Map.get(cfg(:limits), :proposals_per_patient, 20)
+
     Healer.Approvals.charged(
       %Treatment{
         patient: incident.patient,
         senders: Enum.map(plan.senders, &Runbooks.dump_executor/1)
       },
-      incident
+      incident,
+      &Healer.FairShare.admit?(counts, max, &1)
     )
   end
 
@@ -816,23 +820,8 @@ defmodule Healer.Healing do
   # sender's flood of distinct incidents can't use up the room of another
   # sender's runbooks for the same executor (up to twice the cap in all).
   defp over_proposals?(patient, executor, principal) do
-    limits = cfg(:limits)
-    max = Map.get(limits, :proposals_per_patient, 20)
-    since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
-    executor = Runbooks.dump_executor(executor)
-
-    counts =
-      Repo.all(
-        from t in Treatment,
-          where:
-            t.patient == ^patient and fragment("coalesce(?, 'patient')", t.executor) == ^executor and
-              t.inserted_at > ^since,
-          group_by: t.principal,
-          select: {t.principal, count()}
-      )
-      |> Map.new()
-
-    over? = not Healer.FairShare.admit?(counts, max, principal)
+    max = Map.get(cfg(:limits), :proposals_per_patient, 20)
+    over? = not Healer.FairShare.admit?(proposal_counts(patient, executor), max, principal)
 
     if over?,
       do:
@@ -841,6 +830,23 @@ defmodule Healer.Healing do
         end)
 
     over?
+  end
+
+  # Proposals for the patient by the executor in the budget window, per
+  # sender charged.
+  defp proposal_counts(patient, executor) do
+    since = DateTime.add(DateTime.utc_now(), -cfg(:limits).window_ms, :millisecond)
+    executor = Runbooks.dump_executor(executor)
+
+    Repo.all(
+      from t in Treatment,
+        where:
+          t.patient == ^patient and fragment("coalesce(?, 'patient')", t.executor) == ^executor and
+            t.inserted_at > ^since,
+        group_by: t.principal,
+        select: {t.principal, count()}
+    )
+    |> Map.new()
   end
 
   # The gate's verdict for a treatment whose runbook trusts `senders` (and its

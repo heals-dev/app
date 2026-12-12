@@ -41,7 +41,7 @@ defmodule Healer.Approvals.Approvers do
   the provider issues within `skew_s` of a revocation never works; sign
   in again after that); and an approval given at or before it, or with a credential
   revoked since (a personal token replaced by `issue_token/2`), no longer
-  counts (`approval_holds?/3`).
+  counts (`approval_holds?/4`).
 
   ## Identity methods
 
@@ -58,7 +58,7 @@ defmodule Healer.Approvals.Approvers do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approver, Credential, OIDC}
+  alias Healer.Approvals.{ActiveTokens, Approver, Credential, OIDC, Webhook}
   alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
@@ -128,6 +128,17 @@ defmodule Healer.Approvals.Approvers do
 
   def current(id, %{method: "token"} = auth, extra), do: current_with_credential(id, auth, extra)
 
+  # A webhook relay: also signed after the approver's last revocation.
+  def current(id, %{method: "webhook_signature"} = auth, extra) do
+    case unrevoked(id) do
+      %Approver{not_before: nb} = a ->
+        if relayed_after?(nb, auth[:issued_at]), do: with_roles(a, extra)
+
+      nil ->
+        nil
+    end
+  end
+
   def current(id, _auth, extra), do: id |> unrevoked() |> with_roles(extra)
 
   defp current_with_credential(id, %{method: method, credential: cred} = auth, extra)
@@ -186,19 +197,43 @@ defmodule Healer.Approvals.Approvers do
   def issued_after?(_nb, _iat), do: false
 
   @doc """
-  Whether an approval `approver` gave at `at` with `credential` (nil: none
-  of its own, such as the shell, a webhook relay or OIDC by email) still
-  counts: given after the approver's last revocation (`not_before`), and
-  its credential, if any, still active and not revoked since.
+  Like `issued_after?/2`, for a webhook callback signed at `signed_at`
+  (unix seconds, the webhook's clock): newer than `not_before` by more
+  than the callback skew (`callback_skew_s`), as a callback is let in that
+  far from the healer's clock.
   """
-  @spec approval_holds?(Approver.t(), String.t() | nil, DateTime.t()) :: boolean()
-  def approval_holds?(%Approver{} = a, credential, %DateTime{} = at) do
-    after?(at, a.not_before) and credential_holds?(a.id, credential, at)
+  @spec relayed_after?(DateTime.t() | nil, term()) :: boolean()
+  def relayed_after?(nil, _signed_at), do: true
+
+  def relayed_after?(%DateTime{} = nb, signed_at) when is_integer(signed_at),
+    do:
+      DateTime.compare(
+        DateTime.add(nb, Webhook.skew(), :second),
+        DateTime.from_unix!(signed_at)
+      ) == :lt
+
+  def relayed_after?(_nb, _signed_at), do: false
+
+  @doc """
+  Whether an approval `approver` gave at `at` with `credential` through
+  `channel` still counts: given after the approver's last revocation
+  (`not_before`), and its credential, if any, still active and not revoked
+  since. No credential of its own (nil) is how the shell and webhook
+  relays sign in; an answer through the API always records one (a token's,
+  a linked OIDC subject's, or `"email"` for OIDC by email), so one through
+  the API with none was recorded by an older healer and no longer counts.
+  """
+  @spec approval_holds?(Approver.t(), String.t() | nil, DateTime.t(), String.t() | nil) ::
+          boolean()
+  def approval_holds?(%Approver{} = a, credential, %DateTime{} = at, channel \\ nil) do
+    after?(at, a.not_before) and credential_holds?(a.id, credential, at, channel)
   end
 
-  defp credential_holds?(_id, nil, _at), do: true
+  defp credential_holds?(_id, nil, _at, "api"), do: false
+  defp credential_holds?(_id, nil, _at, _channel), do: true
+  defp credential_holds?(_id, "email", _at, "api"), do: true
 
-  defp credential_holds?(id, cred, at) do
+  defp credential_holds?(id, cred, at, _channel) do
     case Repo.get(Credential, cred) do
       %Credential{approver_id: ^id, revoked_at: nil, not_before: nb} -> after?(at, nb)
       _ -> false
@@ -319,7 +354,7 @@ defmodule Healer.Approvals.Approvers do
       now = DateTime.utc_now()
       a |> Ecto.Changeset.change(disabled_at: now, not_before: now) |> Repo.update!()
       revoke_all(id, now)
-      :ok
+      ActiveTokens.changed()
     end
   end
 
@@ -352,6 +387,7 @@ defmodule Healer.Approvals.Approvers do
         })
       end)
 
+      ActiveTokens.changed()
       {:ok, "heals_#{cred}_#{secret}"}
     end
   end
@@ -478,7 +514,8 @@ defmodule Healer.Approvals.Approvers do
   @spec revoke(String.t(), keyword()) :: :ok | {:error, atom()}
   def revoke(id, opts) do
     with :ok <- check_id(id),
-         {:ok, by} <- by(opts[:by]) do
+         {:ok, by} <- by(opts[:by]),
+         %Approver{} <- Repo.get(Approver, id) || {:error, :not_found} do
       {:ok, _} = IntentLog.append(nil, "approver_tokens_revoked", %{approver: id, by: by})
       now = DateTime.utc_now()
 
@@ -490,7 +527,7 @@ defmodule Healer.Approvals.Approvers do
         revoke_all(id, now)
       end)
 
-      :ok
+      ActiveTokens.changed()
     end
   end
 

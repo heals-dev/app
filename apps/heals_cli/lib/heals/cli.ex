@@ -209,14 +209,21 @@ defmodule Heals.CLI do
 
   # --- Commands -------------------------------------------------------------
 
+  # The healer lists at most 200 pending requests, taken in turn from each
+  # patient: say when it left some out.
+  defp left_out(%{"truncated" => true, "total" => total}, shown) when is_integer(total),
+    do: "\n(#{shown} of #{total} pending requests shown; use --patient <name> to see the others)"
+
+  defp left_out(_body, _shown), do: ""
+
   defp command(["approvals"], opts, ctx) do
     query = if p = opts[:patient], do: "?patient=" <> URI.encode_www_form(p), else: ""
 
     with {:ok, %{"approvals" => list} = body} <- call(ctx, :get, "/v1/approvals" <> query) do
       cond do
         ctx.json -> {:ok, encode(body)}
-        list == [] -> {:ok, "No pending approval requests."}
-        true -> {:ok, Enum.map_join(list, "\n", &line/1)}
+        list == [] -> {:ok, "No pending approval requests." <> left_out(body, 0)}
+        true -> {:ok, Enum.map_join(list, "\n", &line/1) <> left_out(body, length(list))}
       end
     end
   end
