@@ -7,6 +7,7 @@ defmodule Healer.Application do
       ├── Healer.SessionRegistry      connected probes, by patient (duplicate keys: replicas)
       ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
       ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
+      ├── Healer.ConnectionRegistry   open probe link TLS connections, by client certificate
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
@@ -51,6 +52,7 @@ defmodule Healer.Application do
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :duplicate, name: Healer.PendingProbeRegistry},
         {Registry, keys: :duplicate, name: Healer.DecodeRegistry},
+        {Registry, keys: :duplicate, name: Healer.ConnectionRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
@@ -160,7 +162,7 @@ defmodule Healer.Application do
 
     connection = [
       idle_timeout: Keyword.get(cfg, :connection_idle_timeout_ms, 120_000),
-      max_connections: Keyword.get(cfg, :max_connections, 4_096)
+      max_connections: Keyword.get(cfg, :max_connections, 16_384)
     ]
 
     {GRPC.Server.Supervisor,

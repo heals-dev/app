@@ -352,7 +352,7 @@ defmodule Healer.ProbeLinkTest do
     assert closed?(sock, 3_000)
 
     {GRPC.Server.Supervisor, opts} = App.probe_link_server(port, [])
-    assert opts[:adapter_opts][:max_connections] == 4_096
+    assert opts[:adapter_opts][:max_connections] == 16_384
   end
 
   defp closed?(sock, timeout) do

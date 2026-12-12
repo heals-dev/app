@@ -62,9 +62,12 @@ config :healer, :probe_link,
   stream_opens_per_second: 20,
   stream_opens_burst: 1_000,
   # A connection that sends nothing (not even a heartbeat) this long is
-  # closed, streams or not; the endpoint holds at most max_connections.
+  # closed, streams or not; the endpoint holds at most max_connections, and
+  # one client certificate at most max_connections_per_peer (TLS only; a
+  # multi-patient probe opens one per patient).
   connection_idle_timeout_ms: 120_000,
-  max_connections: 4_096,
+  max_connections: 16_384,
+  max_connections_per_peer: 1_100,
   # How often an open stream's client certificate is checked again (expired,
   # or on a deny list changed since it opened); it is closed if it fails.
   recheck_ms: 60_000,

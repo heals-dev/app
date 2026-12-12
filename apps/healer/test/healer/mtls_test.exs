@@ -352,6 +352,53 @@ defmodule Healer.MTLSTest do
       refute connected?(p)
     end
 
+    test "a certificate holds at most max_connections_per_peer connections", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(max_connections_per_peer: 2)
+      start_tls_healer(pki)
+      client = TestPKI.client(pki, "many", "spiffe://heals.dev/patient/#{p}")
+      other = TestPKI.client(pki, "other", "spiffe://heals.dev/patient/#{p}-other")
+
+      ssl = fn c ->
+        [
+          certfile: c[:certfile],
+          keyfile: c[:keyfile],
+          cacertfile: c[:cacertfile],
+          verify: :verify_peer,
+          active: false
+        ] ++
+          HealProtocol.TLS.probe_ssl_opts() ++
+          HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
+      end
+
+      # TLS 1.3: the server refuses the client's certificate after the
+      # client has finished, so a refused connection shows on its first read.
+      open = fn c ->
+        case :ssl.connect(~c"localhost", @port, ssl.(c), 5_000) do
+          {:ok, sock} ->
+            case :ssl.recv(sock, 0, 500) do
+              {:error, :timeout} -> {:open, sock}
+              _ -> :refused
+            end
+
+          {:error, _} ->
+            :refused
+        end
+      end
+
+      assert {:open, a} = open.(client)
+      assert {:open, _b} = open.(client)
+      assert :refused = open.(client)
+      # Another certificate has its own share.
+      assert {:open, _c} = open.(other)
+
+      # A closed connection gives its place back.
+      :ssl.close(a)
+      eventually(fn -> match?({:open, _}, open.(client)) end)
+    end
+
     test "a multi-patient probe's session is closed when its patient is taken away", %{
       pki: pki,
       patient: p

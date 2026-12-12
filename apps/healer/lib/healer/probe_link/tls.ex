@@ -15,6 +15,8 @@ defmodule Healer.ProbeLink.TLS do
   treatments (`acting?/1`) unless `insecure_loopback_act: true` too.
   """
 
+  alias Healer.ProbeLink.Connections
+
   @doc "Adapter options for `GRPC.Server.Supervisor`, or an error explaining the refusal."
   @spec adapter_opts(keyword()) :: {:ok, keyword()} | {:error, String.t()}
   def adapter_opts(cfg) do
@@ -43,7 +45,10 @@ defmodule Healer.ProbeLink.TLS do
             keyfile: Keyword.fetch!(tls, :keyfile),
             cacertfile: Keyword.fetch!(tls, :cacertfile),
             verify: :verify_peer,
-            fail_if_no_peer_cert: true
+            fail_if_no_peer_cert: true,
+            # OTP's own checks, and at most max_connections_per_peer
+            # connections per certificate (Healer.ProbeLink.Connections).
+            verify_fun: Connections.verify_fun()
           ] ++ HealProtocol.TLS.ssl_opts()
 
         {:ok, [ip: ip, cred: GRPC.Credential.new(ssl: ssl)]}

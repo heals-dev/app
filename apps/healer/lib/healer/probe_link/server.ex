@@ -31,7 +31,9 @@ defmodule Healer.ProbeLink.Server do
     * A connection that sends nothing for `connection_idle_timeout_ms`
       (default 120 s; a live session sends a heartbeat every 15 s) is
       closed, with or without streams, and the endpoint holds at most
-      `max_connections` connections (default 4096).
+      `max_connections` connections (default 16384), one client
+      certificate at most `max_connections_per_peer`
+      (`Healer.ProbeLink.Connections`).
 
   After the Hello, each message takes its token from the sender's message
   bucket before it is decoded (`Healer.ProbeLink.Codec`); one past the rate
