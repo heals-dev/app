@@ -167,6 +167,17 @@ defmodule HealProbe.Remedy.RestartChildTest do
     end
   end
 
+  test "a stop that fails comes back as an error" do
+    assert {:error, {:restart_failed, _}} = RestartChild.apply(%{supervisor: Sup, child: :ghost})
+  end
+
+  test "without a running probe nothing is allowed" do
+    stop_supervised!(HealProbe)
+
+    assert {:error, {:not_allowed, Sup}} =
+             RestartChild.validate(%{supervisor: Sup, child: :worker})
+  end
+
   test "is forward-only" do
     assert {:error, :forward_only} = HealProbe.rollback({:restart_child, nil})
   end

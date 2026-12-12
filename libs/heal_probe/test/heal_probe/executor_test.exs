@@ -78,6 +78,25 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Its undo hangs.
+  defmodule SlowUndo do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :slow_undo,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Its undo hangs."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, :token}
+    def rollback(_), do: Process.sleep(:infinity)
+  end
+
   # Its validate hangs or raises when asked to.
   defmodule Picky do
     @moduledoc false
@@ -129,7 +148,8 @@ defmodule HealProbe.ExecutorTest do
     pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
 
     start_supervised!(
-      {HealProbe.Remedies, [Tally, Stuck, Sleepy, Flipper, Picky, HealProbe.Remedy.RestartChild]}
+      {HealProbe.Remedies,
+       [Tally, Stuck, Sleepy, SlowUndo, Flipper, Picky, HealProbe.Remedy.RestartChild]}
     )
 
     start_supervised!(
@@ -581,6 +601,19 @@ defmodule HealProbe.ExecutorTest do
     assert :unknown = send_step(pair, remedy: "sleepy", params: nil)
 
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a rollback that overruns its deadline is not answered either", %{pair: pair} do
+    assert %{outcome: :OUTCOME_APPLIED, undo_ref: ref} =
+             send_step(pair, remedy: "slow_undo", params: nil)
+
+    assert :unknown =
+             send_step(pair,
+               remedy: "slow_undo",
+               action: :ACTION_ROLLBACK,
+               undo_ref: ref,
+               params: nil
+             )
   end
 
   test "the kill switch is read again right before the remedy runs", %{pair: pair} do

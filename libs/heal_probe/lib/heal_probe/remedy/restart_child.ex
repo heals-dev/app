@@ -161,7 +161,6 @@ defmodule HealProbe.Remedy.RestartChild do
   defp restartable(pid, sup, child) do
     case :supervisor.get_childspec(pid, child) do
       {:ok, %{restart: :temporary}} -> {:error, {:temporary_child, sup, child}}
-      {:ok, {_id, _start, :temporary, _, _, _}} -> {:error, {:temporary_child, sup, child}}
       {:ok, _} -> :ok
       {:error, _} -> {:error, {:unknown_child, sup, child}}
     end
@@ -169,20 +168,14 @@ defmodule HealProbe.Remedy.RestartChild do
 
   # The supervisors above a process, as pids: proc_lib keeps them, by name
   # or pid, in its "$ancestors".
-  defp ancestors(nil), do: []
-
   defp ancestors(pid) do
-    case Process.info(pid, :dictionary) do
-      {:dictionary, dict} ->
-        dict
-        |> Keyword.get(:"$ancestors", [])
-        |> Enum.map(fn
-          name when is_atom(name) -> Process.whereis(name)
-          p -> p
-        end)
+    {:dictionary, dict} = Process.info(pid, :dictionary) || {:dictionary, []}
 
-      nil ->
-        []
-    end
+    dict
+    |> Keyword.get(:"$ancestors", [])
+    |> Enum.map(fn
+      name when is_atom(name) -> Process.whereis(name)
+      p -> p
+    end)
   end
 end
