@@ -82,12 +82,20 @@ defmodule HealCore.Signal do
   becomes `"Elixir.PatientZero.Worker"`) and a missing subject is `""`.
   """
   @spec fingerprint(t()) :: String.t()
-  def fingerprint(%__MODULE__{} = s) do
+  def fingerprint(%__MODULE__{} = s), do: s |> digest() |> binary_part(0, 16)
+
+  @doc """
+  The whole SHA-256 that `fingerprint/1` is cut from, in lowercase hex (64
+  characters). The fingerprint is 64 bits, so another problem's signal can
+  be searched for that shares it; a healer that must tell problems apart
+  for sure keys on more of this digest (`Healer.Triage`).
+  """
+  @spec digest(t()) :: String.t()
+  def digest(%__MODULE__{} = s) do
     [s.patient, s.kind, s.source, s.subject || ""]
     |> Enum.map_join(<<0x1F>>, &to_string/1)
     |> then(&:crypto.hash(:sha256, &1))
     |> Base.encode16(case: :lower)
-    |> binary_part(0, 16)
   end
 
   defp new_id, do: 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)

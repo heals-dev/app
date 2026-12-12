@@ -51,6 +51,13 @@ defmodule HealCore.SignalEdgeTest do
     assert length(Enum.uniq(Enum.map([a, b, none], &Signal.fingerprint/1))) == 3
   end
 
+  test "the fingerprint is the first 16 hex characters of the whole digest" do
+    {:ok, s} = Signal.new(@valid)
+    digest = Signal.digest(s)
+    assert byte_size(digest) == 64
+    assert String.starts_with?(digest, Signal.fingerprint(s))
+  end
+
   test "the patient and kind are part of the fingerprint" do
     {:ok, base} = Signal.new(@valid)
     {:ok, other_patient} = Signal.new(Map.put(@valid, :patient, :billing))
