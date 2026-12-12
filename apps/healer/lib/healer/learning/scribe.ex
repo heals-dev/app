@@ -21,6 +21,13 @@ defmodule Healer.Learning.Scribe do
       with `intent_total` and `intent_truncated`);
     * similar past incidents (`Healer.Learning.Similar`) and their outcomes.
 
+  An incident that had no treatment at all is cheap for a sender to make (a
+  signal of a new problem, then five quiet minutes), and reports are never
+  deleted: its report is written only within a budget shared by all
+  untreated incidents (`untreated_reports_per_hour`, config `:learning`,
+  default #{100}, in bursts of as many); past it the incident has no report.
+  A treated incident always gets one.
+
   Stored once per incident; the database refuses changes, except `summary`,
   kept empty for a later agent-written summary, which may be set once.
   `render/1` turns a report into Markdown. Every string that came from a peer
@@ -33,6 +40,7 @@ defmodule Healer.Learning.Scribe do
   import Ecto.Query
 
   alias Healer.Healing.{IntentEntry, Treatment}
+  alias Healer.Ingest.Throttle
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Learning.{Report, Similar}
   alias Healer.LogText
@@ -51,7 +59,8 @@ defmodule Healer.Learning.Scribe do
   stored report (the one already there, if any).
   """
   @spec write(Ecto.UUID.t()) ::
-          {:ok, Report.t()} | {:error, :not_found | :incident_open | :in_flight}
+          {:ok, Report.t()}
+          | {:error, :not_found | :incident_open | :in_flight | :untreated_over_budget}
   def write(incident_id) do
     case Repo.get_by(Report, incident_id: incident_id) do
       %Report{} = r -> {:ok, r}
@@ -68,8 +77,24 @@ defmodule Healer.Learning.Scribe do
         {:error, :incident_open}
 
       incident ->
-        if in_flight?(incident.id), do: {:error, :in_flight}, else: insert(incident)
+        cond do
+          in_flight?(incident.id) ->
+            {:error, :in_flight}
+
+          not treated?(incident.id) and not untreated_budget?() ->
+            {:error, :untreated_over_budget}
+
+          true ->
+            insert(incident)
+        end
     end
+  end
+
+  defp treated?(id), do: Repo.exists?(from t in Treatment, where: t.incident_id == ^id)
+
+  defp untreated_budget? do
+    per_hour = Application.get_env(:healer, :learning, [])[:untreated_reports_per_hour] || 100
+    Throttle.take(:scribe_untreated, 1, per_hour / 3600, per_hour) == 1
   end
 
   defp in_flight?(id),

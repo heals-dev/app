@@ -551,6 +551,21 @@ defmodule Healer.Learning.LearningTest do
       assert {:error, :in_flight} = Scribe.write(i.id)
     end
 
+    test "reports of untreated incidents have a budget; treated ones don't", %{patient: p} do
+      learning(untreated_reports_per_hour: 2)
+      Healer.Ingest.Throttle.reset()
+      on_exit(&Healer.Ingest.Throttle.reset/0)
+
+      for i <- 1..2, do: assert({:ok, _} = Scribe.write(incident(p, %{source: "u#{i}"}).id))
+      over = incident(p, %{source: "u3"})
+      assert {:error, :untreated_over_budget} = Scribe.write(over.id)
+      refute Repo.get_by(Report, incident_id: over.id)
+
+      treated = incident(p, %{source: "t"})
+      treatment(treated, %{state: "kept"})
+      assert {:ok, %{outcome: "kept"}} = Scribe.write(treated.id)
+    end
+
     test "outcomes: untreated, frozen first, the latest that ran, denied", %{patient: p} do
       i = incident(p)
       assert {:ok, %{outcome: "untreated"}} = Scribe.write(i.id)
