@@ -5,7 +5,8 @@ defmodule Healer.Ingest.Router do
     * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`)
     * `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`: OTLP/HTTP, protobuf (`application/x-protobuf`,
       the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
-      optionally gzip-compressed (`Healer.Ingest.Body`)
+      optionally gzip-compressed (`Healer.Ingest.Body`). JSON only from a
+      token for one patient (or tokenless loopback ingest): `415` otherwise
     * `GET /healthz`
 
   Bound to localhost by default; anywhere else it needs TLS and a token
@@ -32,6 +33,8 @@ defmodule Healer.Ingest.Router do
 
   @malformed "malformed export: a field of the wrong type"
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
+  @json_hint "OTLP JSON is accepted only from a token for one patient: " <>
+               "a sender for several patients exports protobuf (http/protobuf)"
   @parsers Plug.Parsers.init(
              parsers: [:json],
              pass: ["*/*"],
@@ -303,6 +306,7 @@ defmodule Healer.Ingest.Router do
 
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
+         :ok <- json_sender(conn, kind, encoding),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
          conn = Close.read(conn),
          {:ok, export, left_out} <- otlp_decode(conn, encoding, kind, body),
@@ -346,6 +350,18 @@ defmodule Healer.Ingest.Router do
       _ -> {:error, 415, @otlp_hint}
     end
   end
+
+  # OTLP JSON is checked and decoded whole, so one app's record past a
+  # bound (or of the wrong type) would refuse a shared collector's whole
+  # export: only a sender for one patient may send it. A shared sender
+  # exports protobuf, where such a record is left out on its own.
+  defp json_sender(conn, kind, :json) do
+    if Access.otlp_json?(conn.assigns.ingest_grant),
+      do: :ok,
+      else: refused(conn, kind, 415, @json_hint)
+  end
+
+  defp json_sender(_conn, _kind, :protobuf), do: :ok
 
   defp max_inflated,
     do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000

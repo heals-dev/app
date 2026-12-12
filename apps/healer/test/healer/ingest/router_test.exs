@@ -191,6 +191,35 @@ defmodule Healer.Ingest.RouterTest do
            ).status == 401
   end
 
+  test "OTLP JSON only from a token for one patient; a shared sender exports protobuf",
+       %{patient: p} do
+    one = "one-0123456789abcdef0123456789abcdef"
+    two = "two-0123456789abcdef0123456789abcdef"
+    any = "any-0123456789abcdef0123456789abcdef"
+
+    with_ingest(
+      token: any,
+      tokens: [
+        %{id: "one", token: one, patients: [p]},
+        %{id: "two", token: two, patients: [p, p <> "-other"]}
+      ]
+    )
+
+    res = %{"attributes" => [%{"key" => "service.name", "value" => %{"stringValue" => p}}]}
+    log = %{"severityNumber" => 17, "body" => %{"stringValue" => "boom"}}
+    body = %{"resourceLogs" => [%{"resource" => res, "scopeLogs" => [%{"logRecords" => [log]}]}]}
+
+    for token <- [two, any] do
+      conn = post_json("/v1/logs", body, bearer(token))
+      assert conn.status == 415
+      assert conn.resp_body =~ "protobuf"
+    end
+
+    assert [] = Incidents.for_patient(p)
+    conn = post_json("/v1/logs", body, bearer(one))
+    assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
+  end
+
   test "ingest can't send probe-only kinds unless the token allows them", %{patient: p} do
     crash = put_in(alert(p), ["labels", "heals_kind"], "crash")
     gave_up = put_in(alert(p), ["labels", "heals_kind"], "supervisor_gave_up")
