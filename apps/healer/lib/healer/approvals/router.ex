@@ -244,7 +244,7 @@ defmodule Healer.Approvals.Router do
   end
 
   defp callback_for_webhook?(%{method: "POST", path_info: ["v1", "webhooks", id, "callback"]}),
-    do: Webhook.webhook(id) != nil
+    do: Webhook.answering(id) != nil
 
   defp callback_for_webhook?(_conn), do: false
 
@@ -405,6 +405,7 @@ defmodule Healer.Approvals.Router do
     not_relayed: 403,
     unknown_approver: 403,
     unknown_webhook: 403,
+    channel_off: 403,
     bad_signature: 401,
     stale: 401,
     replayed: 409,

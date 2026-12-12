@@ -35,9 +35,11 @@ defmodule Healer.Approvals.Approvers do
   The time of the last `revoke/2` (or `disable/2`) is kept for good
   (`not_before`, on the approver and on each credential it revoked):
   `save/2` and `link_oidc/2` don't clear it. An OIDC token issued (`iat`) at
-  or before it is refused, at sign-in and when an answer is checked
-  (`current/3`), so a stolen token doesn't work again once the approver
-  is restored; and an approval given at or before it, or with a credential
+  or before it, or within the OIDC clock skew (`skew_s`) after it, is
+  refused, at sign-in and when an answer is checked (`current/3`), so a
+  stolen token doesn't work again once the approver is restored (a token
+  the provider issues within `skew_s` of a revocation never works; sign
+  in again after that); and an approval given at or before it, or with a credential
   revoked since (a personal token replaced by `issue_token/2`), no longer
   counts (`approval_holds?/3`).
 
@@ -56,7 +58,7 @@ defmodule Healer.Approvals.Approvers do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approver, Credential}
+  alias Healer.Approvals.{Approver, Credential, OIDC}
   alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
@@ -164,15 +166,22 @@ defmodule Healer.Approvals.Approvers do
   defp issued_after(nil, _iat), do: nil
 
   @doc """
-  Whether a token issued at `iat` (unix seconds) is newer than the
-  revocation time `not_before` (nil: never revoked). A token issued in the
-  same second, or with no `iat`, is not.
+  Whether a token issued at `iat` (unix seconds, the identity provider's
+  clock) is newer than the revocation time `not_before` (nil: never
+  revoked; the healer's clock) by more than the clock skew OIDC validation
+  allows (`skew_s`): a provider clock that runs ahead must not make a token
+  issued before the revocation look newer. A token issued within that
+  margin, or with no `iat`, is not.
   """
   @spec issued_after?(DateTime.t() | nil, term()) :: boolean()
   def issued_after?(nil, _iat), do: true
 
   def issued_after?(%DateTime{} = nb, iat) when is_integer(iat),
-    do: DateTime.compare(nb, DateTime.from_unix!(iat)) == :lt
+    do:
+      DateTime.compare(
+        DateTime.add(nb, OIDC.cfg(:skew_s), :second),
+        DateTime.from_unix!(iat)
+      ) == :lt
 
   def issued_after?(_nb, _iat), do: false
 

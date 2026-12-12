@@ -40,9 +40,12 @@ defmodule Healer.Healing do
   hold up another's, nor the approvals and sweeps this process serves. Only
   the short last step, re-checking and recording the proposal, runs here.
   A patient gets at most `limits.proposals_per_patient` proposals (default
-  20, denied ones included) in `limits.window_ms`; past that its incidents
-  are skipped, so a flood of incidents can't grow the intent log without
-  bound either.
+  20, denied ones included) per executor in `limits.window_ms`; past that
+  its incidents are skipped, so a flood of incidents can't grow the intent
+  log without bound either. That room is shared fairly between the senders
+  the proposals are charged to (`Healer.FairShare`): past it, a sender
+  holding less than the room divided by the number of senders holding
+  proposals still gets one, up to twice the room.
 
   A proposal is recorded `void` first and takes its real state only once
   its `proposed` entry is in the intent log: an append that fails or times
@@ -757,8 +760,9 @@ defmodule Healer.Healing do
   def evaluate(incident) do
     with false <- busy?(incident, nil),
          {:ok, plan} <- Runbooks.match(incident, senders(incident), free_runbooks(incident)),
+         plan = Map.put(plan, :principal, charged(incident, plan)),
          false <- busy?(incident, plan.executor),
-         false <- over_proposals?(incident.patient, plan.executor) do
+         false <- over_proposals?(incident.patient, plan.executor, plan.principal) do
       verdict = gate_verdict(incident.patient, plan.senders, plan.executor)
       {:propose, incident, Map.merge(plan, %{verdict: verdict, advice: advice(incident)})}
     else
@@ -774,7 +778,7 @@ defmodule Healer.Healing do
   def commit(incident, plan) do
     with {:ok, plan} <- current(plan),
          false <- busy?(incident, plan.executor),
-         false <- over_proposals?(incident.patient, plan.executor) do
+         false <- over_proposals?(incident.patient, plan.executor, plan[:principal]) do
       propose(incident, plan)
     else
       _ -> nil
@@ -790,26 +794,45 @@ defmodule Healer.Healing do
 
   defp current(plan), do: {:ok, plan}
 
+  # The sender a runbook's proposal is charged to: one the runbook allows
+  # whose signals are in the incident, as for its approval request
+  # (Healer.Approvals).
+  defp charged(incident, plan) do
+    Healer.Approvals.charged(
+      %Treatment{
+        patient: incident.patient,
+        senders: Enum.map(plan.senders, &Runbooks.dump_executor/1)
+      },
+      incident
+    )
+  end
+
   # Proposals for the patient by this executor in the budget window, denied
   # ones included: past limits.proposals_per_patient its incidents are
   # skipped (logged within the patient's log budget). Per executor, like the
   # treatment budget and the freeze (context/3): a patient's own app can't use
-  # up what the operator probe needs to act on it.
-  defp over_proposals?(patient, executor) do
+  # up what the operator probe needs to act on it. And shared fairly between
+  # the senders charged (fair share past the cap, Healer.FairShare): one
+  # sender's flood of distinct incidents can't use up the room of another
+  # sender's runbooks for the same executor (up to twice the cap in all).
+  defp over_proposals?(patient, executor, principal) do
     limits = cfg(:limits)
     max = Map.get(limits, :proposals_per_patient, 20)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
     executor = Runbooks.dump_executor(executor)
 
-    over? =
-      Repo.exists?(
+    counts =
+      Repo.all(
         from t in Treatment,
           where:
             t.patient == ^patient and fragment("coalesce(?, 'patient')", t.executor) == ^executor and
               t.inserted_at > ^since,
-          offset: ^(max - 1),
-          select: 1
+          group_by: t.principal,
+          select: {t.principal, count()}
       )
+      |> Map.new()
+
+    over? = not Healer.FairShare.admit?(counts, max, principal)
 
     if over?,
       do:
@@ -930,6 +953,7 @@ defmodule Healer.Healing do
         runbook: plan.name,
         executor: Runbooks.dump_executor(plan.executor),
         senders: Enum.map(plan.senders, &Runbooks.dump_executor/1),
+        principal: plan[:principal],
         namespace: plan[:namespace],
         level: Policy.level(known),
         steps:

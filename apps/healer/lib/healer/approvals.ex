@@ -35,13 +35,19 @@ defmodule Healer.Approvals do
       charged to the probe that will act, and counts per patient only when
       there is none) and `max_pending_total` (1000) pending requests; past
       that a treatment that needs people is denied (`approval_queue_full`).
+      The first two are shared fairly (`Healer.FairShare`): past one, a
+      request is still opened for a sender (within the patient's share) or
+      a patient (within the principal's) holding less than the share
+      divided by the number holding requests, up to twice the share.
     * **Approvers who still may.** An approval counts only while its
       approver is enabled, not revoked, and still holds the `approve` role
       for the patient: one revoked, disabled or stripped of the role after
       answering no longer counts toward the request. Nor does one given
       before the approver's last revocation (`save` doesn't bring it back),
       or with a credential revoked since (a personal token replaced by a
-      new one): `Approvers.approval_holds?/3`.
+      new one): `Approvers.approval_holds?/3`. A relayed approval counts
+      only while the approver still lists its webhook in `relays` and the
+      webhook channel is on.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -61,6 +67,7 @@ defmodule Healer.Approvals do
   import Ecto.Query
 
   alias Healer.Approvals.{Approvers, Channel, Decision, Request}
+  alias Healer.FairShare
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Runbooks, Treatment}
   alias Healer.Incidents.Incident
@@ -196,6 +203,12 @@ defmodule Healer.Approvals do
   # runbooks' requests, must not leave no room for a treatment by the
   # operator probe (isolating that app, say) or one proposed by a person.
   # The total bound counts them all.
+  #
+  # Both shares follow the fair-share rule past the cap (Healer.FairShare):
+  # the per-patient one between the senders charged (one sender's flood of
+  # a shared executor leaves another's requests room), the per-principal
+  # one between the principal's patients (patients flooding behind one
+  # multi-patient probe leave its other patients room).
   defp full?(%Treatment{patient: patient, executor: executor, origin: origin}, principal) do
     pending = from(r in Request, where: r.state == "pending")
 
@@ -212,19 +225,30 @@ defmodule Healer.Approvals do
         on: t.id == r.treatment_id,
         where: r.patient == ^patient,
         where: ^same_executor,
-        where: fragment("(coalesce(?, 'runbook') = 'operator')", t.origin) == ^by_person?
+        where: fragment("(coalesce(?, 'runbook') = 'operator')", t.origin) == ^by_person?,
+        group_by: r.principal,
+        select: {r.principal, count()}
       )
-      |> Repo.aggregate(:count)
+      |> Repo.all()
+      |> Map.new()
 
     total = Repo.aggregate(pending, :count)
 
     per_principal =
       if principal in [nil, Health.contract_sender()],
-        do: 0,
-        else: Repo.aggregate(where(pending, [r], r.principal == ^principal), :count)
+        do: %{},
+        else:
+          from(r in pending,
+            where: r.principal == ^principal,
+            group_by: r.patient,
+            select: {r.patient, count()}
+          )
+          |> Repo.all()
+          |> Map.new()
 
-    per_patient >= cfg(:max_pending_per_patient, 20) or total >= cfg(:max_pending_total, 1_000) or
-      per_principal >= cfg(:max_pending_per_principal, 200)
+    total >= cfg(:max_pending_total, 1_000) or
+      not FairShare.admit?(per_patient, cfg(:max_pending_per_patient, 20), principal) or
+      not FairShare.admit?(per_principal, cfg(:max_pending_per_principal, 200), patient)
   end
 
   # Who a request is charged to (`max_pending_per_principal`): a sender the
@@ -234,7 +258,8 @@ defmodule Healer.Approvals do
   # opening the incident before it. A breach of a contract (the healer's own
   # incident) is charged to the principal of the session that will act,
   # which reported the readings. Only when there is neither: the opener.
-  defp charged(t, incident) do
+  @doc false
+  def charged(t, incident) do
     opener = opener(incident)
     contract? = opener == Health.contract_sender()
     allowed = if contract?, do: [], else: allowed_senders(t, incident)
@@ -496,7 +521,8 @@ defmodule Healer.Approvals do
   def remaining(r), do: max(r.required - length(approvals(r)), 0)
 
   # The approvals that count now: their approvers still enabled, not
-  # revoked, and holding the approve role for the patient.
+  # revoked, and holding the approve role for the patient; a relayed one
+  # only while its webhook still may relay for the approver.
   defp approvals(r) do
     approvals =
       Repo.all(
@@ -516,10 +542,19 @@ defmodule Healer.Approvals do
 
         a ->
           Approvers.may?(a, :approve, r.patient) and
-            Approvers.approval_holds?(a, d.credential, d.at)
+            Approvers.approval_holds?(a, d.credential, d.at) and relay_holds?(a, d)
       end
     end)
   end
+
+  # A relayed approval rests on the webhook it came through, which the
+  # approver's `relays` (and the `channels` setting) allow now, not only
+  # when the callback arrived: one the operator withdrew no longer counts.
+  defp relay_holds?(a, %Decision{relayed: true, channel: "webhook:" <> id}),
+    do: id in a.relays and Channel.on?(Healer.Approvals.Webhook)
+
+  defp relay_holds?(_a, %Decision{relayed: true}), do: false
+  defp relay_holds?(_a, _d), do: true
 
   @doc false
   # One approval that doesn't complete the request.

@@ -372,6 +372,56 @@ defmodule Heals.CLITest do
     assert_received {:sent, :post, _, _, %{"steps_hash" => @hash}, _}
   end
 
+  test "nothing an approval binds is approved cut short; --full shows it uncut" do
+    id = @request["id"]
+    tail = "; and then something else entirely"
+    long = String.duplicate("q", 3_000) <> tail
+    [step] = @request["steps"]
+    r = %{@request | "steps" => [%{step | "params" => %{"queue" => long}}]}
+
+    answers = %{
+      {:get, "/v1/approvals/#{id}"} => {200, r},
+      {:post, "/v1/approvals/#{id}/approve"} => {200, %{"state" => "approved"}}
+    }
+
+    # Shown cut, with a note; approving that (asked, pinned or --json) is refused.
+    {:ok, text} = run(["show", id], answers)
+    refute text =~ tail
+    assert text =~ "heals show #{id} --full shows it all"
+
+    for argv <- [
+          ["approve", id],
+          ["approve", id, "--steps-hash", @hash],
+          ["approve", id, "--json", "--steps-hash", @hash]
+        ] do
+      assert {:error, "the steps are longer than heals shows" <> _} = run(argv, answers)
+    end
+
+    refute_received {:said, _}
+    refute_received {:sent, :post, _, _, _, _}
+
+    # --full: shown in full (still cleaned and quoted as JSON), then asked.
+    {:ok, text} = run(["show", id, "--full"], answers)
+    assert text =~ tail
+    refute text =~ "--full shows it all"
+
+    assert {:ok, _} = run(["approve", id, "--full"], answers)
+    assert_received {:said, shown}
+    assert shown =~ ~s({"queue":"#{long}"})
+    assert_received {:sent, :post, _, _, %{"steps_hash" => @hash}, _}
+
+    # Text a peer wrote elsewhere is still quoted and cut.
+    advice = String.duplicate("a", 500)
+
+    {:ok, text} =
+      run(["show", id, "--full"], %{
+        answers
+        | {:get, "/v1/approvals/#{id}"} => {200, Map.put(r, "advice", advice)}
+      })
+
+    refute text =~ advice
+  end
+
   test "the terminal question: yes only for y or yes; no terminal, no question" do
     import ExUnit.CaptureIO
 

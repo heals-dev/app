@@ -300,8 +300,56 @@ defmodule Healer.Approvals.WebhookTest do
               request: "m#{i}"
             })
 
-      assert Sender.size() == 3
+      # Past its share, each further patient of the sender gets in only
+      # below its fair share, and never past twice the share.
+      assert Sender.size() == 6
       Sender.enqueue(shared, %{"x" => 1}, %{patient: "q", principal: "patient:q", request: "q1"})
+      assert Sender.size() == 7
+    end
+
+    test "a patient's share of a webhook's queue is shared fairly between executors" do
+      approvals = Application.get_env(:healer, :approvals)
+      on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :webhook_delivery,
+          max_queue: 100,
+          max_queue_per_webhook: 50,
+          max_queue_per_patient: 2,
+          max_queue_per_principal: 50,
+          max_concurrency: 1,
+          max_attempts: 1,
+          timeout_ms: 3_000
+        )
+      )
+
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      shared = %{id: "shared-e", url: "http://127.0.0.1:#{port}/", secret: @secret}
+
+      about = fn executor, origin, i ->
+        %{
+          patient: "p",
+          principal: "patient:p",
+          executor: executor,
+          origin: origin,
+          request: "#{executor}-#{origin}-#{i}"
+        }
+      end
+
+      # The patient's own runbooks fill its share...
+      for i <- 1..4, do: Sender.enqueue(shared, %{"n" => i}, about.("patient", "runbook", i))
+      assert Sender.size() == 2
+
+      # ...and the operator probe's treatment of it, and a person's, still
+      # get their events through.
+      Sender.enqueue(shared, %{"k" => 1}, about.("probe:k8s", "runbook", 1))
+      Sender.enqueue(shared, %{"o" => 1}, about.("patient", "operator", 1))
+      assert Sender.size() == 4
+      Sender.enqueue(shared, %{"n" => 5}, about.("patient", "runbook", 5))
       assert Sender.size() == 4
     end
 
@@ -463,6 +511,26 @@ defmodule Healer.Approvals.WebhookTest do
       assert conn.status == 413
     end
 
+    test "with the webhook channel off, its callbacks are refused", %{patient: p} do
+      approver!("carol", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Risky)
+      approvals = Application.get_env(:healer, :approvals)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :channels, [Approvals.Channel.API])
+      )
+
+      assert %{status: 403, resp_body: b} = callback(params(r, "carol"))
+      assert b =~ "unknown_webhook"
+      assert [] = Approvals.decisions(Repo.get!(Request, r.id))
+
+      Application.put_env(:healer, :approvals, approvals)
+      assert %{status: 200} = callback(params(r, "carol"))
+    end
+
     test "a webhook without a callback secret takes no answers", %{patient: p} do
       Application.put_env(
         :healer,
@@ -509,6 +577,28 @@ defmodule Healer.Approvals.WebhookTest do
       assert %{status: 403, resp_body: b} = callback(params(r, "frank"))
       assert b =~ "needs_direct_approver"
       assert :ok = Healer.Healing.approve(t.id, by: "alice")
+    end
+
+    test "a relayed approval stops counting once its webhook may no longer relay", %{
+      patient: p
+    } do
+      approver!("carol", ["*=approve"], ["oncall"])
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+
+      assert %{"remaining" => 1} =
+               callback(params(r, "carol")) |> Map.get(:resp_body) |> Jason.decode!()
+
+      # The operator withdraws the relay: carol's relayed approval is void.
+      {:ok, _} = Approvers.save("carol", by: "test", roles: ["*=approve"], relays: [])
+      assert {:waiting, 1} = Healer.Healing.approve(t.id, by: "alice")
+
+      # Listed again but with the webhook channel off: still void.
+      {:ok, _} = Approvers.save("carol", by: "test", roles: ["*=approve"], relays: ["oncall"])
+      approvals = Application.get_env(:healer, :approvals)
+      Application.put_env(:healer, :approvals, Keyword.put(approvals, :channels, []))
+      assert %{"remaining" => 1} = Approvals.present(Repo.get!(Request, r.id))
     end
 
     test "nonces are bounded per webhook, and old ones pruned", %{patient: p} do

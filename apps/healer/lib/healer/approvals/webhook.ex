@@ -44,7 +44,8 @@ defmodule Healer.Approvals.Webhook do
   request_id, steps_hash, decision, approver, timestamp, nonce, reason
   (empty if none; last, so it may hold newlines).
 
-  The answer counts only if the signature holds, the timestamp is within
+  The answer counts only if the webhook channel is on (in `channels`), the
+  signature holds, the timestamp is within
   5 minutes, the nonce was never used by this webhook, the approver exists,
   allows this webhook to relay for them (`relays`), holds the role for the
   patient, and the patient is in the webhook's `patients`. A webhook can't
@@ -56,7 +57,7 @@ defmodule Healer.Approvals.Webhook do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approvers, Nonce}
+  alias Healer.Approvals.{Approvers, Channel, Nonce}
   alias Healer.Ingest.Router
   alias Healer.Repo
 
@@ -194,6 +195,8 @@ defmodule Healer.Approvals.Webhook do
       __MODULE__.Sender.enqueue(h, payload(h, event, request), %{
         patient: patient,
         principal: principal(request["id"]),
+        executor: request["executor"],
+        origin: get_in(request, ["proposer", "origin"]),
         request: request["id"]
       })
     end
@@ -257,7 +260,7 @@ defmodule Healer.Approvals.Webhook do
   """
   def verify(%{webhook: id, signature: signature, params: %{} = p}) do
     with %{callback_secret: secret} = h when is_binary(secret) <-
-           webhook(id) || {:error, :unknown_webhook},
+           answering(id) || {:error, :unknown_webhook},
          :ok <- fields(p),
          :ok <- signed(secret, id, p, signature),
          :ok <- fresh(p["timestamp"]),
@@ -282,6 +285,13 @@ defmodule Healer.Approvals.Webhook do
   end
 
   def verify(_input), do: {:error, :invalid}
+
+  @doc """
+  A loaded webhook that may answer now, or nil: none while the webhook
+  channel is off (not in `channels`), whatever webhooks are configured.
+  """
+  @spec answering(String.t()) :: map() | nil
+  def answering(id), do: if(Channel.on?(__MODULE__), do: webhook(id))
 
   defp fields(p) do
     checks = [
