@@ -416,6 +416,7 @@ defmodule Healer.Approvals.OIDCTest do
       idp = FakeIdP.start!()
       configure(idp)
       approver!("alice@example.com")
+      approver!("kim@example.com")
       verified = %{"email" => "Alice@Example.com", "email_verified" => true}
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
 
@@ -431,6 +432,10 @@ defmodule Healer.Approvals.OIDCTest do
             %{"email" => "alice@example.com", "email_verified" => false},
             %{"email" => "alice@evil.example", "email_verified" => true},
             %{"email" => "not an address", "email_verified" => true},
+            # U+212A KELVIN SIGN: a different address, which Unicode case
+            # folding would turn into "k".
+            %{"email" => "\u212Aim@example.com", "email_verified" => true},
+            %{"email" => "\u212A" <> "ALICE@example.com", "email_verified" => true},
             %{"email" => "nobody@example.com", "email_verified" => true}
           ] do
         assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", claims)),

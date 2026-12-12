@@ -27,8 +27,10 @@ defmodule Healer.Approvals.OIDC do
 
     * `:subject`: an explicit link from the issuer and subject to an approver
       (`mix healer.approvers oidc <id> --issuer <url> --subject <sub>`);
-    * `:email`: the approver whose id is the token's `email`, lowercased,
-      only when `email_verified` is `true` and the domain is one of the
+    * `:email`: the approver whose id is the token's `email`, with only
+      ASCII letters lowercased; an address with any other character is
+      refused as sent, never normalised or folded to ASCII (U+212A KELVIN
+      SIGN is not `k`), only when `email_verified` is `true` and the domain is one of the
       provider's `email_domains` (which `:email` requires), and the
       approver is not revoked (`Healer.Approvals.Approvers.revoke/2`: there
       is no link to revoke, so the approver itself is marked).
@@ -251,7 +253,12 @@ defmodule Healer.Approvals.OIDC do
   # Only an address the IdP says it verified (`email_verified` exactly
   # true), in one of the provider's domains.
   defp verified_email(%{"email" => email, "email_verified" => true}, p) when is_binary(email) do
-    email = String.downcase(email)
+    # Exact but for ASCII case, and ASCII only as the IdP sent it: Unicode
+    # case folding, and NFC too, map some characters to ASCII letters
+    # (U+212A KELVIN SIGN to "k"), which would map another verified address
+    # to this approver. So an address with any other character is refused
+    # before anything is folded.
+    email = if ascii?(email), do: String.downcase(email, :ascii), else: ""
 
     case Regex.run(@email_re, email) do
       [_, domain] -> if domain in p.email_domains, do: {:ok, email}, else: :error
@@ -260,6 +267,8 @@ defmodule Healer.Approvals.OIDC do
   end
 
   defp verified_email(_claims, _p), do: :error
+
+  defp ascii?(text), do: for(<<c <- text>>, reduce: true, do: (ok -> ok and c < 128))
 
   defp with_group_roles(a, _claims, %{group_roles: []}), do: a
 
@@ -351,7 +360,7 @@ defmodule Healer.Approvals.OIDC do
   # Who it is: subject or email, and roles from groups.
   defp mapping(p) do
     map_by = p[:map_by] || [:subject]
-    domains = Enum.map(p[:email_domains] || [], &String.downcase/1)
+    domains = Enum.map(p[:email_domains] || [], &String.downcase(&1, :ascii))
     groups_claim = p[:groups_claim] || "groups"
 
     with :ok <- need(subset?(map_by, [:subject, :email]), "map_by"),
