@@ -138,20 +138,7 @@ defmodule Healer.Ingest.Router do
     grant = conn.assigns.ingest_grant
     principal = grant.principal
 
-    if is_list(grant.patients) do
-      for {part, n} <- split.left_out do
-        Healer.Triage.warn({principal, part}, fn ->
-          "ingest: Alertmanager from #{principal}: #{n} alerts of patient #{Healer.LogText.quoted(part)} past its share of the notification left out"
-        end)
-      end
-    else
-      if split.left_out != %{} do
-        Healer.Triage.warn(principal, fn ->
-          "ingest: Alertmanager from #{principal}: #{Enum.sum(Map.values(split.left_out))} alerts of " <>
-            "#{map_size(split.left_out)} patients past their share of the notification left out"
-        end)
-      end
-    end
+    left_out_lines(principal, is_list(grant.patients), split.left_out)
 
     if split.refused > 0 do
       Healer.Triage.warn(principal, fn ->
@@ -164,6 +151,23 @@ defmodule Healer.Ingest.Router do
         "ingest: Alertmanager from #{principal}: #{split.malformed} alerts malformed or past a limit left out"
       end)
     end
+  end
+
+  defp left_out_lines(principal, true, left_out) do
+    for {part, n} <- left_out do
+      Healer.Triage.warn({principal, part}, fn ->
+        "ingest: Alertmanager from #{principal}: #{n} alerts of patient #{Healer.LogText.quoted(part)} past its share of the notification left out"
+      end)
+    end
+  end
+
+  defp left_out_lines(_principal, _listed, left_out) when left_out == %{}, do: :ok
+
+  defp left_out_lines(principal, false, left_out) do
+    Healer.Triage.warn(principal, fn ->
+      "ingest: Alertmanager from #{principal}: #{Enum.sum(Map.values(left_out))} alerts of " <>
+        "#{map_size(left_out)} patients past their share of the notification left out"
+    end)
   end
 
   # Logged within the sender's log budget, like a refused OTLP export.
