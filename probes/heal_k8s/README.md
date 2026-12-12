@@ -122,14 +122,30 @@ inspection. In `assist` mode it waits for approval.
   address, so the patient's own probe keeps reporting), and the params' allow
   rules: at most 8 a direction, each one peer (`cidr`, or `namespace` and/or
   `pods`) and at most 8 ports. A CIDR wider than /8 (IPv4) or /16 (IPv6), an
-  empty pod selector, a rule without a peer and unknown fields are refused.
+  empty pod selector, a rule without a peer and unknown fields are refused,
+  and so is an IPv4-mapped IPv6 CIDR (`::ffff:0:0/96`; give the IPv4 form).
+- **Other policies add up.** Kubernetes NetworkPolicies are additive: traffic
+  that any policy selecting a pod allows stays allowed, whatever another
+  denies. So before it makes its policy (in validation, and again just
+  before the create) heal-k8s lists the namespace's NetworkPolicies (at most
+  500; more is refused) and refuses the isolation, naming them, if any of
+  them selects the target's pods (for a deployment, its pod template's
+  labels) and has an allow rule. A policy that only denies is no obstacle.
+  Remove or narrow those policies first. heal-k8s can't see what lies
+  outside the NetworkPolicy API (a network plugin's own or cluster-wide
+  policies, such as Calico's GlobalNetworkPolicy or Cilium's), nor a policy
+  made after the isolation: either can open an isolated workload again.
 - **Its own, and only its own.** The policy is named `heals-isolate-<id>`,
   labelled `app.kubernetes.io/managed-by=heal-k8s` and the patient, annotated
   with the workload and the id, and owned by the workload (it goes when the
   workload goes). A workload already isolated is refused. The undo deletes
   the policy only if its UID and id are the ones it made (and with a UID and
   resourceVersion precondition), then takes the pod's label off if it is still
-  the isolation's. It never changes or deletes another policy.
+  the isolation's. It never changes or deletes another policy. An isolation
+  that fails halfway (the pod can't be labelled, the create's answer is lost)
+  deletes its policy with a context of its own, bounded to 10 seconds, so it
+  is cleaned up even when the step's own deadline ended it; a policy that
+  can't be deleted is named in the step's error.
 - **Enforcement.** A NetworkPolicy does nothing without a network plugin that
   enforces it (Calico, Cilium, kind's kindnet: checked on kind 0.30), and the API
   accepts one either way. heal-k8s can't tell, so every isolation is refused

@@ -471,3 +471,140 @@ func TestParseKeepEgress(t *testing.T) {
 		}
 	}
 }
+
+// NetworkPolicies add up: another policy that selects the target and allows
+// traffic would keep it open, so the isolation is refused and names it. A
+// policy that only denies, or selects other pods, doesn't matter.
+func TestIsolateRefusedWhileAnotherPolicyKeepsTheTargetOpen(t *testing.T) {
+	ctx := context.Background()
+	allowAll := []networkingv1.NetworkPolicyIngressRule{{}}
+	cases := map[string]struct {
+		policy networkingv1.NetworkPolicySpec
+		open   bool
+	}{
+		"allows ingress to the app":   {networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "checkout"}}, Ingress: allowAll}, true},
+		"allows egress for every pod": {networkingv1.NetworkPolicySpec{Egress: []networkingv1.NetworkPolicyEgressRule{{}}, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}}, true},
+		"selects by expression":       {networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: PatientLabel, Operator: metav1.LabelSelectorOpExists}}}, Ingress: allowAll}, true},
+		"allows another app":          {networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "payments"}}, Ingress: allowAll}, false},
+		"only denies":                 {networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}}, false},
+		"egress rules, ingress only":  {networkingv1.NetworkPolicySpec{Egress: []networkingv1.NetworkPolicyEgressRule{{}}, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}, false},
+	}
+	for name, c := range cases {
+		for _, workload := range []string{"deployment/checkout", "pod/checkout-7d9f-abcde"} {
+			cs := netCluster()
+			p := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow-it", Namespace: "shop"}, Spec: c.policy}
+			if _, err := cs.NetworkingV1().NetworkPolicies("shop").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			r := isolator(cs, testPatients)
+			_, err := r.Validate(ctx, "checkout", map[string]any{"workload": workload})
+			if c.open && (err == nil || !strings.Contains(err.Error(), "allow-it")) {
+				t.Errorf("%s, %s: want a refusal naming the policy, got %v", name, workload, err)
+			}
+			if !c.open && err != nil {
+				t.Errorf("%s, %s: %v", name, workload, err)
+			}
+		}
+	}
+
+	// One made between Validate and Apply is caught by Apply.
+	cs := netCluster()
+	r := isolator(cs, testPatients)
+	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "late", Namespace: "shop"}, Spec: cases["allows ingress to the app"].policy}
+	if _, err := cs.NetworkingV1().NetworkPolicies("shop").Create(ctx, late, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Apply(ctx, target); err == nil || !strings.Contains(err.Error(), "late") {
+		t.Fatalf("apply: want a refusal naming the policy, got %v", err)
+	}
+	if len(policies(t, cs, "shop")) != 2 {
+		t.Fatal("a policy was made")
+	}
+
+	// Too many policies to tell: refused.
+	cs = netCluster()
+	cs.PrependReactor("list", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.ListActionImpl).GetListOptions().LabelSelector == "" {
+			return true, &networkingv1.NetworkPolicyList{ListMeta: metav1.ListMeta{Continue: "more"}}, nil
+		}
+		return false, nil, nil
+	})
+	if _, err := isolator(cs, testPatients).Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil || !strings.Contains(err.Error(), "can't be told") {
+		t.Fatalf("a truncated list must be refused, got %v", err)
+	}
+}
+
+// A half-made isolation is cleaned up with a context of its own: the step's
+// may be the reason it failed.
+func TestIsolateCleanupOutlivesTheStepsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cleanup, done := cleanupContext(ctx)
+	defer done()
+	cancel()
+	if cleanup.Err() != nil {
+		t.Fatal("the cleanup context ended with the step's")
+	}
+	if _, ok := cleanup.Deadline(); !ok {
+		t.Fatal("the cleanup context has no bound")
+	}
+
+	// The pod label fails because the step's context ended: the policy goes
+	// anyway, and a policy that can't be deleted is reported.
+	for _, deleteFails := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cs := netCluster()
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			cancel()
+			return true, nil, context.Canceled
+		})
+		if deleteFails {
+			cs.PrependReactor("delete", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("forbidden")
+			})
+		}
+		r := isolator(cs, testPatients)
+		target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "pod/checkout-7d9f-abcde"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = r.Apply(ctx, target)
+		if err == nil {
+			t.Fatal("want an error")
+		}
+		if deleteFails != strings.Contains(err.Error(), "could not be deleted") {
+			t.Errorf("delete fails %v: %v", deleteFails, err)
+		}
+		if want := map[bool]int{false: 1, true: 2}[deleteFails]; len(policies(t, cs, "shop")) != want {
+			t.Errorf("delete fails %v: %d policies, want %d", deleteFails, len(policies(t, cs, "shop")), want)
+		}
+	}
+}
+
+// A Create whose answer is lost may still have made the policy: it is
+// deleted by its name and id.
+func TestIsolateCleansUpAfterACreateWithNoAnswer(t *testing.T) {
+	ctx, cs := context.Background(), netCluster()
+	cs.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		p := a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy)
+		_ = cs.Tracker().Add(p)
+		return true, nil, context.DeadlineExceeded
+	})
+	r := isolator(cs, testPatients)
+	target, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Apply(ctx, target); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(policies(t, cs, "shop")) != 1 {
+		t.Fatal("the policy made without an answer was left behind")
+	}
+	if _, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err != nil {
+		t.Fatalf("a later isolation is blocked: %v", err)
+	}
+}
