@@ -5,8 +5,10 @@ defmodule HealProbe.Link do
   It dials out, opens one `ProbeLink.Connect` stream, sends `Hello` with the
   patient's remedies, and waits for `Welcome`. Then it carries signal batches
   and heartbeats. A reader process consumes the healer's replies. On any
-  failure it reconnects with exponential backoff and jitter; the collector
-  keeps buffering meanwhile.
+  failure it reconnects with exponential backoff and jitter; the backoff is
+  reset only by a session that lasted a minute. Before the `Welcome` only a
+  `Welcome` or a `Refusal` may come: anything else is a misbehaving peer, and
+  the link reconnects. The collector keeps buffering meanwhile.
 
   **Delivery.** When the healer acknowledges batches (protocol 1.2, it says so
   in `Welcome`), every batch carries a `batch_id` and stays pending until its
@@ -36,8 +38,9 @@ defmodule HealProbe.Link do
   batches of at most 1 MiB.
 
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
-  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals are logged at most
-  #{10} times a minute (the rest are counted in the next log line).
+  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals (with results that
+  finished while disconnected) are logged at most #{10} times a minute (the
+  rest are counted in the next log line).
 
   **Inbound messages** are handed from the reader to the link one at a time:
   the reader waits until the link has taken each one (at most #{30} s), so the
@@ -92,6 +95,8 @@ defmodule HealProbe.Link do
   # within this (checked every @partial_check_ms), as on the healer's side.
   @message_timeout 5_000
   @partial_check_ms 1_000
+  # A session must last this long before its end resets the backoff.
+  @settled_ms 60_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -186,6 +191,8 @@ defmodule HealProbe.Link do
        # Digests of the envelopes refused here this session (handle_info/2).
        refused: MapSet.new(),
        backoff: @min_backoff,
+       # When the current session was welcomed (retry/2).
+       welcomed_at: nil,
        # Delivery acknowledgements (see moduledoc).
        acks?: false,
        next_batch: 1,
@@ -303,6 +310,20 @@ defmodule HealProbe.Link do
   end
 
   def handle_info({:partial_check, _partial}, s), do: {:noreply, s}
+
+  # Before the Welcome only a Welcome or a Refusal may come, as in the Go
+  # link: anything else (a step, a query, an ack) is a misbehaving peer, and
+  # the link reconnects with backoff without acting on it.
+  def handle_info({:reply, body}, %{status: :connecting} = s)
+      when not (is_tuple(body) and elem(body, 0) in [:welcome, :refusal]) do
+    kind = if is_tuple(body), do: elem(body, 0), else: :empty
+
+    Logger.warning(
+      "heal_probe: healer #{s.addr} misbehaved (#{kind} before Welcome); reconnecting"
+    )
+
+    {:noreply, s |> disconnect() |> retry()}
+  end
 
   def handle_info({:reply, {:welcome, w}}, s) do
     if own_session?(w.session_id, s.probe_nonce),
@@ -429,12 +450,13 @@ defmodule HealProbe.Link do
     end
   end
 
+  # Bounded like refusals: a session can end with many results still queued.
   def handle_info({:treatment_done, result}, s) do
-    Logger.warning(
-      "heal_probe: treatment #{Clean.quoted(result.treatment_id)} finished while disconnected; result not sent"
-    )
-
-    {:noreply, s}
+    {:noreply,
+     log_limited(
+       s,
+       "treatment #{Clean.quoted(result.treatment_id)} finished while disconnected; result not sent"
+     )}
   end
 
   def handle_info({:query_done, id, result}, s) do
@@ -529,18 +551,22 @@ defmodule HealProbe.Link do
     {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
   end
 
-  # Refusals are logged at most @max_refusal_logs_per_minute times a minute;
-  # the rest are counted and reported with the next line that is logged.
-  defp log_refusal(s, reason) do
+  defp log_refusal(s, reason), do: log_limited(s, "treatment refused by the link: #{reason}")
+
+  # Refusals and results finished while disconnected are logged at most
+  # @max_refusal_logs_per_minute times a minute, together; the rest are
+  # counted and reported with the next line that is logged.
+  defp log_limited(s, line) do
     now = System.monotonic_time(:millisecond)
-    recent = Enum.filter(s.refusal_logs, &(now - &1 < @minute_ms))
+    recent = Enum.filter(Map.get(s, :refusal_logs, []), &(now - &1 < @minute_ms))
+    unlogged = Map.get(s, :refusals_unlogged, 0)
 
     if length(recent) < @max_refusal_logs_per_minute do
-      more = if s.refusals_unlogged > 0, do: " (#{s.refusals_unlogged} more not logged)", else: ""
-      Logger.warning("heal_probe: treatment refused by the link: #{reason}#{more}")
-      %{s | refusal_logs: [now | recent], refusals_unlogged: 0}
+      more = if unlogged > 0, do: " (#{unlogged} more not logged)", else: ""
+      Logger.warning("heal_probe: #{line}#{more}")
+      Map.merge(s, %{refusal_logs: [now | recent], refusals_unlogged: 0})
     else
-      %{s | refusal_logs: recent, refusals_unlogged: s.refusals_unlogged + 1}
+      Map.merge(s, %{refusal_logs: recent, refusals_unlogged: unlogged + 1})
     end
   end
 
@@ -579,12 +605,17 @@ defmodule HealProbe.Link do
         session_id: w.session_id,
         session_live: live,
         heartbeat_ms: hb,
-        backoff: @min_backoff,
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
     }
 
-    # A new session: nothing it refused is remembered yet.
-    {:noreply, s |> Map.put(:refused, MapSet.new()) |> resend_pending()}
+    # A new session: nothing it refused is remembered yet. The backoff is
+    # reset only once the session has lasted (retry/2), so a peer that
+    # welcomes and then misbehaves at once doesn't get fast reconnects.
+    {:noreply,
+     s
+     |> Map.put(:refused, MapSet.new())
+     |> Map.put(:welcomed_at, System.monotonic_time(:millisecond))
+     |> resend_pending()}
   end
 
   defp foreign_welcome(w, s) do
@@ -946,8 +977,16 @@ defmodule HealProbe.Link do
     end
   end
 
+  # A session that lasted @settled_ms resets the backoff; one that ended
+  # sooner (or a connection never welcomed) keeps doubling it.
   defp retry(s, floor \\ 0) do
-    wait = max(s.backoff, floor)
+    welcomed_at = Map.get(s, :welcomed_at)
+
+    settled? =
+      welcomed_at != nil and System.monotonic_time(:millisecond) - welcomed_at >= @settled_ms
+
+    s = Map.put(s, :welcomed_at, nil)
+    wait = max(if(settled?, do: @min_backoff, else: s.backoff), floor)
     Process.send_after(self(), :connect, wait + :rand.uniform(div(wait, 4) + 1))
     %{s | status: :disconnected, backoff: min(wait * 2, @max_backoff)}
   end

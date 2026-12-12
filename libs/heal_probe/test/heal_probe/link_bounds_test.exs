@@ -80,7 +80,7 @@ defmodule HealProbe.LinkBoundsTest do
     end
 
     test "only the current connection's reader is heard" do
-      s = connecting(%{reader: self(), pending: %{1 => :batch}})
+      s = connecting(%{status: :ready, reader: self(), pending: %{1 => :batch}})
       msg = {:healer_message, {:batch_ack, %V1.BatchAck{batch_id: 1}}}
 
       assert {:reply, :ok, %{pending: %{1 => :batch}}} =
@@ -123,6 +123,70 @@ defmodule HealProbe.LinkBoundsTest do
 
       ready = %{s | status: :ready}
       assert {:noreply, ^ready} = Link.handle_info({:welcome_deadline, tag}, ready)
+    end
+  end
+
+  describe "before the Welcome" do
+    import ExUnit.CaptureLog
+
+    test "anything but a Welcome or a Refusal drops the connection, unhandled" do
+      envelope = %V1.SignedEnvelope{payload: "p"}
+
+      for body <- [
+            {:treatment, %V1.TreatmentRequest{}},
+            {:treatment, %V1.TreatmentRequest{envelope: envelope}},
+            {:query, %V1.Query{query_id: "q", name: "vm"}},
+            {:batch_ack, %V1.BatchAck{batch_id: 1}},
+            {:heartbeat, %V1.Heartbeat{}},
+            nil
+          ] do
+        s = connecting(%{session_live: nil, pending: %{1 => :batch}, treatments: MapSet.new()})
+        {:noreply, s} = Link.handle_info({:reply, body}, s)
+
+        assert s.status == :disconnected
+        assert s.pending == %{1 => :batch}
+        assert_receive :connect, 1_000
+        refute_received {:treatment_done, _}
+      end
+    end
+
+    test "results that finish while disconnected are logged at most 10 times a minute" do
+      s = connecting(%{status: :disconnected, refusal_logs: [], refusals_unlogged: 0})
+      result = %V1.TreatmentResult{treatment_id: "t-late"}
+
+      log =
+        capture_log(fn ->
+          s =
+            Enum.reduce(1..50, s, fn _, s ->
+              {:noreply, s} = Link.handle_info({:treatment_done, result}, s)
+              s
+            end)
+
+          assert s.refusals_unlogged == 40
+        end)
+
+      assert length(String.split(log, "finished while disconnected")) - 1 == 10
+    end
+
+    test "a Welcome alone doesn't reset the backoff; a session that lasted a minute does" do
+      w = %V1.Welcome{session_id: Base.encode16(@nonce, case: :lower) <> ".x"}
+      reader = spawn(fn -> :ok end)
+      s = connecting(%{session_live: nil, backoff: 8_000, reader: reader})
+
+      {:noreply, ready} = Link.handle_info({:reply, {:welcome, w}}, s)
+      assert ready.status == :ready
+      assert ready.backoff == 8_000
+
+      # The session ends at once: the backoff keeps growing.
+      down = {:DOWN, make_ref(), :process, reader, :gone}
+      {:noreply, gone} = Link.handle_info(down, ready)
+      assert gone.status == :disconnected
+      assert gone.backoff == 16_000
+
+      # A session welcomed more than a minute ago starts again from 500 ms.
+      lasted = %{ready | welcomed_at: ready.welcomed_at - 60_000}
+      {:noreply, gone} = Link.handle_info(down, lasted)
+      assert gone.backoff == 1_000
     end
   end
 
