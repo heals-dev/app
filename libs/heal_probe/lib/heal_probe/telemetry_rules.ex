@@ -37,11 +37,20 @@ defmodule HealProbe.TelemetryRules do
   def detach(ids), do: Enum.each(ids, &:telemetry.detach/1)
 
   @doc false
+  # :telemetry detaches a handler that raises, for good. One odd event (a
+  # predicate with no matching clause, a missing key) must not turn the rule
+  # off, so whatever the rule or the push does wrong is dropped here.
   def handle(event, measurements, metadata, %{rule: rule, patient: patient}) do
     if rule.when.(measurements, metadata) do
       {:ok, signal} = to_signal(event, measurements, metadata, rule, patient)
       HealProbe.Collector.push(signal)
     end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
   end
 
   @doc "The signal for one matching event."

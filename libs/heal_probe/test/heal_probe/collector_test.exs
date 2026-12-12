@@ -373,6 +373,29 @@ defmodule HealProbe.CollectorTest do
       assert s.data == %{"duration" => 1500, "result" => "timeout", "region" => "eu-1"}
       refute_receive {:batch, _}, 50
     end
+
+    test "an event that makes the rule raise is skipped; the rule stays attached" do
+      test = self()
+
+      start(
+        fn s, _ ->
+          send(test, {:batch, s})
+          :ok
+        end,
+        batch_size: 1
+      )
+
+      # Raises on an event without :result in its metadata.
+      rule = %{event: [:shop, :refund], when: fn _m, meta -> meta.result == :timeout end}
+      ids = TelemetryRules.attach([rule], "p")
+      on_exit(fn -> TelemetryRules.detach(ids) end)
+
+      :telemetry.execute([:shop, :refund], %{}, %{})
+      assert [_] = :telemetry.list_handlers([:shop, :refund])
+
+      :telemetry.execute([:shop, :refund], %{}, %{result: :timeout})
+      assert_receive {:batch, [%{source: "shop.refund"}]}
+    end
   end
 
   test "with a patient but no healer, signals are collected and discarded" do
