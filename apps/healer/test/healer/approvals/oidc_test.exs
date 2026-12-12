@@ -57,6 +57,27 @@ defmodule Healer.Approvals.OIDCTest do
     )
   end
 
+  # The approver's last revocation (and its credentials'), moved `s`
+  # seconds into the past, so a token issued now is newer than it by more
+  # than the clock skew.
+  defp revoked_ago(id, s) do
+    import Ecto.Query
+    at = DateTime.add(DateTime.utc_now(), -s, :second)
+
+    Repo.update_all(from(a in Healer.Approvals.Approver, where: a.id == ^id),
+      set: [not_before: at]
+    )
+
+    Repo.update_all(
+      from(c in Healer.Approvals.Credential,
+        where: c.approver_id == ^id and not is_nil(c.not_before)
+      ),
+      set: [not_before: at]
+    )
+  end
+
+  defp issued(seconds_ago), do: %{"iat" => System.os_time(:second) - seconds_ago}
+
   defp linked(idp, id, sub, roles \\ ["*=approve"]) do
     approver!(id, roles)
     {:ok, _} = Approvers.link_oidc(id, by: "test", issuer: idp.issuer, subject: sub)
@@ -424,16 +445,19 @@ defmodule Healer.Approvals.OIDCTest do
       {:ok, _} = Approvers.issue_token("alice", by: "test")
       assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
 
-      before = FakeIdP.id_token(idp, "u")
+      before = FakeIdP.id_token(idp, "u", issued(300))
       :ok = Approvers.revoke("alice", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+      revoked_ago("alice", 120)
 
       # Linked again (the same row): a token issued before the revocation
-      # stays refused, a later one works. Then disabled.
+      # stays refused, and so does one issued within the clock skew (60 s)
+      # after it, which a provider clock running ahead could have dated
+      # so; a later one works. Then disabled.
       {:ok, _} = Approvers.link_oidc("alice", by: "test", issuer: idp.issuer, subject: "u")
       assert {:error, :unknown_subject} = OIDC.verify(before)
-      later = %{"iat" => System.os_time(:second) + 1}
-      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u", later))
+      assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", issued(90)))
+      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u", issued(30)))
       :ok = Approvers.disable("alice", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u"))
     end
@@ -451,9 +475,11 @@ defmodule Healer.Approvals.OIDCTest do
       assert nil == Approvers.current("alice", auth)
       assert nil == Approvers.current("alice", Map.delete(auth, :issued_at))
 
-      {:ok, _, later} =
-        OIDC.verify(FakeIdP.id_token(idp, "u", %{"iat" => System.os_time(:second) + 1}))
+      # Issued within the clock skew after the revocation: still refused.
+      assert nil == Approvers.current("alice", %{auth | issued_at: System.os_time(:second) + 30})
 
+      revoked_ago("alice", 120)
+      {:ok, _, later} = OIDC.verify(FakeIdP.id_token(idp, "u"))
       assert %{id: "alice"} = Approvers.current("alice", later)
     end
 
@@ -490,17 +516,20 @@ defmodule Healer.Approvals.OIDCTest do
       # revoke stops sign-in by email too (there is no link to revoke), until
       # the approver is saved again; disable stops it as well. A token from
       # before the revocation never works again.
-      before = FakeIdP.id_token(idp, "u", verified)
+      before = FakeIdP.id_token(idp, "u", Map.merge(verified, issued(300)))
       :ok = Approvers.revoke("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
       {:ok, _} = Approvers.issue_token("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
       approver!("alice@example.com")
       assert {:error, :unknown_subject} = OIDC.verify(before)
-      later = Map.put(verified, "iat", System.os_time(:second) + 1)
+      revoked_ago("alice@example.com", 120)
+      assert {:error, :unknown_subject} = OIDC.verify(before)
+      soon = Map.merge(verified, issued(90))
+      assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", soon))
 
       assert {:ok, %{id: "alice@example.com"}, _} =
-               OIDC.verify(FakeIdP.id_token(idp, "u", later))
+               OIDC.verify(FakeIdP.id_token(idp, "u", verified))
 
       :ok = Approvers.disable("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))

@@ -21,7 +21,8 @@ defmodule Healer.Approvals.OIDC do
       (no NUL, newline or DEL);
     * the identity maps to an approver who exists and is enabled, and
       `iat` is later than the last revocation of the approver and of its
-      link (`Healer.Approvals.Approvers`, `not_before`), so a token from
+      link (`Healer.Approvals.Approvers`, `not_before`) by more than
+      `skew_s`, so a token from
       before `revoke` doesn't work again once the approver is restored.
 
   ## Mapping to approvers
