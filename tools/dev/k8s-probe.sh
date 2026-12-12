@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Runs heal-k8s against the local heals kind cluster, streaming to the local healer.
+# Runs heal-k8s against the local heals kind cluster, streaming to the local
+# healer. To let it act over plaintext: tools/dev/healer.sh --plaintext-act
+# (or both with the certificates from tools/dev/certs.sh).
 # HEALS_PATIENTS maps each patient to its namespaces; the demo checkout lives in "shop".
 set -euo pipefail
 cd "$(dirname "$0")/../../probes/heal_k8s"

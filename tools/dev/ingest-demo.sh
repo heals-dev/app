@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Sends what Alertmanager and an OpenTelemetry exporter would send to the local
 # healer's HTTP ingest (tools/dev/healer.sh), then prints the open incidents.
+# It sends the token healer.sh made for the run (tools/dev/keys/ingest.token),
+# or HEALS_INGEST_TOKEN; none with tools/dev/healer.sh --tokenless-ingest.
 set -euo pipefail
 URL="http://127.0.0.1:${HEALS_INGEST_PORT:-7480}"
+token_file="$(dirname "$0")/keys/ingest.token"
+if [ -z "${HEALS_INGEST_TOKEN:-}" ] && [ -f "$token_file" ]; then
+  HEALS_INGEST_TOKEN="$(cat "$token_file")"
+fi
 AUTH=()
 [ -n "${HEALS_INGEST_TOKEN:-}" ] && AUTH=(-H "Authorization: Bearer $HEALS_INGEST_TOKEN")
 now_ns="$(date +%s)000000000"
