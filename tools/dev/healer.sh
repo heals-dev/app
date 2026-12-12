@@ -15,6 +15,9 @@
 #                       is made for this run (unless HEALS_INGEST_TOKEN or
 #                       HEALS_INGEST_TOKENS is set) and kept, mode 0600, in
 #                       tools/dev/keys/ingest.token, where ingest-demo.sh reads it.
+#                       The token reports for patient "payments" only, the
+#                       demo's patient: OTLP JSON is taken only from a token
+#                       for one patient.
 #
 # Loopback is not only this machine's own processes: containers (kind's
 # nodes, the pods in them) can reach the host's loopback through Docker
@@ -49,8 +52,8 @@ if [ -z "${HEALS_INGEST_TOKEN:-}${HEALS_INGEST_TOKENS:-}" ]; then
     mkdir -p "$root/tools/dev/keys"
     token_file="$root/tools/dev/keys/ingest.token"
     (umask 077 && dev_random_hex 32 >"$token_file.tmp" && mv "$token_file.tmp" "$token_file")
-    HEALS_INGEST_TOKEN="$(cat "$token_file")"
-    export HEALS_INGEST_TOKEN
+    HEALS_INGEST_TOKENS="payments=$(cat "$token_file")"
+    export HEALS_INGEST_TOKENS
     echo "healer.sh: HTTP ingest token for this run in $token_file" >&2
   fi
 fi

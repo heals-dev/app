@@ -45,7 +45,7 @@ run_healer() { env -u HEALS_TLS_CERT -u HEALS_INGEST_TOKEN -u HEALS_INGEST_TOKEN
   -u HEALS_INGEST_INSECURE_LOOPBACK PATH="$stub:$PATH" bash "$dev/healer.sh" "$@" 2>/dev/null; }
 out="$(run_healer)"
 case "$out" in *INSECURE_LOOPBACK_ACT=1* | *INGEST_INSECURE_LOOPBACK=1*) bad "healer.sh opts in by default: $out" ;; esac
-case "$out" in *HEALS_INGEST_TOKEN=????????????????????????????????*) ;; *) bad "healer.sh made no ingest token" ;; esac
+case "$out" in *HEALS_INGEST_TOKENS=payments=????????????????????????????????*) ;; *) bad "healer.sh made no ingest token" ;; esac
 [ "$(stat -f %Lp "$dev/keys/ingest.token" 2>/dev/null || stat -c %a "$dev/keys/ingest.token")" = 600 ] || bad "ingest token file is not 0600"
 out="$(run_healer --plaintext-act --tokenless-ingest)"
 case "$out" in *INSECURE_LOOPBACK_ACT=1*INGEST_INSECURE_LOOPBACK=1* | *INGEST_INSECURE_LOOPBACK=1*INSECURE_LOOPBACK_ACT=1*) ;; *) bad "healer.sh opt-ins: $out" ;; esac

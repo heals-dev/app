@@ -3,6 +3,8 @@
 # healer's HTTP ingest (tools/dev/healer.sh), then prints the open incidents.
 # It sends the token healer.sh made for the run (tools/dev/keys/ingest.token),
 # or HEALS_INGEST_TOKEN; none with tools/dev/healer.sh --tokenless-ingest.
+# OTLP JSON is taken only from a token for one patient (healer.sh's token is
+# for "payments") or tokenless loopback ingest.
 set -euo pipefail
 URL="http://127.0.0.1:${HEALS_INGEST_PORT:-7480}"
 token_file="$(dirname "$0")/keys/ingest.token"
