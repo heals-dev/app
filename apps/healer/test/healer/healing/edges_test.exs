@@ -126,6 +126,58 @@ defmodule Healer.Healing.EdgesTest do
 
   defp degraded(p), do: {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}))
 
+  test "a patient's own treatments don't freeze or use up the operator probe's", %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+    on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => :any})
+    )
+
+    {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Bump)
+
+    hello = %V1.Hello{
+      probe_nonce: :crypto.strong_rand_bytes(16),
+      patient: p,
+      probe_kind: "k8s",
+      protocol_version: HealProtocol.version(),
+      remedies: [Convert.descriptor_to_wire(d)]
+    }
+
+    {:cont, [%{body: {:welcome, w}}], _} =
+      Session.handle(%V1.ProbeMessage{body: {:hello, hello}}, Session.new(nil, {:probe, "k8s"}))
+
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    degraded(p)
+
+    waiting = fn ->
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(
+        session_id: w.session_id,
+        executor: "probe:k8s",
+        senders: ["probe:k8s"],
+        fingerprint: "fp-#{System.unique_integer()}"
+      )
+      |> Repo.update!()
+    end
+
+    # The app's own treatments: past its budget, and one interrupted.
+    for _ <- 1..3, do: treatment(p, steps, "rolled_back")
+    treatment(p, steps, "interrupted")
+
+    t = waiting.()
+    assert :ok = Healing.approve(t.id, by: "operator")
+    # Its step goes nowhere (no stream): let it end, then mark it interrupted.
+    eventually(fn -> Repo.reload!(t).state in ~w(rolled_back interrupted kept) end, 3_000)
+    t |> Repo.reload!() |> Ecto.Changeset.change(state: "interrupted") |> Repo.update!()
+
+    # The operator's own interrupted treatment does freeze it.
+    t2 = waiting.()
+    assert {:error, {:policy, :frozen}} = Healing.approve(t2.id, by: "operator")
+  end
+
   test "approval runs the policy gate's checks again", %{patient: p} do
     steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
     {id, _} = register_session(p, TestRemedies.Bump)

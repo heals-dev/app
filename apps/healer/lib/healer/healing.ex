@@ -731,8 +731,8 @@ defmodule Healer.Healing do
   @doc false
   def evaluate(incident) do
     with false <- busy?(incident),
-         false <- over_proposals?(incident.patient),
-         {:ok, plan} <- Runbooks.match(incident, senders(incident)) do
+         {:ok, plan} <- Runbooks.match(incident, senders(incident)),
+         false <- over_proposals?(incident.patient, plan.executor) do
       verdict = gate_verdict(incident.patient, plan.senders, plan.executor)
       {:propose, incident, Map.merge(plan, %{verdict: verdict, advice: advice(incident)})}
     else
@@ -743,22 +743,27 @@ defmodule Healer.Healing do
   # In this process: the cheap checks again (another proposal may have been
   # recorded meanwhile), then the proposal.
   defp commit(incident, plan) do
-    if not busy?(incident) and not over_proposals?(incident.patient),
+    if not busy?(incident) and not over_proposals?(incident.patient, plan.executor),
       do: propose(incident, plan)
   end
 
-  # Proposals for the patient in the budget window, denied ones included:
-  # past limits.proposals_per_patient its incidents are skipped (logged
-  # within the patient's log budget).
-  defp over_proposals?(patient) do
+  # Proposals for the patient by this executor in the budget window, denied
+  # ones included: past limits.proposals_per_patient its incidents are
+  # skipped (logged within the patient's log budget). Per executor, like the
+  # treatment budget and the freeze (context/3): a patient's own app can't use
+  # up what the operator probe needs to act on it.
+  defp over_proposals?(patient, executor) do
     limits = cfg(:limits)
     max = Map.get(limits, :proposals_per_patient, 20)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
+    executor = Runbooks.dump_executor(executor)
 
     over? =
       Repo.exists?(
         from t in Treatment,
-          where: t.patient == ^patient and t.inserted_at > ^since,
+          where:
+            t.patient == ^patient and fragment("coalesce(?, 'patient')", t.executor) == ^executor and
+              t.inserted_at > ^since,
           offset: ^(max - 1),
           select: 1
       )
@@ -965,10 +970,17 @@ defmodule Healer.Healing do
 
   # `scope` is the plan (or the treatment): whose readings the gate's
   # verdict trusts (gate_verdict/3), and the verdict if already evaluated.
+  #
+  # The freeze and the treatment budget are the patient's per executor
+  # (`patient`, `probe`, or one probe): treatments a patient's own app makes
+  # fail, or never answers, can't stop the operator probe from rolling it
+  # back. The flapping budget stays per problem (fingerprint). A treatment
+  # stored without an executor is the patient's (Runbooks.load_executor/1).
   defp context(incident, descriptors, scope) do
     limits = cfg(:limits)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
     acted = ~w(approved applying verifying kept rolling_back rolled_back rollback_failed)
+    executor = Runbooks.dump_executor(scope.executor)
 
     %{
       mode: Map.get(cfg(:modes), incident.patient, cfg(:mode)),
@@ -984,13 +996,16 @@ defmodule Healer.Healing do
         Repo.exists?(
           from t in Treatment,
             where:
-              t.patient == ^incident.patient and t.state in ["rollback_failed", "interrupted"]
+              t.patient == ^incident.patient and
+                fragment("coalesce(?, 'patient')", t.executor) == ^executor and
+                t.state in ["rollback_failed", "interrupted"]
         ),
       recent_for_patient:
         count(
           from t in Treatment,
             where:
-              t.patient == ^incident.patient and t.state in ^acted and
+              t.patient == ^incident.patient and
+                fragment("coalesce(?, 'patient')", t.executor) == ^executor and t.state in ^acted and
                 fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
         ),
       recent_for_fingerprint:

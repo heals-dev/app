@@ -10,9 +10,11 @@ defmodule Healer.Healing.Policy do
   3. Verdict not `:degraded` → `deny :verdict_<verdict>` (never act on
      `:unknown`; nothing to heal when `:healthy`).
   4. A step names a remedy no connected probe offers → `deny`.
-  5. The patient is frozen (a rollback failed) → `deny :frozen`.
-  6. Budgets: too many treatments for the patient in the window →
-     `deny :budget`; the same fingerprint treated again → `deny :flapping`.
+  5. The patient is frozen for this executor (a rollback of its failed, or a
+     treatment of it was interrupted) → `deny :frozen`.
+  6. Budgets: too many treatments of the patient by this executor in the
+     window → `deny :budget`; the same fingerprint treated again →
+     `deny :flapping`.
   7. Probes on a plaintext link (`insecure_loopback`, nothing proves who they
      are) and acting not allowed there → `suggest :plaintext_link`: a human
      decides, whatever the level.
