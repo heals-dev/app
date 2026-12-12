@@ -2,14 +2,23 @@ defmodule HealProbe.Collector do
   @moduledoc """
   Buffers signals and hands them to a sink in batches.
 
+  Signals are grouped by kind and subject: a crash by its supervisor, a
+  telemetry signal by its rule. A group may add at most `:group_limit` (20)
+  distinct fingerprints per `:group_window_ms` (5 minutes), and at most
+  `:max_groups` (100) groups count in one such window. Past that, a new
+  fingerprint is folded: its source becomes `"heals.folded"` (and, past
+  `:max_groups`, its subject is dropped too), so children or supervisors
+  named by the app's users can't make problems without limit.
+
   The buffer is bounded, by count (`:max_buffer`) and by the signals' encoded
   bytes (`:max_buffer_bytes`, #{4} MiB, as in the Go link). When it's full a
   signal is dropped and counted, and the count goes out with the next batch
-  that is delivered (`SignalBatch.dropped`): the oldest signal of the
-  fingerprint (`HealCore.Signal.fingerprint/1`) with the most signals
-  buffered, or the oldest signal when no fingerprint has more than one. So a
-  flood of one problem (a process crashed over and over, a telemetry rule
-  that matches every request) pushes out its own signals, not other ones.
+  that is delivered (`SignalBatch.dropped`): from the group with the most
+  signals buffered, the oldest signal of its fingerprint
+  (`HealCore.Signal.fingerprint/1`) with the most; or the oldest signal when
+  no group has more than one. So a flood of one problem or one supervisor's
+  children (a process crashed over and over, a telemetry rule that matches
+  every request) pushes out its own signals, not other ones.
 
   Each fingerprint may also add at most `:fingerprint_limit` signals per
   `:fingerprint_window_ms` (10 a second); the rest in that window are
@@ -28,7 +37,8 @@ defmodule HealProbe.Collector do
   Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
   `:max_buffer` (1000), `:max_buffer_bytes` (4 MiB), `:batch_size` (100),
   `:flush_ms` (500), `:fingerprint_limit` (10), `:fingerprint_window_ms`
-  (1000).
+  (1000), `:group_limit` (20), `:group_window_ms` (300000), `:max_groups`
+  (100).
   """
   use GenServer
 
@@ -41,6 +51,7 @@ defmodule HealProbe.Collector do
   @shed 1
   @bound 2
   @max_buffer_bytes 4 * 1024 * 1024
+  @folded "heals.folded"
 
   def start_link(opts) do
     :atomics.put(counters(), @bound, 2 * Keyword.get(opts, :max_buffer, 1000))
@@ -115,16 +126,25 @@ defmodule HealProbe.Collector do
       every: Keyword.get(opts, :flush_ms, 500),
       limit: Keyword.get(opts, :fingerprint_limit, 10),
       window: Keyword.get(opts, :fingerprint_window_ms, 1000),
+      group_limit: Keyword.get(opts, :group_limit, 20),
+      group_window: Keyword.get(opts, :group_window_ms, 300_000),
+      max_groups: Keyword.get(opts, :max_groups, 100),
+      # The fingerprints each group ({kind, subject}) added in the current
+      # group window, and when that window started.
+      groups: %{},
+      groups_at: now(),
       # Signals admitted per fingerprint in the current window (at most :max
       # fingerprints, then :other), and when that window started.
       seen: %{},
       window_at: now(),
       queue: :queue.new(),
-      # Signals in the queue per fingerprint (at most :max entries).
+      # Signals in the queue per {group, fingerprint} and per group (at most
+      # :max entries each).
       held: %{},
+      in_group: %{},
       size: 0,
       # The encoded bytes of the signals in the queue ({signal, bytes,
-      # fingerprint} each).
+      # {group, fingerprint}} each).
       bytes: 0,
       dropped: 0,
       sent: 0,
@@ -137,6 +157,8 @@ defmodule HealProbe.Collector do
 
   @impl true
   def handle_cast({:push, signal}, s) do
+    {signal, s} = fold(signal, s)
+
     case HealProbe.Clean.wire_size(signal) do
       {:ok, bytes} -> admit(signal, bytes, s)
       :error -> {:noreply, %{s | dropped: s.dropped + 1}}
@@ -151,10 +173,45 @@ defmodule HealProbe.Collector do
     key = if Map.has_key?(s.seen, fp) or map_size(s.seen) < s.max, do: fp, else: :other
 
     case Map.get(s.seen, key, 0) do
-      n when n >= s.limit -> {:noreply, %{s | dropped: s.dropped + 1}}
-      n -> push(signal, bytes, fp, %{s | seen: Map.put(s.seen, key, n + 1)})
+      n when n >= s.limit ->
+        {:noreply, %{s | dropped: s.dropped + 1}}
+
+      n ->
+        held = {{signal.kind, signal.subject}, fp}
+        push(signal, bytes, held, %{s | seen: Map.put(s.seen, key, n + 1)})
     end
   end
+
+  # A group past :group_limit fingerprints in the group window gets one
+  # more, with the source @folded; a group past :max_groups, one per kind.
+  defp fold(signal, s) do
+    now = now()
+
+    s =
+      if now - s.groups_at >= s.group_window,
+        do: %{s | groups: %{}, groups_at: now},
+        else: s
+
+    group = {signal.kind, signal.subject}
+    fp = Signal.fingerprint(signal)
+
+    case Map.fetch(s.groups, group) do
+      {:ok, fps} ->
+        cond do
+          MapSet.member?(fps, fp) -> {signal, s}
+          MapSet.size(fps) < s.group_limit -> {signal, put_group(s, group, MapSet.put(fps, fp))}
+          true -> {%{signal | source: @folded}, s}
+        end
+
+      :error when map_size(s.groups) < s.max_groups ->
+        {signal, put_group(s, group, MapSet.new([fp]))}
+
+      :error ->
+        {%{signal | source: @folded, subject: nil}, s}
+    end
+  end
+
+  defp put_group(s, group, fps), do: %{s | groups: Map.put(s.groups, group, fps)}
 
   defp window(s) do
     now = now()
@@ -166,11 +223,12 @@ defmodule HealProbe.Collector do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp push(signal, bytes, fp, s) do
+  defp push(signal, bytes, {group, _fp} = key, s) do
     s = %{
       s
-      | queue: :queue.in({signal, bytes, fp}, s.queue),
-        held: Map.update(s.held, fp, 1, &(&1 + 1)),
+      | queue: :queue.in({signal, bytes, key}, s.queue),
+        held: Map.update(s.held, key, 1, &(&1 + 1)),
+        in_group: Map.update(s.in_group, group, 1, &(&1 + 1)),
         size: s.size + 1,
         bytes: s.bytes + bytes
     }
@@ -179,16 +237,18 @@ defmodule HealProbe.Collector do
     {:noreply, if(s.size >= s.batch, do: deliver(s), else: s)}
   end
 
-  # Past either bound, drops the oldest signal of the fingerprint with the
-  # most signals buffered, or the oldest signal when none has more than one.
+  # Past either bound, drops a signal of the group with the most signals
+  # buffered: the oldest of its fingerprint with the most; or the oldest
+  # signal when no group has more than one.
   defp trim(s) do
     if s.size > s.max or (s.bytes > s.max_bytes and s.size > 0) do
-      {{_signal, bytes, fp}, queue} = evict(s)
+      {{_signal, bytes, key}, queue} = evict(s)
 
       trim(%{
         s
         | queue: queue,
-          held: release(s.held, [fp]),
+          held: release(s.held, [key]),
+          in_group: release(s.in_group, [elem(key, 0)]),
           size: s.size - 1,
           bytes: s.bytes - bytes,
           dropped: s.dropped + 1
@@ -199,10 +259,20 @@ defmodule HealProbe.Collector do
   end
 
   defp evict(s) do
-    case Enum.max_by(s.held, fn {_fp, n} -> n end) do
-      {fp, n} when n > 1 ->
+    case Enum.max_by(s.in_group, fn {_group, n} -> n end) do
+      {group, n} when n > 1 ->
+        # The group's fingerprint with the most, or any of the group's
+        # (the oldest) when none has more than one.
+        hit? =
+          case s.held
+               |> Enum.filter(fn {{g, _fp}, _n} -> g == group end)
+               |> Enum.max_by(fn {_key, n} -> n end) do
+            {key, n} when n > 1 -> &(&1 == key)
+            _ -> &(elem(&1, 0) == group)
+          end
+
         {before, [hit | rest]} =
-          s.queue |> :queue.to_list() |> Enum.split_while(fn {_, _, f} -> f != fp end)
+          s.queue |> :queue.to_list() |> Enum.split_while(fn {_, _, k} -> not hit?.(k) end)
 
         {hit, :queue.from_list(before ++ rest)}
 
@@ -212,11 +282,11 @@ defmodule HealProbe.Collector do
     end
   end
 
-  defp release(held, fps) do
-    Enum.reduce(fps, held, fn fp, held ->
-      case Map.fetch!(held, fp) do
-        1 -> Map.delete(held, fp)
-        n -> Map.put(held, fp, n - 1)
+  defp release(held, keys) do
+    Enum.reduce(keys, held, fn key, held ->
+      case Map.fetch!(held, key) do
+        1 -> Map.delete(held, key)
+        n -> Map.put(held, key, n - 1)
       end
     end)
   end
@@ -256,11 +326,11 @@ defmodule HealProbe.Collector do
 
     shed = shed()
 
-    {signals, sizes, fps} =
+    {signals, sizes, keys} =
       front
       |> :queue.to_list()
-      |> Enum.reduce({[], [], []}, fn {signal, bytes, fp}, {ss, bs, fs} ->
-        {[signal | ss], [bytes | bs], [fp | fs]}
+      |> Enum.reduce({[], [], []}, fn {signal, bytes, key}, {ss, bs, ks} ->
+        {[signal | ss], [bytes | bs], [key | ks]}
       end)
 
     signals = Enum.reverse(signals)
@@ -272,7 +342,8 @@ defmodule HealProbe.Collector do
         %{
           s
           | queue: rest,
-            held: release(s.held, fps),
+            held: release(s.held, keys),
+            in_group: release(s.in_group, Enum.map(keys, &elem(&1, 0))),
             size: s.size - n,
             bytes: s.bytes - Enum.sum(sizes),
             sent: s.sent + n,
