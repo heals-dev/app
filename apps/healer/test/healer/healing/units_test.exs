@@ -358,6 +358,8 @@ defmodule Healer.Healing.UnitsTest do
     # database written with it (tools/dev/intent_log_key.exs).
     test "tells which key its first keyed entry was chained with" do
       key = Application.fetch_env!(:healer, :intent_log)[:key]
+      tamper(fn -> Repo.delete_all(IntentEntry) end)
+      assert IntentLog.first_keyed_with?(key) == :empty
       {:ok, _} = IntentLog.append(nil, "proposed", %{why: :level_2})
       assert IntentLog.first_keyed_with?(key) == true
       assert IntentLog.first_keyed_with?(String.duplicate("k", 32)) == false

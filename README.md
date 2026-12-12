@@ -82,7 +82,7 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   `heals_patient: <name>` (optional `heals_subject`, `heals_kind`). An
   Alertmanager shared by several patients needs no special route: a
   notification is split by each alert's `heals_patient`. Each alert is
-  checked (32 levels, 10,000 values) and decoded on its own, so one past a
+  checked (32 levels, 50,000 values) and decoded on its own, so one past a
   bound or with a field of the wrong type is left out alone; an alert for a
   patient the token may not report for is refused; and the alerts kept
   share 50,000 values by patient (fair share, at most twice that in all),

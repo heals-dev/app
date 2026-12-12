@@ -31,7 +31,7 @@ defmodule Healer.Ingest.Alertmanager do
   # (Healer.FairShare: twice this at most), and the patient names a sender
   # for any patient may have shares of their own in one notification.
   @max_depth 32
-  @max_alert_values 10_000
+  @max_alert_values 50_000
   @values_cap 50_000
   @max_names 1_000
 
