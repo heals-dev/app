@@ -1,5 +1,6 @@
 defmodule Healer.RepoTest do
-  use ExUnit.Case, async: true
+  # Not async: one test sets PGHOST, which the others would read.
+  use ExUnit.Case, async: false
 
   alias Healer.Repo
 
@@ -98,5 +99,56 @@ defmodule Healer.RepoTest do
       Repo.secure(url: "ecto://u:p@pg.example:5432/heals", ssl_cacertfile: "/ca.pem")
 
     assert config[:ssl][:server_name_indication] == ~c"pg.example"
+  end
+
+  describe "with no host in config, PGHOST" do
+    setup do
+      old = System.get_env("PGHOST")
+
+      on_exit(fn ->
+        if old, do: System.put_env("PGHOST", old), else: System.delete_env("PGHOST")
+      end)
+    end
+
+    test "is checked, and pinned so Postgrex connects to the host checked" do
+      System.put_env("PGHOST", "db.remote")
+
+      assert_raise ArgumentError, ~r/db.remote is not loopback/, fn -> Repo.secure([]) end
+
+      assert_raise ArgumentError, ~r/db.remote is not loopback/, fn ->
+        Repo.secure(url: "ecto:///heals")
+      end
+
+      {:ok, config} = Repo.secure(ssl_cacertfile: "/ca.pem")
+      assert config[:hostname] == "db.remote"
+      assert config[:ssl][:server_name_indication] == ~c"db.remote"
+
+      # A host in config or URL still wins over PGHOST, as in Postgrex.
+      assert {:ok, config} = Repo.secure(hostname: "127.0.0.1")
+      assert Keyword.get_values(config, :hostname) == ["127.0.0.1"]
+
+      System.put_env("PGHOST", "127.0.0.1")
+      assert {:ok, config} = Repo.secure([])
+      assert config[:hostname] == "127.0.0.1"
+      refute Keyword.has_key?(config, :ssl)
+
+      System.delete_env("PGHOST")
+      assert {:ok, config} = Repo.secure([])
+      assert config[:hostname] == "localhost"
+    end
+
+    test "naming a Unix socket is local" do
+      System.put_env("PGHOST", "/var/run/postgresql")
+      assert {:ok, config} = Repo.secure([])
+      assert config[:socket_dir] == "/var/run/postgresql"
+      refute Keyword.has_key?(config, :hostname)
+
+      System.put_env("PGHOST", "@pg")
+      assert {:ok, config} = Repo.secure([])
+      assert config[:socket] == <<0, "pg">>
+
+      # A socket in config is local whatever the hostname.
+      assert {:ok, _} = Repo.secure(socket_dir: "/tmp", hostname: "db.remote")
+    end
   end
 end

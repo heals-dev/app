@@ -66,12 +66,13 @@ defmodule Healer.Ingest.Transport do
   end
 
   @acceptors 10
-  @totals %{http_ingest: 1_024, approvals_api: 256}
+  @totals %{http_ingest: 4_096, approvals_api: 1_024}
 
   @doc """
   Thousand Island options that bound `listener` (`:http_ingest` or
-  `:approvals_api`): at most `max_connections` (default #{1_024} and
-  #{256}) in all, `read_timeout_ms` (default 15 s) of silence on a
+  `:approvals_api`): at most `max_connections` (default #{4_096} and
+  #{1_024}, 32 times one address's share, so a handful of addresses can't
+  take it all) in all, `read_timeout_ms` (default 15 s) of silence on a
   connection, and, through its transport (`Healer.HTTP.Listener`, TLS with
   `tls_opts`), `max_connections_per_address` connections from one address
   and `request_timeout_ms` for a request to arrive. Thousand Island's own

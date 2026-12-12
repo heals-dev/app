@@ -95,16 +95,15 @@ config :healer, :probe_link,
   max_connections: 16_384,
   max_connections_per_peer: 1_100,
   # Under TLS, a handshake not done in handshake_timeout_ms is ended, and one
-  # remote address (an IPv6 /64) may have at most max_handshakes_per_address
-  # unfinished at once; past it a connection is closed before its handshake
-  # (Healer.ProbeLink.Transport).
+  # remote address (an IPv6 address by its first handshake_ipv6_prefix bits)
+  # may have at most max_handshakes_per_address unfinished at once; past it
+  # the address's oldest unfinished handshake is closed
+  # (Healer.ProbeLink.Transport). A connection counts toward
+  # max_connections_per_peer once its handshake is done (it proved its
+  # certificate's key, Healer.ProbeLink.Connections); past it, it is closed.
   handshake_timeout_ms: 3_000,
   max_handshakes_per_address: 128,
-  # A connection counts toward max_connections_per_peer once it has lived
-  # this long (past handshake_timeout_ms): only then has it proved
-  # it holds its certificate's key (Healer.ProbeLink.Connections). Each one
-  # is counted again then: past the limit, the newest are closed.
-  handshake_proof_ms: 6_000,
+  handshake_ipv6_prefix: 64,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a
@@ -165,14 +164,16 @@ config :healer, :http_ingest,
   # Requests one sender may have read, decoded and recorded at once; past
   # it: 429 before the body is read.
   max_decodes_per_sender: 4,
-  # Connections the listener holds at once, and how long one may be silent.
-  max_connections: 1_024,
+  # Connections the listener holds at once (32 addresses' shares), and how
+  # long one may be silent.
+  max_connections: 4_096,
   read_timeout_ms: 15_000,
-  # Connections one remote address (an IPv6 /64) may hold, checked at
-  # accept; a request's headers and body must be in within
-  # request_timeout_ms, or the connection is closed; keep-alive serves at
-  # most max_requests_per_connection requests (Healer.HTTP.Listener).
+  # Connections one remote address (an IPv6 /64) may hold, and one IPv6 /56
+  # and /48 together, checked at accept; a request's headers and body must
+  # be in within request_timeout_ms, or the connection is closed; keep-alive
+  # serves at most max_requests_per_connection requests (Healer.HTTP.Listener).
   max_connections_per_address: 128,
+  max_connections_per_ipv6_prefix: [{56, 256}, {48, 512}],
   request_timeout_ms: 60_000,
   max_requests_per_connection: 100,
   start: config_env() != :test
@@ -392,14 +393,16 @@ config :healer, :approvals_api,
     per_token_per_second: 5,
     per_token_burst: 20
   ],
-  # Connections the listener holds at once, and how long one may be silent.
-  max_connections: 256,
+  # Connections the listener holds at once (32 addresses' shares), and how
+  # long one may be silent.
+  max_connections: 1_024,
   read_timeout_ms: 15_000,
-  # Connections one remote address (an IPv6 /64) may hold, checked at
-  # accept; a request's headers and body must be in within
-  # request_timeout_ms, or the connection is closed; keep-alive serves at
-  # most max_requests_per_connection requests (Healer.HTTP.Listener).
+  # Connections one remote address (an IPv6 /64) may hold, and one IPv6 /56
+  # and /48 together, checked at accept; a request's headers and body must
+  # be in within request_timeout_ms, or the connection is closed; keep-alive
+  # serves at most max_requests_per_connection requests (Healer.HTTP.Listener).
   max_connections_per_address: 32,
+  max_connections_per_ipv6_prefix: [{56, 64}, {48, 128}],
   request_timeout_ms: 30_000,
   max_requests_per_connection: 100,
   start: config_env() != :test

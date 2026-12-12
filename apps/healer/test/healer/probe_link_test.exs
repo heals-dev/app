@@ -465,6 +465,124 @@ defmodule Healer.ProbeLinkTest do
     end
   end
 
+  # One request on a fresh HTTP/2 connection: its status and headers.
+  defp raw_request(method, headers) do
+    {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+
+    {:ok, conn, ref} =
+      Mint.HTTP2.request(conn, method, "/heals.v1.ProbeLink/Connect", headers, :stream)
+
+    {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, :eof)
+    response = collect(conn, ref, %{})
+    Mint.HTTP.close(conn)
+    response
+  end
+
+  defp collect(conn, ref, acc) do
+    receive do
+      message ->
+        {:ok, conn, responses} = Mint.HTTP2.stream(conn, message)
+
+        acc =
+          Enum.reduce(responses, acc, fn
+            {:status, ^ref, status}, acc -> Map.put(acc, :status, status)
+            {:headers, ^ref, headers}, acc -> Map.update(acc, :headers, headers, &(&1 ++ headers))
+            _, acc -> acc
+          end)
+
+        if Enum.any?(responses, &match?({:done, ^ref}, &1)),
+          do: acc,
+          else: collect(conn, ref, acc)
+    after
+      3_000 -> acc
+    end
+  end
+
+  test "requests the adapter can't serve are refused before it, unlogged, and take stream-open tokens",
+       %{channel: channel} do
+    with_probe_link(stream_opens_per_second: 0.001, stream_opens_burst: 4)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+    grpc = [{"te", "trailers"}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{status: 415} =
+                 raw_request("POST", [{"content-type", "application/grpc+x-evil"} | grpc])
+
+        assert %{status: 415} = raw_request("POST", [{"content-type", "text/evil"} | grpc])
+
+        assert %{status: 200, headers: headers} =
+                 raw_request(
+                   "POST",
+                   [{"content-type", "application/grpc"}, {"grpc-encoding", "x-evil"} | grpc]
+                 )
+
+        assert {"grpc-status", "12"} in headers
+        assert %{status: 405} = raw_request("GET", [{"content-type", "application/grpc"} | grpc])
+      end)
+
+    refute log =~ "evil"
+    refute log =~ "codec"
+
+    # Each one took its token: the burst is gone.
+    over = V1.ProbeLink.Stub.connect(channel)
+    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_streams"}}}}] =
+             Enum.to_list(replies)
+  end
+
+  test "a grpc-web stream is refused: its framing escapes the incomplete-message deadline", %{
+    patient: p
+  } do
+    # At the gate...
+    assert %{status: 415} =
+             raw_request("POST", [{"content-type", "application/grpc-web"}, {"te", "trailers"}])
+
+    # ...and in connect/2, should anything let one through.
+    stop_supervised!(GRPC.Server.Supervisor)
+
+    start_supervised!(
+      App.probe_link_server(@port,
+        ip: {127, 0, 0, 1},
+        middlewares: [GRPC.Server.Adapters.Cowboy.Router, :cowboy_handler]
+      )
+    )
+
+    {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+
+    {:ok, conn, ref} =
+      Mint.HTTP2.request(
+        conn,
+        "POST",
+        "/heals.v1.ProbeLink/Connect",
+        [{"content-type", "application/grpc-web"}],
+        :stream
+      )
+
+    bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: hello(p)})
+    {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, [<<0, byte_size(bin)::32>>, bin])
+    body = collect_body(conn, ref, "")
+    assert body =~ "unsupported_protocol"
+    assert Registry.lookup(Healer.SessionRegistry, p) == []
+    Mint.HTTP.close(conn)
+  end
+
+  defp collect_body(conn, ref, acc) do
+    receive do
+      message ->
+        {:ok, conn, responses} = Mint.HTTP2.stream(conn, message)
+        data = for {:data, ^ref, d} <- responses, into: acc, do: d
+
+        if Enum.any?(responses, &match?({:done, ^ref}, &1)) or data =~ "unsupported_protocol",
+          do: data,
+          else: collect_body(conn, ref, data)
+    after
+      3_000 -> acc
+    end
+  end
+
   test "a stream that doesn't start with Hello is refused", %{channel: channel} do
     assert [{:refusal, %V1.Refusal{reason: "expected_hello"}}] =
              exchange(channel, [{:heartbeat, %V1.Heartbeat{}}])

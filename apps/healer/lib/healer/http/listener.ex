@@ -8,9 +8,13 @@ defmodule Healer.HTTP.Listener do
     * one remote address may hold at most `max_connections_per_address`
       connections of the listener at once (config `:approvals_api` and
       `:http_ingest`); a connection past it is closed at once. IPv6
-      addresses count by their /64, the block one host usually has. The
-      entry in `Healer.HTTP.ConnectionRegistry` lives exactly as long as the
-      connection's process.
+      addresses count by their /64, the block one host usually has, and
+      also by each wider prefix in `max_connections_per_ipv6_prefix`
+      (default: a /56 and a /48, each a small multiple of one /64's share
+      and well below the listener's `max_connections`), so one client's
+      ordinary /56 or /48 delegation can't take the whole listener. The
+      entries in `Healer.HTTP.ConnectionRegistry` live exactly as long as
+      the connection's process.
     * the connection's first request must be in, headers and body, within
       `request_timeout_ms` (`Healer.HTTP.Watchdog`).
 
@@ -27,6 +31,10 @@ defmodule Healer.HTTP.Listener do
 
   @registry Healer.HTTP.ConnectionRegistry
   @defaults %{approvals_api: 32, http_ingest: 128}
+  @prefix_defaults %{
+    approvals_api: [{56, 64}, {48, 128}],
+    http_ingest: [{56, 256}, {48, 512}]
+  }
 
   @doc "Transport options that name `listener` to this transport."
   @spec options(atom()) :: keyword()
@@ -64,16 +72,46 @@ defmodule Healer.HTTP.Listener do
   def admit(nil, _ip), do: :ok
 
   def admit(listener, ip) do
-    key = {listener, address(ip)}
-    {:ok, _} = Registry.register(@registry, key, nil)
+    limits =
+      [{{listener, address(ip)}, max(listener)}] ++
+        for {bits, max} <- prefix_limits(listener, ip), do: {{listener, prefix(ip, bits)}, max}
 
-    if length(Registry.lookup(@registry, key)) > max(listener) do
-      Registry.unregister(@registry, key)
+    Enum.each(limits, fn {key, _} -> {:ok, _} = Registry.register(@registry, key, nil) end)
+
+    if Enum.any?(limits, fn {key, max} -> length(Registry.lookup(@registry, key)) > max end) do
+      Enum.each(limits, fn {key, _} -> Registry.unregister(@registry, key) end)
       {:error, :too_many_connections}
     else
       :ok
     end
   end
+
+  # The wider IPv6 prefixes `ip` also counts under (none for IPv4, mapped
+  # or not).
+  defp prefix_limits(_listener, {0, 0, 0, 0, 0, 0xFFFF, _, _}), do: []
+  defp prefix_limits(listener, {_, _, _, _, _, _, _, _}), do: configured_prefixes(listener)
+  defp prefix_limits(_listener, _ip), do: []
+
+  defp configured_prefixes(listener) do
+    Application.get_env(:healer, listener, [])[:max_connections_per_ipv6_prefix] ||
+      @prefix_defaults[listener]
+  end
+
+  @doc "The key of `ip`'s IPv6 prefix of `bits` bits."
+  @spec prefix(:inet.ip6_address(), 0..128) :: {:v6, 0..128, non_neg_integer()}
+  def prefix(ip, bits) do
+    int =
+      ip
+      |> Tuple.to_list()
+      |> Enum.reduce(0, fn part, acc -> Bitwise.bor(Bitwise.bsl(acc, 16), part) end)
+
+    {:v6, bits, Bitwise.bsr(int, 128 - bits)}
+  end
+
+  @doc "The connections `ip`'s IPv6 prefix of `bits` bits holds on `listener` now."
+  @spec count_prefix(atom(), :inet.ip6_address(), 0..128) :: non_neg_integer()
+  def count_prefix(listener, ip, bits),
+    do: length(Registry.lookup(@registry, {listener, prefix(ip, bits)}))
 
   @doc "The connections `ip` holds on `listener` now."
   @spec count(atom(), :inet.ip_address()) :: non_neg_integer()

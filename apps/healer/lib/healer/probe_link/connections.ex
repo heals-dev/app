@@ -16,16 +16,16 @@ defmodule Healer.ProbeLink.Connections do
 
   In TLS 1.3 OTP runs the `verify_fun` on the client's Certificate message,
   before CertificateVerify proves the client holds the key: the certificate
-  is only claimed then, and certificates aren't secret. So only connections
-  that have lived past `handshake_proof_ms` (default #{6_000}, longer than
-  `handshake_timeout_ms`, default #{3_000}, which ends any handshake not
-  done by then, `Healer.ProbeLink.Transport`) count against the limit: those finished their handshake, so they
-  proved the key. Stalled handshakes with a copy of another probe's
-  certificate never count, and can't lock that probe out. A burst of
-  handshakes all admitted before any of them was proven is counted again
-  as each one becomes proven: one with `max_connections_per_peer` older
-  proven connections of its certificate before it is closed then, so the
-  newest connections past the limit go.
+  is only claimed then, and certificates aren't secret. So a connection
+  counts against the limit only once its handshake is done
+  (`finished/1`, run by `Healer.ProbeLink.Transport` when the server's
+  handshake returns, after the client's Finished): it proved the key. It
+  registers then, counts, and is closed if past the limit (concurrent ones
+  can't all see room). The `verify_fun` refuses early a certificate whose
+  share is already taken by proven connections. Stalled handshakes with a
+  copy of another probe's certificate never count, and can't lock that
+  probe out; a connection closed right after its handshake counted while
+  it was open.
 
   A certificate on the deny list (`:denied`, `Healer.ProbeLink.Identity`)
   fails the handshake: it holds no connection at all. One that expires or is
@@ -63,42 +63,40 @@ defmodule Healer.ProbeLink.Connections do
     end
   end
 
-  # Count the proven ones, then register (the registration is this
-  # connection's, and is proven only later).
+  # Refused early when proven connections already take the share; else
+  # registered (the registration is this connection's TLS process's, for
+  # `count/1` and `close/1`; it is proven only in `finished/1`).
   defp admit(key, der) do
     if proven(key) >= max() do
       false
     else
-      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, {now(), hash(der)})
-      recount_when_proven(key, self())
+      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, {:claimed, hash(der)})
       true
     end
   end
 
-  # A burst of handshakes all see no proven connection, so the limit is
-  # checked again once this one is proven: if older connections of `key`
-  # already take the whole share, it is closed (the newest go first).
-  defp recount_when_proven(key, conn) do
-    ms = proof_ms()
+  @doc """
+  Counts a connection whose handshake is done (the client proved its key)
+  against its certificate's share, in the calling process (the connection's,
+  which lives as long as it): `{:error, :too_many_connections}` past it.
+  """
+  @spec finished(:ssl.sslsocket()) :: :ok | {:error, :too_many_connections}
+  def finished(socket) do
+    with {:ok, der} <- :ssl.peercert(socket),
+         {_, _} = key <- der |> :public_key.pkix_decode_cert(:otp) |> otp_der() |> peer() do
+      proven = {:proven, key}
+      {:ok, _} = Registry.register(Healer.ConnectionRegistry, proven, nil)
 
-    spawn(fn ->
-      Process.sleep(ms)
-      recount(key, conn)
-    end)
-  end
-
-  defp recount(key, conn) do
-    before = now() - proof_ms()
-
-    older =
-      Healer.ConnectionRegistry
-      |> Registry.lookup(key)
-      |> Enum.filter(fn {_pid, {at, _hash}} -> at <= before end)
-      |> Enum.sort_by(fn {pid, {at, _hash}} -> {at, pid} end)
-      |> Enum.find_index(fn {pid, _} -> pid == conn end)
-
-    if older != nil and older >= max(), do: Process.exit(conn, :kill)
-    :ok
+      if length(Registry.lookup(Healer.ConnectionRegistry, proven)) > max() do
+        Registry.unregister(Healer.ConnectionRegistry, proven)
+        {:error, :too_many_connections}
+      else
+        :ok
+      end
+    else
+      :denied -> {:error, :too_many_connections}
+      _ -> :ok
+    end
   end
 
   @doc """
@@ -117,31 +115,18 @@ defmodule Healer.ProbeLink.Connections do
     _ -> :ok
   end
 
-  # As the handshake hashes it: the certificate OTP decoded, encoded again.
-  defp otp_hash(cert), do: hash(:public_key.pkix_encode(:OTPCertificate, cert, :otp))
+  # As the handshake sees it: the certificate OTP decoded, encoded again.
+  defp otp_der(cert), do: :public_key.pkix_encode(:OTPCertificate, cert, :otp)
+  defp otp_hash(cert), do: hash(otp_der(cert))
 
   defp hash(der), do: :crypto.hash(:sha256, der)
 
-  # Connections of `key` older than the handshake timeout: they finished it.
-  defp proven(key) do
-    before = now() - proof_ms()
-
-    Healer.ConnectionRegistry
-    |> Registry.lookup(key)
-    |> Enum.count(fn {_pid, {at, _hash}} -> at <= before end)
-  end
-
-  defp now, do: System.monotonic_time(:millisecond)
+  # Connections of `key` that finished their handshake.
+  defp proven(key), do: length(Registry.lookup(Healer.ConnectionRegistry, {:proven, key}))
 
   @doc "The connections `key`'s certificate holds now."
   @spec count(term()) :: non_neg_integer()
   def count(key), do: length(Registry.lookup(Healer.ConnectionRegistry, key))
-
-  defp proof_ms do
-    :healer
-    |> Application.fetch_env!(:probe_link)
-    |> Keyword.get(:handshake_proof_ms, 6_000)
-  end
 
   defp max do
     :healer

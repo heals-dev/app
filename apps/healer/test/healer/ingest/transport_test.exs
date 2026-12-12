@@ -142,7 +142,7 @@ defmodule Healer.Ingest.TransportTest do
     # The defaults: a real bound, divided among the acceptors.
     {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, insecure_loopback: true)
     ti = opts[:thousand_island_options]
-    assert ti[:num_acceptors] * ti[:num_connections] <= 1_024
+    assert ti[:num_acceptors] * ti[:num_connections] <= 4_096
     assert ti[:read_timeout] == 15_000
 
     {:ok, opts} =

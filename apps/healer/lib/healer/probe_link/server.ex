@@ -37,7 +37,13 @@ defmodule Healer.ProbeLink.Server do
       probe opens one per patient at once); a stream past it is refused at
       once (`too_many_streams`), before anything is read. Every stream takes
       its token, one that is refused for its certificate included (keyed by
-      the certificate when it has no identity).
+      the certificate when it has no identity), and so does a request
+      refused before it reaches `connect/2` (`Healer.ProbeLink.Gate`: only
+      plain gRPC over HTTP/2, protobuf, no compression gets that far; the
+      refusal writes no log line).
+    * Only plain gRPC framing is served: a stream in any other access mode
+      (grpc-web) is refused, and one whose framing the incomplete-message
+      check can't follow is closed.
     * A stream's recheck also checks that its certificate still allows the
       session's patient (`multi_patient_probes` may have been narrowed).
     * A connection that sends nothing for `connection_idle_timeout_ms`
@@ -78,12 +84,18 @@ defmodule Healer.ProbeLink.Server do
     identity = Identity.of_cert(cert, tls?())
 
     cond do
-      not opened?(identity, cert, stream) ->
+      not opened?(identity, cert, address(stream)) ->
         refuse(
           stream,
           "too_many_streams",
           "this probe may open #{cfg(:stream_opens_per_second, 20)} streams a second"
         )
+
+      # Only plain gRPC framing is tracked for the incomplete-message
+      # deadline (`partial/1`); `Healer.ProbeLink.Gate` refuses the rest
+      # before it gets here.
+      Map.get(stream, :access_mode) != :grpc ->
+        refuse(stream, "unsupported_protocol", "this endpoint speaks gRPC only")
 
       identity == :expired ->
         refuse(stream, "certificate_expired", "this probe's certificate has expired")
@@ -107,7 +119,7 @@ defmodule Healer.ProbeLink.Server do
 
   defp run(requests, stream, identity, cert) do
     watchdog = watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream)
-    Codec.bind(peer(identity, stream))
+    Codec.bind(peer(identity, address(stream)))
 
     final =
       Enum.reduce_while(requests, Session.new(stream, identity), fn message, session ->
@@ -136,9 +148,9 @@ defmodule Healer.ProbeLink.Server do
   # or the certificate itself when it has none (denied, expired or unknown):
   # only an authenticated sender makes those keys. Else an address, in the
   # class of keys anyone can make.
-  defp opened?(identity, cert, stream) do
+  defp opened?(identity, cert, address) do
     {key, class} =
-      case peer(identity, stream) do
+      case peer(identity, address) do
         {:identity, id} = peer when is_tuple(id) -> {{:probe_streams, peer}, :principal}
         {:identity, _} when is_binary(cert) -> {{:probe_streams, {:cert, hash(cert)}}, :principal}
         peer -> {{:probe_streams, peer}, :open}
@@ -147,6 +159,15 @@ defmodule Healer.ProbeLink.Server do
     rate = cfg(:stream_opens_per_second, 20)
     burst = cfg(:stream_opens_burst, 1_000)
     Throttle.take(key, 1, rate, burst, class) == 1
+  end
+
+  @doc false
+  # For `Healer.ProbeLink.Gate`: a request refused before it reaches
+  # `connect/2` takes its stream-open token too. `address` is the peer's
+  # `{ip, port}` (nil if unknown), `cert` its DER certificate (nil if none).
+  @spec take_stream_open(binary() | nil, {:inet.ip_address(), integer()} | nil) :: boolean()
+  def take_stream_open(cert, address) do
+    opened?(Identity.of_cert(cert, tls?()), cert, address)
   end
 
   @doc false
@@ -165,7 +186,7 @@ defmodule Healer.ProbeLink.Server do
   # the cap. Register first, then count, and take it back if over: concurrent
   # streams can't all see room. The entry goes with the process.
   defp pending(identity, stream) do
-    key = {:pending, peer(identity, stream)}
+    key = {:pending, peer(identity, address(stream))}
     {:ok, _} = Registry.register(Healer.PendingProbeRegistry, :pending, key)
 
     count =
@@ -181,16 +202,12 @@ defmodule Healer.ProbeLink.Server do
     end
   end
 
-  defp peer(:none, %{adapter: adapter, payload: payload}) do
-    case adapter.get_peer(payload) do
-      {ip, _port} -> {:address, ip}
-      _ -> :unknown_address
-    end
-  end
+  defp address(%{adapter: adapter, payload: payload}), do: adapter.get_peer(payload)
+  defp address(_stream), do: nil
 
-  defp peer(:none, _stream), do: :unknown_address
-
-  defp peer(identity, _stream), do: {:identity, identity}
+  defp peer(:none, {ip, _port}), do: {:address, ip}
+  defp peer(:none, _address), do: :unknown_address
+  defp peer(identity, _address), do: {:identity, identity}
 
   defp hash(der), do: :crypto.hash(:sha256, der)
 
@@ -283,23 +300,37 @@ defmodule Healer.ProbeLink.Server do
   # any budget), so the stream is closed.
   defp partial(w) do
     Process.send_after(self(), :partial, message_timeout_ms())
-    incomplete? = w.reading? and incomplete?(w.handler)
+    incomplete = if w.reading?, do: incomplete?(w.handler), else: false
 
-    if incomplete? and w.partial?,
-      do: close(w.rpc, "a message stayed incomplete for #{message_timeout_ms()} ms"),
-      else: loop(%{w | partial?: incomplete?})
+    cond do
+      incomplete == :untrackable ->
+        close(w.rpc, "the stream's framing can't be tracked")
+
+      incomplete and w.partial? ->
+        close(w.rpc, "a message stayed incomplete for #{message_timeout_ms()} ms")
+
+      true ->
+        loop(%{w | partial?: incomplete})
+    end
   end
 
   # Whether the stream's adapter process (GRPC.Server.Adapters.Cowboy.Handler,
   # a cowboy_loop) is inside a message: it tracks the bytes left of the
-  # message whose prefix it has read. Unknown (any other state, or no answer
-  # in time) counts as not.
-  defp incomplete?(nil), do: false
+  # message whose prefix it has read, for plain gRPC framing only. Any other
+  # state (another access mode, another adapter or version) can't be
+  # tracked, and the deadline can't hold for it: `:untrackable`, and the
+  # stream is closed. No answer in time (the process is busy) counts as not
+  # inside a message.
+  defp incomplete?(nil), do: :untrackable
 
   defp incomplete?(handler) do
     case :sys.get_state(handler, 1_000) do
-      {_req, _env, _module, %{frame_remaining: left}, _timeout} -> is_integer(left) and left > 0
-      _ -> false
+      {_req, _env, _module, %{access_mode: :grpc, frame_remaining: left}, _timeout}
+      when is_integer(left) ->
+        left > 0
+
+      _ ->
+        :untrackable
     end
   catch
     :exit, _ -> false

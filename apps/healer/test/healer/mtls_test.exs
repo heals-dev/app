@@ -72,6 +72,14 @@ defmodule Healer.MTLSTest do
       HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
   end
 
+  # A raw TCP read past any TLS alert the healer sends as it closes.
+  defp tcp_recv(sock, timeout) do
+    case :gen_tcp.recv(sock, 0, timeout) do
+      {:ok, <<21, _::binary>>} -> tcp_recv(sock, timeout)
+      other -> other
+    end
+  end
+
   defp connected?(patient), do: Registry.lookup(Healer.SessionRegistry, patient) != []
 
   describe "identity from a certificate" do
@@ -402,7 +410,7 @@ defmodule Healer.MTLSTest do
       pki: pki,
       patient: p
     } do
-      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 60_000)
+      with_probe_link(max_connections_per_peer: 2)
       start_tls_healer(pki)
       client = TestPKI.client(pki, "victim", "spiffe://heals.dev/patient/#{p}")
 
@@ -444,8 +452,9 @@ defmodule Healer.MTLSTest do
       pki: pki,
       patient: p
     } do
-      # Counted at once here (no wait for the handshake timeout).
-      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 0)
+      # Counted once the handshake is done: closing and reopening at once
+      # doesn't get past it.
+      with_probe_link(max_connections_per_peer: 2)
       start_tls_healer(pki)
       client = TestPKI.client(pki, "many", "spiffe://heals.dev/patient/#{p}")
       other = TestPKI.client(pki, "other", "spiffe://heals.dev/patient/#{p}-other")
@@ -488,29 +497,34 @@ defmodule Healer.MTLSTest do
       eventually(fn -> match?({:open, _}, open.(client)) end)
     end
 
-    test "a burst of handshakes is counted again once proven: the newest past the limit close",
-         %{pki: pki, patient: p} do
-      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 1_500)
+    test "a burst of handshakes: at most max_connections_per_peer stay open", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(max_connections_per_peer: 2)
       start_tls_healer(pki)
       client = TestPKI.client(pki, "burst", "spiffe://heals.dev/patient/#{p}")
 
-      # All within the proof time: none of them is proven yet, so all are let in.
-      socks =
-        for _ <- 1..4 do
-          {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
-          sock
-        end
+      results =
+        Task.async_stream(
+          1..6,
+          fn _ -> :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000) end,
+          max_concurrency: 6
+        )
+
+      socks = for {:ok, {:ok, sock}} <- results, do: sock
 
       # (TLS 1.3: the client is done before the server has checked its certificate.)
-      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 4 end, 1_000)
+      Process.sleep(500)
+      assert Connections.count({:identity, {:patient, p}}) <= 2
 
-      # Once proven, the two newest are past the share and are closed.
-      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 2 end, 4_000)
-      [a, b, c, d] = socks
-      assert {:error, :timeout} = :ssl.recv(a, 0, 200)
-      assert {:error, :timeout} = :ssl.recv(b, 0, 200)
-      assert {:error, :closed} = :ssl.recv(c, 0, 200)
-      assert {:error, :closed} = :ssl.recv(d, 0, 200)
+      assert Registry.count_match(
+               Healer.ConnectionRegistry,
+               {:proven, {:identity, {:patient, p}}},
+               :_
+             ) <= 2
+
+      Enum.each(socks, &:ssl.close/1)
     end
 
     test "stalled handshakes: ended after handshake_timeout_ms, a few per address", %{
@@ -528,10 +542,9 @@ defmodule Healer.MTLSTest do
         end
 
       started = System.monotonic_time(:millisecond)
-      # One past the share is closed at once; the others wait...
-      outcomes = Enum.map(stalled, &:gen_tcp.recv(&1, 0, 400))
-      assert Enum.count(outcomes, &(&1 == {:error, :closed})) == 1
-      assert Enum.count(outcomes, &(&1 == {:error, :timeout})) == 2
+      # One past the share closes the oldest at once; the others wait...
+      outcomes = Enum.map(stalled, &tcp_recv(&1, 400))
+      assert [{:error, :closed}, {:error, :timeout}, {:error, :timeout}] = outcomes
 
       # ...until the handshake timeout, well before Ranch's default 5 s.
       for {sock, {:error, :timeout}} <- Enum.zip(stalled, outcomes) do
@@ -547,6 +560,28 @@ defmodule Healer.MTLSTest do
       assert Registry.count(Healer.HandshakeRegistry) == 0
     end
 
+    test "stalled handshakes on a probe's address don't keep it out", %{pki: pki, patient: p} do
+      with_probe_link(handshake_timeout_ms: 5_000, max_handshakes_per_address: 2)
+      start_tls_healer(pki)
+
+      # The address's share, held by connections that never send a ClientHello.
+      stalled =
+        for _ <- 1..2 do
+          {:ok, sock} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+          sock
+        end
+
+      eventually(fn -> Registry.count(Healer.HandshakeRegistry) == 2 end)
+
+      # A probe on the same address connects long before they time out: the
+      # oldest stalled one gives way.
+      client = TestPKI.client(pki, "shared", "spiffe://heals.dev/patient/#{p}")
+      assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 1_000)
+      assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
+      assert {:error, :closed} = tcp_recv(hd(stalled), 300)
+      assert {:error, :timeout} = tcp_recv(List.last(stalled), 100)
+    end
+
     test "the listener's child spec: any other shape stops the healer" do
       assert_raise ArgumentError, fn ->
         Healer.Application.guard_handshakes(Process.get(:no_spec, %{start: :other}), 1_000)
@@ -555,8 +590,15 @@ defmodule Healer.MTLSTest do
       assert Transport.address({0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001}) ==
                {10, 0, 0, 1}
 
-      assert Transport.address({0x2001, 0xDB8, 1, 2, 3, 4, 5, 6}) ==
-               {:v6, 0x2001, 0xDB8, 1, 2}
+      ip = {0x2001, 0xDB8, 1, 2, 3, 4, 5, 6}
+      assert Transport.address(ip) == Transport.address({0x2001, 0xDB8, 1, 2, 0, 0, 0, 9})
+      refute Transport.address(ip) == Transport.address({0x2001, 0xDB8, 1, 3, 3, 4, 5, 6})
+      assert Transport.address(ip, 128) == {:v6, 128, 0x20010DB8000100020003000400050006}
+
+      refute Transport.address(ip, 128) ==
+               Transport.address({0x2001, 0xDB8, 1, 2, 3, 4, 5, 7}, 128)
+
+      assert Transport.address(ip, 48) == Transport.address({0x2001, 0xDB8, 1, 9, 0, 0, 0, 0}, 48)
     end
 
     test "a multi-patient probe's session is closed when its patient is taken away", %{
