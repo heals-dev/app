@@ -2,7 +2,7 @@ defmodule Healer.MTLSTest do
   @moduledoc "Probe identity from client certificates, end to end over TLS."
   use Healer.DataCase, async: false
 
-  alias Healer.ProbeLink.{Connections, Identity, TLS}
+  alias Healer.ProbeLink.{Connections, Identity, TLS, Transport}
   alias Healer.TestPKI
   alias X509.Certificate.Validity
 
@@ -24,14 +24,8 @@ defmodule Healer.MTLSTest do
   defp start_tls_healer(pki) do
     tls = Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
     {:ok, adapter_opts} = TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls)
-
-    start_supervised!(
-      {GRPC.Server.Supervisor,
-       servers: [Healer.ProbeLink.Server],
-       port: @port,
-       start_server: true,
-       adapter_opts: adapter_opts}
-    )
+    # As the healer starts it: its transport and Ranch options included.
+    start_supervised!(Healer.Application.probe_link_server(@port, adapter_opts))
   end
 
   defp start_probe(patient, client) do
@@ -517,6 +511,52 @@ defmodule Healer.MTLSTest do
       assert {:error, :timeout} = :ssl.recv(b, 0, 200)
       assert {:error, :closed} = :ssl.recv(c, 0, 200)
       assert {:error, :closed} = :ssl.recv(d, 0, 200)
+    end
+
+    test "stalled handshakes: ended after handshake_timeout_ms, a few per address", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(handshake_timeout_ms: 1_000, max_handshakes_per_address: 2)
+      start_tls_healer(pki)
+
+      # TCP connections that never send a ClientHello.
+      stalled =
+        for _ <- 1..3 do
+          {:ok, sock} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+          sock
+        end
+
+      started = System.monotonic_time(:millisecond)
+      # One past the share is closed at once; the others wait...
+      outcomes = Enum.map(stalled, &:gen_tcp.recv(&1, 0, 400))
+      assert Enum.count(outcomes, &(&1 == {:error, :closed})) == 1
+      assert Enum.count(outcomes, &(&1 == {:error, :timeout})) == 2
+
+      # ...until the handshake timeout, well before Ranch's default 5 s.
+      for {sock, {:error, :timeout}} <- Enum.zip(stalled, outcomes) do
+        assert {:error, :closed} = :gen_tcp.recv(sock, 0, 3_000)
+      end
+
+      assert System.monotonic_time(:millisecond) - started < 2_500
+
+      # A probe still connects, with its share back.
+      client = TestPKI.client(pki, "after", "spiffe://heals.dev/patient/#{p}")
+      assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
+      assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
+      assert Registry.count(Healer.HandshakeRegistry) == 0
+    end
+
+    test "the listener's child spec: any other shape stops the healer" do
+      assert_raise ArgumentError, fn ->
+        Healer.Application.guard_handshakes(Process.get(:no_spec, %{start: :other}), 1_000)
+      end
+
+      assert Transport.address({0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001}) ==
+               {10, 0, 0, 1}
+
+      assert Transport.address({0x2001, 0xDB8, 1, 2, 3, 4, 5, 6}) ==
+               {:v6, 0x2001, 0xDB8, 1, 2}
     end
 
     test "a multi-patient probe's session is closed when its patient is taken away", %{

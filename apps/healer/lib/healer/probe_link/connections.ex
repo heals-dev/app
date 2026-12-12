@@ -18,8 +18,8 @@ defmodule Healer.ProbeLink.Connections do
   before CertificateVerify proves the client holds the key: the certificate
   is only claimed then, and certificates aren't secret. So only connections
   that have lived past `handshake_proof_ms` (default #{6_000}, longer than
-  Ranch's #{5_000} ms handshake timeout, which ends any handshake not done by
-  then) count against the limit: those finished their handshake, so they
+  `handshake_timeout_ms`, default #{3_000}, which ends any handshake not
+  done by then, `Healer.ProbeLink.Transport`) count against the limit: those finished their handshake, so they
   proved the key. Stalled handshakes with a copy of another probe's
   certificate never count, and can't lock that probe out. A burst of
   handshakes all admitted before any of them was proven is counted again
