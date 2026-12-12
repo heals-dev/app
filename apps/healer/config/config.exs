@@ -12,9 +12,18 @@ if config_env() == :prod, do: config(:logger, level: :info)
 # Dev and test only; the credentials match tools/dev/compose.yml. Production
 # reads DATABASE_URL (runtime.exs).
 if config_env() in [:dev, :test] do
+  # HEALS_DB_PASSWORD, else the dev scripts' random one
+  # (tools/dev/keys/postgres.password, tools/dev/env.sh), else the fixed one
+  # of a dev Postgres volume made before that file existed (and CI's
+  # throwaway service).
+  dev_db_password = Path.expand("../../../tools/dev/keys/postgres.password", __DIR__)
+
   config :healer, Healer.Repo,
     username: "heals",
-    password: "heals-dev-only",
+    password:
+      System.get_env("HEALS_DB_PASSWORD") ||
+        (File.regular?(dev_db_password) && String.trim(File.read!(dev_db_password))) ||
+        "heals-dev-only",
     hostname: "localhost",
     # HEALS_DB_PORT: for running the tests inside a container (tools/ci-container.sh).
     port: String.to_integer(System.get_env("HEALS_DB_PORT", "5433")),

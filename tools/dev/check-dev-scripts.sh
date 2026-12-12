@@ -14,6 +14,8 @@
 #      skipped without)
 #   6. playground.sh's psql_q keeps hostile values data (needs the dev
 #      Postgres, tools/dev/compose.yml; skipped without)
+#   7. no script holds the dev Postgres's old fixed password; a fresh dev
+#      Postgres gets a random one, in a 0600 file
 set -euo pipefail
 dev="$(cd "$(dirname "$0")" && pwd)"
 fail=0
@@ -59,6 +61,21 @@ if echo "$healer_env" | grep -vE '^[[:space:]]*#' | grep -nE 'HEALS_(INSECURE_LO
   bad "playground.sh opts its healer into plaintext"
 fi
 ok "playground.sh: ingest token, no plaintext"
+
+# The dev Postgres password: never fixed in a script; random and 0600 when
+# made (in a scratch copy of env.sh's keys directory).
+if grep -nE 'heals-dev-only' "$dev"/*.sh "$dev/compose.yml" | grep -vE "^$dev/(check-dev-scripts|env)\.sh:"; then
+  bad "a dev script or compose.yml holds the fixed Postgres password"
+fi
+scratch="$(mktemp -d)"
+cp "$dev/env.sh" "$scratch/env.sh"
+printf '#!/bin/sh\n[ "$1" = volume ] && exit 1\nexit 0\n' >"$stub/docker"
+pw="$(env -u HEALS_DB_PASSWORD PATH="$stub:$PATH" bash -c "source '$scratch/env.sh' && dev_db_password && echo \$HEALS_DB_PASSWORD")"
+case "$pw" in ????????????????????????????????????????????????) ;; *) bad "dev_db_password made no random password: $pw" ;; esac
+[ "$(stat -f %Lp "$scratch/keys/postgres.password" 2>/dev/null || stat -c %a "$scratch/keys/postgres.password")" = 600 ] ||
+  bad "the dev Postgres password file is not 0600"
+rm -rf "$scratch"
+ok "dev Postgres: random password, 0600"
 
 # Shell values inside SQL: '$x' or > $x in playground.sh.
 if grep -nE "psql[^_].* -c |(select|where|from| and | or ).*('\\\$[A-Za-z_{]|[<>=] \\\$[A-Za-z_0-9{])" "$dev/playground.sh"; then

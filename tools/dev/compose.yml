@@ -1,12 +1,14 @@
-# Local development services. DEV ONLY: fixed, public credentials.
-#   docker compose -f tools/dev/compose.yml up -d
+# Local development services. DEV ONLY. The Postgres password is random, in
+# tools/dev/keys/postgres.password (0600): start it through the dev scripts,
+# or source tools/dev/env.sh and run dev_db_up (it sets HEALS_DB_PASSWORD).
+# It applies when the volume is first made; see env.sh to rotate it.
 name: heals-dev
 services:
   postgres:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: heals
-      POSTGRES_PASSWORD: heals-dev-only
+      POSTGRES_PASSWORD: ${HEALS_DB_PASSWORD:?start it with dev_db_up (tools/dev/env.sh)}
       POSTGRES_DB: heals_dev
     ports:
       - "127.0.0.1:5433:5432"

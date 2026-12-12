@@ -64,7 +64,7 @@ for port in 7443 7480 7490 7492; do
   if nc -z 127.0.0.1 "$port" 2>/dev/null; then echo "port $port is in use"; exit 1; fi
 done
 
-docker compose -f "$root/tools/dev/compose.yml" up -d --wait >/dev/null
+dev_db_up >/dev/null
 [ -f "$root/tools/dev/certs/healer.crt" ] || "$root/tools/dev/certs.sh" >/dev/null
 certs="$root/tools/dev/certs"
 
@@ -72,7 +72,7 @@ echo "building the heals CLI"
 (cd "$root/apps/heals_cli" && mix deps.get --only prod >/dev/null && MIX_ENV=prod mix escript.build >/dev/null)
 export HEALS_CLI="$root/apps/heals_cli/heals"
 
-export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/${HEALS_OIDC_DEMO_DB:-heals_oidc_demo}"
+export DATABASE_URL="$(dev_database_url "${HEALS_OIDC_DEMO_DB:-heals_oidc_demo}")"
 cd "$root/apps/healer"
 mix compile >/dev/null
 mix ecto.drop --quiet --force-drop

@@ -26,3 +26,32 @@ dev_random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 # `lsof -iTCP:4369` shows it on more than 127.0.0.1.
 export ERL_EPMD_ADDRESS=127.0.0.1
 HEALS_DEV_DIST="-kernel inet_dist_use_interface {127,0,0,1}"
+
+# The dev Postgres password (DEV ONLY, tools/dev/compose.yml): random, in
+# tools/dev/keys/postgres.password (0600), never a fixed public one: the
+# playground's pods can reach the host's loopback, where Postgres listens.
+# dev_db_password exports it as HEALS_DB_PASSWORD (which the healer's dev and
+# test config also read, then that file); dev_db_up starts Postgres with it.
+# HEALS_DB_PASSWORD set already wins. A Postgres volume made before this file
+# existed keeps its old password, which is used then, with a warning; to
+# move to a random one: docker compose -f tools/dev/compose.yml down -v
+# (this drops the dev databases), then run any dev script again.
+HEALS_DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dev_db_password() {
+  [ -n "${HEALS_DB_PASSWORD:-}" ] && { export HEALS_DB_PASSWORD; return 0; }
+  local file="$HEALS_DEV_DIR/keys/postgres.password"
+  if [ -f "$file" ]; then
+    HEALS_DB_PASSWORD="$(cat "$file")"
+  elif docker volume inspect heals-dev_pgdata >/dev/null 2>&1; then
+    echo "warning: the dev Postgres volume predates tools/dev/keys/postgres.password and keeps its" \
+      "old fixed password; to make it random: docker compose -f tools/dev/compose.yml down -v" >&2
+    HEALS_DB_PASSWORD=heals-dev-only
+  else
+    (umask 077 && mkdir -p "$HEALS_DEV_DIR/keys" && dev_random_hex 24 >"$file")
+    HEALS_DB_PASSWORD="$(cat "$file")"
+  fi
+  export HEALS_DB_PASSWORD
+}
+dev_db_up() { dev_db_password && docker compose -f "$HEALS_DEV_DIR/compose.yml" up -d --wait "$@"; }
+# dev_database_url DB: the URL of a database in the dev Postgres.
+dev_database_url() { echo "ecto://heals:${HEALS_DB_PASSWORD:?run dev_db_password first}@localhost:5433/$1"; }

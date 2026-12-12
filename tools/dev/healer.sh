@@ -56,7 +56,7 @@ if [ -z "${HEALS_INGEST_TOKEN:-}${HEALS_INGEST_TOKENS:-}" ]; then
 fi
 
 cd "$root"
-docker compose -f tools/dev/compose.yml up -d --wait
+dev_db_up
 cd apps/healer
 mix ecto.create --quiet
 mix ecto.migrate --quiet

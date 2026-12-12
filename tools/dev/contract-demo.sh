@@ -39,8 +39,8 @@ for port in 7443 7480 7490; do
   fi
 done
 
-docker compose -f "$root/tools/dev/compose.yml" up -d --wait >/dev/null
-export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/$db"
+dev_db_up >/dev/null
+export DATABASE_URL="$(dev_database_url "$db")"
 cd "$root/apps/healer"
 mix ecto.drop --quiet --force-drop
 mix ecto.create --quiet

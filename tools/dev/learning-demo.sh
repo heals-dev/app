@@ -29,8 +29,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker compose -f "$root/tools/dev/compose.yml" up -d --wait >/dev/null
-export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/${HEALS_LEARNING_DEMO_DB:-heals_learning_demo}"
+dev_db_up >/dev/null
+export DATABASE_URL="$(dev_database_url "${HEALS_LEARNING_DEMO_DB:-heals_learning_demo}")"
 cd "$root/apps/healer"
 mix ecto.drop --quiet --force-drop
 mix ecto.create --quiet

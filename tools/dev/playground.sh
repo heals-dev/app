@@ -139,7 +139,7 @@ certificates() {
 start_healer() {
   say "healer on 127.0.0.1:$port (mutual TLS), database $db"
   if ! docker ps --format '{{.Names}}' | grep -qx "$pg"; then
-    docker compose -f "$root/tools/dev/compose.yml" up -d --wait >/dev/null
+    dev_db_up >/dev/null
     touch "$state/started-postgres"
     note "started the dev Postgres ($pg); down stops it again"
   fi
@@ -152,7 +152,8 @@ start_healer() {
   fi
   mise_env
   export MIX_ENV=dev
-  export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/$db"
+  dev_db_password
+  export DATABASE_URL="$(dev_database_url "$db")"
   (cd "$root/apps/healer" && mix deps.get >/dev/null 2>&1 && mix ecto.create --quiet && mix ecto.migrate --quiet)
   # The pods' connections reach this machine's loopback through Docker
   # Desktop, so whatever the healer serves on loopback is open to them. The
@@ -429,7 +430,8 @@ open_since() { # inc0
 }
 
 report() { # incident-id full|short (short: the header and the treatments)
-  (cd "$root/apps/healer" && MIX_ENV=dev DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/$db" \
+  dev_db_password
+  (cd "$root/apps/healer" && MIX_ENV=dev DATABASE_URL="$(dev_database_url "$db")" \
     mix healer.learning report "$1" 2>/dev/null) |
     if [ "$2" = full ]; then cat; else awk '/^## Timeline/ { skip = 1 } /^## Treatments/ { skip = 0 } /^## Similar/ { skip = 1 } !skip'; fi |
     grep -v '^$' | sed 's/^/    /'

@@ -5,6 +5,6 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../.."
-docker compose -f tools/dev/compose.yml up -d --wait >/dev/null
+dev_db_up >/dev/null
 cd apps/healer
 mix run ../../tools/dev/ask.exs

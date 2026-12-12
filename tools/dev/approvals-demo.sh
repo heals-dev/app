@@ -42,7 +42,7 @@ for port in 7443 7480 7490 7491; do
   if nc -z 127.0.0.1 "$port" 2>/dev/null; then echo "port $port is in use"; exit 1; fi
 done
 
-docker compose -f "$root/tools/dev/compose.yml" up -d --wait >/dev/null
+dev_db_up >/dev/null
 [ -f "$root/tools/dev/certs/healer.crt" ] || "$root/tools/dev/certs.sh" >/dev/null
 certs="$root/tools/dev/certs"
 
@@ -61,7 +61,7 @@ cat >"$work/webhooks.json" <<JSON
   "patients": ["approvals_demo"]}]
 JSON
 
-export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/${HEALS_APPROVALS_DEMO_DB:-heals_approvals_demo}"
+export DATABASE_URL="$(dev_database_url "${HEALS_APPROVALS_DEMO_DB:-heals_approvals_demo}")"
 cd "$root/apps/healer"
 mix ecto.drop --quiet --force-drop
 mix ecto.create --quiet
