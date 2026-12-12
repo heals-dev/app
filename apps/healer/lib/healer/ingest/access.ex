@@ -125,14 +125,16 @@ defmodule Healer.Ingest.Access do
   defp valid_id?(nil), do: true
   defp valid_id?(id), do: is_binary(id) and Regex.match?(@id_re, id) and id != "token"
 
-  # Two entries with one principal would share caps and runbook senders.
+  # Two entries with one principal would share caps and runbook senders;
+  # one token value in two entries (with different ids, or the short form
+  # and an entry) would get the first entry's grant only.
   defp unique(tokens) do
-    principals = Enum.map(tokens, & &1.principal)
-
-    if length(Enum.uniq(principals)) == length(principals),
+    if distinct?(tokens, & &1.principal) and distinct?(tokens, & &1.token),
       do: :ok,
       else: {:error, "HTTP ingest tokens must differ, and so must their ids"}
   end
+
+  defp distinct?(tokens, field), do: length(Enum.uniq_by(tokens, field)) == length(tokens)
 
   defp check(e) do
     cond do
