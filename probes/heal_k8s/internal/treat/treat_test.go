@@ -199,6 +199,29 @@ func TestARefusedStepSpendsItsNonce(t *testing.T) {
 	}
 }
 
+func TestANonceOutlivesItsStepsFreshness(t *testing.T) {
+	f := setup(t)
+	expires := time.Now().Add(time.Minute)
+	step := &healsv1.TreatmentStep{Nonce: []byte("0123456789abcdef"), ExpiresAt: timestamppb.New(expires)}
+	if r := f.e.record("checkout", step, time.Now(), true); r != "" {
+		t.Fatalf("record: %v", r)
+	}
+	// Another patient's step prunes just past the last fresh instant, while
+	// this step, judged fresh against an earlier now, has yet to be checked.
+	f.e.mu.Lock()
+	f.e.prune(expires.Add(admission.Skew + time.Second))
+	f.e.mu.Unlock()
+	if !f.e.seen(step.GetNonce()) {
+		t.Fatal("nonce pruned at its step's expiry: a replay judged fresh just before would be admitted")
+	}
+	f.e.mu.Lock()
+	f.e.prune(expires.Add(admission.Skew + NonceMargin + time.Second))
+	f.e.mu.Unlock()
+	if f.e.seen(step.GetNonce()) {
+		t.Fatal("nonce kept past its margin")
+	}
+}
+
 func TestRateLimitPerPatient(t *testing.T) {
 	f := setup(t)
 	for range 4 {

@@ -422,3 +422,34 @@ func TestRollbackRefusesARevisionMarkedNoRollback(t *testing.T) {
 		}
 	}
 }
+
+// A template the owner already wrote to the spec but that is not rolled out
+// yet (paused, not yet seen by the controller, or not the current
+// ReplicaSet's) is never replaced by an older revision.
+func TestRollbackRefusesATemplateNotRolledOutYet(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]func(d *appsv1.Deployment){
+		"paused":   func(d *appsv1.Deployment) { d.Spec.Paused = true },
+		"unsynced": func(d *appsv1.Deployment) { d.Generation, d.Status.ObservedGeneration = 3, 2 },
+		"pending":  func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Image = "checkout:v3" },
+	}
+	for name, change := range cases {
+		cs := cluster()
+		d := get(t, cs, "checkout")
+		change(d)
+		if _, err := cs.AppsV1().Deployments("shop").Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		r := Catalogue(cs, testPatients)["rollback_rollout"]
+		if _, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil || !strings.Contains(err.Error(), "not rolled back") {
+			t.Errorf("%s: want a refusal, got %v", name, err)
+		}
+		target := Target{Patient: "checkout", Namespace: "shop", Name: "checkout", UID: d.UID, Params: map[string]any{"window": DefaultRolloutWindow}}
+		if _, err := r.Apply(ctx, target); err == nil {
+			t.Errorf("%s: Apply rolled back", name)
+		}
+		if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img == "checkout:v1" {
+			t.Errorf("%s: the pending template was replaced", name)
+		}
+	}
+}

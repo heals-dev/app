@@ -3,6 +3,7 @@ package watch
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 func allowAll(string, string) bool { return true }
@@ -54,7 +56,7 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 
 	s := &sink{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cs, cs, "shop", 1, allowAll, s.emit) }()
+	go func() { done <- Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, s.emit) }()
 
 	labels := map[string]string{detect.PatientLabel: "checkout"}
 	pod := &corev1.Pod{
@@ -194,7 +196,7 @@ func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
 
 	allow := func(patient, ns string) bool { return patient == "checkout" && ns == "shop" }
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, "", 1, allow, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, []string{"attacker", "shop"}, 1, allow, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	var got []detect.Symptom
@@ -421,7 +423,7 @@ func TestRunNeedsAQuorumForADeployment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, "shop", 1, allowAll, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	crash := func(name string) {
@@ -446,5 +448,141 @@ func TestRunNeedsAQuorumForADeployment(t *testing.T) {
 	crash("checkout-7f9c-zzzzz")
 	if got := s.wait(t, 2); got[1].Source != "deployment/checkout" {
 		t.Errorf("two pods: %+v", got[1])
+	}
+}
+
+// Only the namespaces given are listed and watched, each on its own: nothing
+// elsewhere reaches the cache, and no list or watch spans the cluster.
+func TestOnlyTheGivenNamespacesAreWatched(t *testing.T) {
+	cs := fake.NewClientset()
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	for _, verb := range []string{"list", "watch"} {
+		cs.PrependReactor(verb, "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			seen[a.GetVerb()+" "+a.GetResource().Resource+" "+a.GetNamespace()] = true
+			return false, nil, nil
+		})
+	}
+	if err := Run(context.Background(), cs, cs, nil, 1, allowAll, func(detect.Symptom) {}); err == nil {
+		t.Fatal("Run with no namespace must refuse, not watch everything")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &sink{}
+	go func() { _ = Run(ctx, cs, cs, []string{"pay", "shop"}, 2, allowAll, s.emit) }()
+	time.Sleep(200 * time.Millisecond) // let informers start
+	for _, p := range []*corev1.Pod{crashingPod("elsewhere", "checkout", "evil"), crashingPod("shop", "checkout", "checkout")} {
+		if _, err := cs.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.wait(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	s.mu.Lock()
+	got := append([]detect.Symptom(nil), s.got...)
+	s.mu.Unlock()
+	if len(got) != 1 || got[0].Namespace != "shop" {
+		t.Errorf("symptoms: %+v", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, want := range []string{"list pods pay", "list pods shop", "list deployments pay", "list deployments shop"} {
+		if !seen[want] {
+			t.Errorf("no %q", want)
+		}
+	}
+	for k := range seen {
+		if strings.HasSuffix(k, " ") || strings.HasSuffix(k, " elsewhere") {
+			t.Errorf("outside the given namespaces: %q", k)
+		}
+	}
+}
+
+// The caches keep only what detect reads: managedFields, annotations, env
+// and messages are dropped, whatever their size, and detect finds the same
+// symptoms in the slim objects as in the full ones.
+func TestTheCachesKeepOnlyWhatDetectReads(t *testing.T) {
+	big := strings.Repeat("x", 200_000)
+	ctrl := true
+	full := func(restarts int32, ready corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkout-7f9c-bcdfg", Namespace: "shop", UID: "p1", ResourceVersion: "9",
+				Labels:          map[string]string{detect.PatientLabel: "checkout"},
+				Annotations:     map[string]string{"big": big},
+				ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: big}},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "checkout-7f9c", UID: "rs-uid", Controller: &ctrl}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "shop/checkout:2", Args: []string{"serve"},
+				Env: []corev1.EnvVar{{Name: "BIG", Value: big}}}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Message: big,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready, Message: big}},
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Image: "shop/checkout:2", RestartCount: restarts,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: big}},
+					LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						Reason: "OOMKilled", ExitCode: 137, Message: big}}}}},
+		}
+	}
+	slim := func(p *corev1.Pod) *corev1.Pod {
+		out, err := slimPod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, _ := slimPod(out)
+		if fmt.Sprint(again) != fmt.Sprint(out) {
+			t.Fatal("slimPod is not idempotent")
+		}
+		return out.(*corev1.Pod)
+	}
+	old, cur := full(1, corev1.ConditionTrue), full(2, corev1.ConditionFalse)
+	sOld, sCur := slim(old), slim(cur)
+	if size := len(fmt.Sprint(sCur)); size > 4096 {
+		t.Errorf("slim pod still %d bytes", size)
+	}
+	at := time.Unix(0, 0)
+	for _, owners := range []detect.Owners{nil, NewAPIOwners(context.Background(), fake.NewClientset(), 1)} {
+		for _, o := range [][2]*corev1.Pod{{nil, nil}, {old, sOld}} {
+			want := detect.PodSymptoms(o[0], cur, owners, at)
+			got := detect.PodSymptoms(o[1], sCur, owners, at)
+			if len(want) == 0 || fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("slim pod symptoms %+v, want %+v", got, want)
+			}
+		}
+	}
+
+	dep := func(stuck bool) *appsv1.Deployment {
+		d := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", ResourceVersion: "3",
+				Annotations:   map[string]string{detect.RevisionAnnotation: "4", "big": big},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: big}}},
+			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{detect.PatientLabel: "checkout"}, Annotations: map[string]string{"big": big}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Env: []corev1.EnvVar{{Name: "BIG", Value: big}}}}}}},
+		}
+		if stuck {
+			d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Reason: "ProgressDeadlineExceeded", Message: big}}
+		}
+		return d
+	}
+	slimDep := func(d *appsv1.Deployment) *appsv1.Deployment {
+		out, err := slimDeployment(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(*appsv1.Deployment)
+	}
+	sd := slimDep(dep(true))
+	if size := len(fmt.Sprint(sd)); size > 4096 {
+		t.Errorf("slim deployment still %d bytes", size)
+	}
+	want := detect.DeploymentSymptoms(dep(false), dep(true), at)
+	got := detect.DeploymentSymptoms(slimDep(dep(false)), sd, at)
+	if len(want) != 1 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("slim deployment symptoms %+v, want %+v", got, want)
+	}
+	if tomb, _ := slimPod(cache.DeletedFinalStateUnknown{Key: "shop/x"}); tomb == nil {
+		t.Error("a tombstone must pass through")
 	}
 }
