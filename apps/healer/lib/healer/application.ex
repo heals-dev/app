@@ -18,6 +18,7 @@ defmodule Healer.Application do
       ├── Healer.Approvals.OIDC.Keys  OIDC issuers' signing keys, cached
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
       ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
+      ├── Healer.Retention            prunes stored signals by age and per patient
       ├── Task                        closes incidents that went quiet while the healer was down
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
       ├── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
@@ -62,6 +63,7 @@ defmodule Healer.Application do
         OIDC.Keys,
         Healer.Healing,
         Healer.Healing.Contract.Watch,
+        Healer.Retention,
         # Closes incidents that went quiet while the healer was down; runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
       ] ++ probe_link() ++ http_ingest() ++ approvals_api()
