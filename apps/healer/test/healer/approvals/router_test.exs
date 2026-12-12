@@ -417,6 +417,31 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 200} = call(:get, "/v1/whoami", alice)
   end
 
+  test "names a sender invents in ingest don't push out the buckets of approvers who signed in" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [
+        per_address_per_second: 0.001,
+        per_address_burst: 1,
+        fallback_lookups_per_second: 0.001,
+        fallback_lookups_burst: 1
+      ]
+    )
+
+    alice = token("alice")
+    assert %{status: 200} = call(:get, "/v1/whoami", alice)
+
+    # Ingest's buckets for 10,000 invented patients fill its table...
+    for i <- 1..10_001,
+        do: Throttle.take({:signals, "ingest:x", "p#{i}"}, 1, 1, 1)
+
+    # ...and a flood from the shared address drains its buckets...
+    made_up = "heals_" <> String.duplicate("0", 24) <> "_" <> String.duplicate("A", 43)
+    for _ <- 1..3, do: call(:get, "/v1/whoami", made_up)
+
+    # ...but alice still gets through.
+    assert %{status: 200} = call(:get, "/v1/whoami", alice)
+  end
+
   test "the kill switch needs its role" do
     tok = token("alice")
     assert %{status: 403} = call(:post, "/v1/kill-switch", tok, %{on: true})

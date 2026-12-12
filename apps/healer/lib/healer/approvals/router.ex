@@ -152,7 +152,7 @@ defmodule Healer.Approvals.Router do
     with {:ok, %{} = params, conn} <- body(conn),
          {:ok, answer} <-
            Webhook.verify(%{webhook: webhook, signature: signature, params: params}),
-         1 <- take_rate({:approvals_hook, webhook}, :principal),
+         1 <- take_rate({:approvals_hook, webhook}, :approvals),
          {:ok, result} <- Healing.decide(answer) do
       json(conn, 200, result)
     else
@@ -234,7 +234,7 @@ defmodule Healer.Approvals.Router do
 
   defp active_credential?(bearer, cred, addr) do
     cond do
-      Throttle.known?({:approvals_token, cred}) ->
+      Throttle.known?({:approvals_token, cred}, :approvals) ->
         true
 
       Throttle.take(
@@ -324,7 +324,7 @@ defmodule Healer.Approvals.Router do
     end
   end
 
-  defp take_token(cred), do: take_rate({:approvals_token, cred}, :principal)
+  defp take_token(cred), do: take_rate({:approvals_token, cred}, :approvals)
 
   defp take_rate(key, class),
     do: Throttle.take(key, 1, rate(:per_token_per_second), rate(:per_token_burst), class)
