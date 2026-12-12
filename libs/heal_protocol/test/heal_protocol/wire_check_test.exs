@@ -97,7 +97,14 @@ defmodule HealProtocol.WireCheckTest do
     run = ld(1, :binary.copy(<<1>>, 1_000_000))
     assert {:error, "message has more than 100000 elements"} = WireCheck.check(Packed, run)
     assert {:ok, %{elements: 1_000_000}} = WireCheck.measure(Packed, run, max_elements: 2_000_000)
-    assert {:ok, %{elements: 3}} = WireCheck.measure(Packed, ld(2, <<0::64, 0::64, 0::64, 0::8>>))
+    # A run that ends inside a value: the decoder refuses it, and so does the check.
+    partial = ld(2, <<0::64, 0::64, 0::64, 0::8>>)
+    assert_raise FunctionClauseError, fn -> Packed.decode(partial) end
+
+    assert {:error, "message has a packed field that ends inside a value"} =
+             WireCheck.check(Packed, partial)
+
+    assert {:error, "message has a packed field" <> _} = WireCheck.check(Packed, ld(1, <<0x80>>))
     # Strings aren't packed: each occurrence is one element.
     assert {:ok, %{elements: 1}} = WireCheck.measure(Packed, ld(4, "abcdefgh"))
   end
@@ -113,9 +120,12 @@ defmodule HealProtocol.WireCheckTest do
     assert {:error, "message has more than 2 elements"} =
              WireCheck.check(V1.ProbeMessage, unknown, max_elements: 2)
 
-    # A message field sent as a varint isn't merged: one element, not walked.
+    # A message field sent as a varint: the decoder refuses it, and so does the check.
     as_varint = <<1 <<< 3 ||| 0, 1>>
-    assert :ok = WireCheck.check(V1.ProbeMessage, as_varint <> as_varint, max_elements: 2)
+    assert_raise Protobuf.DecodeError, fn -> V1.ProbeMessage.decode(as_varint) end
+
+    assert {:error, "message has a field of the wrong wire type"} =
+             WireCheck.check(V1.ProbeMessage, as_varint)
   end
 
   test "depth" do
@@ -229,6 +239,34 @@ defmodule HealProtocol.WireCheckTest do
       # one item each in a total of three get none.
       items = [skip: [V1.Signal], items: {[V1.Signal], 3}, share: true]
       assert {:ok, %{items: 0, skipped: 4}} = WireCheck.measure(V1.SignalBatch, bin, items)
+    end
+
+    test "a field the decoder refuses leaves out its record only" do
+      ok = V1.Signal.encode(%V1.Signal{id: "ok", data: wide(1)})
+      opts = [skip: [V1.Signal]]
+
+      bad = [
+        # A string, an enum and a message field, each with a wire type of another type.
+        <<1 <<< 3 ||| 0, 1>>,
+        <<8 <<< 3 ||| 1, 0::64>>,
+        <<6 <<< 3 ||| 0, 1>>,
+        # Field number 0, one past 2^29 - 1, and a tag padded to 6 bytes.
+        <<0, 1>>,
+        varint(1 <<< 32) <> <<1>>,
+        <<0xA0, 0x81, 0x80, 0x80, 0x80, 0x00, 1>>
+      ]
+
+      for field <- bad do
+        bin = ld(1, ok) <> ld(1, ld(2, "x") <> field) <> ld(1, ok)
+        assert_raise Protobuf.DecodeError, fn -> V1.SignalBatch.decode(bin) end
+        assert {:error, _} = WireCheck.check(V1.SignalBatch, bin)
+
+        assert {:ok, %{skipped: 1, bin: out}} = WireCheck.measure(V1.SignalBatch, bin, opts),
+               inspect(field)
+
+        assert out == ld(1, ok) <> ld(1, ok)
+        assert length(V1.SignalBatch.decode(out).signals) == 2
+      end
     end
 
     test "with utf8, a string that isn't UTF-8 leaves out its record only" do

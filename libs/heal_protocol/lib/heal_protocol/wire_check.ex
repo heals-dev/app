@@ -41,6 +41,12 @@ defmodule HealProtocol.WireCheck do
       valid UTF-8 (which the decoder refuses, with the whole message) is a
       fault like a message nested too deep: with `:skip`, the innermost
       skippable message around it is left out.
+    * **What the decoder refuses.** A known field sent with a wire type its
+      type can't have, a field number of 0 or past 2^29 - 1, a tag longer
+      than 5 bytes, and a packed run that ends inside a value make the
+      decoder refuse the whole message: each is a fault like a message
+      nested too deep, so with `:skip` only the innermost skippable message
+      around it is left out.
 
   The schema comes from the generated modules (`__message_props__/0`), so any
   generated message can be checked; what each module holds is worked out once
@@ -169,13 +175,16 @@ defmodule HealProtocol.WireCheck do
   # entries included), {:leaf, packing} for a repeated field that isn't a
   # message (packing: how a packed run's values are counted, 8 or 4 bytes
   # each, :varint, or :string and :none for strings and bytes, which aren't
-  # packed), :string, or :scalar; and the numbers of its singular message
-  # fields.
+  # packed), :string, or {:scalar, wire} with the wire type its values
+  # take; and the numbers of its singular message fields.
   @doc false
   @spec shape(module()) ::
           {%{
              non_neg_integer() =>
-               module() | {:leaf, 4 | 8 | :varint | :string | :none} | :string | :scalar
+               module()
+               | {:leaf, 4 | 8 | :varint | :string | :none}
+               | :string
+               | {:scalar, 0..5}
            }, MapSet.t()}
   def shape(module) do
     key = {__MODULE__, module}
@@ -199,7 +208,7 @@ defmodule HealProtocol.WireCheck do
         {num, %{embedded?: true, type: type}} -> {num, type}
         {num, %{repeated?: true, type: type}} -> {num, {:leaf, packing(type)}}
         {num, %{type: :string}} -> {num, :string}
-        {num, _} -> {num, :scalar}
+        {num, %{wire_type: wire}} -> {num, {:scalar, wire}}
       end)
 
     # A map field is repeated on the wire (one entry each), though its props
@@ -237,12 +246,19 @@ defmodule HealProtocol.WireCheck do
          {:ok, seen} <- once(singular, key, seen, lim),
          {:ok, counts, change} <-
            top(depth, counts, lim, fn counts ->
-             field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim)
+             if tag?(key, byte_size(bin) - byte_size(after_key)),
+               do:
+                 field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim),
+               else: {:local, "#{lim.label} has an invalid field number"}
            end) do
       out = keep(out, change, orig, bin, rest, key)
       walk(rest, orig, shape, depth, counts, lim, seen, out)
     end
   end
+
+  # A field number the decoder takes: 1 to 2^29 - 1, in a tag of at most 5
+  # bytes.
+  defp tag?(key, size), do: key >>> 3 != 0 and key <= 0xFFFFFFFF and size <= 5
 
   # A field of the top-level message, with `:share`: its own group counts.
   defp top(0, {i, e, l, s, _group, needs}, %{share: share}, fun) when share != nil do
@@ -311,9 +327,8 @@ defmodule HealProtocol.WireCheck do
   end
 
   # A known scalar replaces the last one; it doesn't add up.
-  defp field(:scalar, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
+  defp field({:scalar, wire}, wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
   defp field(:string, 2, inner, _depth, counts, lim), do: utf8(inner, counts, lim)
-  defp field(:string, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
 
   defp field({:leaf, :string}, 2, inner, _depth, counts, lim) do
     with {:ok, counts, :same} <- utf8(inner, counts, lim),
@@ -322,22 +337,51 @@ defmodule HealProtocol.WireCheck do
 
   # A repeated scalar: one element, or as many as a packed run holds (the
   # decoder builds a list cell for each).
-  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint],
-    do: same(count(:leaf, packed(packing, inner), counts, lim))
+  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint] do
+    if whole?(packing, inner),
+      do: same(count(:leaf, packed(packing, inner), counts, lim)),
+      else: {:local, "#{lim.label} has a packed field that ends inside a value"}
+  end
 
-  defp field({:leaf, _packing}, _wire, _inner, _depth, counts, lim),
-    do: same(count(:leaf, counts, lim))
+  defp field({:leaf, packing}, wire, _inner, _depth, counts, lim) do
+    if wire == leaf_wire(packing),
+      do: same(count(:leaf, counts, lim)),
+      else: wrong_wire(lim)
+  end
 
-  # An unknown field, or a message field sent with another wire type: one
-  # element, not walked.
-  defp field(child, wire, _inner, _depth, counts, lim) when child == :unknown or wire != 2,
-    do: same(count(:unknown, counts, lim))
+  # An unknown field: one element, not walked.
+  defp field(:unknown, _wire, _inner, _depth, counts, lim), do: same(count(:unknown, counts, lim))
+
+  # A known field sent with a wire type its type can't have: the decoder
+  # refuses the whole message.
+  defp field(child, wire, _inner, _depth, _counts, lim) when not is_atom(child) or wire != 2,
+    do: wrong_wire(lim)
 
   defp field(child, 2, inner, depth, counts, lim) do
     if MapSet.member?(lim.skip, child),
       do: skippable(child, inner, depth, counts, lim),
       else: message(child, inner, depth, counts, lim)
   end
+
+  defp wrong_wire(lim), do: {:local, "#{lim.label} has a field of the wrong wire type"}
+
+  # The wire type of one value of a repeated scalar, sent unpacked.
+  defp leaf_wire(8), do: 1
+  defp leaf_wire(4), do: 5
+  defp leaf_wire(:varint), do: 0
+  defp leaf_wire(_string_or_bytes), do: 2
+
+  # A packed run holds whole values only.
+  defp whole?(:varint, <<>>), do: true
+
+  defp whole?(:varint, inner) do
+    case varint(inner) do
+      {_value, rest} -> whole?(:varint, rest)
+      :error -> false
+    end
+  end
+
+  defp whole?(width, inner), do: rem(byte_size(inner), width) == 0
 
   defp utf8(inner, counts, lim) do
     if lim.utf8 and not String.valid?(inner),
@@ -376,8 +420,7 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
-  # The values in a packed run. A trailing partial value is not counted:
-  # the decoder refuses the run.
+  # The values in a packed run (whole, see whole?/2).
   defp packed(:varint, inner), do: byte_size(inner) - count_continued(inner, 0)
   defp packed(width, inner), do: div(byte_size(inner), width)
 

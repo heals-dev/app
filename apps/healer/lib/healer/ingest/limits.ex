@@ -25,9 +25,11 @@ defmodule Healer.Ingest.Limits do
       in their number, and no OTLP encoder sends one twice. A resource,
       scope or record (a log record, span, metric or data point) that nests
       deeper, or holds more than #{10_000} elements of its own, or a string
-      that isn't UTF-8 (which the decoder refuses), is left out and counted,
-      and the rest of the request is kept: one app's record in a
-      collector's batch doesn't refuse the other apps' records with it.
+      that isn't UTF-8 or a field the decoder refuses (a known field with
+      the wrong wire type, a bad field number, a packed run cut short), is
+      left out and counted, and the rest of the request is kept: one app's
+      record in a collector's batch doesn't refuse the other apps' records
+      with it.
 
   The inflated size of a gzip body is bounded too (`Healer.Ingest.Body`).
   """
@@ -135,7 +137,8 @@ defmodule Healer.Ingest.Limits do
   any kind at any depth (default #{@max_values}), and at most `max_depth`
   levels of nesting (default #{@max_depth}). A resource, scope or record
   nesting deeper, holding more than `max_record_elements` elements of its
-  own (default #{@max_record_elements}) or a string that isn't UTF-8, or
+  own (default #{@max_record_elements}), a string that isn't UTF-8 or a
+  field the decoder refuses (`HealProtocol.WireCheck`), or
   past its resource's share of the totals, is left out: `{:ok, body,
   skipped}` gives the request without them, to decode. `:error` when it
   isn't valid protobuf.
