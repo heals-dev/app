@@ -279,9 +279,11 @@ config :healer, :learning,
   cache_ms: 5_000,
   max_pending_per_patient: 20,
   # Reports of incidents that had no treatment (cheap for a sender to make,
-  # never deleted): at most this many an hour, for all patients together
-  # (tests write many; a test of the budget sets it).
+  # never deleted): at most this many an hour for each patient, and the
+  # total for all patients together (tests write many; a test of the
+  # budget sets it). An operator's `report` is outside the budget.
   untreated_reports_per_hour: if(config_env() == :test, do: 1_000_000, else: 100),
+  untreated_reports_per_hour_total: if(config_env() == :test, do: 1_000_000, else: 1_000),
   similar: [window_days: 30, scan: 500, min_score: 0.3, timeout_ms: 2_000]
 
 # Approvals that reach people (Healer.Approvals, docs/18-approvals-and-heal-modes.md).

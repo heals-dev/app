@@ -570,6 +570,25 @@ defmodule Healer.Learning.LearningTest do
       assert {:ok, %{outcome: "kept"}} = Scribe.write(treated.id)
     end
 
+    test "the untreated budget is each patient's own; an operator's report is outside it",
+         %{patient: p} do
+      learning(untreated_reports_per_hour: 2, untreated_reports_per_hour_total: 3)
+      Throttle.reset()
+      on_exit(&Throttle.reset/0)
+
+      for i <- 1..3, do: Scribe.write(incident(p, %{source: "u#{i}"}).id)
+      # Another patient still has its own share.
+      assert {:ok, _} = Scribe.write(incident(p <> "-b", %{source: "u"}).id)
+      # Past the total, no patient has one.
+      assert {:error, :untreated_over_budget} =
+               Scribe.write(incident(p <> "-c", %{source: "u"}).id)
+
+      # An operator asks for the report: it is written.
+      over = incident(p, %{source: "u9"})
+      assert {:ok, md} = Learning.report(over.id)
+      assert is_binary(md)
+    end
+
     test "outcomes: untreated, frozen first, the latest that ran, denied", %{patient: p} do
       i = incident(p)
       assert {:ok, %{outcome: "untreated"}} = Scribe.write(i.id)

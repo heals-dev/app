@@ -28,13 +28,14 @@ defmodule Healer.Learning do
   import Ecto.Query
 
   @doc """
-  The Markdown report of a closed incident, written now if it has none yet.
+  The Markdown report of a closed incident, written now if it has none yet
+  (an operator's request: outside the budget of untreated incidents' reports).
   """
   @spec report(Ecto.UUID.t()) ::
           {:ok, String.t()} | {:error, :not_found | :incident_open | :in_flight}
   def report(incident_id) do
     with {:ok, id} <- uuid(incident_id),
-         {:ok, %Report{} = r} <- Scribe.write(id) do
+         {:ok, %Report{} = r} <- Scribe.write(id, budget: false) do
       {:ok, Scribe.render(r)}
     end
   end
