@@ -169,7 +169,7 @@ defmodule Healer.Approvals.OIDC do
          {:ok, p} <- provider(d.claims["iss"]),
          {:ok, kind} <- kind(d.header, p),
          :ok <- alg_allowed(d.header["alg"], p),
-         {:ok, jwk} <- Keys.cached_key(p, d.header["kid"], d.header["alg"]),
+         {:ok, jwk} <- cached_key(p, d.header["kid"], d.header["alg"]),
          true <- JWT.verify(d, jwk),
          :ok <- validate(d.claims, p, kind, System.os_time(:second)) do
       {:ok, p.issuer <> "|" <> d.claims["sub"]}
@@ -179,6 +179,29 @@ defmodule Healer.Approvals.OIDC do
   end
 
   def proven_subject(_bearer), do: :error
+
+  # A key already held; when there is none, the issuer's keys are read in
+  # the background (`Keys.warm/1`, at most once per jwks_min_refresh_ms).
+  defp cached_key(p, kid, alg) do
+    with :error <- Keys.cached_key(p, kid, alg) do
+      Keys.warm(p)
+      :error
+    end
+  end
+
+  @doc """
+  Reads every configured issuer's keys in the background, when OIDC is on
+  (at start, so approvers past their address's limit can be proven).
+  """
+  @spec warm_keys() :: :ok
+  def warm_keys do
+    with true <- __MODULE__ in identities(),
+         {:ok, list} <- providers() do
+      Enum.each(list, &Keys.warm/1)
+    end
+
+    :ok
+  end
 
   defp identities, do: Application.get_env(:healer, :approvals, [])[:identities] || []
 

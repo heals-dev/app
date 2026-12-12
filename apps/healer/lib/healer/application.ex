@@ -20,6 +20,7 @@ defmodule Healer.Application do
       ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
       ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
+      ├── Healer.Approvals.ActiveTokens  ids of the active personal tokens
       ├── Healer.Approvals.OIDC.Keys  OIDC issuers' signing keys, cached
       ├── Healer.Healing.Tasks        considering incidents, outside Healer.Healing
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
@@ -72,6 +73,7 @@ defmodule Healer.Application do
         Healer.Healing.Pending,
         {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
         Healer.Approvals.Webhook.Sender,
+        Healer.Approvals.ActiveTokens,
         OIDC.Keys,
         {Task.Supervisor, name: Healer.Healing.Tasks},
         Healer.Healing,
@@ -132,8 +134,15 @@ defmodule Healer.Application do
 
     if cfg[:start] do
       case Healer.Approvals.Transport.bandit_opts(cfg) do
-        {:ok, opts} -> [Supervisor.child_spec({Bandit, opts}, id: :approvals_api)]
-        {:error, reason} -> raise ArgumentError, reason
+        {:ok, opts} ->
+          [
+            Supervisor.child_spec({Bandit, opts}, id: :approvals_api),
+            # The OIDC issuers' keys, read now rather than by the first sign-in.
+            Supervisor.child_spec({Task, &OIDC.warm_keys/0}, id: :oidc_keys_warm)
+          ]
+
+        {:error, reason} ->
+          raise ArgumentError, reason
       end
     else
       []

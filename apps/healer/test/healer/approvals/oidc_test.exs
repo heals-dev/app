@@ -1000,7 +1000,7 @@ defmodule Healer.Approvals.OIDCTest do
 
     test "past the address's limit, only keys already held prove a token" do
       idp = FakeIdP.start!()
-      configure(idp)
+      configure(idp, [], jwks_min_refresh_ms: 60_000)
       :ok = linked(idp, "alice", "u")
 
       Application.put_env(:healer, :approvals_api,
@@ -1008,13 +1008,28 @@ defmodule Healer.Approvals.OIDCTest do
       )
 
       call(:get, "/nope", nil)
-      # No key held yet: nothing is fetched for it, and it is refused.
+      # No key held yet: it is refused without waiting for a fetch, and the
+      # issuer's keys are read in the background...
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
-      assert FakeIdP.get(idp, :jwks_fetches) == 0
+      eventually(fn -> FakeIdP.get(idp, :jwks_fetches) == 1 end)
+      eventually(fn -> match?({:ok, _}, OIDC.proven_subject(FakeIdP.id_token(idp, "u"))) end)
 
-      # Once the keys are held (another address signed in), it proves itself.
-      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+      # ...so the next one proves itself, and more misses fetch no more.
       assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+
+      for _ <- 1..5,
+          do:
+            OIDC.proven_subject(FakeIdP.id_token(idp, "u", %{}, header: %{"kid" => "other-kid"}))
+
+      Process.sleep(100)
+      assert FakeIdP.get(idp, :jwks_fetches) == 1
+    end
+
+    test "the issuers' keys are read at start" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      assert :ok = OIDC.warm_keys()
+      eventually(fn -> FakeIdP.get(idp, :jwks_fetches) == 1 end)
     end
 
     test "a subject with a NUL or a control character is refused, never looked up" do

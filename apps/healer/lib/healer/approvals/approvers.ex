@@ -58,7 +58,7 @@ defmodule Healer.Approvals.Approvers do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approver, Credential, OIDC}
+  alias Healer.Approvals.{ActiveTokens, Approver, Credential, OIDC}
   alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
@@ -319,7 +319,7 @@ defmodule Healer.Approvals.Approvers do
       now = DateTime.utc_now()
       a |> Ecto.Changeset.change(disabled_at: now, not_before: now) |> Repo.update!()
       revoke_all(id, now)
-      :ok
+      ActiveTokens.changed()
     end
   end
 
@@ -352,6 +352,7 @@ defmodule Healer.Approvals.Approvers do
         })
       end)
 
+      ActiveTokens.changed()
       {:ok, "heals_#{cred}_#{secret}"}
     end
   end
@@ -490,7 +491,7 @@ defmodule Healer.Approvals.Approvers do
         revoke_all(id, now)
       end)
 
-      :ok
+      ActiveTokens.changed()
     end
   end
 

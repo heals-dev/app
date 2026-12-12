@@ -363,14 +363,9 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 200} = call(:get, "/v1/whoami", boss)
   end
 
-  test "past the address's limit, made-up token ids cost a bounded number of lookups" do
+  test "past the address's limit, made-up token ids cost no lookup each and lock no approver out" do
     Application.put_env(:healer, :approvals_api,
-      rate_limit: [
-        per_address_per_second: 0.001,
-        per_address_burst: 1,
-        fallback_lookups_per_second: 0.001,
-        fallback_lookups_burst: 3
-      ]
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
     )
 
     alice = token("alice")
@@ -400,31 +395,42 @@ defmodule Healer.Approvals.RouterTest do
       Stream.repeatedly(fn -> receive(do: (:lookup -> 1), after: (0 -> nil)) end)
     end
 
-    assert lookups.() |> Enum.take_while(& &1) |> length() == 3
+    # At most one reload of the active ids a second, whatever the ids.
+    assert lookups.() |> Enum.take_while(& &1) |> length() <= 1
 
-    # Alice, not seen since the start, is past the lookups too...
+    # Alice, not seen signing in since the start, still gets through.
+    assert %{status: 200} = call(:get, "/v1/whoami", alice)
+  end
+
+  test "a token issued by another node is found by a reload within a second" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
+    )
+
+    alice = token("alice")
+    {:ok, cred} = Approvers.token_id(alice)
+    call(:get, "/nope", nil)
+
+    # As if issued by another node (mix healer.approvers) just after the
+    # last reload: not in this node's set yet...
+    forget = fn loaded_ago ->
+      :sys.replace_state(Healer.Approvals.ActiveTokens, fn s ->
+        :ets.delete(Healer.Approvals.ActiveTokens, cred)
+        %{s | loaded: System.monotonic_time(:millisecond) - loaded_ago}
+      end)
+    end
+
+    forget.(0)
     assert %{status: 429} = call(:get, "/v1/whoami", alice)
 
-    # ...until she has signed in (from another address): her credential is
-    # known then, and needs no lookup to spend its own bucket here.
-    conn =
-      conn(:get, "/v1/whoami")
-      |> Map.put(:remote_ip, {10, 0, 0, 7})
-      |> put_req_header("authorization", "Bearer " <> alice)
-      |> Router.call(@opts)
-
-    assert conn.status == 200
+    # ...and found by the next reload, a second after the last.
+    forget.(1_000)
     assert %{status: 200} = call(:get, "/v1/whoami", alice)
   end
 
   test "names a sender invents in ingest don't push out the buckets of approvers who signed in" do
     Application.put_env(:healer, :approvals_api,
-      rate_limit: [
-        per_address_per_second: 0.001,
-        per_address_burst: 1,
-        fallback_lookups_per_second: 0.001,
-        fallback_lookups_burst: 1
-      ]
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
     )
 
     alice = token("alice")

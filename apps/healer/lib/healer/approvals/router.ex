@@ -24,9 +24,9 @@ defmodule Healer.Approvals.Router do
   Limits: a token bucket per remote address (IPv4, or an IPv6 /64, as
   `Healer.HTTP.Listener` counts connections) for every request. When it is
   empty, a personal token naming an active credential still gets through
-  within that credential's bucket for the address (an id not seen signing
-  in since the healer started is looked up only within the address's
-  `fallback_lookups_per_second` bucket), an OIDC token whose signature
+  within that credential's bucket for the address (whether the id is
+  active is read from memory, `Healer.Approvals.ActiveTokens`, so made-up
+  ids use up nothing a real credential needs), an OIDC token whose signature
   holds under a key already held within its identity's bucket for the
   address (an unproven one is refused, whatever it claims), and a
   callback for a configured webhook only if its signature holds; and one per
@@ -40,7 +40,7 @@ defmodule Healer.Approvals.Router do
   use Plug.Router
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Approvers, Channel, OIDC, Webhook}
+  alias Healer.Approvals.{ActiveTokens, Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
   alias Healer.HTTP.{Close, Deadline, Listener, Watchdog}
   alias Healer.Ingest.Throttle
@@ -216,38 +216,18 @@ defmodule Healer.Approvals.Router do
   #     fetch, no database). A forged or unsigned token naming someone
   #     proves nothing and spends nothing of theirs: it is refused here.
   #   * a personal token: its credential id, 96 random bits no one can
-  #     guess, once it is known to name an active credential. A credential
-  #     that signed in since the healer started holds a token bucket
-  #     (`Throttle.known?/2`), so it needs no lookup; any other is looked up
-  #     only within the address's own lookup bucket
-  #     (`fallback_lookups_per_second`), so made-up ids can't make one
-  #     address cost the database a lookup per request.
-  defp fallback_key(bearer, addr) do
+  #     guess, once it is known to name an active credential: read from
+  #     the set of active token ids held in memory
+  #     (`Healer.Approvals.ActiveTokens`), with no bucket that made-up ids
+  #     could drain before a real credential's turn and no database lookup
+  #     per request (a miss reloads the set at most once a second in all).
+  defp fallback_key(bearer, _addr) do
     with :not_token <- Approvers.token_id(bearer),
          {:ok, subject} <- OIDC.proven_subject(bearer) do
       {:ok, {:oidc, subject}}
     else
-      {:ok, cred} -> if active_credential?(bearer, cred, addr), do: {:ok, cred}, else: :error
+      {:ok, cred} -> if ActiveTokens.active?(cred), do: {:ok, cred}, else: :error
       :error -> :error
-    end
-  end
-
-  defp active_credential?(bearer, cred, addr) do
-    cond do
-      Throttle.known?({:approvals_token, cred}, :approvals) ->
-        true
-
-      Throttle.take(
-        {:approvals_lookup, addr},
-        1,
-        rate(:fallback_lookups_per_second),
-        rate(:fallback_lookups_burst),
-        :open
-      ) == 1 ->
-        match?({:ok, ^cred}, Approvers.token_credential(bearer))
-
-      true ->
-        false
     end
   end
 
@@ -390,9 +370,7 @@ defmodule Healer.Approvals.Router do
     per_address_per_second: 10,
     per_address_burst: 30,
     per_token_per_second: 5,
-    per_token_burst: 20,
-    fallback_lookups_per_second: 2,
-    fallback_lookups_burst: 10
+    per_token_burst: 20
   ]
 
   defp rate(key) do
