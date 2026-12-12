@@ -22,7 +22,9 @@ defmodule Healer.ProbeLink.Codec do
   its token from the sender's message bucket (`messages_per_second`,
   `Healer.ProbeLink.Session`) before it is decoded: a message past the rate
   is not decoded at all, and the session sees an empty message and the
-  verdict (`paced/0`), and drops it or closes the stream.
+  verdict (`paced/0`), and drops it or closes the stream. After one, the
+  stream's messages for the next #{100} ms are dropped the same way without
+  asking the bucket.
 
   The sender is the stream's peer (`Healer.ProbeLink.Server`): its
   certificate's identity under TLS, else its address. A stream's process
@@ -38,6 +40,8 @@ defmodule Healer.ProbeLink.Codec do
   @taken {__MODULE__, :taken}
   @principal {__MODULE__, :principal}
   @paced {__MODULE__, :paced}
+  @hold {__MODULE__, :hold}
+  @hold_ms 100
   # A message this large is garbage collected away once handled, before its
   # elements go back to the budget, so the budget counts heap that is held.
   @collect_over 10_000
@@ -55,13 +59,35 @@ defmodule Healer.ProbeLink.Codec do
         ProtoCodec.decode(binary, module, &take/1)
 
       principal ->
-        if Session.take_message(principal) do
-          Process.put(@paced, :ok)
-          ProtoCodec.decode(binary, module, &take/1)
-        else
-          Process.put(@paced, :over)
-          struct(module)
+        cond do
+          holding?() ->
+            Process.put(@paced, :held)
+            struct(module)
+
+          Session.take_message(principal) ->
+            Process.put(@paced, :ok)
+            ProtoCodec.decode(binary, module, &take/1)
+
+          true ->
+            Process.put(@hold, System.monotonic_time(:millisecond) + @hold_ms)
+            Process.put(@paced, :over)
+            struct(module)
         end
+    end
+  end
+
+  # After a message over the rate, this stream's next messages for
+  # @hold_ms are dropped without asking the shared bucket: a sender over its
+  # rate on many streams can't turn every message into a call to Throttle.
+  defp holding? do
+    case Process.get(@hold) do
+      nil ->
+        false
+
+      until ->
+        if System.monotonic_time(:millisecond) < until,
+          do: true,
+          else: Process.delete(@hold) && false
     end
   end
 
@@ -77,9 +103,11 @@ defmodule Healer.ProbeLink.Codec do
 
   @doc """
   Whether the last message decoded here took its token (`:ok`), was over the
-  rate and was not decoded (`:over`), or was not paced here (`nil`). Read once.
+  rate and was not decoded (`:over`), was dropped undecoded without asking
+  the bucket because the stream was over the rate a moment ago (`:held`), or
+  was not paced here (`nil`). Read once.
   """
-  @spec paced() :: :ok | :over | nil
+  @spec paced() :: :ok | :over | :held | nil
   def paced, do: Process.delete(@paced)
 
   @doc "Charges this process's decodes to `peer`'s budget from now on."

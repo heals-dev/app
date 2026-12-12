@@ -539,6 +539,68 @@ defmodule Healer.ProbeLink.SessionTest do
     assert b.messages_dropped == 1
   end
 
+  test "a sender's overdraft is shared by its sessions: more sessions buy no more", %{
+    patient: p
+  } do
+    with_probe_link(messages_per_second: 0.001, messages_burst: 3)
+    heartbeat = msg({:heartbeat, %V1.Heartbeat{}})
+    [a, b, c] = for _ <- 1..3, do: ready(p)
+
+    a =
+      Enum.reduce(1..3, a, fn _, a ->
+        {:cont, [_], a} = Session.handle(heartbeat, a)
+        a
+      end)
+
+    # Three over the rate in all, one on each session: the overdraft is
+    # spent, and the next one, on any session, closes it.
+    {:cont, [], a} = Session.handle(heartbeat, a)
+    {:cont, [], b} = Session.handle(heartbeat, b)
+    {:cont, [], _c} = Session.handle(heartbeat, c)
+
+    assert {:halt, [%{body: {:refusal, %V1.Refusal{reason: "too_many_messages"}}}], _} =
+             Session.handle(heartbeat, b)
+
+    assert {:halt, _, _} = Session.handle(heartbeat, a)
+  end
+
+  test "a stream over the rate drops its next messages without asking the bucket" do
+    with_probe_link(messages_per_second: 0.001, messages_burst: 1)
+    principal = "probe:hold-#{System.unique_integer([:positive])}"
+
+    bin =
+      %V1.ProbeMessage{body: {:heartbeat, %V1.Heartbeat{}}}
+      |> Healer.ProbeLink.Codec.encode()
+      |> IO.iodata_to_binary()
+
+    task =
+      Task.async(fn ->
+        Healer.ProbeLink.Codec.pace(principal)
+        decode = fn -> Healer.ProbeLink.Codec.decode(bin, V1.ProbeMessage) end
+
+        %V1.ProbeMessage{body: {:heartbeat, _}} = decode.()
+        first = Healer.ProbeLink.Codec.paced()
+        %V1.ProbeMessage{body: nil} = decode.()
+        over = Healer.ProbeLink.Codec.paced()
+        :erlang.trace(self(), true, [:call])
+        :erlang.trace_pattern({Healer.Ingest.Throttle, :take, :_}, true, [:local])
+        %V1.ProbeMessage{body: nil} = decode.()
+        held = Healer.ProbeLink.Codec.paced()
+        :erlang.trace(self(), false, [:call])
+
+        asked? =
+          receive do
+            {:trace, _, :call, {Healer.Ingest.Throttle, :take, _}} -> true
+          after
+            100 -> false
+          end
+
+        {first, over, held, asked?}
+      end)
+
+    assert {:ok, :over, :held, false} = Task.await(task)
+  end
+
   test "a sender's warnings are rate limited; the dropped ones are counted", %{patient: p} do
     with_probe_link(log_lines_per_second: 0.001, log_lines_burst: 2)
     s = ready(p)

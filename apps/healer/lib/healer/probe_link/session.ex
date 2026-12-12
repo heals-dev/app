@@ -44,8 +44,9 @@ defmodule Healer.ProbeLink.Session do
       sender's message bucket (`messages_per_second`, bursts up to
       `messages_burst`, config `:probe_link`), shared by all its sessions
       like the signal bucket. A message past it is dropped unanswered; a
-      session that keeps sending past it (an overdraft of more than a burst)
-      is refused (`too_many_messages`) and closed.
+      session that keeps sending past it (an overdraft of more than a burst,
+      counted for the sender, across its sessions) is refused
+      (`too_many_messages`) and closed.
     * The warnings a sender's sessions write are rate limited together
       (`log_lines_per_second`, bursts of `log_lines_burst`); the rest are
       counted and dropped.
@@ -77,9 +78,9 @@ defmodule Healer.ProbeLink.Session do
             rejected: 0,
             reported_dropped: 0,
             rate_limited: 0,
-            # This session's overdraft of the sender's message bucket, as of msg_at.
-            msg_debt: 0,
-            msg_at: nil,
+            # Messages dropped unasked (Codec's hold) not yet charged to the
+            # sender's overdraft.
+            held_drops: 0,
             messages_dropped: 0,
             logs_dropped: 0
 
@@ -177,21 +178,34 @@ defmodule Healer.ProbeLink.Session do
   # (Healer.ProbeLink.Codec.paced/0), and one past the rate was never decoded.
   defp pace(%{state: :awaiting_hello} = s), do: {:ok, s}
 
+  #
+  # A message over the rate is charged to the sender's overdraft, a bucket
+  # of the same rate and burst shared by all its sessions (like the message
+  # bucket): a session is closed once that is empty, so opening more
+  # sessions buys no more over-rate messages. Messages the codec dropped
+  # without asking the message bucket (`:held`) are charged with the next
+  # one it asks about, so a flood costs the shared Throttle about one call
+  # per stream per hold.
   defp pace(s) do
-    paced =
+    verdict =
       case Codec.paced() do
-        nil -> take_message(s.principal)
-        verdict -> verdict == :ok
+        nil -> if take_message(s.principal), do: :ok, else: :over
+        verdict -> verdict
       end
 
-    if paced do
-      {:ok, s}
-    else
-      {rate, burst} = message_rate()
-      now = System.monotonic_time(:millisecond)
-      drained = if s.msg_at, do: max(s.msg_debt - (now - s.msg_at) * rate / 1000, 0), else: 0
-      s = %{s | msg_debt: drained + 1, msg_at: now, messages_dropped: s.messages_dropped + 1}
-      if s.msg_debt > burst, do: {:close, s}, else: {:drop, s}
+    case verdict do
+      :ok ->
+        {:ok, s}
+
+      :held ->
+        {:drop, %{s | held_drops: s.held_drops + 1, messages_dropped: s.messages_dropped + 1}}
+
+      :over ->
+        {rate, burst} = message_rate()
+        owed = s.held_drops + 1
+        left = Throttle.take({:probe_overdraft, s.principal}, owed, rate, burst)
+        s = %{s | held_drops: 0, messages_dropped: s.messages_dropped + 1}
+        if left < owed, do: {:close, s}, else: {:drop, s}
     end
   end
 
