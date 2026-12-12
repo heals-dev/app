@@ -755,7 +755,7 @@ defmodule Healer.Healing do
   @doc false
   def evaluate(incident) do
     with false <- busy?(incident, nil),
-         {:ok, plan} <- Runbooks.match(incident, senders(incident)),
+         {:ok, plan} <- Runbooks.match(incident, senders(incident), free_runbooks(incident)),
          false <- busy?(incident, plan.executor),
          false <- over_proposals?(incident.patient, plan.executor) do
       verdict = gate_verdict(incident.patient, plan.senders, plan.executor)
@@ -833,35 +833,58 @@ defmodule Healer.Healing do
     Health.verdict(patient, senders: verifiers)
   end
 
-  # Whether the incident must wait: a treatment of it in flight or waiting
-  # for people, one of the patient in flight, or (`executor` given) one of
-  # it by that executor in the cooldown. The cooldown is per executor, like
-  # the flapping budget: treatments by the patient's own app can't hold off
-  # the operator probe's.
+  # Whether the incident must wait: a treatment of the patient in flight,
+  # or (`executor` given) one of the incident by that executor waiting for
+  # people or in the cooldown. Waiting and the cooldown are per executor,
+  # like the flapping budget: treatments by the patient's own app, even one
+  # it holds waiting for approval, can't hold off the operator probe's.
   defp busy?(incident, executor) do
     cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
 
     Repo.exists?(
       from t in Treatment,
-        where:
-          (t.incident_id == ^incident.id and (t.state in @active or t.state in @waiting)) or
-            (t.patient == ^incident.patient and t.state in @active),
-        or_where: ^cooling(incident, executor, cooldown)
+        where: t.patient == ^incident.patient and t.state in @active,
+        or_where: ^held(incident, executor, cooldown)
     )
   end
 
-  defp cooling(_incident, nil, _cooldown), do: dynamic([_t], false)
+  defp held(_incident, nil, _cooldown), do: dynamic([_t], false)
 
-  defp cooling(incident, executor, cooldown) do
+  defp held(incident, executor, cooldown) do
     executor = Runbooks.dump_executor(executor)
 
     dynamic(
       [t],
+      fragment("coalesce(?, 'patient')", t.executor) == ^executor and ^held(incident, cooldown)
+    )
+  end
+
+  # A treatment of the incident waiting for people or in the cooldown.
+  defp held(incident, cooldown) do
+    dynamic(
+      [t],
       t.incident_id == ^incident.id and
-        fragment("coalesce(?, 'patient')", t.executor) == ^executor and
-        (fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
+        (t.state in @waiting or
+           fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^cooldown or
            (t.state in @unrun and t.updated_at > ^cooldown))
     )
+  end
+
+  # The runbooks whose executor holds no treatment of the incident (waiting
+  # or cooling down): the first of the others that matches is considered, so
+  # one executor's runbook listed first can't keep another's from it.
+  defp free_runbooks(incident) do
+    cooldown = DateTime.add(DateTime.utc_now(), -cfg(:cooldown_ms), :millisecond)
+
+    held =
+      from(t in Treatment,
+        where: ^held(incident, cooldown),
+        select: fragment("coalesce(?, 'patient')", t.executor),
+        distinct: true
+      )
+      |> Repo.all()
+
+    Enum.reject(Runbooks.all(), &(Runbooks.dump_executor(Runbooks.executor(&1)) in held))
   end
 
   # The principals that sent the incident's signals in the health window.
