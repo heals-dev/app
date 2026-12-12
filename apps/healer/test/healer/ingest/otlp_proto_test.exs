@@ -6,7 +6,7 @@ defmodule Healer.Ingest.OTLPProtoTest do
   import Plug.Test
 
   alias Healer.Incidents
-  alias Healer.Ingest.{Body, Limits, OTLP, OTLPProto, Router}
+  alias Healer.Ingest.{Body, Limits, OTLP, OTLPProto, Router, Throttle}
 
   alias Opentelemetry.Proto.Collector.Logs.V1.{
     ExportLogsServiceRequest,
@@ -24,6 +24,14 @@ defmodule Healer.Ingest.OTLPProtoTest do
   alias Opentelemetry.Proto.Trace.V1.{ResourceSpans, ScopeSpans, Span, Status}
 
   @moduletag :capture_log
+
+  # The tests assert log lines that a sender's log budget bounds: each starts
+  # with a full budget, whatever earlier tests logged as the same sender.
+  setup do
+    Throttle.reset()
+    on_exit(&Throttle.reset/0)
+  end
+
   @trace_id <<0x4B, 0xF9, 0x2F, 0x35, 0x77, 0xB3, 0x4D, 0xA6, 0xA3, 0xCE, 0x92, 0x9D, 0x0E, 0x0E,
               0x47, 0x36>>
   @at 1_797_000_000_123_456_789
