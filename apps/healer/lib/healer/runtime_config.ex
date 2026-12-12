@@ -34,6 +34,21 @@ defmodule Healer.RuntimeConfig do
     end
   end
 
+  @test_intent_log_key "heals-dev-only-intent-log-key-not-for-production"
+
+  @doc """
+  `HEALS_INTENT_LOG_KEY` in config environment `env`: the key, unless it is
+  the fixed key the tests use (published in the repository), which stops
+  the healer anywhere but in `:test`.
+  """
+  @spec intent_log_key(String.t(), atom()) :: String.t()
+  def intent_log_key(value, env) do
+    if env != :test and String.trim(value) == @test_intent_log_key,
+      do:
+        raise(ArgumentError, "HEALS_INTENT_LOG_KEY is the tests' published key: set a random one"),
+      else: value
+  end
+
   @modes ~w(observe assist autopilot)
 
   @doc """

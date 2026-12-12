@@ -6,7 +6,8 @@
 #      no --cookie, no -setcookie, no --sname, and each --name node gets
 #      $HEALS_DEV_DIST
 #   3. healer.sh turns on neither an acting plaintext link nor tokenless
-#      ingest unless asked, and makes an ingest token instead; playground.sh
+#      ingest unless asked, and makes an ingest token instead, and a random
+#      intent log key; playground.sh
 #      starts its healer with an ingest token and no plaintext link
 #   4. playground.sh builds no SQL from shell values
 #   5. a node started with $HEALS_DEV_DIST listens on 127.0.0.1 only, and
@@ -15,7 +16,8 @@
 #   6. playground.sh's psql_q keeps hostile values data (needs the dev
 #      Postgres, tools/dev/compose.yml; skipped without)
 #   7. no script holds the dev Postgres's old fixed password; a fresh dev
-#      Postgres gets a random one, in a 0600 file
+#      Postgres gets a random one, in a 0600 file, and the dev healer a
+#      random intent log key, in a 0600 file
 set -euo pipefail
 dev="$(cd "$(dirname "$0")" && pwd)"
 fail=0
@@ -37,11 +39,12 @@ ok "distributed Erlang: loopback, and no cookie flag"
 # healer.sh with stand-ins for docker and mix that print the environment.
 stub="$(mktemp -d)"
 keys_before="$(ls "$dev/keys/ingest.token" 2>/dev/null || true)"
+log_key_before="$(ls "$dev/keys/intent_log.key" 2>/dev/null || true)"
 trap 'rm -rf "$stub"' EXIT
 printf '#!/bin/sh\nexit 0\n' >"$stub/docker"
-printf '#!/bin/sh\n[ "$1" = run ] && env | grep -E "^HEALS_(INSECURE|INGEST)" | sort\nexit 0\n' >"$stub/mix"
+printf '#!/bin/sh\n[ "$1" = run ] && env | grep -E "^HEALS_(INSECURE|INGEST|INTENT_LOG_KEY)" | sort\nexit 0\n' >"$stub/mix"
 chmod +x "$stub/docker" "$stub/mix"
-run_healer() { env -u HEALS_TLS_CERT -u HEALS_INGEST_TOKEN -u HEALS_INGEST_TOKENS -u HEALS_INSECURE_LOOPBACK_ACT \
+run_healer() { env -u HEALS_TLS_CERT -u HEALS_INTENT_LOG_KEY -u HEALS_INGEST_TOKEN -u HEALS_INGEST_TOKENS -u HEALS_INSECURE_LOOPBACK_ACT \
   -u HEALS_INGEST_INSECURE_LOOPBACK PATH="$stub:$PATH" bash "$dev/healer.sh" "$@" 2>/dev/null; }
 out="$(run_healer)"
 case "$out" in *INSECURE_LOOPBACK_ACT=1* | *INGEST_INSECURE_LOOPBACK=1*) bad "healer.sh opts in by default: $out" ;; esac
@@ -49,8 +52,10 @@ case "$out" in *HEALS_INGEST_TOKENS=payments=????????????????????????????????*) 
 [ "$(stat -f %Lp "$dev/keys/ingest.token" 2>/dev/null || stat -c %a "$dev/keys/ingest.token")" = 600 ] || bad "ingest token file is not 0600"
 out="$(run_healer --plaintext-act --tokenless-ingest)"
 case "$out" in *INSECURE_LOOPBACK_ACT=1*INGEST_INSECURE_LOOPBACK=1* | *INGEST_INSECURE_LOOPBACK=1*INSECURE_LOOPBACK_ACT=1*) ;; *) bad "healer.sh opt-ins: $out" ;; esac
+case "$out" in *HEALS_INTENT_LOG_KEY=????????????????????????????????????????????????????????????????*) ;; *) bad "healer.sh made no intent log key" ;; esac
 [ -n "$keys_before" ] || rm -f "$dev/keys/ingest.token"
-ok "healer.sh: off unless asked"
+[ -n "$log_key_before" ] || rm -f "$dev/keys/intent_log.key"
+ok "healer.sh: off unless asked; a random intent log key"
 
 # playground.sh's healer: pods reach the host's loopback, so its ingest
 # needs a token and its probe link TLS.
@@ -74,8 +79,12 @@ pw="$(env -u HEALS_DB_PASSWORD PATH="$stub:$PATH" bash -c "source '$scratch/env.
 case "$pw" in ????????????????????????????????????????????????) ;; *) bad "dev_db_password made no random password: $pw" ;; esac
 [ "$(stat -f %Lp "$scratch/keys/postgres.password" 2>/dev/null || stat -c %a "$scratch/keys/postgres.password")" = 600 ] ||
   bad "the dev Postgres password file is not 0600"
+key="$(env -u HEALS_DB_PASSWORD -u HEALS_INTENT_LOG_KEY PATH="$stub:$PATH" bash -c "source '$scratch/env.sh' && dev_db_password && echo \$HEALS_INTENT_LOG_KEY")"
+case "$key" in ????????????????????????????????????????????????????????????????) ;; *) bad "dev_db_password made no random intent log key: $key" ;; esac
+[ "$(stat -f %Lp "$scratch/keys/intent_log.key" 2>/dev/null || stat -c %a "$scratch/keys/intent_log.key")" = 600 ] ||
+  bad "the dev intent log key file is not 0600"
 rm -rf "$scratch"
-ok "dev Postgres: random password, 0600"
+ok "dev Postgres: random password, 0600; dev intent log key: random, 0600"
 
 # Shell values inside SQL: '$x' or > $x in playground.sh.
 if grep -nE "psql[^_].* -c |(select|where|from| and | or ).*('\\\$[A-Za-z_{]|[<>=] \\\$[A-Za-z_0-9{])" "$dev/playground.sh"; then

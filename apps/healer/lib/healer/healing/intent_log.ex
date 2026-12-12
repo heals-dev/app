@@ -8,8 +8,9 @@ defmodule Healer.Healing.IntentLog do
   the previous hash and the entry's canonical JSON (seq, treatment, event,
   data, time). Editing, removing or reordering any entry breaks `verify/0`,
   and without the key, which the database doesn't hold, nobody can write a
-  chain that verifies. The healer refuses to start without a key; dev and test
-  configs carry a dev-only one.
+  chain that verifies. The healer refuses to start without a key, and with
+  the tests' fixed one outside the tests (`Healer.RuntimeConfig`); dev reads
+  the dev scripts' random one (`tools/dev/keys/intent_log.key`).
 
   The database enforces append-only too: UPDATE, DELETE and TRUNCATE on
   `intent_log` raise (migration `20261211000003`).
@@ -246,7 +247,8 @@ defmodule Healer.Healing.IntentLog do
 
       _ ->
         raise ArgumentError,
-              "the intent log needs a key of at least #{@min_key} bytes: set HEALS_INTENT_LOG_KEY"
+              "the intent log needs a key of at least #{@min_key} bytes: set HEALS_INTENT_LOG_KEY " <>
+                "(in dev, any tools/dev script that starts a healer makes tools/dev/keys/intent_log.key)"
     end
   end
 

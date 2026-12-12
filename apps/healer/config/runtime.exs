@@ -4,8 +4,9 @@ if key = System.get_env("HEALS_SIGNING_KEY") do
   config :healer, :signing, key_file: key, generate_if_missing: false
 end
 
+# The tests' published key stops the healer anywhere but in the tests.
 if key = System.get_env("HEALS_INTENT_LOG_KEY") do
-  config :healer, :intent_log, key: key
+  config :healer, :intent_log, key: Healer.RuntimeConfig.intent_log_key(key, config_env())
 end
 
 # A head of the intent log kept outside the database: checked at boot
