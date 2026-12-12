@@ -29,8 +29,21 @@ defmodule HealProbe.ExecutorTest do
     def validate(%{"leak" => true}), do: {:ok, :leak}
     def validate(%{"link_crash" => true}), do: {:ok, :link_crash}
     def validate(%{"partial" => true}), do: {:ok, :partial}
+    def validate(%{"late_call" => true}), do: {:ok, :late_call}
     def validate(_), do: {:error, :need_positive_by}
-    def apply(:boom), do: raise("remedy blew up")
+
+    # Counts, then raises: the change is in place.
+    def apply(:boom) do
+      Agent.update(__MODULE__, &(&1 + 1))
+      raise("remedy blew up")
+    end
+
+    # Its change is made, then a call it waits on times out (an exit).
+    def apply(:late_call) do
+      Agent.update(__MODULE__, &(&1 + 1))
+      GenServer.call(spawn(fn -> Process.sleep(:infinity) end), :never_answered, 10)
+    end
+
     def apply(:partial), do: {:error, {:partial, :left_stopped}}
     def apply(:leak), do: {:error, {:db_down, "postgres://app:hunter2@db/prod"}}
 
@@ -120,6 +133,32 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Passes admission, then raises on its second validation (inside the run,
+  # before the guard): nothing was applied.
+  defmodule Flaky do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :flaky,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Raises when validated again."
+      }
+
+    def validate(_) do
+      case Agent.get_and_update(:exec_test_flip, &{&1, &1 + 1}) do
+        0 -> {:ok, %{}}
+        _ -> raise("validate blew up the second time")
+      end
+    end
+
+    def apply(_), do: {:ok, Agent.update(Tally, &(&1 + 1))}
+    def rollback(_), do: :ok
+  end
+
   # Turns the kill switch on while it is being validated: the executor must
   # read the switch again before the remedy runs.
   defmodule Flipper do
@@ -193,6 +232,7 @@ defmodule HealProbe.ExecutorTest do
          Flipper,
          LateFlipper,
          Picky,
+         Flaky,
          HealProbe.Remedy.RestartChild
        ]}
     )
@@ -479,13 +519,26 @@ defmodule HealProbe.ExecutorTest do
     assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
   end
 
-  test "a remedy that raises is a failure, and the probe carries on", %{pair: pair} do
-    assert %{outcome: :OUTCOME_FAILED, detail: detail} =
-             send_step(pair, params: JSON.to_struct(%{"boom" => true}))
+  test "a remedy that raises or exits while applying is not answered: its outcome is unknown",
+       %{pair: pair} do
+    # It changed something before it raised, so "failed" (nothing changed)
+    # would be wrong: the healer ends the treatment interrupted instead.
+    assert :unknown = send_step(pair, params: JSON.to_struct(%{"boom" => true}))
+    assert :unknown = send_step(pair, params: JSON.to_struct(%{"late_call" => true}))
+    assert tally() == 2
 
-    # Only the exception's type leaves the probe, never its message.
-    assert detail == "RuntimeError"
+    # The probe carries on.
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a crash before the remedy is applied is still a failure", %{pair: pair} do
+    # The second validation (in Remedies.run, before the guard) raises.
+    {:ok, _} = Agent.start_link(fn -> 0 end, name: :exec_test_flip)
+
+    assert %{outcome: :OUTCOME_FAILED, detail: "RuntimeError"} =
+             send_step(pair, remedy: "flaky", params: nil)
+
+    assert tally() == 0
   end
 
   test "an error term's data never reaches the healer, only its type", %{pair: pair} do
@@ -493,13 +546,13 @@ defmodule HealProbe.ExecutorTest do
              send_step(pair, params: JSON.to_struct(%{"leak" => true}))
   end
 
-  test "a remedy whose linked helper crashes fails its step; the executor and its state stay",
+  test "a remedy whose linked helper crashes ends its step unanswered; the executor and its state stay",
        %{pair: pair} do
     executor = Process.whereis(Executor)
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
 
-    assert %{outcome: :OUTCOME_FAILED, detail: "down"} =
-             send_step(pair, params: JSON.to_struct(%{"link_crash" => true}))
+    # It died while applying: what it changed is unknown.
+    assert :unknown = send_step(pair, params: JSON.to_struct(%{"link_crash" => true}))
 
     assert Process.whereis(Executor) == executor
 
