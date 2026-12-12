@@ -295,6 +295,10 @@ config :healer, :retention,
   max_age_days: 30,
   max_rows_per_patient: 100_000,
   max_rows_per_sender: 1_000_000,
+  # Closed incidents no treatment refers to, besides max_age_days: at most
+  # this many per patient and in all, the oldest go first.
+  max_closed_incidents_per_patient: 10_000,
+  max_closed_incidents: 1_000_000,
   batch: 10_000,
   interval_ms: if(config_env() == :test, do: nil, else: 600_000)
 
@@ -422,10 +426,23 @@ config :healer, :signing,
   key_id: "healer-dev",
   generate_if_missing: config_env() == :dev
 
-# The intent log's chain key (HEALS_INTENT_LOG_KEY in production, at least
-# 32 bytes; Healer.Healing.IntentLog). Dev and test only carry this one.
-if config_env() in [:dev, :test] do
-  config :healer, :intent_log, key: "heals-dev-only-intent-log-key-not-for-production"
+# The intent log's chain key (HEALS_INTENT_LOG_KEY, at least 32 bytes;
+# Healer.Healing.IntentLog). Only the tests carry a fixed one, which the
+# healer refuses anywhere else (Healer.RuntimeConfig.intent_log_key/2). Dev
+# reads the dev scripts' random one (tools/dev/keys/intent_log.key, made by
+# tools/dev/env.sh) and, without it or the variable, doesn't start.
+cond do
+  config_env() == :test ->
+    config :healer, :intent_log, key: "heals-dev-only-intent-log-key-not-for-production"
+
+  config_env() == :dev ->
+    dev_intent_log_key = Path.expand("../../../tools/dev/keys/intent_log.key", __DIR__)
+
+    if File.regular?(dev_intent_log_key),
+      do: config(:healer, :intent_log, key: String.trim(File.read!(dev_intent_log_key)))
+
+  true ->
+    :ok
 end
 
 # Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks). Each

@@ -2,7 +2,8 @@ defmodule Healer.RuntimeConfigTest do
   @moduledoc "config/runtime.exs: settings that must not fail open or print a secret."
   use ExUnit.Case, async: false
 
-  @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR)
+  @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR
+            HEALS_INTENT_LOG_KEY)
 
   setup do
     saved = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -14,9 +15,31 @@ defmodule Healer.RuntimeConfigTest do
     Enum.each(@vars, &System.delete_env/1)
   end
 
-  defp healer(env) do
+  defp healer(env, config_env \\ :test) do
     Enum.each(env, fn {k, v} -> System.put_env(k, v) end)
-    Config.Reader.read!("config/runtime.exs", env: :test)[:healer] || []
+    Config.Reader.read!("config/runtime.exs", env: config_env)[:healer] || []
+  end
+
+  test "HEALS_INTENT_LOG_KEY: the tests' published key is refused outside the tests" do
+    published = Application.fetch_env!(:healer, :intent_log)[:key]
+    random = String.duplicate("r", 32)
+
+    for env <- [:dev, :prod] do
+      assert_raise ArgumentError, ~r/published key/, fn ->
+        healer(%{"HEALS_INTENT_LOG_KEY" => published}, env)
+      end
+
+      assert healer(%{"HEALS_INTENT_LOG_KEY" => random}, env)[:intent_log][:key] == random
+    end
+
+    assert healer(%{"HEALS_INTENT_LOG_KEY" => published})[:intent_log][:key] == published
+  end
+
+  test "config.exs: only the tests carry a fixed intent log key" do
+    for env <- [:dev, :prod] do
+      key = Config.Reader.read!("config/config.exs", env: env)[:healer][:intent_log][:key]
+      assert key == nil or key != Application.fetch_env!(:healer, :intent_log)[:key]
+    end
   end
 
   test "HEALS_KILL_SWITCH: 1 or true is on, 0, false or empty off, anything else refused" do

@@ -620,6 +620,32 @@ defmodule Healer.Healing.ContractHealthTest do
       Contracts.put([])
       assert Runbooks.match(i, ["healer:contract"], [ingest_rb]) == :none
     end
+
+    test "a contract runbook that names a namespace is refused at start and never matches",
+         %{patient: p} do
+      contract!(p, [%{name: "lat", vital: "charge", above: 800}])
+      connected(p)
+      rb = %{name: "t", patient: p, contract: "lat", senders: [:ingest], steps: []}
+      fixed = %{rb | steps: [%{remedy: "bump", params: %{"namespace" => "prod"}}]}
+      atom_key = %{rb | steps: [%{remedy: "bump", params: %{namespace: "{{namespace}}"}}]}
+      with_ns = Map.put(rb, :namespace, "prod")
+
+      # A breach from readings of any namespace: the rule has no namespace.
+      vital(p, "charge", %{"value" => 900, "namespace" => "staging"}, sender: "ingest:token-1")
+      Watch.check()
+      i = breach_incident(p)
+      assert {:ok, _} = Runbooks.match(i, ["healer:contract"], [rb])
+
+      for bad <- [fixed, atom_key, with_ns] do
+        assert Runbooks.match(i, ["healer:contract"], [bad]) == :none
+        assert {:error, why} = Runbooks.check([rb, bad])
+        assert why =~ ~s(runbook "t" treats contract rule "lat")
+      end
+
+      assert Runbooks.check([rb]) == :ok
+      # An ordinary runbook may still name its namespace.
+      assert :ok = Runbooks.check([%{name: "k", kind: "crash", namespace: "prod", steps: []}])
+    end
   end
 
   describe "a heal triggered and verified by the contract" do

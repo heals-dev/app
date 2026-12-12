@@ -38,6 +38,8 @@ HEALS_DEV_DIST="-kernel inet_dist_use_interface {127,0,0,1}"
 # (this drops the dev databases), then run any dev script again.
 HEALS_DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dev_db_password() {
+  # Every script that starts a dev healer gets here first.
+  dev_intent_log_key
   [ -n "${HEALS_DB_PASSWORD:-}" ] && { export HEALS_DB_PASSWORD; return 0; }
   local file="$HEALS_DEV_DIR/keys/postgres.password"
   if [ -f "$file" ]; then
@@ -51,6 +53,20 @@ dev_db_password() {
     HEALS_DB_PASSWORD="$(cat "$file")"
   fi
   export HEALS_DB_PASSWORD
+}
+
+# The intent log's chain key (DEV ONLY): random, in
+# tools/dev/keys/intent_log.key (0600), never the tests' fixed public one,
+# which the healer refuses outside the tests. dev_intent_log_key exports it
+# as HEALS_INTENT_LOG_KEY (the healer's dev config also reads that file).
+# HEALS_INTENT_LOG_KEY set already wins. A new key doesn't verify an intent
+# log chained with an older one: drop the dev database then.
+dev_intent_log_key() {
+  [ -n "${HEALS_INTENT_LOG_KEY:-}" ] && { export HEALS_INTENT_LOG_KEY; return 0; }
+  local file="$HEALS_DEV_DIR/keys/intent_log.key"
+  [ -f "$file" ] || (umask 077 && mkdir -p "$HEALS_DEV_DIR/keys" && dev_random_hex 32 >"$file")
+  HEALS_INTENT_LOG_KEY="$(cat "$file")"
+  export HEALS_INTENT_LOG_KEY
 }
 dev_db_up() { dev_db_password && docker compose -f "$HEALS_DEV_DIR/compose.yml" up -d --wait "$@"; }
 # dev_database_url DB: the URL of a database in the dev Postgres.
