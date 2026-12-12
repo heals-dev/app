@@ -5,6 +5,8 @@ defmodule Healer.Approvals.Router do
     * `GET /healthz`
     * `GET /v1/whoami`: the approver the token belongs to, and its roles
     * `GET /v1/approvals[?patient=<name>]`: pending requests the approver may see
+      (`approvals`, at most 200, taken in turn from each patient), with
+      `total` (how many it may see) and `truncated` (whether some were left out)
     * `GET /v1/approvals/<id>`: one request
     * `POST /v1/approvals/<id>/approve`: `{"steps_hash": "...", "reason": "..."}`.
       `steps_hash` is required: the hash of the steps the approver was shown
@@ -82,7 +84,13 @@ defmodule Healer.Approvals.Router do
       patient = conn.query_params["patient"]
       patient = if is_binary(patient) and patient != "", do: patient
 
-      json(conn, 200, %{approvals: Enum.map(Approvals.pending(a, patient), &Approvals.present/1)})
+      {list, total} = Approvals.pending_page(a, patient)
+
+      json(conn, 200, %{
+        approvals: Enum.map(list, &Approvals.present/1),
+        total: total,
+        truncated: total > length(list)
+      })
     end)
   end
 

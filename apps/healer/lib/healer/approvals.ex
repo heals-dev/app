@@ -80,6 +80,8 @@ defmodule Healer.Approvals do
   @max_required 5
   @reason_bytes 500
   @text_bytes 255
+  # Pending requests one listing returns.
+  @listed 200
   @timeline 100
 
   @doc "Treatment states that wait for people."
@@ -387,16 +389,49 @@ defmodule Healer.Approvals do
   def for_treatment(treatment_id), do: Repo.get_by(Request, treatment_id: treatment_id)
 
   @doc """
-  Pending requests the approver may see (any role for the patient), oldest
-  first, optionally for one patient; at most 200.
+  Pending requests the approver may see (any role for the patient),
+  optionally for one patient: at most 200, taken in turn from each patient
+  (its oldest first), so one patient's flood can't push another's requests
+  off the list, and listed oldest first.
   """
   @spec pending(Healer.Approvals.Approver.t(), String.t() | nil) :: [Request.t()]
-  def pending(approver, patient \\ nil) do
-    from(r in Request, where: r.state == "pending", order_by: r.inserted_at, limit: 1_000)
-    |> then(fn q -> if patient, do: where(q, [r], r.patient == ^patient), else: q end)
-    |> Repo.all()
-    |> Enum.filter(&Approvers.may?(approver, :view, &1.patient))
-    |> Enum.take(200)
+  def pending(approver, patient \\ nil), do: approver |> pending_page(patient) |> elem(0)
+
+  @doc """
+  `pending/2` and how many requests the approver may see in all: more than
+  listed when the list was cut.
+  """
+  @spec pending_page(Healer.Approvals.Approver.t(), String.t() | nil) ::
+          {[Request.t()], non_neg_integer()}
+  def pending_page(approver, patient \\ nil) do
+    pending =
+      from(r in Request, where: r.state == "pending")
+      |> then(fn q -> if patient, do: where(q, [r], r.patient == ^patient), else: q end)
+
+    counts =
+      from(r in pending, group_by: r.patient, select: {r.patient, count()})
+      |> Repo.all()
+      |> Enum.filter(fn {p, _n} -> Approvers.may?(approver, :view, p) end)
+
+    visible = Enum.map(counts, &elem(&1, 0))
+
+    turns =
+      from r in pending,
+        where: r.patient in ^visible,
+        windows: [p: [partition_by: r.patient, order_by: [r.inserted_at, r.id]]],
+        select: %{id: r.id, turn: over(row_number(), :p)}
+
+    list =
+      from(r in Request,
+        join: t in subquery(turns),
+        on: t.id == r.id,
+        order_by: [t.turn, r.inserted_at, r.id],
+        limit: @listed
+      )
+      |> Repo.all()
+      |> Enum.sort_by(& &1.inserted_at, DateTime)
+
+    {list, Enum.sum_by(counts, &elem(&1, 1))}
   end
 
   @doc "The decisions on a request, in order."

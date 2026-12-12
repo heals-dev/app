@@ -674,6 +674,42 @@ defmodule Healer.ApprovalsTest do
     assert r2.patient == p <> "-x"
   end
 
+  test "pending takes each patient's requests in turn, and says how many were left out",
+       %{patient: p} do
+    # One patient's 205 older requests...
+    old = DateTime.add(DateTime.utc_now(), -60, :second)
+
+    Repo.insert_all(
+      Healer.Approvals.Request,
+      for i <- 1..205 do
+        %{
+          id: Ecto.UUID.generate(),
+          treatment_id: Ecto.UUID.generate(),
+          patient: p <> "-flood",
+          steps_hash: "h",
+          state: "pending",
+          required: 1,
+          expires_at: DateTime.add(old, 3600, :second),
+          view: %{},
+          inserted_at: DateTime.add(old, i, :millisecond),
+          updated_at: old
+        }
+      end
+    )
+
+    # ...don't push another patient's newer one off the list.
+    degraded(p)
+    {_, r} = waiting(p, TestRemedies.Risky)
+    all = approver!("root", ["*=approve"])
+
+    assert {list, 206} = Approvals.pending_page(all)
+    assert length(list) == 200
+    assert r.id in Enum.map(list, & &1.id)
+    assert List.last(list).id == r.id
+    assert {[_], 1} = Approvals.pending_page(all, p)
+    assert {[], 0} = Approvals.pending_page(approver!("alice", ["#{p}-x=deny"]))
+  end
+
   test "a request shows what docs/18 lists, never signal data", %{patient: p} do
     i = Healer.LearningFixtures.incident(p, %{status: "open"})
     degraded(p)

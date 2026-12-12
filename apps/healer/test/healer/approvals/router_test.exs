@@ -149,6 +149,10 @@ defmodule Healer.Approvals.RouterTest do
              call(:get, "/v1/approvals", mine) |> json()
 
     assert id == r.id
+
+    assert %{"total" => 1, "truncated" => false} =
+             call(:get, "/v1/approvals", mine) |> json()
+
     assert %{"approvals" => []} = call(:get, "/v1/approvals?patient=#{p}-other", mine) |> json()
     assert %{"approvals" => [_]} = call(:get, "/v1/approvals?patient=#{p}", mine) |> json()
     assert %{status: 200} = call(:get, "/v1/approvals/#{r.id}", mine)
