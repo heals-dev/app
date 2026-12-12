@@ -22,13 +22,23 @@ defmodule HealProbe.Link.Inbound do
       most #{64} messages, #{1} MiB on the wire and #{200_000} elements may be
       waiting at once.
 
+  Before any of that, while a message is still arriving, `watch/2` follows
+  the stream's framing from its first byte (a debug hook in that process, so
+  it sees each HTTP/2 DATA frame before grpc appends it to its buffer):
+
+    * a length prefix that declares more than #{64} KiB stops the stream at
+      the prefix. grpc's own receive limit is its `:max_message_length`,
+      which is also its send limit (the link sets #{2} MiB, as a batch may be
+      1 MiB); without this, a declared 2 MiB message sent a few bytes per
+      frame would make grpc copy its growing buffer for every frame;
+    * it records since when a message has been incomplete, so the link can
+      close a stream whose message stays incomplete for more than #{5} s
+      (`partial_since/1`).
+
   Either way the response process stops with `{:shutdown, {:misbehaving_peer,
   why}}`: grpc resets the stream, and the link logs it and reconnects. What
-  stays unbounded here is only what grpc holds before a message is complete:
-  one message's bytes (at most grpc's `:max_message_length`, which the link
-  sets to #{2} MiB unless the application set its own: grpc holds what is
-  sent to the same limit, and a batch may be 1 MiB) and the frame
-  that carried them.
+  stays held here before a message is complete is at most one message's
+  bytes (64 KiB, for at most 5 s) and the frame that carried them.
   """
   @behaviour GRPC.Codec
 
@@ -38,6 +48,8 @@ defmodule HealProbe.Link.Inbound do
   @max_messages 64
   @max_bytes 1024 * 1024
   @max_elements 200_000
+  @framing {__MODULE__, :framing}
+  @watch_timeout 5_000
 
   @enforce_keys [:message, :ticket]
   defstruct [:message, :ticket]
@@ -74,6 +86,122 @@ defmodule HealProbe.Link.Inbound do
       :error ->
         exit({:shutdown, {:misbehaving_peer, "invalid protobuf"}})
     end
+  end
+
+  @doc """
+  Follows the framing of a stream's response process (grpc's
+  `StreamResponseProcess`, `pid`) from now on: a declared length over
+  #{64} KiB stops it with `{:shutdown, {:misbehaving_peer,
+  :message_too_large}}`, and `partial` (from `partial_tracker/0`) records
+  since when a message has been incomplete. Where the framing stands is read
+  from the process's buffer, in the process, so bytes that arrived before the
+  watch began are counted too. `:error` if the process doesn't answer.
+  """
+  @spec watch(pid() | nil, :atomics.atomics_ref()) :: :ok | :error
+  def watch(pid, partial) when is_pid(pid) do
+    hook = fn partial, event, _name -> on_event(partial, event) end
+    :ok = :sys.install(pid, {hook, partial}, @watch_timeout)
+
+    _ =
+      :sys.replace_state(
+        pid,
+        fn state ->
+          Process.put(@framing, framing(state))
+          note_partial(partial, Process.get(@framing))
+          state
+        end,
+        @watch_timeout
+      )
+
+    :ok
+  catch
+    :exit, _ -> :error
+  end
+
+  def watch(_no_process, _partial), do: :error
+
+  @doc "A tracker for `watch/2`: where it records an incomplete message."
+  @spec partial_tracker() :: :atomics.atomics_ref()
+  def partial_tracker, do: :atomics.new(2, signed: true)
+
+  @doc """
+  Since when (monotonic milliseconds) the watched stream has had an
+  incomplete message, or nil when it has none.
+  """
+  @spec partial_since(:atomics.atomics_ref()) :: integer() | nil
+  def partial_since(partial) do
+    if :atomics.get(partial, 1) == 1, do: :atomics.get(partial, 2), else: nil
+  end
+
+  # The framing where grpc's buffer leaves it: what it holds is always the
+  # start of the next message (complete ones are taken out at once).
+  defp framing(%{buffer: buffer}) when is_binary(buffer) do
+    case scan(buffer, {:prefix, <<>>, nil}, System.monotonic_time(:millisecond)) do
+      {:ok, framing} -> framing
+      {:error, _why} -> {:prefix, <<>>, nil}
+    end
+  end
+
+  defp framing(_state), do: {:prefix, <<>>, nil}
+
+  # Runs in the response process for each event, before grpc handles it: a
+  # DATA frame moves the framing on. A frame that declares too much stops the
+  # process before grpc appends it (an exit here would only remove the hook).
+  defp on_event(partial, {:in, {:"$gen_call", _from, {:consume_response, {:data, data}}}})
+       when is_binary(data) do
+    framing = Process.get(@framing, {:prefix, <<>>, nil})
+
+    case scan(data, framing, System.monotonic_time(:millisecond)) do
+      {:ok, framing} ->
+        Process.put(@framing, framing)
+        note_partial(partial, framing)
+
+      {:error, why} ->
+        Process.exit(self(), {:shutdown, {:misbehaving_peer, why}})
+    end
+
+    partial
+  end
+
+  defp on_event(partial, _event), do: partial
+
+  # {:prefix, bytes of the length prefix so far, since} or {:body, bytes
+  # left, since}; since is when the message's first byte came (nil between
+  # messages).
+  defp scan(<<>>, framing, _now), do: {:ok, framing}
+
+  defp scan(data, {:prefix, <<>>, nil}, now), do: scan(data, {:prefix, <<>>, now}, now)
+
+  defp scan(data, {:prefix, head, since}, now) do
+    need = 5 - byte_size(head)
+
+    case data do
+      <<more::binary-size(^need), rest::binary>> ->
+        <<_flag, length::32>> = head <> more
+
+        cond do
+          length > @max_message_bytes -> {:error, :message_too_large}
+          length == 0 -> scan(rest, {:prefix, <<>>, nil}, now)
+          true -> scan(rest, {:body, length, since}, now)
+        end
+
+      short ->
+        {:ok, {:prefix, head <> short, since}}
+    end
+  end
+
+  defp scan(data, {:body, left, since}, now) do
+    case data do
+      <<_::binary-size(^left), rest::binary>> -> scan(rest, {:prefix, <<>>, nil}, now)
+      _ -> {:ok, {:body, left - byte_size(data), since}}
+    end
+  end
+
+  defp note_partial(partial, {:prefix, <<>>, _since}), do: :atomics.put(partial, 1, 0)
+
+  defp note_partial(partial, {_phase, _bytes, since}) do
+    :atomics.put(partial, 2, since)
+    :atomics.put(partial, 1, 1)
   end
 
   @doc "Gives a taken message's share of the backlog back."

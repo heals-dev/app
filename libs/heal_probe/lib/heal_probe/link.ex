@@ -52,7 +52,9 @@ defmodule HealProbe.Link do
   wire before it is decoded (a repeated singular message field, which the
   decoder would merge in quadratic time, is refused, and so is one over
   #{64} KiB) and bounds that queue (#{64} messages, #{1} MiB): past either, the stream is reset and the link
-  reconnects.
+  reconnects. A message that is still arriving is bounded too: one whose
+  length prefix declares more than #{64} KiB is refused at the prefix, and
+  one that stays incomplete for more than #{5} s closes the stream.
   """
   use GenServer
 
@@ -85,6 +87,10 @@ defmodule HealProbe.Link do
   @send_timeout 15_000
   @handoff_timeout 30_000
   @max_inbound_per_minute 1200
+  # A message from the healer that has begun to arrive must be complete
+  # within this (checked every @partial_check_ms), as on the healer's side.
+  @message_timeout 5_000
+  @partial_check_ms 1_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -159,6 +165,7 @@ defmodule HealProbe.Link do
        stream: nil,
        reader: nil,
        session_id: nil,
+       inbound_partial: nil,
        # An atomic, 1 while the session lives: a treatment checks it before it
        # runs, so one still queued when the session ends never does.
        session_live: nil,
@@ -231,12 +238,15 @@ defmodule HealProbe.Link do
   def handle_info(:connect, %{status: :disconnected} = s) do
     nonce = :crypto.strong_rand_bytes(16)
 
+    partial = Inbound.partial_tracker()
+
     with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
-         {:ok, stream} <- open_stream(channel, s, nonce) |> closing_on_error(channel) do
+         {:ok, stream} <- open_stream(channel, s, nonce, partial) |> closing_on_error(channel) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
       tag = make_ref()
       Process.send_after(self(), {:welcome_deadline, tag}, @welcome_timeout)
+      Process.send_after(self(), {:partial_check, partial}, @partial_check_ms)
 
       {:noreply,
        %{
@@ -246,7 +256,8 @@ defmodule HealProbe.Link do
            stream: stream,
            reader: reader,
            probe_nonce: nonce,
-           welcome_tag: tag
+           welcome_tag: tag,
+           inbound_partial: partial
        }}
     else
       error ->
@@ -267,6 +278,26 @@ defmodule HealProbe.Link do
   end
 
   def handle_info({:welcome_deadline, _tag}, s), do: {:noreply, s}
+
+  # A message from the healer that has begun to arrive and stayed incomplete
+  # for longer than @message_timeout: its bytes are held, and grpc does work
+  # for each frame of it, so the stream is closed (`HealProbe.Link.Inbound`).
+  def handle_info({:partial_check, partial}, %{inbound_partial: partial} = s) do
+    since = Inbound.partial_since(partial)
+
+    if since != nil and System.monotonic_time(:millisecond) - since > @message_timeout do
+      Logger.warning(
+        "heal_probe: healer #{s.addr} misbehaved (a message stayed incomplete for #{@message_timeout} ms); reconnecting"
+      )
+
+      {:noreply, s |> disconnect() |> retry()}
+    else
+      Process.send_after(self(), {:partial_check, partial}, @partial_check_ms)
+      {:noreply, s}
+    end
+  end
+
+  def handle_info({:partial_check, _partial}, s), do: {:noreply, s}
 
   def handle_info({:reply, {:welcome, w}}, s) do
     if own_session?(w.session_id, s.probe_nonce),
@@ -557,7 +588,9 @@ defmodule HealProbe.Link do
 
   defp adapter_opts, do: [transport_opts: [timeout: @connect_timeout, nodelay: true]]
 
-  defp open_stream(channel, s, nonce) do
+  # The stream's framing is watched (HealProbe.Link.Inbound.watch/2) before
+  # the Hello goes out, so before the healer has any reason to answer.
+  defp open_stream(channel, s, nonce, partial) do
     hello = %V1.Hello{
       probe_nonce: nonce,
       patient: s.patient,
@@ -569,7 +602,11 @@ defmodule HealProbe.Link do
     }
 
     stream = V1.ProbeLink.Stub.connect(channel, codec: HealProbe.Link.Inbound)
-    {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
+
+    case Inbound.watch(response_pid(stream), partial) do
+      :ok -> {:ok, GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, hello}})}
+      :error -> {:error, :stream_not_watched}
+    end
   rescue
     e -> {:error, e}
   catch
