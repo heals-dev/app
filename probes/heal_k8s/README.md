@@ -24,7 +24,9 @@ namespace can set `heals.dev/patient` to any value. So:
 - A symptom counts only if its patient is configured and the object is in one
   of that patient's namespaces. Everything else is dropped, counted by reason
   (`unknown_patient`, `foreign_namespace`, `refused_by_healer`), and logged
-  once per patient and namespace.
+  once per patient and namespace every 10 minutes, for at most 16 patients a
+  namespace: past that, only the namespace is named, as often, and the rest
+  are counted.
 - A link to the healer opens only for a configured patient, on its first
   symptom. A link the healer refuses for identity (`not_authorized`: the
   operator's certificate doesn't cover the patient) stops for good.

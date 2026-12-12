@@ -254,3 +254,40 @@ func TestSymptomLogsAreAdmittedLimitedAndQuoted(t *testing.T) {
 		t.Errorf("after a refill: %q", got[len(got)-1])
 	}
 }
+
+// One namespace that invents patient names can't use up the warnings about
+// spoofed patient labels: another namespace's first spoof is still logged,
+// and the flooding namespace is named once its share is full.
+func TestOneNamespaceCantSilenceTheDropWarningsOfOthers(t *testing.T) {
+	_, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	buf := &lockedBuffer{}
+	m := NewManager(ctx, Config{Addr: addr, ProbeVersion: "test",
+		Log: slog.New(slog.NewTextHandler(buf, nil))}, shop)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	for i := range 2000 {
+		m.Emit(sym(fmt.Sprint("fake-", i), "noisy"))
+	}
+	m.Emit(sym("checkout", "elsewhere"))
+
+	warned := buf.lines(`"ignoring symptoms: patient not configured for this namespace"`)
+	if len(warned) != maxWarnedPerNamespace+1 {
+		t.Fatalf("want %d warnings, got %d", maxWarnedPerNamespace+1, len(warned))
+	}
+	if last := warned[len(warned)-1]; !strings.Contains(last, `namespace="\"elsewhere\""`) {
+		t.Errorf("the other namespace's spoof was not logged: %q", last)
+	}
+	if capped := buf.lines(`"ignoring symptoms: too many unconfigured patients in this namespace; further ones are only counted"`); len(capped) != 1 {
+		t.Errorf("want one line naming the full namespace, got %q", capped)
+	}
+
+	// A warning is repeated once its time has passed.
+	clock = clock.Add(warnEvery)
+	m.Emit(sym("checkout", "elsewhere"))
+	if got := buf.lines(`"ignoring symptoms: patient not configured for this namespace"`); len(got) != maxWarnedPerNamespace+2 {
+		t.Errorf("after warnEvery: %d warnings", len(got))
+	}
+}
