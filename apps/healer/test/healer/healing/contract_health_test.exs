@@ -399,6 +399,20 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {p, "pods"} in Watch.check()
     end
 
+    test "many senders' newer healthy readings can't keep an older sender's breach out",
+         %{patient: p} do
+      contract!(p, [%{name: "pods", vital: "pods", above: 5}])
+      connected(p)
+      before = DateTime.add(DateTime.utc_now(), -2, :second)
+
+      # The operator probe reports the breach; 20 ingest tokens report
+      # healthy readings after it, so it is never among the newest 8.
+      vital(p, "pods", %{"value" => 9}, at: before, sender: "probe:k8s")
+      for i <- 1..20, do: vital(p, "pods", %{"value" => 1}, sender: "ingest:noisy-#{i}")
+
+      assert Enum.any?(1..3, fn _ -> {p, "pods"} in Watch.check() end)
+    end
+
     test "the gate's verdict counts the runbook's senders too: excluded readings hide nothing",
          %{patient: p} do
       runbooks = Application.get_env(:healer, :runbooks)
