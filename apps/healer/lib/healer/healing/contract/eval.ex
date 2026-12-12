@@ -63,8 +63,19 @@ defmodule Healer.Healing.Contract.Eval do
     readings = Enum.flat_map(data, &reading/1)
 
     case aggregate(r.agg, readings) do
-      {:ok, value, extra} -> compare(r, value, Map.merge(%{samples: length(readings)}, extra))
-      {:missing, extra} -> missing(r, opts, Map.put(extra, :samples, length(readings)))
+      {:ok, value, extra} ->
+        compare(r, value, Map.merge(%{samples: length(readings)}, extra))
+
+      # No readings at all is a count of 0 only for a rule that 0 breaches
+      # (`below:`): that is the failure it looks for. Otherwise nothing was
+      # seen, and the rule's (or the caller's) `missing` decides.
+      {:missing, extra} when r.agg == :count and readings == [] ->
+        if holds?(r.op, 0, r.threshold),
+          do: compare(r, 0, %{samples: 0}),
+          else: missing(r, opts, Map.put(extra, :samples, 0))
+
+      {:missing, extra} ->
+        missing(r, opts, Map.put(extra, :samples, length(readings)))
     end
   end
 
@@ -211,11 +222,14 @@ defmodule Healer.Healing.Contract.Eval do
     end
   end
 
+  defp aggregate(:count, []), do: {:missing, %{}}
   defp aggregate(:count, readings), do: {:ok, length(readings), %{}}
 
   defp aggregate(:increase, readings) do
-    if Enum.any?(readings, & &1.value),
-      do: {:ok, total(Enum.filter(readings, & &1.value), :value), %{}},
+    rs = Enum.filter(readings, & &1.value)
+
+    if increase_seen?(rs),
+      do: {:ok, total(rs, :value), %{}},
       else: {:missing, %{}}
   end
 
@@ -231,6 +245,15 @@ defmodule Healer.Healing.Contract.Eval do
          :delta -> List.last(vs) - hd(vs)
        end, %{}}
     end)
+  end
+
+  # An increase needs a per-interval reading, or two readings of one
+  # cumulative series: a single cumulative reading says nothing about it.
+  defp increase_seen?(readings) do
+    {cumulative, deltas} = Enum.split_with(readings, & &1.cumulative)
+
+    deltas != [] or
+      cumulative |> Enum.frequencies_by(& &1.series) |> Enum.any?(fn {_s, n} -> n >= 2 end)
   end
 
   defp values(readings, fun) do

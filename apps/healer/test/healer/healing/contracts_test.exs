@@ -371,8 +371,36 @@ defmodule Healer.Healing.ContractsTest do
       # a: +4 +6; b: reset to 2, counts 2.
       assert %{value: 12, verdict: :degraded} = Eval.rule(inc, data)
       assert %{value: 7} = Eval.rule(inc, [%{"value" => 3}, %{"value" => 4}])
-      assert %{value: 0} = Eval.rule(inc, [cum.(nil, 5)])
-      assert %{value: 0} = Eval.rule(inc, [cum.(String.duplicate("s", 65), 5)])
+      assert %{value: 0} = Eval.rule(inc, [cum.(nil, 5), cum.(nil, 5)])
+      assert %{value: 0} = Eval.rule(inc, [cum.(String.duplicate("s", 65), 5), cum.(nil, 5)])
+
+      # One cumulative reading per series says nothing about an increase:
+      # missing, not a healthy 0.
+      assert %{missing: true} = Eval.rule(inc, [cum.(nil, 5)])
+      assert %{missing: true} = Eval.rule(inc, [cum.("a", 5), cum.("b", 7)])
+
+      assert %{verdict: :unknown, missing: true} =
+               Eval.rule(inc, [cum.("a", 5)], missing: :unknown)
+    end
+
+    test "count: an empty window is missing, unless 0 is what the rule looks for" do
+      above = vital(:count, :above, 3)
+      assert %{verdict: :unknown, missing: true} = Eval.rule(above, [], missing: :unknown)
+
+      assert %{verdict: :degraded, missing: true} =
+               Eval.rule(
+                 rule!(%{name: "v", vital: "x", agg: :count, above: 3, missing: :degraded}),
+                 []
+               )
+
+      assert %{verdict: :healthy, missing: true} = Eval.rule(above, [])
+      assert %{verdict: :degraded, value: 0} = Eval.rule(vital(:count, :below, 1), [])
+
+      assert %{verdict: :healthy, value: 4} =
+               Eval.rule(
+                 vital(:count, :below, 1),
+                 [%{"value" => 1}] |> List.duplicate(4) |> List.flatten()
+               )
     end
 
     test "error rates" do
