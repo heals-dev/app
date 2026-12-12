@@ -121,6 +121,16 @@ defmodule HealProtocol.TLSTest do
     end
   end
 
+  test "a healer certificate from another CA is refused, even with the healer identity" do
+    healer = healer_chain("localhost", [TLS.healer_id()])
+    %{client_config: other} = healer_chain("localhost", [TLS.healer_id()])
+    # The probe trusts only the other chain's CA.
+    probe = Keyword.put(healer.client_config, :cacerts, other[:cacerts])
+
+    assert {:error, {:tls_alert, {:unknown_ca, _}}} =
+             probe_handshake(%{healer | client_config: probe})
+  end
+
   test "the host name is still checked" do
     assert {:error, {:tls_alert, {:bad_certificate, detail}}} =
              probe_handshake(healer_chain("elsewhere.example", [TLS.healer_id()]))
