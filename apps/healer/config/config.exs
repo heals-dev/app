@@ -42,11 +42,12 @@ config :healer, :probe_link,
   # or /probe/<id>). Without tls, nothing proves who a probe is: any local process
   # could report for any patient. So plaintext is an explicit opt-in
   # (insecure_loopback, HEALS_INSECURE_LOOPBACK=1), only on loopback, set here for
-  # dev and test only; and in that mode treatments are only suggested, never run
-  # on their own, unless insecure_loopback_act (HEALS_INSECURE_LOOPBACK_ACT=1).
+  # test only (tools/dev/healer.sh sets the variable when it runs without TLS);
+  # and in that mode treatments are only suggested, never run on their own,
+  # unless insecure_loopback_act (HEALS_INSECURE_LOOPBACK_ACT=1).
   ip: {127, 0, 0, 1},
   tls: nil,
-  insecure_loopback: config_env() in [:dev, :test],
+  insecure_loopback: config_env() == :test,
   insecure_loopback_act: config_env() == :test,
   trust_domain: "heals.dev",
   # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
@@ -150,8 +151,8 @@ config :healer, :http_ingest,
   # when this (or a token's probe_kinds: true) says so.
   allow_probe_kinds: false,
   # Without any token, ingest needs this explicit opt-in (loopback only, for
-  # local development; HEALS_INGEST_INSECURE_LOOPBACK=1).
-  insecure_loopback: config_env() in [:dev, :test],
+  # local development; HEALS_INGEST_INSECURE_LOOPBACK=1), set here for test only.
+  insecure_loopback: config_env() == :test,
   max_signals: 500,
   # Per sender (each token; tokenless loopback ingest is one sender): token
   # buckets for requests and for signals. Past them: 429 with Retry-After.

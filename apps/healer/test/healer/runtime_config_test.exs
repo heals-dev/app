@@ -3,7 +3,7 @@ defmodule Healer.RuntimeConfigTest do
   use ExUnit.Case, async: false
 
   @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR
-            HEALS_INTENT_LOG_KEY)
+            HEALS_INTENT_LOG_KEY HEALS_INSECURE_LOOPBACK HEALS_INGEST_INSECURE_LOOPBACK)
 
   setup do
     saved = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -40,6 +40,20 @@ defmodule Healer.RuntimeConfigTest do
       key = Config.Reader.read!("config/config.exs", env: env)[:healer][:intent_log][:key]
       assert key == nil or key != Application.fetch_env!(:healer, :intent_log)[:key]
     end
+  end
+
+  test "plaintext probe link and tokenless ingest are explicit opt-ins outside test" do
+    for env <- [:dev, :prod] do
+      healer = Config.Reader.read!("config/config.exs", env: env)[:healer]
+      refute healer[:probe_link][:insecure_loopback], "probe link, #{env}"
+      refute healer[:http_ingest][:insecure_loopback], "ingest, #{env}"
+    end
+
+    healer =
+      healer(%{"HEALS_INSECURE_LOOPBACK" => "1", "HEALS_INGEST_INSECURE_LOOPBACK" => "1"})
+
+    assert healer[:probe_link][:insecure_loopback]
+    assert healer[:http_ingest][:insecure_loopback]
   end
 
   test "HEALS_KILL_SWITCH: 1 or true is on, 0, false or empty off, anything else refused" do
