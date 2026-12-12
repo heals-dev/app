@@ -45,5 +45,18 @@ defmodule Healer.Ingest.AccessTest do
     assert {:error, _} = Access.validate(dup)
     same = [tokens: [%{token: @a, patients: :any}, %{token: @a, patients: ["checkout"]}]]
     assert {:error, _} = Access.validate(same)
+
+    # One token value twice, under different ids or as the short form too.
+    ids = [
+      tokens: [
+        %{token: @a, patients: ["checkout"], id: "one"},
+        %{token: @a, patients: :any, id: "two"}
+      ]
+    ]
+
+    assert {:error, "HTTP ingest tokens must differ" <> _} = Access.validate(ids)
+
+    short = [token: @a, tokens: [%{token: @a, patients: ["checkout"], id: "one"}]]
+    assert {:error, "HTTP ingest tokens must differ" <> _} = Access.validate(short)
   end
 end

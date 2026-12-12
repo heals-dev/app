@@ -18,7 +18,7 @@ defmodule Healer.Ingest.OTLP do
       an exponential histogram or summary, is skipped.
 
   The patient is the resource attribute `heals.patient`, or else
-  `service.name`. The source is the service name. The subject is the
+  `service.name`; a resource that repeats either is skipped. The source is the service name. The subject is the
   exception type when one is recorded, else the span name, so one kind of
   failure becomes one incident. Bodies and messages are cut to 200 bytes;
   attributes are not copied, since they often carry request data.
@@ -59,7 +59,7 @@ defmodule Healer.Ingest.OTLP do
   def metrics(_), do: {[], 0}
 
   defp collect_metrics(resource, acc) do
-    id = resource |> resource_attributes() |> attrs() |> identity()
+    id = resource |> resource_attributes() |> identity()
 
     for scope <- List.wrap(map_get(resource, "scopeMetrics")),
         metric <- List.wrap(map_get(scope, "metrics")),
@@ -215,7 +215,7 @@ defmodule Healer.Ingest.OTLP do
   # The identity is worked out once per resource too: its strings are shared
   # by every record, so a long service.name must be cut once, not per record.
   defp collect_resource(resource, acc, scopes_key, items_key, fun) do
-    id = resource |> resource_attributes() |> attrs() |> identity()
+    id = resource |> resource_attributes() |> identity()
 
     for scope <- List.wrap(map_get(resource, scopes_key)),
         item <- List.wrap(map_get(scope, items_key)),
@@ -277,8 +277,24 @@ defmodule Healer.Ingest.OTLP do
   end
 
   # The patient is a key and is checked (not cut) by Triage; the source is cut
-  # here, by the same rules Triage applies to every source.
-  defp identity(resource) do
+  # here, by the same rules Triage applies to every source. A resource that
+  # names either more than once is skipped: which copy a collector set from
+  # what it trusts can't be told (`Healer.Ingest.Limits.patient/2` reads it
+  # the same way on the wire).
+  @identity ["heals.patient", "service.name"]
+
+  defp identity(list) do
+    named =
+      for %{"key" => key} <- List.wrap(list), key in @identity, reduce: %{} do
+        acc -> Map.update(acc, key, 1, &(&1 + 1))
+      end
+
+    if Enum.any?(named, fn {_key, n} -> n > 1 end),
+      do: :skip,
+      else: list |> attrs() |> named_identity()
+  end
+
+  defp named_identity(resource) do
     service = resource["service.name"]
     patient = resource["heals.patient"] || service
 

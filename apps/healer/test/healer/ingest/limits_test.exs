@@ -176,11 +176,15 @@ defmodule Healer.Ingest.LimitsTest do
       assert {:error, "OTLP request has more than 100000 elements"} =
                Limits.check_otlp(:logs, flood)
 
-      # In an attribute's value (field 9 of AnyValue), and a message field (the
-      # value) sent as a varint: 3 items, the attribute, its value, and those 2.
-      kv = ld(1, "k") <> ld(2, <<9 <<< 3 ||| 0, 1>>) <> <<2 <<< 3 ||| 0, 1>>
-      assert {:ok, _, 0} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 7)
-      assert {:ok, _, 1} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
+      # In an attribute's value (field 9 of AnyValue): 3 items, the
+      # attribute, its value, and that one.
+      kv = ld(1, "k") <> ld(2, <<9 <<< 3 ||| 0, 1>>)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
+      assert {:ok, _, 1} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 5)
+
+      # A message field (the value) sent as a varint, which the decoder
+      # refuses: its record is left out.
+      assert {:ok, _, 1} = Limits.check_otlp(:logs, record(ld(6, kv <> <<2 <<< 3 ||| 0, 1>>)))
     end
 
     test "span attributes, events and links count" do

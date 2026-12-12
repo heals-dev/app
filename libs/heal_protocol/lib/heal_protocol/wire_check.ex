@@ -30,17 +30,27 @@ defmodule HealProtocol.WireCheck do
       whole; so do the totals, unless `:share` is given.
     * **Shares** (optional, with `:skip`). With `share: true`, the totals
       (`:max_elements`, `:items`) don't refuse the whole: when the message
-      holds more, they are shared out between the fields of the top-level
-      message (in OTLP, its resources) so that the smallest get all they
-      need and the largest are cut to one level, and what is past a field's
-      share is left out like a message past a bound (the innermost
-      skippable message that passes it). One resource in a collector's
-      batch thus can't use up the totals the others need. It costs a
-      second walk, only when the totals are passed.
+      holds more, they are shared out between the groups of fields of the
+      top-level message so that the smallest groups get all they need and
+      the largest are cut to one level, and each group's share is shared
+      out the same way between its own fields; what is past a field's share
+      is left out like a message past a bound (the innermost skippable
+      message that passes it). `:group` is a function of a top-level
+      field's bytes that names its group (in OTLP, a resource's patient);
+      without it each field is a group of its own. One patient's resources
+      in a collector's batch thus can't use up the totals the others need,
+      however many resources it sends. It costs a second walk, only when
+      the totals are passed.
     * **UTF-8** (optional). With `utf8: true`, a `string` field that isn't
       valid UTF-8 (which the decoder refuses, with the whole message) is a
       fault like a message nested too deep: with `:skip`, the innermost
       skippable message around it is left out.
+    * **What the decoder refuses.** A known field sent with a wire type its
+      type can't have, a field number of 0 or past 2^29 - 1, a tag longer
+      than 5 bytes, and a packed run that ends inside a value make the
+      decoder refuse the whole message: each is a fault like a message
+      nested too deep, so with `:skip` only the innermost skippable message
+      around it is left out.
 
   The schema comes from the generated modules (`__message_props__/0`), so any
   generated message can be checked; what each module holds is worked out once
@@ -62,13 +72,33 @@ defmodule HealProtocol.WireCheck do
   def max_elements, do: @max_elements
 
   @doc """
+  Folds `fun` over the length-delimited fields of the message in `bin`
+  (`fun.(field_number, bytes, acc)`), without decoding anything; fields of
+  other wire types are passed over. `:error` when `bin` isn't valid
+  protobuf. For a `:group` function, which sees a field before it is
+  walked.
+  """
+  @spec delimited(binary(), acc, (non_neg_integer(), binary(), acc -> acc)) :: acc | :error
+        when acc: term()
+  def delimited(<<>>, acc, _fun), do: acc
+
+  def delimited(bin, acc, fun) when is_binary(bin) do
+    with {key, after_key} <- varint(bin),
+         {:ok, inner, rest} <- skip(key &&& 7, after_key) do
+      acc = if (key &&& 7) == 2, do: fun.(key >>> 3, inner, acc), else: acc
+      delimited(rest, acc, fun)
+    end
+  end
+
+  @doc """
   Walks `bin` as a `module` message. `:ok` within the bounds, `{:error, why}`
   past one (`why` starts with `:label`, default "message"), `:error` when it
   isn't valid protobuf.
 
   Options: `:max_elements` (default #{@max_elements}), `:max_depth` (default
   #{@max_depth}), `:items` (`{[module], max}`, none by default), `:skip` and
-  `:max_item_elements`, `:share`, `:utf8` (see the module doc) and `:label`.
+  `:max_item_elements`, `:share` and `:group`, `:utf8` (see the module doc)
+  and `:label`.
   """
   @spec check(module(), binary(), keyword()) :: result()
   def check(module, bin, opts \\ []) do
@@ -106,6 +136,7 @@ defmodule HealProtocol.WireCheck do
       item_elements: Keyword.get(opts, :max_item_elements, :infinity),
       utf8: Keyword.get(opts, :utf8, false),
       share: nil,
+      group: Keyword.get(opts, :group),
       label: Keyword.get(opts, :label, "message")
     }
 
@@ -115,24 +146,48 @@ defmodule HealProtocol.WireCheck do
   end
 
   # First walked without the totals, noting what each top-level field holds
-  # (`needs`: how many fields hold how many items, and elements); when that
-  # passes a total, walked again with each field's share of it.
+  # (`needs`: each group's fields, as {items, elements}); when that passes a
+  # total, walked again with each field's share of it (`shares/2`).
   defp shared(bin, module, lim) do
     first = %{lim | items: :infinity, elements: :infinity, share: :measure}
 
-    case walk(bin, module, 0, put_elem(@counts, 5, {%{}, %{}}), first) do
-      {:ok, {items, elements, _, _, _, {item_needs, element_needs}}, _out} = ok ->
+    case walk(bin, module, 0, put_elem(@counts, 5, %{}), first) do
+      {:ok, {items, elements, _, _, _, needs}, _out} = ok ->
         if items <= lim.items and elements <= lim.elements do
           result(ok, bin)
         else
-          share = {level(item_needs, lim.items), level(element_needs, lim.elements)}
-          result(walk(bin, module, 0, @counts, %{lim | share: share}), bin)
+          result(walk(bin, module, 0, @counts, %{lim | share: shares(needs, lim)}), bin)
         end
 
       other ->
         result(other, bin)
     end
   end
+
+  # Each group's level of items and elements for one of its fields: the
+  # totals are levelled between the groups, then each group's part between
+  # its own fields, so a group's many fields share its part only.
+  defp shares(needs, lim) do
+    totals = Map.new(needs, fn {g, fields} -> {g, sum(fields)} end)
+    group_items = level(frequencies(Map.values(totals), 0), lim.items)
+    group_elements = level(frequencies(Map.values(totals), 1), lim.elements)
+
+    Map.new(needs, fn {g, fields} ->
+      {items, elements} = Map.fetch!(totals, g)
+
+      {g,
+       {level(frequencies(fields, 0), part(items, group_items)),
+        level(frequencies(fields, 1), part(elements, group_elements))}}
+    end)
+  end
+
+  defp sum(fields),
+    do: Enum.reduce(fields, {0, 0}, fn {i, e}, {si, se} -> {si + i, se + e} end)
+
+  defp frequencies(pairs, at), do: pairs |> Enum.map(&elem(&1, at)) |> Enum.frequencies()
+
+  defp part(total, :infinity), do: total
+  defp part(total, level), do: min(total, level)
 
   # The most each field may hold so that all of them fit in `max`: the
   # largest level L with the sum of min(need, L) at most max (:infinity
@@ -169,13 +224,16 @@ defmodule HealProtocol.WireCheck do
   # entries included), {:leaf, packing} for a repeated field that isn't a
   # message (packing: how a packed run's values are counted, 8 or 4 bytes
   # each, :varint, or :string and :none for strings and bytes, which aren't
-  # packed), :string, or :scalar; and the numbers of its singular message
-  # fields.
+  # packed), :string, or {:scalar, wire} with the wire type its values
+  # take; and the numbers of its singular message fields.
   @doc false
   @spec shape(module()) ::
           {%{
              non_neg_integer() =>
-               module() | {:leaf, 4 | 8 | :varint | :string | :none} | :string | :scalar
+               module()
+               | {:leaf, 4 | 8 | :varint | :string | :none}
+               | :string
+               | {:scalar, 0..5}
            }, MapSet.t()}
   def shape(module) do
     key = {__MODULE__, module}
@@ -199,7 +257,7 @@ defmodule HealProtocol.WireCheck do
         {num, %{embedded?: true, type: type}} -> {num, type}
         {num, %{repeated?: true, type: type}} -> {num, {:leaf, packing(type)}}
         {num, %{type: :string}} -> {num, :string}
-        {num, _} -> {num, :scalar}
+        {num, %{wire_type: wire}} -> {num, {:scalar, wire}}
       end)
 
     # A map field is repeated on the wire (one entry each), though its props
@@ -222,7 +280,7 @@ defmodule HealProtocol.WireCheck do
   # the elements of the innermost skippable message being walked (nil
   # outside one); with `:share`, group is the {items, elements} of the
   # top-level field being walked, and needs (first walk only) what each
-  # top-level field held, as `level/2` takes them. A
+  # top-level field held, by its group (`shares/2`). A
   # message's walk returns its fields as they are (`:same`) or, once one
   # of them was left out or changed inside, as iodata.
   defp walk(bin, type, depth, counts, lim),
@@ -234,9 +292,10 @@ defmodule HealProtocol.WireCheck do
   defp walk(bin, orig, {fields, singular} = shape, depth, counts, lim, seen, out) do
     with {key, after_key} <- varint(bin),
          {:ok, inner, rest} <- skip(key &&& 7, after_key),
+         :ok <- tag(key, byte_size(bin) - byte_size(after_key), lim),
          {:ok, seen} <- once(singular, key, seen, lim),
          {:ok, counts, change} <-
-           top(depth, counts, lim, fn counts ->
+           top(depth, counts, lim, {byte_size(orig) - byte_size(bin), inner}, fn counts, lim ->
              field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim)
            end) do
       out = keep(out, change, orig, bin, rest, key)
@@ -244,24 +303,39 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
-  # A field of the top-level message, with `:share`: its own group counts.
-  defp top(0, {i, e, l, s, _group, needs}, %{share: share}, fun) when share != nil do
-    case fun.({i, e, l, s, {0, 0}, needs}) do
+  # A field number the decoder takes: 1 to 2^29 - 1, in a tag of at most 5
+  # bytes.
+  defp tag(key, size, lim) do
+    if key >>> 3 != 0 and key <= 0xFFFFFFFF and size <= 5,
+      do: :ok,
+      else: {:local, "#{lim.label} has an invalid field number"}
+  end
+
+  # A field of the top-level message, with `:share`: its own counts, and
+  # (second walk) its group's share for each of its fields.
+  defp top(0, {i, e, l, s, _group, needs}, %{share: share} = lim, field, fun)
+       when share != nil do
+    key = group(lim, field)
+    lim = if share == :measure, do: lim, else: %{lim | share: Map.get(share, key, {0, 0})}
+
+    case fun.({i, e, l, s, {0, 0}, needs}, lim) do
       {:ok, {i, e, l, s, group, needs}, change} ->
-        {:ok, {i, e, l, s, nil, need(needs, group)}, change}
+        {:ok, {i, e, l, s, nil, need(needs, key, group)}, change}
 
       other ->
         other
     end
   end
 
-  defp top(_depth, counts, _lim, fun), do: fun.(counts)
+  defp top(_depth, counts, lim, _field, fun), do: fun.(counts, lim)
 
-  defp need(nil, _group), do: nil
-  defp need(needs, {0, 0}), do: needs
+  # The group of a top-level field: `:group` of its bytes, else its offset.
+  defp group(%{group: nil}, {at, _inner}), do: at
+  defp group(%{group: fun}, {_at, inner}), do: fun.(inner)
 
-  defp need({items, elements}, {i, e}),
-    do: {Map.update(items, i, 1, &(&1 + 1)), Map.update(elements, e, 1, &(&1 + 1))}
+  defp need(nil, _key, _group), do: nil
+  defp need(needs, _key, {0, 0}), do: needs
+  defp need(needs, key, group), do: Map.update(needs, key, [group], &[group | &1])
 
   # The fields kept so far, once one was left out or changed: `{done, from}`,
   # with `done` the iodata up to the run of unchanged fields that starts at
@@ -311,9 +385,8 @@ defmodule HealProtocol.WireCheck do
   end
 
   # A known scalar replaces the last one; it doesn't add up.
-  defp field(:scalar, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
+  defp field({:scalar, wire}, wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
   defp field(:string, 2, inner, _depth, counts, lim), do: utf8(inner, counts, lim)
-  defp field(:string, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
 
   defp field({:leaf, :string}, 2, inner, _depth, counts, lim) do
     with {:ok, counts, :same} <- utf8(inner, counts, lim),
@@ -322,22 +395,51 @@ defmodule HealProtocol.WireCheck do
 
   # A repeated scalar: one element, or as many as a packed run holds (the
   # decoder builds a list cell for each).
-  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint],
-    do: same(count(:leaf, packed(packing, inner), counts, lim))
+  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint] do
+    if whole?(packing, inner),
+      do: same(count(:leaf, packed(packing, inner), counts, lim)),
+      else: {:local, "#{lim.label} has a packed field that ends inside a value"}
+  end
 
-  defp field({:leaf, _packing}, _wire, _inner, _depth, counts, lim),
-    do: same(count(:leaf, counts, lim))
+  defp field({:leaf, packing}, wire, _inner, _depth, counts, lim) do
+    if wire == leaf_wire(packing),
+      do: same(count(:leaf, counts, lim)),
+      else: wrong_wire(lim)
+  end
 
-  # An unknown field, or a message field sent with another wire type: one
-  # element, not walked.
-  defp field(child, wire, _inner, _depth, counts, lim) when child == :unknown or wire != 2,
-    do: same(count(:unknown, counts, lim))
+  # An unknown field: one element, not walked.
+  defp field(:unknown, _wire, _inner, _depth, counts, lim), do: same(count(:unknown, counts, lim))
+
+  # A known field sent with a wire type its type can't have: the decoder
+  # refuses the whole message.
+  defp field(child, wire, _inner, _depth, _counts, lim) when not is_atom(child) or wire != 2,
+    do: wrong_wire(lim)
 
   defp field(child, 2, inner, depth, counts, lim) do
     if MapSet.member?(lim.skip, child),
       do: skippable(child, inner, depth, counts, lim),
       else: message(child, inner, depth, counts, lim)
   end
+
+  defp wrong_wire(lim), do: {:local, "#{lim.label} has a field of the wrong wire type"}
+
+  # The wire type of one value of a repeated scalar, sent unpacked.
+  defp leaf_wire(8), do: 1
+  defp leaf_wire(4), do: 5
+  defp leaf_wire(:varint), do: 0
+  defp leaf_wire(_string_or_bytes), do: 2
+
+  # A packed run holds whole values only.
+  defp whole?(:varint, <<>>), do: true
+
+  defp whole?(:varint, inner) do
+    case varint(inner) do
+      {_value, rest} -> whole?(:varint, rest)
+      :error -> false
+    end
+  end
+
+  defp whole?(width, inner), do: rem(byte_size(inner), width) == 0
 
   defp utf8(inner, counts, lim) do
     if lim.utf8 and not String.valid?(inner),
@@ -376,8 +478,7 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
-  # The values in a packed run. A trailing partial value is not counted:
-  # the decoder refuses the run.
+  # The values in a packed run (whole, see whole?/2).
   defp packed(:varint, inner), do: byte_size(inner) - count_continued(inner, 0)
   defp packed(width, inner), do: div(byte_size(inner), width)
 

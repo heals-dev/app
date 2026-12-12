@@ -5,7 +5,8 @@ defmodule Healer.Ingest.Router do
     * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`)
     * `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`: OTLP/HTTP, protobuf (`application/x-protobuf`,
       the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
-      optionally gzip-compressed (`Healer.Ingest.Body`)
+      optionally gzip-compressed (`Healer.Ingest.Body`). JSON only from a
+      token for one patient (or tokenless loopback ingest): `415` otherwise
     * `GET /healthz`
 
   Bound to localhost by default; anywhere else it needs TLS and a token
@@ -32,6 +33,8 @@ defmodule Healer.Ingest.Router do
 
   @malformed "malformed export: a field of the wrong type"
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
+  @json_hint "OTLP JSON is accepted only from a token for one patient: " <>
+               "a sender for several patients exports protobuf (http/protobuf)"
   @parsers Plug.Parsers.init(
              parsers: [:json],
              pass: ["*/*"],
@@ -303,6 +306,7 @@ defmodule Healer.Ingest.Router do
 
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
+         :ok <- json_sender(conn, kind, encoding),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
          conn = Close.read(conn),
          {:ok, export, left_out} <- otlp_decode(conn, encoding, kind, body),
@@ -347,15 +351,30 @@ defmodule Healer.Ingest.Router do
     end
   end
 
+  # OTLP JSON is checked and decoded whole, so one app's record past a
+  # bound (or of the wrong type) would refuse a shared collector's whole
+  # export: only a sender for one patient may send it. A shared sender
+  # exports protobuf, where such a record is left out on its own.
+  defp json_sender(conn, kind, :json) do
+    if Access.otlp_json?(conn.assigns.ingest_grant),
+      do: :ok,
+      else: refused(conn, kind, 415, @json_hint)
+  end
+
+  defp json_sender(_conn, _kind, :protobuf), do: :ok
+
   defp max_inflated,
     do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000
 
   # Counted on the wire before anything is built (Healer.Ingest.Limits). A
   # protobuf record past a limit is left out and counted as rejected; the
-  # rest is decoded. A refused export is logged within the sender's log
+  # rest is decoded. The totals are shared by patient, the names this
+  # sender may not use counting as one. A refused export is logged within the sender's log
   # budget, so whoever runs a shared collector can see whose it was.
   defp otlp_decode(conn, :protobuf, kind, body) do
-    with {:ok, body, left_out} <- Limits.check_otlp(kind, body),
+    patients = conn.assigns.ingest_grant.patients
+
+    with {:ok, body, left_out} <- Limits.check_otlp(kind, body, patients: patients),
          {:ok, export} <- OTLPProto.decode(kind, body) do
       if left_out > 0, do: warn(conn, kind, "#{left_out} records past a limit left out")
       {:ok, export, left_out}

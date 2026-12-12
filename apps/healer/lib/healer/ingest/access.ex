@@ -40,7 +40,12 @@ defmodule Healer.Ingest.Access do
   @min_token_bytes 32
 
   @typedoc "What one sender may do."
-  @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean(), principal: String.t()}
+  @type grant :: %{
+          required(:patients) => :any | [String.t()],
+          required(:probe_kinds) => boolean(),
+          required(:principal) => String.t(),
+          optional(:loopback) => true
+        }
 
   @doc "The configured tokens, normalised. Raises on a malformed entry."
   # Each token is a principal for triage's caps (`Healer.Triage`) and for
@@ -120,14 +125,16 @@ defmodule Healer.Ingest.Access do
   defp valid_id?(nil), do: true
   defp valid_id?(id), do: is_binary(id) and Regex.match?(@id_re, id) and id != "token"
 
-  # Two entries with one principal would share caps and runbook senders.
+  # Two entries with one principal would share caps and runbook senders;
+  # one token value in two entries (with different ids, or the short form
+  # and an entry) would get the first entry's grant only.
   defp unique(tokens) do
-    principals = Enum.map(tokens, & &1.principal)
-
-    if length(Enum.uniq(principals)) == length(principals),
+    if distinct?(tokens, & &1.principal) and distinct?(tokens, & &1.token),
       do: :ok,
       else: {:error, "HTTP ingest tokens must differ, and so must their ids"}
   end
+
+  defp distinct?(tokens, field), do: length(Enum.uniq_by(tokens, field)) == length(tokens)
 
   defp check(e) do
     cond do
@@ -153,6 +160,18 @@ defmodule Healer.Ingest.Access do
 
   defp patients?(_), do: false
 
+  @doc """
+  Whether this sender may send OTLP JSON: a token for one patient, or
+  tokenless loopback ingest (development, where any local sender may name
+  any patient anyway). OTLP JSON is checked and decoded whole, so a sender
+  for several patients (a shared collector) exports protobuf, where one
+  app's bad record is left out on its own.
+  """
+  @spec otlp_json?(grant()) :: boolean()
+  def otlp_json?(%{loopback: true}), do: true
+  def otlp_json?(%{patients: [_one]}), do: true
+  def otlp_json?(_grant), do: false
+
   @doc "Whether tokenless loopback ingest was explicitly allowed."
   @spec insecure_loopback?(keyword()) :: boolean()
   def insecure_loopback?(cfg), do: cfg[:insecure_loopback] == true
@@ -175,7 +194,8 @@ defmodule Healer.Ingest.Access do
              %{
                patients: :any,
                probe_kinds: cfg[:allow_probe_kinds] == true,
-               principal: "ingest:loopback"
+               principal: "ingest:loopback",
+               loopback: true
              }},
           else: :error
 
