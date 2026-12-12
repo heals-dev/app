@@ -108,7 +108,7 @@ defmodule HealProbe.LinkBoundsTest do
 
       assert s.status == :disconnected
       assert s.session_id == nil
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
     end
 
     test "with no Welcome before the deadline the link reconnects; an old deadline is ignored" do
@@ -119,10 +119,52 @@ defmodule HealProbe.LinkBoundsTest do
 
       {:noreply, s2} = Link.handle_info({:welcome_deadline, tag}, s)
       assert s2.status == :disconnected
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
 
       ready = %{s | status: :ready}
       assert {:noreply, ^ready} = Link.handle_info({:welcome_deadline, tag}, ready)
+    end
+  end
+
+  describe "one reconnect chain" do
+    defp stuck_partial do
+      partial = Link.Inbound.partial_tracker()
+      :atomics.put(partial, 2, System.monotonic_time(:millisecond) - 60_000)
+      :atomics.put(partial, 1, 1)
+      partial
+    end
+
+    test "a disconnect clears the incomplete-message tracker; a check left over does nothing" do
+      partial = stuck_partial()
+      tag = make_ref()
+      s = connecting(%{welcome_tag: tag, inbound_partial: partial})
+
+      {:noreply, s2} = Link.handle_info({:welcome_deadline, tag}, s)
+      assert s2.inbound_partial == nil
+      assert_receive {:connect, _}, 1_000
+
+      # The check that was pending when the connection closed: no second
+      # disconnect and reconnect, even if the tracker were still there.
+      assert {:noreply, ^s2} = Link.handle_info({:partial_check, partial}, s2)
+      stale = %{s2 | inbound_partial: partial}
+      assert {:noreply, ^stale} = Link.handle_info({:partial_check, partial}, stale)
+      refute_receive {:connect, _}, 300
+    end
+
+    test "a second failure replaces the pending reconnect timer; a stale one is ignored" do
+      tag = make_ref()
+      {:noreply, s2} = Link.handle_info({:welcome_deadline, tag}, connecting(%{welcome_tag: tag}))
+      first = s2.connect_tag
+
+      {:noreply, s3} =
+        Link.handle_info({:welcome_deadline, tag}, %{s2 | status: :connecting, backoff: 10})
+
+      assert s3.connect_tag != first
+      current = s3.connect_tag
+      assert_receive {:connect, ^current}, 1_000
+      refute_receive {:connect, _}, 300
+
+      assert {:noreply, ^s3} = Link.handle_info({:connect, first}, s3)
     end
   end
 
@@ -145,7 +187,7 @@ defmodule HealProbe.LinkBoundsTest do
 
         assert s.status == :disconnected
         assert s.pending == %{1 => :batch}
-        assert_receive :connect, 1_000
+        assert_receive {:connect, _}, 1_000
         refute_received {:treatment_done, _}
       end
     end
@@ -267,7 +309,7 @@ defmodule HealProbe.LinkBoundsTest do
                )
 
       assert s.addr == "127.0.0.1:7443"
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
     end
 
     test "grpc's message limit is 2 MiB unless the app set its own" do
@@ -342,7 +384,7 @@ defmodule HealProbe.LinkBoundsTest do
       assert [%V1.SignalBatch{batch_id: 1, dropped: 5, signals: [%{id: "ok"}]}] =
                Map.values(s.pending)
 
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
     end
 
     # The healer grants no HTTP/2 window: grpc's send times out and exits.
@@ -358,7 +400,7 @@ defmodule HealProbe.LinkBoundsTest do
 
       assert s.status == :disconnected
       assert [%V1.SignalBatch{batch_id: 1}] = Map.values(s.pending)
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
 
       ready = sendable(%{stream: stalled(), heartbeat_tag: :hb})
       assert {:noreply, %{status: :disconnected}} = Link.handle_info({:heartbeat, :hb}, ready)
@@ -443,7 +485,7 @@ defmodule HealProbe.LinkBoundsTest do
       {:reply, {:error, _}, s} = Link.handle_call({:send, [ok], 2}, self(), sendable(%{}))
 
       assert s.lost == 3
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
     end
   end
 

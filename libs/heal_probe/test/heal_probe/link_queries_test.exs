@@ -128,7 +128,7 @@ defmodule HealProbe.LinkQueriesTest do
 
       {:noreply, s} = Link.handle_info(treat("t-over"), busy)
       assert s.status == :disconnected
-      assert_receive :connect, 1_000
+      assert_receive {:connect, _}, 1_000
     end
 
     test "a running step holds a slot until its process ends" do
@@ -279,7 +279,7 @@ defmodule HealProbe.LinkQueriesTest do
   test "stray messages for another state are ignored" do
     s = state()
     connecting = %{s | status: :connecting}
-    assert {:noreply, ^connecting} = Link.handle_info(:connect, connecting)
+    assert {:noreply, ^connecting} = Link.handle_info({:connect, make_ref()}, connecting)
     assert {:noreply, ^s} = Link.handle_info({:heartbeat, make_ref()}, s)
     assert {:noreply, ^s} = Link.handle_info({:reply, {:heartbeat, %V1.Heartbeat{}}}, s)
     assert {:noreply, ^s} = Link.handle_info(:unexpected, s)
@@ -300,6 +300,6 @@ defmodule HealProbe.LinkQueriesTest do
     {:noreply, s} = Link.handle_info({:query_done, "q1", {:error, "nope"}}, broken)
     assert s.status == :disconnected
     assert s.session_id == nil
-    assert_receive :connect, 1_000
+    assert_receive {:connect, _}, 1_000
   end
 end
