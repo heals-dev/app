@@ -382,3 +382,56 @@ func TestPatientBudgetsTogetherFitTheHealersBudget(t *testing.T) {
 		t.Errorf("after a second, admitted %d, want %d", admitted, healerSignalsPerSecond)
 	}
 }
+
+// Every configured patient of the watched namespaces has its link from the
+// start, without a symptom: its remedies are there when its incident came
+// from ingest (Falco, Hubble, Kyverno). A patient of a namespace this
+// operator doesn't watch gets none, and each link is its own patient's.
+func TestStartAllOpensALinkForEveryWatchedPatient(t *testing.T) {
+	h, addr := startHealer(t, map[string]bool{"payments": true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ps := patients.Set{"checkout": {"shop"}, "payments": {"shop"}, "orders": {"orders"}}
+	m := newManager(ctx, addr, ps)
+	m.StartAll([]string{"shop"})
+
+	hellos := map[string]int{}
+	deadline := time.After(5 * time.Second)
+	for len(hellos) < 2 {
+		select {
+		case msg := <-h.got:
+			if hello := msg.GetHello(); hello != nil {
+				hellos[hello.GetPatient()]++
+			}
+		case <-deadline:
+			t.Fatalf("hellos: %v", hellos)
+		}
+	}
+	if hellos["checkout"] != 1 || hellos["payments"] != 1 || hellos["orders"] != 0 {
+		t.Errorf("hellos: %v", hellos)
+	}
+	// The healer refused payments: its link stops for good, and checkout's
+	// stays.
+	waitFor(t, func() bool { _, ok := m.Links()["payments"]; return !ok })
+	if _, ok := m.Links()["checkout"]; !ok {
+		t.Error("checkout's link is gone")
+	}
+	m.StartAll([]string{"shop"})
+	if _, ok := m.Links()["payments"]; ok {
+		t.Error("a refused patient's link was started again")
+	}
+	if n := len(m.Links()); n != 1 {
+		t.Errorf("links: %d", n)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

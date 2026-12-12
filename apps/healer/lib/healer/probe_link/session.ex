@@ -324,7 +324,11 @@ defmodule Healer.ProbeLink.Session do
       reject_reason: r.reject_reason,
       detail: capped(r.detail, @detail_bytes),
       undo_ref: capped(r.undo_ref, @ref_bytes),
-      duration_ms: r.duration_ms
+      duration_ms: r.duration_ms,
+      # Evidence a read-only remedy captured: rebuilt and copied, bounded
+      # by the message's own size here and by the executor when it is kept
+      # (Healer.Healing.Evidence).
+      evidence: plain(r.evidence)
     }
   end
 

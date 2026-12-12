@@ -820,6 +820,29 @@ defmodule Healer.ProbeLink.SessionTest do
     assert_received {:treatment_result, ^sid, %V1.TreatmentResult{step_index: 1000}}
   end
 
+  test "a treatment result's evidence is handed on, rebuilt", %{patient: p} do
+    s = ready(p)
+    id = "t-#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.register(Healer.TreatmentRegistry, id, p)
+    evidence = HealProtocol.JSON.to_struct(%{"workload" => "pod/web-1", "pods" => [%{"n" => 1}]})
+
+    r = %V1.TreatmentResult{
+      treatment_id: id,
+      step_index: 0,
+      outcome: :OUTCOME_APPLIED,
+      evidence: evidence
+    }
+
+    {:cont, [], s} = Session.handle(msg({:treatment_result, r}), s)
+    sid = s.session_id
+    assert_received {:treatment_result, ^sid, got}
+
+    assert HealProtocol.JSON.from_struct(got.evidence) == %{
+             "workload" => "pod/web-1",
+             "pods" => [%{"n" => 1.0}]
+           }
+  end
+
   test "a query's first answer is handed on, rebuilt without unknown fields; later ones aren't",
        %{patient: p} do
     s = ready(p)

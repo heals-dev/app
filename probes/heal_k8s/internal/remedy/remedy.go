@@ -14,6 +14,7 @@ import (
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"google.golang.org/protobuf/types/known/structpb"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,6 +41,16 @@ type Remedy interface {
 type Noted interface {
 	AppliedNote() string
 }
+
+// Captured is the Undo of a remedy that only reads (capture_evidence): what
+// it captured goes to the healer with the result, and nothing is kept to
+// undo, since nothing changed.
+type Captured struct{ Evidence *structpb.Struct }
+
+// Explained is an Undo that says what its Apply did, for the result's
+// detail: quarantine_pod names the labels it took off, the record a person
+// needs to put the pod back.
+type Explained interface{ Note() string }
 
 // Target is a validated object plus the remedy's own params. UID and
 // Patient pin the object Validate checked: Apply and Rollback read it again
@@ -80,7 +91,9 @@ func Catalogue(cs kubernetes.Interface, ps patients.Set, opts ...Option) map[str
 	for _, opt := range opts {
 		opt(&o)
 	}
-	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps}, &IsolateWorkload{cs, ps, o.isolation}}
+	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps},
+		&IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation}, &IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation, egressOnly: true},
+		&QuarantinePod{cs, ps}, &CaptureEvidence{cs, ps}}
 	out := make(map[string]Remedy, len(all))
 	for _, r := range all {
 		out[r.Describe().GetName()] = r

@@ -13,4 +13,5 @@ defmodule Heals.V1.TreatmentResult do
   field :detail, 5, type: :string
   field :undo_ref, 6, type: :string, json_name: "undoRef"
   field :duration_ms, 7, type: :uint32, json_name: "durationMs"
+  field :evidence, 8, type: Google.Protobuf.Struct
 end

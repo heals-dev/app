@@ -352,7 +352,10 @@ defmodule Healer.Approvals do
       "executor" => t.executor,
       "gate" => %{"decision" => t.decision, "why" => t.reason},
       "proposer" => %{"origin" => t.origin, "runbook" => t.runbook, "by" => t.proposed_by},
-      "advice" => t.advice
+      "advice" => t.advice,
+      # A security incident (Healer.Healing.Security): it never runs
+      # without people.
+      "security" => t.security == true
     }
   end
 
@@ -782,7 +785,10 @@ defmodule Healer.Approvals do
     case t.incident_id && Repo.get(Incident, t.incident_id) do
       %Incident{} = i ->
         {executor, steps} = Runbooks.plan_of(rb, i, t.namespace || :newest)
-        Runbooks.dump_executor(executor) == t.executor and normal(steps) == normal(t.steps)
+        # The evidence steps the healer put first (a security treatment,
+        # Healer.Healing.Evidence) are not the runbook's.
+        Runbooks.dump_executor(executor) == t.executor and
+          normal(steps) == normal(Enum.reject(t.steps, & &1["added"]))
 
       _ ->
         true

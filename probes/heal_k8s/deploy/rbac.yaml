@@ -56,14 +56,25 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, list, update]
-  # isolate_workload: the pod it isolates on its own gets a label, a
-  # deployment's pods are listed (to check other policies against their own
-  # labels), and the policy it makes is listed (to refuse a second
+  # isolate_workload and deny_egress: the pod it isolates on its own gets a
+  # label, a deployment's pods are listed (to check other policies against
+  # their own labels), and the policy it makes is listed (to refuse a second
   # isolation), read and deleted again on rollback. Never update or patch: a
   # policy heals didn't make is never changed.
+  # quarantine_pod: the pod is read and patched (labels off, its record
+  # on), its ReplicaSet read (heal-k8s-watch's replicasets get), and the
+  # namespace's Services and NetworkPolicies listed.
+  # capture_evidence (read-only): the pod, a deployment's pods, their logs
+  # (pods/log) and the namespace's NetworkPolicies.
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, patch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [list]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [list, get, create, delete]

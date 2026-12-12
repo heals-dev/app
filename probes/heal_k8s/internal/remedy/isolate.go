@@ -41,6 +41,9 @@ const (
 	// IsolationIDAnnotation holds the isolation's random id.
 	IsolationIDAnnotation = "heals.dev/isolation-id"
 	isolationPrefix       = "heals-isolate-"
+	// denyEgressPrefix names deny_egress's policies, which are isolations
+	// of one direction: the same labels, annotations and checks.
+	denyEgressPrefix = "heals-deny-egress-"
 )
 
 // Bounds on an isolation's params and on the lookups it makes.
@@ -112,16 +115,45 @@ func WithIsolation(i Isolation) Option { return func(o *options) { o.isolation =
 // them, so unless the operator says the plugin ends them
 // (Isolation.EndsEstablished) the applied result says so (AppliedNote);
 // restart or delete the pods to end them.
+//
+// With egressOnly it is deny_egress: the policy governs egress alone (its
+// only policy type), so the workload's ingress is left as it is, DNS is
+// kept only if params.dns is true, and allow_ingress is refused. It is a
+// plain NetworkPolicy, so any plugin that enforces NetworkPolicy enforces
+// it, Cilium included. Everything else (the target checks, the policies
+// that would keep it open, the undo) is isolate_workload's.
 type IsolateWorkload struct {
-	cs  kubernetes.Interface
-	ps  patients.Set
-	cfg Isolation
+	cs         kubernetes.Interface
+	ps         patients.Set
+	cfg        Isolation
+	egressOnly bool
 }
 
 func (r *IsolateWorkload) Describe() *healsv1.RemedyDescriptor {
+	if r.egressOnly {
+		return descriptor("deny_egress", 3, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
+			"Deny a deployment's or pod's egress with a NetworkPolicy (DNS only if asked), keeping allowed peers; ingress is untouched. "+
+				"New connections only: connections established before it may survive, depending on the network plugin.")
+	}
 	return descriptor("isolate_workload", 3, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
 		"Cut a deployment or pod off the network with a NetworkPolicy, keeping DNS and allowed peers. "+
 			"New connections only: connections established before it may survive, depending on the network plugin.")
+}
+
+// prefix is the name prefix of the policies this remedy makes.
+func (r *IsolateWorkload) prefix() string {
+	if r.egressOnly {
+		return denyEgressPrefix
+	}
+	return isolationPrefix
+}
+
+// policyTypes are the directions this remedy's policy governs.
+func (r *IsolateWorkload) policyTypes() []networkingv1.PolicyType {
+	if r.egressOnly {
+		return []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}
+	}
+	return []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
 }
 
 // IsolationNote is the detail of an applied isolation.
@@ -186,6 +218,8 @@ func (r *IsolateWorkload) Validate(ctx context.Context, patient string, params m
 	if existing, err := isolatedBy(ctx, r.cs, ns, patient, workload); err != nil {
 		return Target{}, err
 	} else if existing != "" {
+		// Either kind: an isolation already denies egress, and a second
+		// heals policy's allow rules would open what the first one closes.
 		return Target{}, fmt.Errorf("%s is already isolated by networkpolicy %s/%s", workload, ns, existing)
 	}
 	if _, err := r.nothingElseOpens(ctx, ns, workload, pods); err != nil {
@@ -252,7 +286,7 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 
 	policy := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: isolationPrefix + id, Namespace: t.Namespace,
+			Name: r.prefix() + id, Namespace: t.Namespace,
 			Labels:      map[string]string{PatientLabel: plan.patient, ManagedByLabel: managedBy},
 			Annotations: map[string]string{IsolatesAnnotation: plan.kind + "/" + t.Name, IsolationIDAnnotation: id},
 			// Deleted with its workload by the garbage collector.
@@ -260,7 +294,7 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: *selector,
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+			PolicyTypes: r.policyTypes(),
 			Ingress:     plan.ingress,
 			Egress:      plan.egress,
 		},
@@ -412,11 +446,17 @@ func (r *IsolateWorkload) nothingElseOpens(ctx context.Context, ns, workload str
 		if !selects {
 			continue
 		}
+		in, out := governs(&p)
+		// deny_egress leaves ingress as it is: only another policy's egress
+		// allow rules keep the workload open.
+		if r.egressOnly && !(out && len(p.Spec.Egress) > 0) {
+			closed.egress = closed.egress || out
+			continue
+		}
 		if allows(&p) {
 			open = append(open, p.Name)
 			continue
 		}
-		in, out := governs(&p)
 		closed.ingress = closed.ingress || in
 		closed.egress = closed.egress || out
 	}
@@ -564,7 +604,12 @@ func patientPod(ctx context.Context, cs kubernetes.Interface, ps patients.Set, p
 // rules builds the policy's ingress and egress from params and the
 // operator's config. Nothing in params is taken without being checked.
 func (r *IsolateWorkload) rules(params map[string]any) ([]networkingv1.NetworkPolicyIngressRule, []networkingv1.NetworkPolicyEgressRule, error) {
-	dns := true
+	// deny_egress keeps DNS only when asked: resolving names is itself a
+	// way out (DNS tunnelling) for a workload whose egress is denied.
+	dns := !r.egressOnly
+	if v, ok := params["allow_ingress"]; ok && v != nil && r.egressOnly {
+		return nil, nil, errors.New("deny_egress leaves ingress as it is: params.allow_ingress is not taken")
+	}
 	if v, ok := params["dns"]; ok && v != nil {
 		b, isBool := v.(bool)
 		if !isBool {

@@ -8,7 +8,10 @@ defmodule Healer.Healing.Policy do
   1. Healer kill switch on → the patient is treated as `observe`.
   2. No signing key → `deny :no_signing_key`.
   3. Verdict not `:degraded` → `deny :verdict_<verdict>` (never act on
-     `:unknown`; nothing to heal when `:healthy`).
+     `:unknown`; nothing to heal when `:healthy`). Not for a security
+     incident (`security?`, `Healer.Healing.Security`): a compromised
+     workload usually looks healthy, and a person approves every such
+     treatment anyway (`secure/2`).
   4. A step names a remedy no connected probe offers → `deny`.
   5. The patient is frozen for this executor (a rollback of its failed, or a
      treatment of it was interrupted) → `deny :frozen`.
@@ -62,13 +65,26 @@ defmodule Healer.Healing.Policy do
   # Rules 2 to 6: a denial, or :ok.
   defp guards(steps, descriptors, ctx) do
     cond do
-      not ctx.signer_ready? -> {:deny, :no_signing_key}
-      ctx.verdict != :degraded -> {:deny, :"verdict_#{ctx.verdict}"}
-      nil in descriptors -> {:deny, "remedy_not_offered:" <> missing(steps, ctx)}
-      ctx.frozen? -> {:deny, :frozen}
-      ctx.recent_for_patient >= ctx.limits.per_patient -> {:deny, :budget}
-      ctx.recent_for_fingerprint >= ctx.limits.per_fingerprint -> {:deny, :flapping}
-      true -> :ok
+      not ctx.signer_ready? ->
+        {:deny, :no_signing_key}
+
+      ctx.verdict != :degraded and not Map.get(ctx, :security?, false) ->
+        {:deny, :"verdict_#{ctx.verdict}"}
+
+      nil in descriptors ->
+        {:deny, "remedy_not_offered:" <> missing(steps, ctx)}
+
+      ctx.frozen? ->
+        {:deny, :frozen}
+
+      ctx.recent_for_patient >= ctx.limits.per_patient ->
+        {:deny, :budget}
+
+      ctx.recent_for_fingerprint >= ctx.limits.per_fingerprint ->
+        {:deny, :flapping}
+
+      true ->
+        :ok
     end
   end
 
@@ -96,6 +112,20 @@ defmodule Healer.Healing.Policy do
       do: {:approve, :learned_needs_approval}
 
   def tighten(decision, _proposal), do: decision
+
+  @doc """
+  The security class (`Healer.Healing.Security`), last: a treatment of a
+  security incident (`security?`) never runs without a person
+  (`{:approve, :security}`), nor does any treatment of a patient frozen for
+  auto-heal by one (`frozen?`, `{:approve, :security_freeze}`), whatever
+  its level or the heal mode. It only turns `:auto` into `:approve`:
+  `:suggest` already waits for people, and `:deny` stays.
+  """
+  @spec secure({decision(), atom() | String.t()}, %{security?: boolean(), frozen?: boolean()}) ::
+          {decision(), atom() | String.t()}
+  def secure({:auto, _why}, %{security?: true}), do: {:approve, :security}
+  def secure({:auto, _why}, %{frozen?: true}), do: {:approve, :security_freeze}
+  def secure(decision, _security), do: decision
 
   @doc "A treatment's level: its highest step."
   @spec level([map()]) :: 0..4

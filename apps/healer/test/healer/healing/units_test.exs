@@ -46,6 +46,13 @@ defmodule Healer.Healing.UnitsTest do
       assert {:deny, :verdict_unknown} = Policy.decide(s, ctx(%{verdict: :unknown}))
       assert {:deny, :verdict_healthy} = Policy.decide(s, ctx(%{verdict: :healthy}))
 
+      # A security incident's workload usually looks healthy: no verdict
+      # rule, the rest stays (and secure/2 makes a person approve it).
+      assert {:auto, _} = Policy.decide(s, ctx(%{verdict: :healthy, security?: true}))
+
+      assert {:deny, :frozen} =
+               Policy.decide(s, ctx(%{verdict: :healthy, security?: true, frozen?: true}))
+
       assert {:deny, "remedy_not_offered:nope"} =
                Policy.decide(steps(["quarantine", "nope"]), ctx())
 

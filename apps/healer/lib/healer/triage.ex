@@ -322,16 +322,34 @@ defmodule Healer.Triage do
   @truncated "_truncated"
   @marker_reserve 160
 
-  defp data(v) when not is_map(v) or is_struct(v), do: %{}
-
   defp data(v) do
     cfg = Application.get_env(:healer, :triage, [])
 
-    limits = %{
+    bound(v, %{
       entries: cfg[:data_max_entries] || @data_entries,
       elements: cfg[:data_max_elements] || @data_elements,
       bytes: cfg[:data_max_bytes] || @data_bytes
-    }
+    })
+  end
+
+  @doc """
+  A map from a peer made safe to store, as a signal's data is: strings
+  cleaned and cut to `limits.string` bytes (default #{@data_string}),
+  nesting past #{@data_depth} levels nil, at most `limits.entries` entries
+  in any one map or list, `limits.elements` values in all and
+  `limits.bytes` of JSON, walked in a fixed order; what was dropped is
+  counted under `"_truncated"`. Anything but a map is `%{}`.
+  """
+  @spec bound(term(), %{
+          required(:entries) => pos_integer(),
+          required(:elements) => pos_integer(),
+          required(:bytes) => pos_integer(),
+          optional(:string) => pos_integer()
+        }) :: map()
+  def bound(v, _limits) when not is_map(v) or is_struct(v), do: %{}
+
+  def bound(v, limits) do
+    limits = Map.put_new(limits, :string, @data_string)
 
     budget = %{elements: limits.elements, bytes: max(limits.bytes - @marker_reserve, 2)}
     dropped = %{"entries" => 0, "elements" => 0, "bytes" => 0}
@@ -345,7 +363,11 @@ defmodule Healer.Triage do
         Map.put(
           kept,
           @truncated,
-          Map.put(dropped, "limits", Map.new(limits, fn {k, n} -> {Atom.to_string(k), n} end))
+          Map.put(
+            dropped,
+            "limits",
+            limits |> Map.delete(:string) |> Map.new(fn {k, n} -> {Atom.to_string(k), n} end)
+          )
         )
   end
 
@@ -418,8 +440,8 @@ defmodule Healer.Triage do
     end
   end
 
-  defp value(v, _depth, _limits, budget, dropped) when is_binary(v),
-    do: v |> LogText.cap(@data_string) |> fit(budget, dropped)
+  defp value(v, _depth, limits, budget, dropped) when is_binary(v),
+    do: v |> LogText.cap(limits.string) |> fit(budget, dropped)
 
   defp value(v, _depth, _limits, budget, dropped), do: fit(v, budget, dropped)
 
