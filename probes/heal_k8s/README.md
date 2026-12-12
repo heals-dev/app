@@ -81,6 +81,24 @@ in the watched namespaces, besides watching pods and deployments.
 `deploy/rbac.yaml` has the roles: seeing, bound cluster-wide (or in the
 `--namespace`), and acting, bound only in each patient namespace.
 
+## Remedies
+
+- **The object validated, and only it.** A remedy finds its deployment or
+  ConfigMap with one `get` by name in the patient's namespace, labelled for
+  the patient. Apply and the undo (up to 24 hours later) read it again by
+  name and refuse it unless it has the same UID and still carries the
+  patient label: one deleted and made again under that name, or relabelled,
+  is left alone. The undo of `scale`, `rollback_rollout` and `set_flag` also
+  refuses when the field it set was changed again since (scaled again, a new
+  deploy, the flag set again): that later change stays.
+- **`rollback_rollout` only after a recent rollout.** It fixes a crash loop
+  after a bad deploy, so the revision the deployment runs must have been
+  rolled out (its ReplicaSet made) within `rollout_within_minutes` (default
+  60, at most 1440). A deployment that has run its revision for longer is not
+  rolled back, whoever can make its pods crash: the step fails with that
+  reason. A revision rolled back to keeps its old ReplicaSet, so it counts
+  from when that ReplicaSet was first made.
+
 ## Isolation
 
 `isolate_workload` (level 3, reversible) cuts a deployment's or a pod's

@@ -39,24 +39,30 @@ func (s *Scale) Validate(ctx context.Context, patient string, params map[string]
 	if err != nil {
 		return Target{}, err
 	}
-	return Target{Namespace: d.Namespace, Name: d.Name, Params: map[string]any{"replicas": int32(n)}}, nil
+	return targetOf(d, patient, map[string]any{"replicas": int32(n)}), nil
 }
 
 func (s *Scale) Apply(ctx context.Context, t Target) (Undo, error) {
+	want, ok := t.Params["replicas"].(int32)
+	if !ok {
+		return nil, errors.New("not a scale target")
+	}
 	d, err := s.cs.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 	if err != nil {
+		return nil, err
+	}
+	if err := same("deployment", d, t); err != nil {
 		return nil, err
 	}
 	was := int32(1)
 	if d.Spec.Replicas != nil {
 		was = *d.Spec.Replicas
 	}
-	want := t.Params["replicas"].(int32)
 	d.Spec.Replicas = &want
 	if _, err := s.cs.AppsV1().Deployments(t.Namespace).Update(ctx, d, metav1.UpdateOptions{}); err != nil {
 		return nil, err
 	}
-	return scaleUndo{t, was}, nil
+	return scaleUndo{t, was, want}, nil
 }
 
 func (s *Scale) Rollback(ctx context.Context, u Undo) error {
@@ -68,6 +74,13 @@ func (s *Scale) Rollback(ctx context.Context, u Undo) error {
 	if err != nil {
 		return err
 	}
+	if err := same("deployment", d, undo.t); err != nil {
+		return err
+	}
+	// Someone (or an autoscaler) scaled it since: their count stays.
+	if d.Spec.Replicas == nil || *d.Spec.Replicas != undo.set {
+		return fmt.Errorf("deployment %s/%s was scaled again since; not undone", undo.t.Namespace, undo.t.Name)
+	}
 	d.Spec.Replicas = &undo.replicas
 	_, err = s.cs.AppsV1().Deployments(undo.t.Namespace).Update(ctx, d, metav1.UpdateOptions{})
 	return err
@@ -75,7 +88,8 @@ func (s *Scale) Rollback(ctx context.Context, u Undo) error {
 
 type scaleUndo struct {
 	t        Target
-	replicas int32
+	replicas int32 // before
+	set      int32 // what Apply set
 }
 
 func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -43,11 +44,11 @@ func cluster() *fake.Clientset {
 		},
 	}
 	owner := []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
-	rs := func(name, rev, img string) *appsv1.ReplicaSet {
+	rs := func(name, rev, img string, made time.Time) *appsv1.ReplicaSet {
 		t := image(img)
 		t.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = name
 		return &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Labels: t.Labels, Annotations: map[string]string{revisionAnnotation: rev}},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Labels: t.Labels, Annotations: map[string]string{revisionAnnotation: rev}, CreationTimestamp: metav1.NewTime(made)},
 			Spec:       appsv1.ReplicaSetSpec{Template: t},
 		}
 	}
@@ -55,7 +56,9 @@ func cluster() *fake.Clientset {
 		ObjectMeta: metav1.ObjectMeta{Name: "payments", Namespace: "shop", Labels: map[string]string{PatientLabel: "payments"}},
 		Spec:       appsv1.DeploymentSpec{Template: image("payments:v1")},
 	}
-	return fake.NewClientset(d, rs("checkout-a", "1", "checkout:v1"), rs("checkout-b", "2", "checkout:v2"), other)
+	// Revision 2 was rolled out ten minutes ago.
+	now := time.Now()
+	return fake.NewClientset(d, rs("checkout-a", "1", "checkout:v1", now.Add(-48*time.Hour)), rs("checkout-b", "2", "checkout:v2", now.Add(-10*time.Minute)), other)
 }
 
 func get(t *testing.T, cs *fake.Clientset, name string) *appsv1.Deployment {
@@ -257,5 +260,142 @@ func TestAPatientInSeveralNamespacesNamesOne(t *testing.T) {
 	}
 	if target.Namespace != "shop" {
 		t.Fatalf("namespace %q", target.Namespace)
+	}
+}
+
+// rollback_rollout fixes a crash loop after a deploy, so only after a recent
+// one: a deployment that has run its revision for longer is not rolled back.
+func TestRollbackNeedsARecentRollout(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
+	params := map[string]any{"workload": "deployment/checkout"}
+
+	rs, _ := cs.AppsV1().ReplicaSets("shop").Get(ctx, "checkout-b", metav1.GetOptions{})
+	rs.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	if _, err := cs.AppsV1().ReplicaSets("shop").Update(ctx, rs, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "no rollout within") {
+		t.Fatalf("a long-stable deployment must not be rolled back, got %v", err)
+	}
+	// The runbook may widen the window, within a bound.
+	params["rollout_within_minutes"] = float64(180)
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []any{float64(0), float64(1441), 2.5, "60"} {
+		params["rollout_within_minutes"] = bad
+		if _, err := r.Validate(ctx, "checkout", params); err == nil {
+			t.Errorf("rollout_within_minutes %v: want an error", bad)
+		}
+	}
+}
+
+// replace deletes the checkout deployment and makes another under the same
+// name and label, with a new UID.
+func replace(t *testing.T, cs *fake.Clientset) {
+	t.Helper()
+	ctx := context.Background()
+	d := get(t, cs, "checkout")
+	if err := cs.AppsV1().Deployments("shop").Delete(ctx, "checkout", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	d.UID, d.ResourceVersion = types.UID("d-2"), ""
+	if _, err := cs.AppsV1().Deployments("shop").Create(ctx, d, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unlabel(t *testing.T, cs *fake.Clientset) {
+	t.Helper()
+	d := get(t, cs, "checkout")
+	delete(d.Labels, PatientLabel)
+	if _, err := cs.AppsV1().Deployments("shop").Update(context.Background(), d, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Apply reads the deployment again by name: one replaced or relabelled
+// since Validate is refused, and left as it is.
+func TestApplyRefusesADeploymentReplacedOrRelabelledSinceValidation(t *testing.T) {
+	ctx := context.Background()
+	params := map[string]any{"workload": "deployment/checkout", "replicas": float64(5)}
+	for _, name := range []string{"rollback_rollout", "scale", "restart_rollout"} {
+		for change, do := range map[string]func(*testing.T, *fake.Clientset){"replaced": replace, "unlabelled": unlabel} {
+			cs := cluster()
+			r := Catalogue(cs, testPatients)[name]
+			target, err := r.Validate(ctx, "checkout", params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			do(t, cs)
+			before := get(t, cs, "checkout")
+			if _, err := r.Apply(ctx, target); err == nil || !strings.Contains(err.Error(), "not the one validated") {
+				t.Errorf("%s on a %s deployment: %v", name, change, err)
+			}
+			if after := get(t, cs, "checkout"); *after.Spec.Replicas != *before.Spec.Replicas || after.Spec.Template.Spec.Containers[0].Image != before.Spec.Template.Spec.Containers[0].Image || after.Spec.Template.Annotations["heals.dev/restartedAt"] != "" {
+				t.Errorf("%s changed a %s deployment", name, change)
+			}
+		}
+	}
+}
+
+// Rollback, up to a day later, refuses a deployment replaced since, and one
+// whose changed field someone changed again: their change stays.
+func TestRollbackRefusesAReplacedOrChangedDeployment(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		remedy string
+		params map[string]any
+		change func(*appsv1.Deployment)
+	}{
+		{"scale", map[string]any{"workload": "deployment/checkout", "replicas": float64(5)}, func(d *appsv1.Deployment) { n := int32(7); d.Spec.Replicas = &n }},
+		{"rollback_rollout", map[string]any{"workload": "deployment/checkout"}, func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Image = "checkout:v3" }},
+	}
+	for _, c := range cases {
+		for _, how := range []string{"replaced", "changed"} {
+			cs := cluster()
+			r := Catalogue(cs, testPatients)[c.remedy]
+			target, err := r.Validate(ctx, "checkout", c.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			undo, err := r.Apply(ctx, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if how == "replaced" {
+				replace(t, cs)
+			} else {
+				d := get(t, cs, "checkout")
+				c.change(d)
+				if _, err := cs.AppsV1().Deployments("shop").Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := get(t, cs, "checkout")
+			if err := r.Rollback(ctx, undo); err == nil {
+				t.Errorf("%s: the undo ran on a %s deployment", c.remedy, how)
+			}
+			after := get(t, cs, "checkout")
+			if *after.Spec.Replicas != *before.Spec.Replicas || after.Spec.Template.Spec.Containers[0].Image != before.Spec.Template.Spec.Containers[0].Image {
+				t.Errorf("%s: a refused undo changed the deployment", c.remedy)
+			}
+		}
+	}
+}
+
+// A deployment is found with one Get by name, never a list of everything
+// labelled for the patient.
+func TestTargetsAreReadByNameNotListed(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	cs.PrependReactor("list", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("listed")
+	})
+	params := map[string]any{"workload": "deployment/checkout", "replicas": float64(3)}
+	for _, name := range []string{"rollback_rollout", "scale", "restart_rollout"} {
+		if _, err := Catalogue(cs, testPatients)[name].Validate(ctx, "checkout", params); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
