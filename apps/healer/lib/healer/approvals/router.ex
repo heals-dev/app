@@ -35,7 +35,7 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
-  alias Healer.HTTP.{Close, Deadline}
+  alias Healer.HTTP.{Close, Deadline, Watchdog}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
@@ -45,6 +45,14 @@ defmodule Healer.Approvals.Router do
   plug :match
   plug :limit_address
   plug :dispatch
+
+  # The connection's next request has a deadline of its own.
+  @impl Plug
+  def call(conn, opts) do
+    super(conn, opts)
+  after
+    Watchdog.rearm()
+  end
 
   get "/healthz" do
     send_resp(conn, 200, "ok")

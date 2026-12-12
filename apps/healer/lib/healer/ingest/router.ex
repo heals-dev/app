@@ -27,7 +27,7 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
-  alias Healer.HTTP.Close
+  alias Healer.HTTP.{Close, Deadline, Watchdog}
   alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
   @malformed "malformed export: a field of the wrong type"
@@ -40,6 +40,7 @@ defmodule Healer.Ingest.Router do
            )
 
   plug Close
+  plug Deadline, :http_ingest
   plug :match
   plug :authorize
   plug :slot
@@ -48,7 +49,8 @@ defmodule Healer.Ingest.Router do
 
   @slot {__MODULE__, :slot}
 
-  # The decode slot taken in slot/2 is given back however the request ends.
+  # The decode slot taken in slot/2 is given back however the request ends,
+  # and the connection's next request has a deadline of its own.
   @impl Plug
   def call(conn, opts) do
     super(conn, opts)
@@ -57,6 +59,8 @@ defmodule Healer.Ingest.Router do
       nil -> :ok
       key -> Registry.unregister(Healer.DecodeRegistry, key)
     end
+
+    Watchdog.rearm()
   end
 
   get "/healthz" do

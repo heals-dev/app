@@ -22,9 +22,16 @@ defmodule Healer.HTTP.Close do
   @impl Plug
   def call(conn, _opts), do: register_before_send(conn, &close_unless_read/1)
 
-  @doc "Marks the request's body as read in full."
+  @doc """
+  Marks the request's body as read in full: the request is in, so its
+  connection's deadline (`Healer.HTTP.Watchdog`) no longer runs while it
+  is handled.
+  """
   @spec read(Plug.Conn.t()) :: Plug.Conn.t()
-  def read(conn), do: put_private(conn, :heals_body_read, true)
+  def read(conn) do
+    Healer.HTTP.Watchdog.disarm()
+    put_private(conn, :heals_body_read, true)
+  end
 
   @doc "`connection: close` on `conn`'s response."
   @spec close(Plug.Conn.t()) :: Plug.Conn.t()
@@ -36,7 +43,9 @@ defmodule Healer.HTTP.Close do
       else: close(conn)
   end
 
-  defp no_body?(conn) do
+  @doc "Whether `conn`'s request declares no body."
+  @spec no_body?(Plug.Conn.t()) :: boolean()
+  def no_body?(conn) do
     get_req_header(conn, "transfer-encoding") == [] and
       get_req_header(conn, "content-length") in [[], ["0"]]
   end

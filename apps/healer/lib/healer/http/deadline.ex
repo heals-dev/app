@@ -7,12 +7,18 @@ defmodule Healer.HTTP.Deadline do
   keep a request open for days, and finish it with whatever it was
   authorised for when it began.
 
-  `start/2` is a plug: the request starts when its headers are in. A route
-  checks `passed?/1` once it has read the body.
+  `start/2` is a plug. On a connection of the listener the deadline is the
+  one `Healer.HTTP.Watchdog` keeps (from the accept, or the end of the
+  previous answer), which closes the connection when it passes, however
+  slowly the bytes come; elsewhere the request starts when its headers are
+  in. A route checks `passed?/1` once it has read the body. A request that
+  declares no body is in once its headers are.
   """
   @behaviour Plug
 
   import Plug.Conn
+
+  alias Healer.HTTP.{Close, Watchdog}
 
   @impl Plug
   def init(listener), do: listener
@@ -24,8 +30,11 @@ defmodule Healer.HTTP.Deadline do
   @spec start(Plug.Conn.t(), atom()) :: Plug.Conn.t()
   def start(%{private: %{heals_deadline: _}} = conn, _listener), do: conn
 
-  def start(conn, listener),
-    do: put_private(conn, :heals_deadline, now() + timeout_ms(listener))
+  def start(conn, listener) do
+    at = Watchdog.deadline() || now() + timeout_ms(listener)
+    if Close.no_body?(conn), do: Watchdog.disarm()
+    put_private(conn, :heals_deadline, at)
+  end
 
   @doc "Whether `conn`'s deadline has passed."
   @spec passed?(Plug.Conn.t()) :: boolean()
