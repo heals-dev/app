@@ -36,6 +36,8 @@ type Manager struct {
 	warned  map[string]*nsWarnings // namespace -> the patients it was warned for
 	logs    map[string]*logBucket
 	budgets map[string]*logBucket // patient -> its signal budget
+	rate    float64               // each patient's signals per second
+	burst   float64               // and burst (signalShare)
 	now     func() time.Time
 }
 
@@ -63,16 +65,30 @@ type nsWarnings struct {
 	capped   time.Time            // when the namespace's share was last reported full
 }
 
-// Each patient may send SignalBurst symptoms at once, then signalsPerSecond;
-// the rest are dropped and counted (rate_limited). The healer takes the
-// signals of all patients of this operator's certificate from one budget
-// (200 a second), and refuses the excess for good: without a share of its
-// own, one patient's pods could use it all up and the others' symptoms would
-// be lost.
+// Each patient may send at most SignalBurst symptoms at once, then
+// signalsPerSecond; the rest are dropped and counted (rate_limited). The
+// healer takes the signals of all patients of this operator's certificate
+// from one budget (healerSignalsPerSecond, burst healerSignalBurst), and
+// refuses the excess: without a share of its own, one patient's pods could
+// use it all up and the others' symptoms would be lost. With more than ten
+// patients each share is cut to the healer's budget divided among them
+// (signalShare), so all of them flooding at once still fit in it.
 const (
-	SignalBurst      = 100
-	signalsPerSecond = 20
+	SignalBurst            = 100
+	signalsPerSecond       = 20
+	healerSignalsPerSecond = 200
+	healerSignalBurst      = 1000
 )
+
+// signalShare is each of n patients' rate and burst: at most
+// signalsPerSecond and SignalBurst, and together at most the healer's
+// budget. The burst is never below one symptom.
+func signalShare(n int) (rate, burst float64) {
+	n = max(n, 1)
+	rate = min(signalsPerSecond, float64(healerSignalsPerSecond)/float64(n))
+	burst = max(1, min(SignalBurst, float64(healerSignalBurst)/float64(n)))
+	return rate, burst
+}
 
 type logBucket struct {
 	tokens     float64
@@ -83,11 +99,13 @@ type logBucket struct {
 // NewManager returns a manager whose links run until ctx is done. ps is the
 // map of patients to their namespaces (--patients).
 func NewManager(ctx context.Context, base Config, ps patients.Set) *Manager {
+	rate, burst := signalShare(len(ps))
 	return &Manager{
 		ctx: ctx, base: base, patients: ps,
 		links: map[string]*Link{}, refused: map[string]bool{},
 		dropped: map[string]uint64{}, warned: map[string]*nsWarnings{},
-		logs: map[string]*logBucket{}, budgets: map[string]*logBucket{}, now: time.Now,
+		logs: map[string]*logBucket{}, budgets: map[string]*logBucket{},
+		rate: rate, burst: burst, now: time.Now,
 	}
 }
 
@@ -140,10 +158,10 @@ func (m *Manager) withinBudget(patient string) bool {
 	now := m.now()
 	b, ok := m.budgets[patient]
 	if !ok {
-		b = &logBucket{tokens: SignalBurst, filled: now}
+		b = &logBucket{tokens: m.burst, filled: now}
 		m.budgets[patient] = b
 	}
-	b.tokens = min(SignalBurst, b.tokens+now.Sub(b.filled).Seconds()*signalsPerSecond)
+	b.tokens = min(m.burst, b.tokens+now.Sub(b.filled).Seconds()*m.rate)
 	b.filled = now
 	if b.tokens < 1 {
 		return false

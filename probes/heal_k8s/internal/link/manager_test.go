@@ -334,3 +334,51 @@ func TestOnePatientsFloodIsCutAtItsOwnBudget(t *testing.T) {
 		t.Errorf("sent: %v", sent)
 	}
 }
+
+// With more than ten patients each one's budget is cut so that all of them
+// flooding at once stay within the healer's budget for this operator.
+func TestPatientBudgetsTogetherFitTheHealersBudget(t *testing.T) {
+	for _, n := range []int{0, 1, 10, 11, 40, 5000} {
+		rate, burst := signalShare(n)
+		if rate > signalsPerSecond || burst > SignalBurst || burst < 1 {
+			t.Errorf("%d patients: rate %v, burst %v", n, rate, burst)
+		}
+		if k := float64(max(n, 1)); n <= healerSignalBurst && (rate*k > healerSignalsPerSecond+1e-9 || burst*k > healerSignalBurst+1e-9) {
+			t.Errorf("%d patients: %v/s, burst %v in all", n, rate*k, burst*k)
+		}
+	}
+
+	ps := patients.Set{}
+	for i := range 40 {
+		ps[fmt.Sprint("p", i)] = []string{"shop"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newManager(ctx, "127.0.0.1:1", ps)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	admitted := 0
+	for i := range 40 {
+		for range 1000 {
+			if m.withinBudget(fmt.Sprint("p", i)) {
+				admitted++
+			}
+		}
+	}
+	if admitted != healerSignalBurst {
+		t.Errorf("40 patients' bursts admitted %d, want %d", admitted, healerSignalBurst)
+	}
+	clock = clock.Add(time.Second)
+	admitted = 0
+	for i := range 40 {
+		for range 1000 {
+			if m.withinBudget(fmt.Sprint("p", i)) {
+				admitted++
+			}
+		}
+	}
+	if admitted != healerSignalsPerSecond {
+		t.Errorf("after a second, admitted %d, want %d", admitted, healerSignalsPerSecond)
+	}
+}
