@@ -35,6 +35,7 @@ type Manager struct {
 	dropped map[string]uint64      // reason -> symptoms dropped
 	warned  map[string]*nsWarnings // namespace -> the patients it was warned for
 	logs    map[string]*logBucket
+	budgets map[string]*logBucket // patient -> its signal budget
 	now     func() time.Time
 }
 
@@ -62,6 +63,17 @@ type nsWarnings struct {
 	capped   time.Time            // when the namespace's share was last reported full
 }
 
+// Each patient may send SignalBurst symptoms at once, then signalsPerSecond;
+// the rest are dropped and counted (rate_limited). The healer takes the
+// signals of all patients of this operator's certificate from one budget
+// (200 a second), and refuses the excess for good: without a share of its
+// own, one patient's pods could use it all up and the others' symptoms would
+// be lost.
+const (
+	SignalBurst      = 100
+	signalsPerSecond = 20
+)
+
 type logBucket struct {
 	tokens     float64
 	filled     time.Time
@@ -75,7 +87,7 @@ func NewManager(ctx context.Context, base Config, ps patients.Set) *Manager {
 		ctx: ctx, base: base, patients: ps,
 		links: map[string]*Link{}, refused: map[string]bool{},
 		dropped: map[string]uint64{}, warned: map[string]*nsWarnings{},
-		logs: map[string]*logBucket{}, now: time.Now,
+		logs: map[string]*logBucket{}, budgets: map[string]*logBucket{}, now: time.Now,
 	}
 }
 
@@ -86,6 +98,12 @@ func NewManager(ctx context.Context, base Config, ps patients.Set) *Manager {
 func (m *Manager) Emit(s detect.Symptom) {
 	if reason := m.admit(s); reason != "" {
 		m.drop(s, reason)
+		return
+	}
+	if !m.withinBudget(s.Patient) {
+		m.mu.Lock()
+		m.dropped["rate_limited"]++
+		m.mu.Unlock()
 		return
 	}
 	m.logSymptom(s)
@@ -112,6 +130,26 @@ func (m *Manager) admit(s detect.Symptom) string {
 		return "refused_by_healer"
 	}
 	return ""
+}
+
+// withinBudget takes one symptom from the patient's signal budget. Only
+// configured patients get one, so the map is bounded.
+func (m *Manager) withinBudget(patient string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	b, ok := m.budgets[patient]
+	if !ok {
+		b = &logBucket{tokens: SignalBurst, filled: now}
+		m.budgets[patient] = b
+	}
+	b.tokens = min(SignalBurst, b.tokens+now.Sub(b.filled).Seconds()*signalsPerSecond)
+	b.filled = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 // logSymptom logs an admitted symptom, if its namespace's log limit allows.
@@ -213,7 +251,7 @@ func (m *Manager) expireWarnings(now time.Time) {
 }
 
 // Dropped returns how many symptoms were dropped, by reason:
-// unknown_patient, foreign_namespace, refused_by_healer.
+// unknown_patient, foreign_namespace, refused_by_healer, rate_limited.
 func (m *Manager) Dropped() map[string]uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()

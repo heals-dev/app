@@ -291,3 +291,46 @@ func TestOneNamespaceCantSilenceTheDropWarningsOfOthers(t *testing.T) {
 		t.Errorf("after warnEvery: %d warnings", len(got))
 	}
 }
+
+// One patient's flood of symptoms is cut at its own budget, so it can't use
+// up the signal budget that the healer gives all patients of this operator;
+// another patient's symptoms still go out.
+func TestOnePatientsFloodIsCutAtItsOwnBudget(t *testing.T) {
+	h, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newManager(ctx, addr, shop)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	for range 5000 {
+		m.Emit(sym("checkout", "shop"))
+	}
+	m.Emit(sym("payments", "shop"))
+	if d := m.Dropped()["rate_limited"]; d != 5000-SignalBurst {
+		t.Errorf("rate_limited: %d, want %d", d, 5000-SignalBurst)
+	}
+
+	// Refilled over time.
+	clock = clock.Add(time.Second)
+	m.Emit(sym("checkout", "shop"))
+	if d := m.Dropped()["rate_limited"]; d != 5000-SignalBurst {
+		t.Errorf("after a refill, rate_limited: %d", d)
+	}
+
+	sent := map[string]int{}
+	deadline := time.After(5 * time.Second)
+	for sent["checkout"] < SignalBurst+1 || sent["payments"] < 1 {
+		select {
+		case msg := <-h.got:
+			for _, s := range msg.GetSignals().GetSignals() {
+				sent[s.GetPatient()]++
+			}
+		case <-deadline:
+			t.Fatalf("sent: %v", sent)
+		}
+	}
+	if sent["checkout"] != SignalBurst+1 {
+		t.Errorf("sent: %v", sent)
+	}
+}

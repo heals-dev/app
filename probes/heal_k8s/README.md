@@ -77,7 +77,12 @@ quorum table of its own (a full one makes room within that patient only), and
 the owner lookups its pods cause have a budget of their own (1 a second,
 bursts of 10) within the operator's global one (2 a second, bursts of 20).
 Several misbehaving patients together can still use up the global lookup
-budget.
+budget. Each patient may also send only 20 symptoms a second, bursts of 100;
+the rest are dropped and counted (`rate_limited`). The healer takes the
+signals of every patient of the operator's certificate from one budget (200 a
+second) and refuses the excess for good, so without this one patient's pods
+could crowd out the others' symptoms. More than ten patients flooding at once
+can still exceed the healer's budget.
 
 `--namespace` still limits what the operator watches (empty means all). The
 operator needs `get` on replicasets, deployments, statefulsets and daemonsets
