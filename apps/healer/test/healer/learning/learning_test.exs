@@ -315,6 +315,8 @@ defmodule Healer.Learning.LearningTest do
       # The last statement of the test: the error ends the test's transaction.
       Repo.query!("ALTER TABLE runbooks RENAME TO runbooks_gone")
       assert Library.active() == []
+      # Nor a state for the last check before a run: it is gone.
+      assert Library.state("learned/any") == nil
     end
 
     test "match exactly: patient, kind, source and subject; params as stored", %{patient: p} do

@@ -212,13 +212,11 @@ defmodule Healer.Healing.Contract.Watch do
   @max_reporters 8
   @max_senders 1_000
 
-  defp reporters(_patient, [], _turn), do: []
-
   defp reporters(patient, rules, turn) do
     window =
       rules
       |> Enum.map(&(&1.window_ms || Application.fetch_env!(:healer, :healing)[:window_ms]))
-      |> Enum.max()
+      |> Enum.max(fn -> 0 end)
 
     since = DateTime.add(DateTime.utc_now(), -window, :millisecond)
 

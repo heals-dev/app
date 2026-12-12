@@ -581,6 +581,22 @@ defmodule Healer.Healing.ContractHealthTest do
       end
     end
 
+    test "a patient whose evaluation fails is skipped and logged", %{patient: p} do
+      runbooks = Application.get_env(:healer, :runbooks)
+      on_exit(fn -> Application.put_env(:healer, :runbooks, runbooks) end)
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}])
+      connected(p)
+      vital(p, "charge", %{"value" => 900})
+
+      # A runbook its evaluation can't read (no patient:).
+      Application.put_env(:healer, :runbooks, [%{name: "odd", contract: "lat", exact: true}])
+      log = ExUnit.CaptureLog.capture_log(fn -> refute {p, "lat"} in Watch.check() end)
+      assert log =~ "contract watch: #{inspect(p)} skipped"
+
+      Application.put_env(:healer, :runbooks, runbooks)
+      assert {p, "lat"} in Watch.check()
+    end
+
     test "a round stops at its deadline and the next carries on", %{patient: p} do
       prev = Application.get_env(:healer, :contract_watch)
       on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)

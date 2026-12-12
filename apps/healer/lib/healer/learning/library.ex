@@ -61,10 +61,7 @@ defmodule Healer.Learning.Library do
   end
 
   defp generation do
-    case :ets.lookup(@table, :generation) do
-      [{:generation, gen}] -> gen
-      [] -> 0
-    end
+    :ets.lookup_element(@table, :generation, 2, 0)
   rescue
     ArgumentError -> 0
   end
