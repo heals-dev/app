@@ -255,9 +255,15 @@ defmodule Healer.Ingest.OTLPMetricsTest do
         }
       ])
 
+    # Past the 10,000 items (the resource, scope and metric count too), the
+    # last data points are left out and counted, not the whole export.
     conn = post("/v1/metrics", ExportMetricsServiceRequest.encode(many), "application/x-protobuf")
-    assert conn.status == 413
-    assert conn.resp_body =~ "more than 10000 items"
+    assert conn.status == 200
+
+    assert %ExportMetricsServiceResponse{partial_success: %{rejected_data_points: rejected}} =
+             ExportMetricsServiceResponse.decode(conn.resp_body)
+
+    assert rejected >= 4
 
     assert {:ok, _, 0} =
              Limits.check_otlp(:metrics, ExportMetricsServiceRequest.encode(metrics(p)))

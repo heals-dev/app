@@ -307,6 +307,20 @@ defmodule Healer.Ingest.RouterTest do
     assert %{"accepted" => 10} = Jason.decode!(conn.resp_body)
   end
 
+  test "a patient name that can't be stored names no bucket", %{patient: p} do
+    t = String.duplicate("n", 40)
+    with_ingest(tokens: [%{token: t, patients: :any}])
+    long = String.duplicate("x", 256)
+    alerts = %{"alerts" => [alert(long), %{alert(p) | "fingerprint" => "ok"}]}
+    conn = post_json("/ingest/alertmanager", alerts, bearer(t))
+    assert %{"accepted" => 1, "rejected" => 1} = Jason.decode!(conn.resp_body)
+
+    keys = :ets.select(Throttle.Buckets, [{{:"$1", :_, :_, :_, :_}, [], [:"$1"]}])
+    assert Enum.any?(keys, &match?({:signals, _, ^p}, &1))
+    refute Enum.any?(keys, &match?({:signals, _, ^long}, &1))
+    assert [_] = Incidents.for_patient(p)
+  end
+
   test "malformed JSON is a 400 without details; unknown paths are 404" do
     conn =
       conn(:post, "/ingest/alertmanager", "{not json")

@@ -576,6 +576,31 @@ defmodule Healer.TriageTest do
       assert Incidents.get(probe_id).source == "probe-src"
     end
 
+    test "a capped sender reaches its open overflow without the open lock", %{
+      patient: p,
+      triage: triage
+    } do
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 1))
+      {:ok, _} = Triage.ingest(signal("#{p}-a", %{}), "ingest:capped")
+      {:ok, overflow} = Triage.ingest(signal("#{p}-b", %{}), "ingest:capped")
+
+      # Another sender holds the lock (opening an incident, say).
+      test = self()
+
+      holder =
+        spawn(fn ->
+          :global.set_lock({{Triage, :open}, self()}, [node()])
+          send(test, :locked)
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive :locked
+      on_exit(fn -> Process.exit(holder, :kill) end)
+
+      task = Task.async(fn -> Triage.ingest(signal("#{p}-c", %{}), "ingest:capped") end)
+      assert {:ok, ^overflow} = Task.await(task, 2_000)
+    end
+
     test "an ingest token is its own principal, through the router", %{patient: p, triage: triage} do
       Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 1))
       ingest = Application.fetch_env!(:healer, :http_ingest)

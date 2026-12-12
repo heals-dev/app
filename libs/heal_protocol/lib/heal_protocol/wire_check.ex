@@ -26,8 +26,21 @@ defmodule HealProtocol.WireCheck do
       refusing the whole: the innermost such message around the fault goes.
       What is left out counts toward no bound, and `measure/3` returns the
       message without it (`bin:`), to be decoded in place of the original.
-      A repeated singular field, malformed protobuf and the totals still
-      refuse the whole.
+      A repeated singular field and malformed protobuf still refuse the
+      whole; so do the totals, unless `:share` is given.
+    * **Shares** (optional, with `:skip`). With `share: true`, the totals
+      (`:max_elements`, `:items`) don't refuse the whole: when the message
+      holds more, they are shared out between the fields of the top-level
+      message (in OTLP, its resources) so that the smallest get all they
+      need and the largest are cut to one level, and what is past a field's
+      share is left out like a message past a bound (the innermost
+      skippable message that passes it). One resource in a collector's
+      batch thus can't use up the totals the others need. It costs a
+      second walk, only when the totals are passed.
+    * **UTF-8** (optional). With `utf8: true`, a `string` field that isn't
+      valid UTF-8 (which the decoder refuses, with the whole message) is a
+      fault like a message nested too deep: with `:skip`, the innermost
+      skippable message around it is left out.
 
   The schema comes from the generated modules (`__message_props__/0`), so any
   generated message can be checked; what each module holds is worked out once
@@ -38,6 +51,9 @@ defmodule HealProtocol.WireCheck do
 
   @max_depth 32
   @max_elements 100_000
+
+  # Counts are {items, elements, local, skipped, group, needs}: see walk/5.
+  @counts {0, 0, nil, 0, nil, nil}
 
   @type result :: :ok | {:error, String.t()} | :error
 
@@ -51,7 +67,8 @@ defmodule HealProtocol.WireCheck do
   isn't valid protobuf.
 
   Options: `:max_elements` (default #{@max_elements}), `:max_depth` (default
-  #{@max_depth}), `:items` (`{[module], max}`, none by default) and `:label`.
+  #{@max_depth}), `:items` (`{[module], max}`, none by default), `:skip` and
+  `:max_item_elements`, `:share`, `:utf8` (see the module doc) and `:label`.
   """
   @spec check(module(), binary(), keyword()) :: result()
   def check(module, bin, opts \\ []) do
@@ -87,11 +104,56 @@ defmodule HealProtocol.WireCheck do
       item_types: item_types,
       skip: MapSet.new(Keyword.get(opts, :skip, [])),
       item_elements: Keyword.get(opts, :max_item_elements, :infinity),
+      utf8: Keyword.get(opts, :utf8, false),
+      share: nil,
       label: Keyword.get(opts, :label, "message")
     }
 
-    case walk(bin, module, 0, {0, 0, nil, 0}, lim) do
-      {:ok, {items, elements, _local, skipped}, out} ->
+    if Keyword.get(opts, :share, false),
+      do: shared(bin, module, lim),
+      else: result(walk(bin, module, 0, @counts, lim), bin)
+  end
+
+  # First walked without the totals, noting what each top-level field holds
+  # (`needs`: how many fields hold how many items, and elements); when that
+  # passes a total, walked again with each field's share of it.
+  defp shared(bin, module, lim) do
+    first = %{lim | items: :infinity, elements: :infinity, share: :measure}
+
+    case walk(bin, module, 0, put_elem(@counts, 5, {%{}, %{}}), first) do
+      {:ok, {items, elements, _, _, _, {item_needs, element_needs}}, _out} = ok ->
+        if items <= lim.items and elements <= lim.elements do
+          result(ok, bin)
+        else
+          share = {level(item_needs, lim.items), level(element_needs, lim.elements)}
+          result(walk(bin, module, 0, @counts, %{lim | share: share}), bin)
+        end
+
+      other ->
+        result(other, bin)
+    end
+  end
+
+  # The most each field may hold so that all of them fit in `max`: the
+  # largest level L with the sum of min(need, L) at most max (:infinity
+  # when every need fits). `needs` maps a need to how many fields have it.
+  defp level(_needs, :infinity), do: :infinity
+
+  defp level(needs, max) do
+    needs |> Enum.sort() |> fill(0, needs |> Map.values() |> Enum.sum(), max)
+  end
+
+  # below: the needs under the level so far; above: how many fields need more.
+  defp fill([], _below, _above, _max), do: :infinity
+
+  defp fill([{need, n} | rest], below, above, max) do
+    level = div(max - below, above)
+    if level < need, do: level, else: fill(rest, below + need * n, above - n, max)
+  end
+
+  defp result(walked, bin) do
+    case walked do
+      {:ok, {items, elements, _local, skipped, _group, _needs}, out} ->
         out = if out == :same, do: bin, else: IO.iodata_to_binary(out)
         {:ok, %{elements: elements, items: items, skipped: skipped, bin: out}}
 
@@ -106,12 +168,15 @@ defmodule HealProtocol.WireCheck do
   # What a message holds, by field number: the module of a message field (map
   # entries included), {:leaf, packing} for a repeated field that isn't a
   # message (packing: how a packed run's values are counted, 8 or 4 bytes
-  # each, :varint, or :none for strings and bytes, which aren't packed), or
-  # :scalar; and the numbers of its singular message fields.
+  # each, :varint, or :string and :none for strings and bytes, which aren't
+  # packed), :string, or :scalar; and the numbers of its singular message
+  # fields.
   @doc false
   @spec shape(module()) ::
-          {%{non_neg_integer() => module() | {:leaf, 4 | 8 | :varint | :none} | :scalar},
-           MapSet.t()}
+          {%{
+             non_neg_integer() =>
+               module() | {:leaf, 4 | 8 | :varint | :string | :none} | :string | :scalar
+           }, MapSet.t()}
   def shape(module) do
     key = {__MODULE__, module}
 
@@ -133,6 +198,7 @@ defmodule HealProtocol.WireCheck do
       Map.new(props, fn
         {num, %{embedded?: true, type: type}} -> {num, type}
         {num, %{repeated?: true, type: type}} -> {num, {:leaf, packing(type)}}
+        {num, %{type: :string}} -> {num, :string}
         {num, _} -> {num, :scalar}
       end)
 
@@ -148,43 +214,81 @@ defmodule HealProtocol.WireCheck do
 
   defp packing(type) when type in [:fixed64, :sfixed64, :double], do: 8
   defp packing(type) when type in [:fixed32, :sfixed32, :float], do: 4
-  defp packing(type) when type in [:string, :bytes], do: :none
+  defp packing(:string), do: :string
+  defp packing(:bytes), do: :none
   defp packing(_varint), do: :varint
 
-  # Counts are {items, elements, local, skipped}: local is the elements of
-  # the innermost skippable message being walked (nil outside one). A
+  # Counts are {items, elements, local, skipped, group, needs}: local is
+  # the elements of the innermost skippable message being walked (nil
+  # outside one); with `:share`, group is the {items, elements} of the
+  # top-level field being walked, and needs (first walk only) what each
+  # top-level field held, as `level/2` takes them. A
   # message's walk returns its fields as they are (`:same`) or, once one
   # of them was left out or changed inside, as iodata.
   defp walk(bin, type, depth, counts, lim),
     do: walk(bin, bin, shape(type), depth, counts, lim, [], :same)
 
-  defp walk(<<>>, _orig, _shape, _depth, counts, _lim, _seen, out), do: {:ok, counts, out}
+  defp walk(<<>>, orig, _shape, _depth, counts, _lim, _seen, out),
+    do: {:ok, counts, finish(out, orig)}
 
   defp walk(bin, orig, {fields, singular} = shape, depth, counts, lim, seen, out) do
     with {key, after_key} <- varint(bin),
          {:ok, inner, rest} <- skip(key &&& 7, after_key),
          {:ok, seen} <- once(singular, key, seen, lim),
          {:ok, counts, change} <-
-           field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim) do
+           top(depth, counts, lim, fn counts ->
+             field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim)
+           end) do
       out = keep(out, change, orig, bin, rest, key)
       walk(rest, orig, shape, depth, counts, lim, seen, out)
     end
   end
 
-  # The fields kept so far: unchanged ones as slices of the original.
-  defp keep(:same, :same, _orig, _bin, _rest, _key), do: :same
+  # A field of the top-level message, with `:share`: its own group counts.
+  defp top(0, {i, e, l, s, _group, needs}, %{share: share}, fun) when share != nil do
+    case fun.({i, e, l, s, {0, 0}, needs}) do
+      {:ok, {i, e, l, s, group, needs}, change} ->
+        {:ok, {i, e, l, s, nil, need(needs, group)}, change}
 
-  defp keep(:same, change, orig, bin, rest, key),
-    do:
-      keep([binary_part(orig, 0, byte_size(orig) - byte_size(bin))], change, orig, bin, rest, key)
+      other ->
+        other
+    end
+  end
 
-  defp keep(out, :same, _orig, bin, rest, _key),
-    do: [out | binary_part(bin, 0, byte_size(bin) - byte_size(rest))]
+  defp top(_depth, counts, _lim, fun), do: fun.(counts)
 
-  defp keep(out, :drop, _orig, _bin, _rest, _key), do: out
+  defp need(nil, _group), do: nil
+  defp need(needs, {0, 0}), do: needs
 
-  defp keep(out, {:new, inner}, _orig, _bin, _rest, key),
-    do: [out, encode_varint(key), encode_varint(IO.iodata_length(inner)) | inner]
+  defp need({items, elements}, {i, e}),
+    do: {Map.update(items, i, 1, &(&1 + 1)), Map.update(elements, e, 1, &(&1 + 1))}
+
+  # The fields kept so far, once one was left out or changed: `{done, from}`,
+  # with `done` the iodata up to the run of unchanged fields that starts at
+  # offset `from` of the original. A run is one slice, taken when a field
+  # after it changes or the message ends, so what is kept grows with the
+  # fields left out or changed, never with the fields kept as they are.
+  defp keep(out, :same, _orig, _bin, _rest, _key), do: out
+
+  defp keep(out, change, orig, bin, rest, key) do
+    {done, from} = if out == :same, do: {[], 0}, else: out
+    at = byte_size(orig) - byte_size(bin)
+    done = [done | binary_part(orig, from, at - from)]
+
+    done =
+      case change do
+        :drop ->
+          done
+
+        {:new, inner} ->
+          [done, encode_varint(key), encode_varint(IO.iodata_length(inner)) | inner]
+      end
+
+    {done, byte_size(orig) - byte_size(rest)}
+  end
+
+  defp finish(:same, _orig), do: :same
+  defp finish({done, from}, orig), do: [done | binary_part(orig, from, byte_size(orig) - from)]
 
   defp encode_varint(n) when n < 0x80, do: <<n>>
   defp encode_varint(n), do: [<<1::1, n &&& 0x7F::7>> | encode_varint(n >>> 7)]
@@ -208,10 +312,17 @@ defmodule HealProtocol.WireCheck do
 
   # A known scalar replaces the last one; it doesn't add up.
   defp field(:scalar, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
+  defp field(:string, 2, inner, _depth, counts, lim), do: utf8(inner, counts, lim)
+  defp field(:string, _wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
+
+  defp field({:leaf, :string}, 2, inner, _depth, counts, lim) do
+    with {:ok, counts, :same} <- utf8(inner, counts, lim),
+         do: same(count(:leaf, counts, lim))
+  end
 
   # A repeated scalar: one element, or as many as a packed run holds (the
   # decoder builds a list cell for each).
-  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing != :none,
+  defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint],
     do: same(count(:leaf, packed(packing, inner), counts, lim))
 
   defp field({:leaf, _packing}, _wire, _inner, _depth, counts, lim),
@@ -226,6 +337,12 @@ defmodule HealProtocol.WireCheck do
     if MapSet.member?(lim.skip, child),
       do: skippable(child, inner, depth, counts, lim),
       else: message(child, inner, depth, counts, lim)
+  end
+
+  defp utf8(inner, counts, lim) do
+    if lim.utf8 and not String.valid?(inner),
+      do: {:local, "#{lim.label} has a string that isn't UTF-8"},
+      else: {:ok, counts, :same}
   end
 
   defp changed({:ok, counts, :same}), do: {:ok, counts, :same}
@@ -246,13 +363,13 @@ defmodule HealProtocol.WireCheck do
   # A message that is left out, rather than refusing the whole, when it
   # nests too deep or holds too many elements of its own: what it would
   # have counted is taken back.
-  defp skippable(child, inner, depth, {items, elements, local, skipped}, lim) do
-    case message(child, inner, depth, {items, elements, 0, skipped}, lim) do
-      {:ok, {items, elements, _own, skipped}, change} ->
-        {:ok, {items, elements, local && local + 1, skipped}, change}
+  defp skippable(child, inner, depth, {items, elements, local, skipped, group, needs}, lim) do
+    case message(child, inner, depth, {items, elements, 0, skipped, group, needs}, lim) do
+      {:ok, {items, elements, _own, skipped, group, needs}, change} ->
+        {:ok, {items, elements, local && local + 1, skipped, group, needs}, change}
 
       {:local, _why} ->
-        {:ok, {items, elements, local, skipped + 1}, :drop}
+        {:ok, {items, elements, local, skipped + 1, group, needs}, :drop}
 
       other ->
         other
@@ -271,25 +388,42 @@ defmodule HealProtocol.WireCheck do
 
   defp count(child, counts, lim), do: count(child, 1, counts, lim)
 
-  defp count(child, n, {items, elements, local, skipped}, lim) do
-    items = if child in lim.item_types, do: items + 1, else: items
+  defp count(child, n, {items, elements, local, skipped, group, needs}, lim) do
+    item = if child in lim.item_types, do: 1, else: 0
+    items = items + item
     elements = elements + n
     local = local && local + n
+    group = group && {elem(group, 0) + item, elem(group, 1) + n}
 
     cond do
       items > lim.items ->
-        {:error, "#{lim.label} has more than #{lim.items} items"}
+        total(lim, "#{lim.label} has more than #{lim.items} items")
 
       elements > lim.elements ->
-        {:error, "#{lim.label} has more than #{lim.elements} elements"}
+        total(lim, "#{lim.label} has more than #{lim.elements} elements")
 
       local && local > lim.item_elements ->
         {:local, "#{lim.label} has a record of more than #{lim.item_elements} elements"}
 
       true ->
-        {:ok, {items, elements, local, skipped}}
+        share(group, lim, {:ok, {items, elements, local, skipped, group, needs}})
     end
   end
+
+  # With shares, a total passed (which they keep from happening) is a fault
+  # of the innermost skippable message, like a share passed.
+  defp total(%{share: {_, _}}, why), do: {:local, why}
+  defp total(_lim, why), do: {:error, why}
+
+  # A top-level field past its share: a fault of the innermost skippable
+  # message, named after the total it shares.
+  defp share({items, _}, %{share: {max, _}} = lim, _ok) when items > max,
+    do: {:local, "#{lim.label} has more than #{lim.items} items"}
+
+  defp share({_, elements}, %{share: {_, max}} = lim, _ok) when elements > max,
+    do: {:local, "#{lim.label} has more than #{lim.elements} elements"}
+
+  defp share(_group, _lim, ok), do: ok
 
   defp skip(0, bin), do: with({_, rest} <- varint(bin), do: {:ok, <<>>, rest})
   defp skip(1, <<_::64, rest::binary>>), do: {:ok, <<>>, rest}

@@ -66,8 +66,9 @@ defmodule Healer.Ingest.LimitsTest do
 
       assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_items: 4)
 
-      assert {:error, "OTLP request has more than 3 items"} =
-               Limits.check_otlp(:logs, body, max_items: 3)
+      # Past a total, the resource's last record is left out, not the whole.
+      assert {:ok, kept, 1} = Limits.check_otlp(:logs, body, max_items: 3)
+      assert kept == ld(1, ld(2, ld(2, ""))) <> other
     end
 
     test "malformed wire data is an error, never a crash" do
@@ -95,13 +96,13 @@ defmodule Healer.Ingest.LimitsTest do
       body = ld(1, ld(2, ld(2, ld(10, ld(1, ld(8, counts))))))
       assert byte_size(:zlib.gzip(body)) < 2_000
 
-      assert {:error, "OTLP request has more than 100000 elements"} =
-               Limits.check_otlp(:metrics, body)
+      # Past a record's own bound (and the total): that data point goes.
+      assert {:ok, _, 1} = Limits.check_otlp(:metrics, body)
 
       small = ld(1, ld(2, ld(2, ld(10, ld(1, ld(8, ld(2, <<1, 2, 3>>)))))))
       # Six messages and three numbers.
       assert {:ok, _, 0} = Limits.check_otlp(:metrics, small, max_elements: 9)
-      assert {:error, _} = Limits.check_otlp(:metrics, small, max_elements: 8)
+      assert {:ok, _, 1} = Limits.check_otlp(:metrics, small, max_elements: 8)
     end
 
     test "attributes count against the element budget, not only records" do
@@ -112,8 +113,8 @@ defmodule Healer.Ingest.LimitsTest do
       # 3 items + 50 attributes + 50 values = 103 elements.
       assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_elements: 103)
 
-      assert {:error, "OTLP request has more than 102 elements"} =
-               Limits.check_otlp(:logs, body, max_elements: 102)
+      assert {:ok, kept, 1} = Limits.check_otlp(:logs, body, max_elements: 102)
+      assert kept == ld(1, ld(2, ""))
     end
 
     test "nested array and kvlist values count and are bounded in depth" do
@@ -150,7 +151,7 @@ defmodule Healer.Ingest.LimitsTest do
       assert {:ok, _, 1} =
                Limits.check_otlp(:logs, wide <> shallow, max_record_elements: 20)
 
-      assert {:error, "OTLP request has more than 20 elements"} =
+      assert {:ok, _, 1} =
                Limits.check_otlp(:logs, record(ld(5, nest.(5))), max_elements: 20, max_depth: 100)
     end
 
@@ -166,8 +167,8 @@ defmodule Healer.Ingest.LimitsTest do
       # 40 + 3 items + 40 in the record = 83 elements.
       assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_elements: 83)
 
-      assert {:error, "OTLP request has more than 82 elements"} =
-               Limits.check_otlp(:logs, body, max_elements: 82)
+      # The record goes; the top-level unknown fields, smaller, all fit.
+      assert {:ok, _, 1} = Limits.check_otlp(:logs, body, max_elements: 82)
 
       # A small gzip of unknown varints can't get past the default budget.
       flood = String.duplicate(<<2 <<< 3 ||| 0, 0>>, 100_001)
@@ -179,7 +180,7 @@ defmodule Healer.Ingest.LimitsTest do
       # value) sent as a varint: 3 items, the attribute, its value, and those 2.
       kv = ld(1, "k") <> ld(2, <<9 <<< 3 ||| 0, 1>>) <> <<2 <<< 3 ||| 0, 1>>
       assert {:ok, _, 0} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 7)
-      assert {:error, _} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
+      assert {:ok, _, 1} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
     end
 
     test "span attributes, events and links count" do
@@ -192,8 +193,7 @@ defmodule Healer.Ingest.LimitsTest do
       # 3 items; span: attribute (2), event (1 + 2), link (1 + 2), status (1).
       assert {:ok, _, 0} = Limits.check_otlp(:traces, body, max_elements: 12)
 
-      assert {:error, "OTLP request has more than 11 elements"} =
-               Limits.check_otlp(:traces, body, max_elements: 11)
+      assert {:ok, _, 1} = Limits.check_otlp(:traces, body, max_elements: 11)
     end
 
     test "a singular message field repeated in one message is refused" do
@@ -275,6 +275,27 @@ defmodule Healer.Ingest.LimitsTest do
       assert :ets.member(buckets, {:k, 9_000})
       refute :ets.member(buckets, {:k, 1})
       assert :ets.member(buckets, {:new, 2})
+    end
+
+    test "a key holds no slice and no long name, whatever the caller" do
+      body = :binary.copy("b", 100_000)
+      slice = binary_part(body, 10, 200)
+      long = binary_part(body, 0, 50_000)
+      assert 1 = Throttle.take({:signals, "sender", slice}, 1, 0.001, 1)
+      assert 1 = Throttle.take({:signals, "sender", long}, 1, 0.001, 1)
+      # The same name finds the same bucket.
+      assert 0 = Throttle.take({:signals, "sender", long}, 1, 0.001, 1)
+
+      for {key, _, _, _, _} <- :ets.tab2list(Throttle.Buckets), part <- Tuple.to_list(key) do
+        if is_binary(part), do: assert(:binary.referenced_byte_size(part) <= 255)
+      end
+
+      assert :ets.member(Throttle.Buckets, {:signals, "sender", slice})
+      hashed = {:signals, "sender", {:sha256, :crypto.hash(:sha256, long)}}
+      assert :ets.member(Throttle.Buckets, hashed)
+
+      Throttle.failed({:peer, long})
+      assert [{{:peer, {:sha256, _}}, 1, _}] = :ets.tab2list(Throttle)
     end
 
     test "keys anyone can make never push out a sender's bucket" do

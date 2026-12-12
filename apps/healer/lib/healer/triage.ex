@@ -124,7 +124,8 @@ defmodule Healer.Triage do
   @default_max_principal 500
 
   # The incident a new fingerprint opens: its own, the patient's overflow, or
-  # the global overflow. Called with the open lock held.
+  # the global overflow. Called with the open lock held (and before it,
+  # by overflowing/3, to find an overflow incident open already).
   defp route({patient, _fp} = key, signal, principal) do
     cfg = Application.fetch_env!(:healer, :triage)
     max = cfg[:max_open_per_patient] || @default_max_open
@@ -230,7 +231,9 @@ defmodule Healer.Triage do
 
   # Ids and patients are keys: changing them would merge or misroute, so a bad
   # one is refused, not repaired.
-  defp key?(v),
+  @doc "Whether `v` may be a key (an id, a patient): at most #{@column} bytes of UTF-8, no NUL."
+  @spec key?(term()) :: boolean()
+  def key?(v),
     do:
       is_binary(v) and v != "" and byte_size(v) <= @column and String.valid?(v) and
         not String.contains?(v, <<0>>)
@@ -419,13 +422,36 @@ defmodule Healer.Triage do
         {:ok, pid}
 
       [] ->
-        # Count, decide and start under one lock, so concurrent senders can't
-        # each see room under a cap and all start an incident.
-        :global.trans(
-          {{__MODULE__, :open}, self()},
-          fn -> open(route(key, signal, principal), principal) end,
-          [node()]
-        )
+        with :none <- overflowing(key, signal, principal), do: locked_open(key, signal, principal)
+    end
+  end
+
+  # Count, decide and start under one lock, so concurrent senders can't
+  # each see room under a cap and all start an incident.
+  defp locked_open(key, signal, principal) do
+    :global.trans(
+      {{__MODULE__, :open}, self()},
+      fn -> open(route(key, signal, principal), principal) end,
+      [node()]
+    )
+  end
+
+  # A sender past a cap whose overflow incident is open already goes there
+  # without the open lock: a capped sender's flood of new fingerprints
+  # never queues for the one lock every other sender needs. Outside the
+  # lock the counts may be a moment old: at worst a signal goes to the
+  # overflow just as room opens up, never past a cap (nothing is started
+  # here).
+  defp overflowing(key, signal, principal) do
+    case route(key, signal, principal) do
+      {^key, _signal} ->
+        :none
+
+      {overflow, _signal} ->
+        case Registry.lookup(Healer.IncidentRegistry, overflow) do
+          [{pid, _}] -> {:ok, pid}
+          [] -> :none
+        end
     end
   end
 
