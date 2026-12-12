@@ -526,6 +526,25 @@ defmodule Healer.Healing.ContractHealthTest do
       end
     end
 
+    test "a patient whose signal fails doesn't stop the others' breaches, now or later",
+         %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :repeat_ms, 0))
+      contract!("#{p}-*", [%{name: "hb", absent: "heartbeat", window_ms: 60_000}])
+
+      # A name Signal.new refuses (0x1F) sorts before the other's.
+      [bad, good] = ["#{p}-\x1F", "#{p}-a"]
+      connected(bad)
+      connected(good)
+
+      for _ <- 1..2 do
+        sent = Watch.check()
+        assert {good, "hb"} in sent
+        refute {bad, "hb"} in sent
+      end
+    end
+
     test "a round stops at its deadline and the next carries on", %{patient: p} do
       prev = Application.get_env(:healer, :contract_watch)
       on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)

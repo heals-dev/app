@@ -140,13 +140,19 @@ defmodule Healer.Healing.Contract.Watch do
          now,
          repeat,
          s,
-         {sent, last, _, seen}
+         {sent, last, _, seen} = acc
        ) do
     {sent, last} = patient(patient, rules, breached, now, repeat, s, {sent, last})
     {sent, last, patient, MapSet.put(seen, patient)}
+  rescue
+    # A raise while signalling one patient's breaches skips that patient
+    # only: it counts as seen and the cursor moves past it, so the next
+    # round doesn't fail at the same name before reaching the others.
+    e ->
+      skipped(patient, Exception.message(e), acc)
   end
 
-  defp consume(other, patient, _now, _repeat, _s, {sent, last, _, seen}) do
+  defp consume(other, patient, _now, _repeat, _s, acc) do
     why =
       case other do
         {:ok, {_, {:error, why}}} -> why
@@ -154,6 +160,10 @@ defmodule Healer.Healing.Contract.Watch do
         {:exit, reason} -> Exception.format_exit(reason)
       end
 
+    skipped(patient, why, acc)
+  end
+
+  defp skipped(patient, why, {sent, last, _, seen}) do
     Logger.warning(
       "healer: contract watch: #{LogText.quoted(patient)} skipped: #{LogText.quoted(why)}"
     )
@@ -255,28 +265,29 @@ defmodule Healer.Healing.Contract.Watch do
   defp set_budget(sets),
     do: max(div(cfg(:patient_timeout_ms, 15_000) * 4, 5 * max(sets, 1)), 1)
 
+  # A signal Signal.new refuses (a patient name it can't take, such as one
+  # holding 0x1F) is that breach's failure, never the round's.
   defp signal(patient, rule, evidence) do
-    {:ok, s} =
-      Signal.new(%{
-        patient: patient,
-        kind: :vital,
-        source: "contract/" <> rule.name,
-        severity: rule.severity,
-        data: data(rule, evidence)
-      })
+    with {:ok, s} <-
+           Signal.new(%{
+             patient: patient,
+             kind: :vital,
+             source: "contract/" <> rule.name,
+             severity: rule.severity,
+             data: data(rule, evidence)
+           }),
+         {:ok, _incident} <- safe_ingest(s) do
+      Logger.info(
+        "healer: #{LogText.quoted(patient)} contract rule #{LogText.quoted(rule.name)} breached: " <>
+          LogText.quoted(Rule.describe(rule))
+      )
 
-    case safe_ingest(s) do
-      {:ok, _incident} ->
-        Logger.info(
-          "healer: #{LogText.quoted(patient)} contract rule #{LogText.quoted(rule.name)} breached: " <>
-            LogText.quoted(Rule.describe(rule))
-        )
-
-        true
-
+      true
+    else
       {:error, why} ->
         Logger.warning(
-          "healer: breach of #{LogText.quoted(rule.name)} not recorded: #{LogText.quoted(why)}"
+          "healer: #{LogText.quoted(patient)} breach of #{LogText.quoted(rule.name)} not recorded: " <>
+            LogText.quoted(why)
         )
 
         false
