@@ -730,3 +730,15 @@ func TestIsolateDeploymentSeesPoliciesThatSelectOnlyItsPods(t *testing.T) {
 		t.Fatalf("a truncated pod list must be refused, got %v", err)
 	}
 }
+
+// An applied isolation warns that established connections may survive,
+// unless the operator says the network plugin ends them.
+func TestTheAppliedNoteFollowsWhatThePluginEnds(t *testing.T) {
+	for ends, want := range map[bool]string{false: IsolationNote, true: IsolationEndsNote} {
+		r := Catalogue(fake.NewClientset(), patients.Set{"checkout": {"shop"}},
+			WithIsolation(Isolation{Enforced: true, EndsEstablished: ends}))["isolate_workload"]
+		if got := r.(Noted).AppliedNote(); got != want {
+			t.Errorf("ends established %v: note %q, want %q", ends, got, want)
+		}
+	}
+}

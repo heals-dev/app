@@ -45,6 +45,8 @@ func main() {
 	killSwitch := flag.Bool("kill-switch", false, "refuse every treatment (signals still flow)")
 	netpolEnforced := flag.Bool("networkpolicy-enforced", false,
 		"the cluster's network plugin enforces NetworkPolicy; without it isolate_workload refuses to run")
+	netpolEndsEstablished := flag.Bool("networkpolicy-ends-established", false,
+		"the network plugin also ends connections established before a new NetworkPolicy; without it an applied isolation says they may survive")
 	keepEgress := flag.String("isolation-keep-egress", "",
 		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
 	maxPods := flag.Int("max-pods", watch.DefaultPodsPerShare,
@@ -119,7 +121,7 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, KeepEgress: keep}))
+	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{

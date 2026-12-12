@@ -180,7 +180,10 @@ inspection. In `assist` mode it waits for approval.
   many let tracked flows go on: a reverse shell opened before the isolation
   may stay open. heal-k8s neither ends nor checks those connections, so an
   applied isolation's result detail says so. Restart or delete the pods to end
-  them.
+  them. If your network plugin does end established connections when a
+  policy starts to deny them (check it on your cluster: open a connection,
+  isolate, see that it drops), run with `--networkpolicy-ends-established`
+  and the detail says both new and established connections are cut.
 - **Other policies add up.** Kubernetes NetworkPolicies are additive: traffic
   that any policy selecting a pod allows stays allowed, whatever another
   denies. So before it makes its policy (in validation, and again just
@@ -224,6 +227,7 @@ inspection. In `assist` mode it waits for approval.
 | `--healer-key` | healer public keys to pin; without one, no treatment runs |
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` refuses |
+| `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |
 | `--kubeconfig`, `--namespace`, `-v` | cluster access, one patient namespace to watch (default all of `--patients`' namespaces), debug logs |
