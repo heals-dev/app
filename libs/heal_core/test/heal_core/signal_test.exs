@@ -46,6 +46,18 @@ defmodule HealCore.SignalTest do
     refute Map.has_key?(s, :colour)
   end
 
+  test "the digest's separator is refused in names, so two problems can't share a digest" do
+    for field <- [:patient, :source, :subject] do
+      bad = "a" <> <<0x1F>> <> "b"
+      assert {:error, {:invalid, ^field, ^bad}} = Signal.new(Keyword.put(@valid, field, bad))
+    end
+
+    # The pair that would collide: neither half is a signal.
+    assert {:error, _} = Signal.new(Keyword.merge(@valid, source: "a\x1Fb", subject: "c"))
+    assert {:error, _} = Signal.new(Keyword.merge(@valid, source: "a", subject: "b\x1Fc"))
+    assert {:error, _} = Signal.new(Keyword.put(@valid, :source, :"a\x1Fb"))
+  end
+
   test "fingerprint/1 identifies the problem, not the occurrence" do
     {:ok, a} = Signal.new(@valid ++ [severity: :error, data: %{reason: "boom"}])
     {:ok, b} = Signal.new(@valid ++ [severity: :critical, data: %{reason: "bang"}])

@@ -78,7 +78,8 @@ defmodule HealCore.Signal do
   The rule is language-neutral so every probe and SDK computes the same value
   (`docs/14-protocol.md`): the first 16 hex characters of the SHA-256 of
   `patient`, `kind`, `source` and `subject` as strings, joined by the unit
-  separator `0x1F`. Atoms become their string form (`PatientZero.Worker`
+  separator `0x1F` (which `new/1` refuses in any of them, so no two problems
+  join into the same input). Atoms become their string form (`PatientZero.Worker`
   becomes `"Elixir.PatientZero.Worker"`) and a missing subject is `""`.
   """
   @spec fingerprint(t()) :: String.t()
@@ -100,8 +101,16 @@ defmodule HealCore.Signal do
 
   defp new_id, do: 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
-  defp name?(value),
-    do: (is_atom(value) and not is_nil(value)) or (is_binary(value) and value != "")
+  # A name never holds the digest's separator 0x1F: with it, two different
+  # problems (source "a\x1Fb" and subject "c", source "a" and subject
+  # "b\x1Fc") would join into the same input, so the same digest.
+  defp name?(value) when is_atom(value) and not is_nil(value),
+    do: name?(Atom.to_string(value))
+
+  defp name?(value) when is_binary(value),
+    do: value != "" and not String.contains?(value, <<0x1F>>)
+
+  defp name?(_value), do: false
 
   defp check(field, value, fun) do
     if fun.(value), do: :ok, else: {:error, {:invalid, field, value}}
