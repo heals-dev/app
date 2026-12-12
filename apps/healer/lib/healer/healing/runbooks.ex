@@ -139,12 +139,12 @@ defmodule Healer.Healing.Runbooks do
   """
   @spec match(Incident.t(), [String.t()], [map()]) :: {:ok, plan()} | :none
   def match(%Incident{} = incident, senders, runbooks \\ all()) do
-    case Enum.find(runbooks, &matches?(&1, incident, senders)) do
+    case Enum.find_value(runbooks, &matched(&1, incident, senders)) do
       nil ->
         :none
 
-      rb ->
-        {executor, steps} = plan_of(rb, incident)
+      {rb, ns} ->
+        {executor, steps} = plan(rb, incident, ns)
 
         {:ok,
          %{
@@ -166,8 +166,10 @@ defmodule Healer.Healing.Runbooks do
   """
   @spec plan_of(map(), Incident.t()) :: {principals(), [step()]}
   def plan_of(rb, %Incident{} = incident) do
-    ns = if rb[:exact], do: nil, else: namespace_of(rb, incident)
+    plan(rb, incident, if(rb[:exact], do: nil, else: plan_ns(rb, incident)))
+  end
 
+  defp plan(rb, incident, ns) do
     steps =
       Enum.map(rb.steps, fn st ->
         %{
@@ -180,14 +182,20 @@ defmodule Healer.Healing.Runbooks do
   end
 
   # The namespace the runbook acts in must be the one its senders' newest
-  # signal came from: `namespace:`, and any fixed "namespace" param.
-  defp namespace?(rb, i) do
+  # signal came from: `namespace:`, and any fixed "namespace" param. With no
+  # signal of one of its senders in the incident, it doesn't match.
+  defp namespace_match(rb, i) do
     case namespace_of(rb, i) do
-      nil ->
-        rb[:namespace] == nil
+      :none ->
+        :error
 
-      ns ->
-        rb[:namespace] in [nil, ns] and Enum.all?(rb.steps, &same_namespace?(&1, ns))
+      {:ok, nil} ->
+        if rb[:namespace] == nil, do: {:ok, nil}, else: :error
+
+      {:ok, ns} ->
+        if rb[:namespace] in [nil, ns] and Enum.all?(rb.steps, &same_namespace?(&1, ns)),
+          do: {:ok, ns},
+          else: :error
     end
   end
 
@@ -201,27 +209,30 @@ defmodule Healer.Healing.Runbooks do
   defp params(st), do: Map.new(st[:params] || %{}, fn {k, v} -> {to_string(k), v} end)
 
   # The "namespace" in the data of the incident's newest signal from one of
-  # the runbook's senders (looking at the newest few), or nil.
+  # the runbook's senders: {:ok, ns} (nil when that signal has none), or
+  # :none when no sender of the runbook has a signal in the incident. The
+  # senders are chosen before the newest signal is, so signals of a sender
+  # the runbook leaves out, however many, can't hide its senders' namespace.
   defp namespace_of(rb, %Incident{id: id, patient: patient}) when is_binary(id) do
     who = senders(rb)
 
-    Repo.all(
+    allowed =
+      Repo.all(
+        from e in SignalEvent, where: e.incident_id == ^id, distinct: true, select: e.sender
+      )
+      |> Enum.filter(fn sender -> Enum.any?(who, &allows?(&1, sender, patient)) end)
+
+    Repo.one(
       from e in SignalEvent,
-        where: e.incident_id == ^id,
-        order_by: [desc: e.received_at],
-        limit: 20,
-        select: {e.sender, fragment("?->>'namespace'", e.data)}
+        where: e.incident_id == ^id and e.sender in ^allowed,
+        order_by: [desc: e.received_at, desc: e.id],
+        limit: 1,
+        select: fragment("?->>'namespace'", e.data)
     )
-    |> Enum.find_value(fn {sender, ns} ->
-      if Enum.any?(who, &allows?(&1, sender, patient)), do: ns || :none
-    end)
-    |> case do
-      :none -> nil
-      ns -> ns
-    end
+    |> then(fn ns -> if allowed == [], do: :none, else: {:ok, ns} end)
   end
 
-  defp namespace_of(_rb, _incident), do: nil
+  defp namespace_of(_rb, _incident), do: {:ok, nil}
 
   @doc """
   Every runbook that may match: the config runbooks, in order, then the
@@ -235,17 +246,32 @@ defmodule Healer.Healing.Runbooks do
     config ++ Enum.reject(Library.active(), &MapSet.member?(names, &1.name))
   end
 
-  defp matches?(rb, i, senders) do
+  # {rb, namespace} when the runbook matches, else nil.
+  defp matched(rb, i, senders) do
     case contract_rule(rb) do
       nil ->
-        trigger?(rb, i) and
-          Enum.any?(senders, fn sender ->
-            Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
-          end) and namespace?(rb, i)
+        with true <- trigger?(rb, i),
+             true <-
+               Enum.any?(senders, fn sender ->
+                 Enum.any?(senders(rb), &allows?(&1, sender, i.patient))
+               end),
+             {:ok, ns} <- namespace_match(rb, i) do
+          {rb, ns}
+        else
+          _ -> nil
+        end
 
       rule ->
-        contract_trigger?(rb, rule, i) and Health.contract_sender() in senders and
-          Health.breached?(i.patient, rule, senders(rb))
+        if contract_trigger?(rb, rule, i) and Health.contract_sender() in senders and
+             Health.breached?(i.patient, rule, senders(rb)),
+           do: {rb, if(rb[:exact], do: nil, else: plan_ns(rb, i))}
+    end
+  end
+
+  defp plan_ns(rb, i) do
+    case namespace_of(rb, i) do
+      {:ok, ns} -> ns
+      :none -> nil
     end
   end
 

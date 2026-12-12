@@ -285,6 +285,9 @@ defmodule Healer.Learning.LearningTest do
       learned(p, "assist", %{subject: nil})
       Library.invalidate()
       i = incident(p, %{subject: nil, status: "open"})
+      # Only an incident with a signal of one of its senders.
+      assert Runbooks.match(i, ["patient:" <> p]) == :none
+      signal_from(i, "patient:" <> p)
       assert {:ok, plan} = Runbooks.match(i, ["patient:" <> p])
       assert plan.state == "assist" and plan.origin == "runbook"
       assert plan.steps == [%{remedy: "bump", params: %{"by" => 1}}]

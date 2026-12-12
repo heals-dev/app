@@ -182,6 +182,42 @@ defmodule Healer.Healing.UnitsTest do
       assert {:ok, _} = Runbooks.match(i, ["probe:k8s"], [rb.(fixed_b)])
     end
 
+    test "a sender the runbook leaves out can't hide its senders' namespace by flooding",
+         %{patient: p} do
+      s = signal(p, %{source: "deployment/api", data: %{"namespace" => "shop-a"}})
+      {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+
+      for _ <- 1..25 do
+        flood = signal(p, %{source: "deployment/api"})
+        {:ok, ^id} = Healer.Triage.ingest(flood, "patient:" <> p)
+      end
+
+      i = Healer.Incidents.get(id)
+
+      rb = fn params ->
+        %{
+          name: "rollback",
+          patient: p,
+          kind: "crash",
+          executor: "probe:k8s",
+          steps: [%{remedy: "rollback_rollout", params: params}]
+        }
+      end
+
+      fixed_b = rb.(%{"namespace" => "shop-b"})
+      templ = rb.(%{"namespace" => "{{namespace}}"})
+      assert :none = Runbooks.match(i, ["probe:k8s"], [fixed_b])
+
+      assert {:ok, %{steps: [%{params: %{"namespace" => "shop-a"}}]}} =
+               Runbooks.match(i, ["probe:k8s"], [templ])
+
+      assert {_, [%{params: %{"namespace" => "shop-a"}}]} = Runbooks.plan_of(templ, i)
+
+      # No signal of the runbook's senders in the incident: no match.
+      only_app = %{rb.(%{}) | executor: "probe:other"}
+      assert :none = Runbooks.match(i, ["probe:k8s", "probe:other"], [only_app])
+    end
+
     test "kind, source and subject must match" do
       rbs = [%{name: "x", patient: :any, kind: "crash", source: "a", steps: []}]
       assert :none = Runbooks.match(incident(%{}), ["patient:pz"], rbs)
