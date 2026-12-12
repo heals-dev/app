@@ -150,7 +150,7 @@ defmodule Healer.Application do
   # grpc_server's max_body_size counts every byte of a stream for its whole
   # life (default 4 MiB), so it would cut a healthy probe link after 4 MiB of
   # traffic. Probe streams live for days: it is made effectively unlimited.
-  # One message is bounded by :grpc max_message_length (2 MiB, config.exs), and
+  # One message is bounded by :grpc max_message_length (1.25 MiB, config.exs), and
   # volume by the per-sender message and signal buckets
   # (Healer.ProbeLink.Session).
   @probe_link_body_bytes 1 <<< 62

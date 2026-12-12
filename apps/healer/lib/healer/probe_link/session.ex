@@ -17,7 +17,9 @@ defmodule Healer.ProbeLink.Session do
       or reconnected stream doesn't get a fresh burst. Signals past that are
       rejected in the `BatchAck` and never stored.
     * A sender has at most `max_sessions_per_sender` sessions open, for all
-      its patients together (default 1000); a Hello past that is refused.
+      its patients together (default 1000); a Hello past that is refused. A
+      single-patient certificate (`patient:` sender), whose replicas each
+      need one, has at most `max_sessions_per_patient` (default 128).
     * A Hello is bounded before anything in it is parsed or kept: at most
       #{64} remedies of at most #{16_384} bytes each, at most #{64} queries
       and #{64} vitals, names (patient, probe kind and version, queries) of
@@ -356,11 +358,12 @@ defmodule Healer.ProbeLink.Session do
       })
 
     {count, held} = held(principal)
+    max_sessions = max_sessions(principal)
 
     cond do
-      count > max_sessions() ->
+      count > max_sessions ->
         unregister(h.patient, id)
-        {:refuse, "too_many_sessions", "this probe already has #{max_sessions()} sessions open"}
+        {:refuse, "too_many_sessions", "this probe already has #{max_sessions} sessions open"}
 
       held > max_hello_bytes() ->
         unregister(h.patient, id)
@@ -387,7 +390,12 @@ defmodule Healer.ProbeLink.Session do
     |> Enum.reduce({0, 0}, fn bytes, {n, sum} -> {n + 1, sum + bytes} end)
   end
 
-  defp max_sessions,
+  # A single-patient certificate needs one session per replica; only a
+  # multi-patient probe needs one per patient.
+  defp max_sessions("patient:" <> _),
+    do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_patient, 128)
+
+  defp max_sessions(_principal),
     do: Keyword.get(Application.fetch_env!(:healer, :probe_link), :max_sessions_per_sender, 1000)
 
   defp max_hello_bytes,

@@ -18,6 +18,12 @@ defmodule Healer.ProbeLink.Codec do
   again. So one sender's decoded messages hold at most about 128 MiB of
   heap at a time, whatever it sends and on however many streams.
 
+  A message still arriving is not charged here: its bytes are bounded by
+  grpc's `max_message_length` (1.25 MiB), by the streams a sender may hold
+  (`max_pending_per_peer`, and `max_sessions_per_patient` or
+  `max_sessions_per_sender`), and in time by `message_timeout_ms`
+  (`Healer.ProbeLink.Server`).
+
   Once the stream's Hello is accepted (`pace/1`), each message also takes
   its token from the sender's message bucket (`messages_per_second`,
   `Healer.ProbeLink.Session`) before it is decoded: a message past the rate
