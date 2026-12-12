@@ -187,13 +187,14 @@ defmodule Healer.Healing.Runbooks do
         rb[:namespace] == nil
 
       ns ->
-        rb[:namespace] in [nil, ns] and
-          Enum.all?(rb.steps, fn st ->
-            case params(st)["namespace"] do
-              fixed when is_binary(fixed) -> String.contains?(fixed, "{{") or fixed == ns
-              _ -> true
-            end
-          end)
+        rb[:namespace] in [nil, ns] and Enum.all?(rb.steps, &same_namespace?(&1, ns))
+    end
+  end
+
+  defp same_namespace?(step, ns) do
+    case params(step)["namespace"] do
+      fixed when is_binary(fixed) -> String.contains?(fixed, "{{") or fixed == ns
+      _ -> true
     end
   end
 

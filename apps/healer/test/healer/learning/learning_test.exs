@@ -12,6 +12,7 @@ defmodule Healer.Learning.LearningTest do
   alias Healer.Healing
   alias Healer.Healing.{IntentEntry, IntentLog, Policy, Runbooks}
   alias Healer.Incidents.Incident
+  alias Healer.Ingest.Throttle
   alias Healer.Learning
 
   alias Healer.Learning.{
@@ -553,8 +554,8 @@ defmodule Healer.Learning.LearningTest do
 
     test "reports of untreated incidents have a budget; treated ones don't", %{patient: p} do
       learning(untreated_reports_per_hour: 2)
-      Healer.Ingest.Throttle.reset()
-      on_exit(&Healer.Ingest.Throttle.reset/0)
+      Throttle.reset()
+      on_exit(&Throttle.reset/0)
 
       for i <- 1..2, do: assert({:ok, _} = Scribe.write(incident(p, %{source: "u#{i}"}).id))
       over = incident(p, %{source: "u3"})

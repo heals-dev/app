@@ -40,8 +40,8 @@ defmodule Healer.Learning.Scribe do
   import Ecto.Query
 
   alias Healer.Healing.{IntentEntry, Treatment}
-  alias Healer.Ingest.Throttle
   alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Ingest.Throttle
   alias Healer.Learning.{Report, Similar}
   alias Healer.LogText
   alias Healer.Repo
