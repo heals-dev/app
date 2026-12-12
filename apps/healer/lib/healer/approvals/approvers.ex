@@ -89,6 +89,48 @@ defmodule Healer.Approvals.Approvers do
     end
   end
 
+  @doc """
+  The approver as it stands now, for an answer or a change that was
+  authenticated earlier (the request body may have arrived much later):
+  nil once the approver is disabled, once the credential the request signed
+  in with (`auth`'s `credential:`, for a personal token or a linked OIDC
+  subject) is revoked, or, for sign-in with no credential row of its own
+  (OIDC by email, a webhook relay), once the approver is revoked. Its roles
+  are read again; `extra_roles` (an OIDC token's group roles, which hold for
+  that request only) are added to them.
+  """
+  @spec current(String.t(), map() | nil, [map()]) :: Approver.t() | nil
+  def current(id, auth, extra_roles \\ [])
+
+  def current(id, %{method: "shell"}, extra), do: id |> get() |> with_roles(extra)
+
+  def current(id, %{method: method, credential: cred} = auth, extra)
+      when method in ["token", "oidc"] and is_binary(cred) do
+    if method == "oidc" and auth[:via] == "email",
+      do: id |> unrevoked() |> with_roles(extra),
+      else: id |> with_credential(cred, method) |> with_roles(extra)
+  end
+
+  def current(id, _auth, extra), do: id |> unrevoked() |> with_roles(extra)
+
+  defp with_credential(id, cred, method) when is_binary(id) do
+    Repo.one(
+      from c in Credential,
+        join: a in Approver,
+        on: a.id == c.approver_id,
+        where:
+          c.id == ^cred and c.approver_id == ^id and c.method == ^method and
+            is_nil(c.revoked_at) and is_nil(a.disabled_at),
+        select: a
+    )
+  end
+
+  defp with_credential(_id, _cred, _method), do: nil
+
+  defp with_roles(nil, _extra), do: nil
+  defp with_roles(a, []), do: a
+  defp with_roles(a, extra), do: %{a | roles: Enum.uniq(a.roles ++ extra)}
+
   @doc "Every approver, enabled or not, by id."
   @spec list() :: [Approver.t()]
   def list, do: Repo.all(from a in Approver, order_by: a.id)

@@ -313,6 +313,99 @@ defmodule Healer.Approvals.RouterTest do
     assert :ok = Healing.approve(t.id, by: "bob")
   end
 
+  # A test adapter whose body arrives only after `meanwhile` has run: the
+  # stand-in for a client that sends its body slowly while the approver is
+  # revoked or changed.
+  defmodule LateBody do
+    @moduledoc false
+    @behaviour Plug.Conn.Adapter
+    alias Plug.Adapters.Test.Conn, as: T
+
+    def read_req_body(payload, opts) do
+      case Process.delete(:late_body) do
+        nil -> :ok
+        fun -> fun.()
+      end
+
+      T.read_req_body(payload, opts)
+    end
+
+    defdelegate send_resp(p, s, h, b), to: T
+    defdelegate send_file(p, s, h, f, o, l), to: T
+    defdelegate send_chunked(p, s, h), to: T
+    defdelegate chunk(p, b), to: T
+    defdelegate inform(p, s, h), to: T
+    defdelegate upgrade(p, u, o), to: T
+    defdelegate push(p, path, h), to: T
+    defdelegate get_peer_data(p), to: T
+    defdelegate get_http_protocol(p), to: T
+    defdelegate get_sock_data(p), to: T
+    defdelegate get_ssl_data(p), to: T
+  end
+
+  defp late_call(path, token, body, meanwhile) do
+    conn =
+      conn(:post, path, Jason.encode!(body))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("authorization", "Bearer " <> token)
+
+    Process.put(:late_body, meanwhile)
+    Router.call(%{conn | adapter: {LateBody, elem(conn.adapter, 1)}}, @opts)
+  end
+
+  describe "an approver changed while the body is on its way" do
+    test "a revoked or disabled approver's approval doesn't count", %{patient: p} do
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+      path = "/v1/approvals/#{r.id}/approve"
+
+      for change <- [
+            fn -> Approvers.revoke("alice", by: "test") end,
+            fn -> Approvers.disable("alice", by: "test") end,
+            fn -> approver!("alice", ["*=deny"]) end
+          ] do
+        tok = token("alice")
+
+        assert %{status: 403, resp_body: b} =
+                 late_call(path, tok, %{steps_hash: r.steps_hash}, change)
+
+        assert b =~ "forbidden"
+        assert Repo.get!(Treatment, t.id).state == "awaiting_approval"
+      end
+
+      # Unchanged, the same late body counts.
+      approver!("alice")
+      {:ok, tok} = Approvers.issue_token("alice", by: "test")
+
+      assert %{status: 200} =
+               late_call(path, tok, %{steps_hash: r.steps_hash}, fn -> :ok end)
+    end
+
+    test "a token revoked by a new one no longer approves", %{patient: p} do
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+      tok = token("alice")
+
+      assert %{status: 403} =
+               late_call("/v1/approvals/#{r.id}/approve", tok, %{steps_hash: r.steps_hash}, fn ->
+                 Approvers.issue_token("alice", by: "test")
+               end)
+
+      assert Repo.get!(Treatment, t.id).state == "awaiting_approval"
+    end
+
+    test "the kill switch is not changed by a revoked approver" do
+      boss = token("boss", ["*=kill_switch"])
+
+      assert %{status: 403} =
+               late_call("/v1/kill-switch", boss, %{on: true}, fn ->
+                 Approvers.revoke("boss", by: "test")
+               end)
+
+      refute Application.fetch_env!(:healer, :healing)[:kill_switch]
+    end
+  end
+
   describe "transport" do
     test "plaintext only on loopback; TLS anywhere" do
       assert {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1)

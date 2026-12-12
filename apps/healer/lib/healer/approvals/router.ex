@@ -84,8 +84,12 @@ defmodule Healer.Approvals.Router do
   end
 
   post "/v1/kill-switch" do
-    authed(conn, fn conn, a, _auth ->
+    authed(conn, fn conn, a, auth ->
       with {:ok, %{"on" => on?}, conn} when is_boolean(on?) <- body(conn),
+           # Read again once the body is in: it can arrive long after the
+           # token was checked, and the approver may be revoked meanwhile.
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
            true <- Approvers.kill_switch?(a) || {:error, :forbidden},
            :ok <- Healing.kill_switch(on?, by: a.id, channel: "api") do
         json(conn, 200, %{kill_switch: on?})

@@ -532,7 +532,7 @@ defmodule Healer.ApprovalsTest do
              Healing.decide(%{
                request_id: Approvals.for_treatment(t.id).id,
                decision: :approve,
-               approver: :nobody
+               approver: "nobody"
              })
 
     assert Process.whereis(Healing) == pid

@@ -35,6 +35,7 @@ defmodule Healer.Approvals.Channel do
 
   @typedoc "A verified answer: who said what about which request."
   @type answer :: %{
+          optional(:extra_roles) => [map()],
           request_id: Ecto.UUID.t(),
           decision: :approve | :deny,
           approver: Approver.t(),
@@ -142,8 +143,14 @@ defmodule Healer.Approvals.Channel.API do
          reason: input[:reason],
          channel: "api",
          relayed: false,
-         auth: auth_entry(auth)
+         auth: auth_entry(auth),
+         extra_roles: extra_roles(auth)
        }}
+
+  # An OIDC token's group roles: they hold for this request, and the
+  # decision re-reads the approver's own (`Approvers.current/3`).
+  defp extra_roles(%{group_roles: roles}) when is_list(roles), do: roles
+  defp extra_roles(_auth), do: []
 
   # What the intent log records about how the approver signed in: the
   # method, and the token's credential id or the OIDC issuer and subject.

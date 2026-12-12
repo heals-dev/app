@@ -119,13 +119,16 @@ defmodule Healer.Approvals.OIDC do
          :ok <- if(JWT.verify(d, jwk), do: :ok, else: {:error, :bad_signature}),
          :ok <- validate(d.claims, p, kind, System.os_time(:second)),
          {:ok, a, cred, via} <- map(d.claims, p) do
-      {:ok, with_group_roles(a, d.claims, p),
+      extra = group_roles(d.claims, p)
+
+      {:ok, %{a | roles: Enum.uniq(a.roles ++ extra)},
        %{
          credential: cred,
          method: "oidc",
          issuer: p.issuer,
          subject: d.claims["sub"],
-         via: via
+         via: via,
+         group_roles: extra
        }}
     end
   end
@@ -270,17 +273,18 @@ defmodule Healer.Approvals.OIDC do
 
   defp ascii?(text), do: for(<<c <- text>>, reduce: true, do: (ok -> ok and c < 128))
 
-  defp with_group_roles(a, _claims, %{group_roles: []}), do: a
+  # The roles the token's groups add, for this request only (`auth`'s
+  # `group_roles:`, so a later re-check keeps them).
+  defp group_roles(_claims, %{group_roles: []}), do: []
 
-  defp with_group_roles(a, claims, p) do
+  defp group_roles(claims, p) do
     groups =
       case claims[p.groups_claim] do
         list when is_list(list) and length(list) <= @max_groups -> Enum.filter(list, &is_binary/1)
         _ -> []
       end
 
-    extra = for {group, roles} <- p.group_roles, group in groups, role <- roles, do: role
-    %{a | roles: Enum.uniq(a.roles ++ extra)}
+    for({group, roles} <- p.group_roles, group in groups, role <- roles, do: role) |> Enum.uniq()
   end
 
   # --- Configuration --------------------------------------------------------

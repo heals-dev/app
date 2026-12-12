@@ -364,13 +364,19 @@ defmodule Healer.Approvals do
   end
 
   # The person and their answer.
+  #
+  # The approver is read again here, not taken from the answer: the answer
+  # was authenticated before its body arrived, which a client can delay, so
+  # an approver disabled, revoked or stripped of the role meanwhile (or whose
+  # token was revoked) must not count.
   defp may_answer(r, answer) do
-    a = answer.approver
+    a = Approvers.current(answer.approver.id, answer[:auth], answer[:extra_roles] || [])
     approve? = answer.decision == :approve
 
     with :ok <-
            rule(
-             in_scope?(answer, r.patient) and Approvers.may?(a, answer.decision, r.patient),
+             a != nil and in_scope?(answer, r.patient) and
+               Approvers.may?(a, answer.decision, r.patient),
              :forbidden
            ),
          :ok <- rule(answer.steps_hash in [nil, r.steps_hash], :stale_steps),

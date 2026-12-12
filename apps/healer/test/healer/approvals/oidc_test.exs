@@ -504,6 +504,24 @@ defmodule Healer.Approvals.OIDCTest do
       assert Approvers.may?(a, :approve, "checkout")
     end
 
+    test "group roles still count when the decision re-reads the approver", %{patient: p} do
+      idp = FakeIdP.start!()
+      configure(idp, group_roles: [{"oncall", ["#{p}=approve"]}])
+      :ok = linked(idp, "alice", "u", ["*=deny"])
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Risky)
+      plain = FakeIdP.id_token(idp, "u")
+      oncall = FakeIdP.id_token(idp, "u", %{"groups" => ["oncall"]})
+
+      assert %{status: 403} =
+               call(:post, "/v1/approvals/#{r.id}/approve", plain, %{steps_hash: r.steps_hash})
+
+      assert %{status: 200} =
+               call(:post, "/v1/approvals/#{r.id}/approve", oncall, %{steps_hash: r.steps_hash})
+
+      assert Repo.get!(Healer.Healing.Treatment, t.id).state != "awaiting_approval"
+    end
+
     test "access tokens only when configured, with typ at+jwt and the audience" do
       idp = FakeIdP.start!()
       configure(idp)
