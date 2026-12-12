@@ -212,24 +212,82 @@ defmodule Healer.Approvals.Router do
   # instead, proven before any credential's bucket is charged:
   #
   #   * an OIDC token: its own identity, once its signature holds under a
-  #     key already held and its claims hold (`OIDC.proven_subject/1`: no
+  #     key already held and its claims hold (`OIDC.proven_subject/2`: no
   #     fetch, no database). A forged or unsigned token naming someone
   #     proves nothing and spends nothing of theirs: it is refused here.
+  #     The signature checks are bounded (`oidc_key/2`).
   #   * a personal token: its credential id, 96 random bits no one can
   #     guess, once it is known to name an active credential: read from
   #     the set of active token ids held in memory
   #     (`Healer.Approvals.ActiveTokens`), with no bucket that made-up ids
   #     could drain before a real credential's turn and no database lookup
   #     per request (a miss reloads the set at most once a second in all).
-  defp fallback_key(bearer, _addr) do
-    with :not_token <- Approvers.token_id(bearer),
-         {:ok, subject} <- OIDC.proven_subject(bearer) do
-      {:ok, {:oidc, subject}}
-    else
+  defp fallback_key(bearer, addr) do
+    case Approvers.token_id(bearer) do
+      :not_token -> oidc_key(bearer, addr)
       {:ok, cred} -> if ActiveTokens.active?(cred), do: {:ok, cred}, else: :error
-      :error -> :error
     end
   end
+
+  # An OIDC token past its address's limit costs a signature check, so
+  # those that fail are charged, and none is checked while its buckets are
+  # empty: a token this API already proved (its hash kept on sign-in) is
+  # not checked again (its claims are); one claiming an approver's identity
+  # that signed in since the start is charged to that identity's bucket;
+  # any other to its address's and to one bucket for all addresses
+  # (`failed_proofs_*`). So forged tokens can't make the healer verify
+  # signatures without bound, and those naming nobody who signed in can't
+  # use up what approvers need.
+  defp oidc_key(bearer, addr) do
+    proved = {:approvals_proved, :crypto.hash(:sha256, bearer)}
+
+    if Throttle.known?(proved, :approvals),
+      do: oidc_proven(OIDC.proven_subject(bearer, signed: true)),
+      else: oidc_check(bearer, proof_buckets(OIDC.claimed_subject(bearer), addr))
+  end
+
+  defp oidc_check(bearer, buckets) do
+    with true <- Enum.all?(buckets, fn {key, class, r, b} -> Throttle.room?(key, r, b, class) end),
+         {:ok, _key} = ok <- oidc_proven(OIDC.proven_subject(bearer)) do
+      ok
+    else
+      false ->
+        :error
+
+      :error ->
+        Enum.each(buckets, fn {key, class, r, b} -> Throttle.take(key, 1, r, b, class) end)
+        :error
+    end
+  end
+
+  defp oidc_proven({:ok, subject}), do: {:ok, {:oidc, subject}}
+  defp oidc_proven(:error), do: :error
+
+  defp proof_buckets(claimed, addr) do
+    {r, b} = {rate(:failed_proofs_per_second), rate(:failed_proofs_burst)}
+
+    with {:ok, identity} <- claimed,
+         true <- Throttle.known?({:approvals_signed_in, identity}, :approvals) do
+      [{{:approvals_proofs, identity}, :approvals, r, b}]
+    else
+      _ ->
+        [
+          {{:approvals_proofs, addr}, :open, r, b},
+          {:approvals_proofs, :approvals, rate(:failed_proofs_total_per_second),
+           rate(:failed_proofs_total_burst)}
+        ]
+    end
+  end
+
+  # An approver signed in with an OIDC token: the token's hash and its
+  # identity are kept (in the approvals API's own bucket table, which only
+  # proven approvers and webhooks fill) for `oidc_key/2`.
+  defp signed_in(bearer, %{method: "oidc", issuer: issuer, subject: subject}) do
+    Throttle.take({:approvals_proved, :crypto.hash(:sha256, bearer)}, 0, 1, 1, :approvals)
+    Throttle.take({:approvals_signed_in, issuer <> "|" <> subject}, 0, 1, 1, :approvals)
+  end
+
+  defp signed_in(_bearer, _auth), do: :ok
 
   defp callback_for_webhook?(%{method: "POST", path_info: ["v1", "webhooks", id, "callback"]}),
     do: Webhook.answering(id) != nil
@@ -312,6 +370,8 @@ defmodule Healer.Approvals.Router do
   defp authed(conn, peer, bearer, fun) do
     case Approvers.authenticate(bearer) do
       {:ok, a, auth} ->
+        signed_in(bearer, auth)
+
         if take_token(auth.credential) == 1,
           do: fun.(conn, a, auth),
           else: too_many(conn)
@@ -370,7 +430,11 @@ defmodule Healer.Approvals.Router do
     per_address_per_second: 10,
     per_address_burst: 30,
     per_token_per_second: 5,
-    per_token_burst: 20
+    per_token_burst: 20,
+    failed_proofs_per_second: 2,
+    failed_proofs_burst: 10,
+    failed_proofs_total_per_second: 20,
+    failed_proofs_total_burst: 50
   ]
 
   defp rate(key) do

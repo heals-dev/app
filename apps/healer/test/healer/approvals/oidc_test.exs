@@ -998,6 +998,58 @@ defmodule Healer.Approvals.OIDCTest do
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
     end
 
+    test "past the address's limit, failed signature checks are bounded; approvers who signed in keep theirs" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      :ok = linked(idp, "alice", "u")
+      :ok = linked(idp, "bob", "b")
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [
+          per_address_per_second: 0.001,
+          per_address_burst: 2,
+          failed_proofs_per_second: 0.001,
+          failed_proofs_burst: 3
+        ]
+      )
+
+      # Alice signs in within the address's bucket; then it is drained.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+      assert %{status: 404} = call(:get, "/nope", nil)
+
+      forged = fn sub ->
+        FakeIdP.jws(
+          %{"alg" => "RS256", "kid" => "k1", "typ" => "JWT"},
+          %{
+            "iss" => idp.issuer,
+            "sub" => sub,
+            "aud" => idp.client_id,
+            "iat" => System.os_time(:second),
+            "exp" => System.os_time(:second) + 600
+          },
+          fn _ -> String.duplicate("s", 256) end
+        )
+      end
+
+      # Forged tokens naming nobody who signed in: their failed checks use
+      # up the address's room for checks...
+      for _ <- 1..20, do: assert(%{status: 429} = call(:get, "/v1/whoami", forged.("x")))
+
+      # ...so no more is checked: bob, who never signed in since the start,
+      # holds a valid token and is refused too...
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "b"))
+
+      # ...but alice's token, and a fresh one of hers, still get through.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+
+      assert %{status: 200} =
+               call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u", %{"nonce" => "fresh"}))
+
+      # Forged tokens naming her are charged to her identity's own bucket.
+      for _ <- 1..5, do: call(:get, "/v1/whoami", forged.("u"))
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u", %{"n" => 2}))
+    end
+
     test "past the address's limit, only keys already held prove a token" do
       idp = FakeIdP.start!()
       configure(idp, [], jwks_min_refresh_ms: 60_000)

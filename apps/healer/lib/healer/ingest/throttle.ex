@@ -92,6 +92,22 @@ defmodule Healer.Ingest.Throttle do
     do: GenServer.call(__MODULE__, {:take, table(class), key(key), n, rate, burst})
 
   @doc """
+  Whether `take/5` would get at least one from the bucket `key` of `class`
+  now, read without a call and without taking anything.
+  """
+  @spec room?(term(), number(), pos_integer(), class()) :: boolean()
+  def room?(key, rate, burst, class \\ :principal) when class in @classes do
+    key = key(key)
+
+    case :ets.lookup(table(class), key) do
+      [{^key, level, at, _rate, _burst}] -> min(burst, level + (now() - at) * rate / 1000) >= 1
+      [] -> true
+    end
+  rescue
+    ArgumentError -> true
+  end
+
+  @doc """
   Whether the bucket `key` of `class` is held now (`take/5` made it and it
   was not evicted since), read without a call.
   """
