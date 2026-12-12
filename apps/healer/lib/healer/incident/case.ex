@@ -5,20 +5,32 @@ defmodule Healer.Incident.Case do
 
   On start it resumes the open incident from the database, or creates it, so
   a crash or a healer restart loses nothing. It closes itself after
-  `quiet_after_ms` without new signals.
+  `quiet_after_ms` without new signals: the timer is armed when the process
+  starts, whether it opened the incident or resumed it, so one whose first
+  signal could not be stored still closes. A close the database refuses is
+  tried again after another quiet period, three attempts in all; then the
+  process ends and leaves the incident open in the database, for the next
+  signal (or the startup sweep) to resume or close.
+
+  The process is `:temporary`: one that crashes is not restarted, so a
+  database outage can't turn into a restart loop that ends the shared
+  `Healer.IncidentSupervisor` (and every other incident with it). Its
+  incident stays open in the database and the next signal for it resumes it.
 
   Emits telemetry: `[:healer, :incident, :opened | :updated | :closed]`
   with `%{signal_count: n}` and `%{incident: incident}`.
 
   Phase 1 only sees; diagnosis and treatment arrive in Phase 2.
   """
-  use GenServer, restart: :transient
+  use GenServer, restart: :temporary
 
   import Ecto.Query
 
   alias HealCore.Signal
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Repo
+
+  require Logger
 
   @doc false
   # Registered under its key, with the principal that opened it as the value
@@ -46,14 +58,22 @@ defmodule Healer.Incident.Case do
   def init({{patient, fingerprint}, first_signal}) do
     quiet = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
 
-    case resume_or_open(patient, fingerprint, first_signal) do
+    case safe_resume_or_open(patient, fingerprint, first_signal) do
       {:ok, incident, opened?} ->
         if opened?, do: emit(:opened, incident)
-        {:ok, %{incident: incident, quiet_after: quiet, timer: nil}}
+        {:ok, rearm(%{incident: incident, quiet_after: quiet, timer: nil, close_failures: 0})}
 
       {:error, reason} ->
         {:stop, reason}
     end
+  end
+
+  # A database error while starting is a failed start (Healer.Triage gets
+  # the error), not a crash.
+  defp safe_resume_or_open(patient, fingerprint, first_signal) do
+    resume_or_open(patient, fingerprint, first_signal)
+  rescue
+    e -> {:error, {:store_failed, e.__struct__}}
   end
 
   @impl true
@@ -87,31 +107,60 @@ defmodule Healer.Incident.Case do
       incident.subject != (signal.subject && to_string(signal.subject))
   end
 
+  @close_attempts 3
+
   @impl true
   def handle_info({:quiet, ref}, %{timer: ref} = state) do
-    {:ok, closed} =
-      state.incident
-      |> Ecto.Changeset.change(status: "closed", closed_at: DateTime.utc_now())
-      |> Repo.update()
+    case close(state.incident) do
+      {:ok, closed} ->
+        emit(:closed, closed)
+        {:stop, :normal, %{state | incident: closed}}
 
-    emit(:closed, closed)
-    {:stop, :normal, %{state | incident: closed}}
+      {:error, reason} ->
+        failures = state.close_failures + 1
+
+        if failures >= @close_attempts do
+          Logger.warning(
+            "triage: incident #{state.incident.id} could not be closed (#{inspect(reason)}); " <>
+              "it stays open until its next signal or the startup sweep"
+          )
+
+          {:stop, {:shutdown, :close_failed}, state}
+        else
+          {:noreply, rearm(%{state | close_failures: failures}, false)}
+        end
+    end
   end
 
   # A timer that was replaced by a newer one.
   def handle_info({:quiet, _stale}, state), do: {:noreply, state}
 
-  defp rearm(state) do
+  defp close(incident) do
+    incident
+    |> Ecto.Changeset.change(status: "closed", closed_at: DateTime.utc_now())
+    |> Repo.update()
+    |> case do
+      {:ok, closed} -> {:ok, closed}
+      {:error, _changeset} -> {:error, :rejected}
+    end
+  rescue
+    e -> {:error, e.__struct__}
+  end
+
+  # A new quiet period; a new signal (reset?) also starts the close
+  # attempts again.
+  defp rearm(state, reset? \\ true) do
     if state.timer, do: Process.cancel_timer(state.timer)
     ref = make_ref()
     Process.send_after(self(), {:quiet, ref}, state.quiet_after)
-    %{state | timer: ref}
+    %{state | timer: ref, close_failures: if(reset?, do: 0, else: state.close_failures)}
   end
 
   defp resume_or_open(patient, fingerprint, s) do
     open =
-      from i in Incident,
+      from(i in Incident,
         where: i.patient == ^patient and i.fingerprint == ^fingerprint and i.status == "open"
+      )
 
     case Repo.one(open) do
       %Incident{} = incident ->

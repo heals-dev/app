@@ -99,6 +99,41 @@ defmodule Healer.Learning.Similar do
     |> with_outcomes()
   end
 
+  @doc """
+  The most recent past incident of the same patient with a treatment: the
+  same fingerprint first, else the same kind and source. Only incidents with
+  a treatment are queried, so untreated ones, however many and however
+  recent, can't hide it. Nil when there is none.
+  """
+  @spec latest_treated(Incident.t()) :: result() | nil
+  def latest_treated(%Incident{} = i) do
+    since = since()
+
+    exact =
+      from(p in Incident,
+        as: :p,
+        where:
+          p.patient == ^i.patient and p.fingerprint == ^i.fingerprint and p.id != ^i.id and
+            p.first_seen_at > ^since
+      )
+
+    trigger =
+      from(p in Incident,
+        as: :p,
+        where:
+          p.patient == ^i.patient and p.kind == ^i.kind and p.source == ^i.source and
+            p.fingerprint != ^i.fingerprint and p.first_seen_at > ^since
+      )
+
+    Enum.find_value([{exact, :fingerprint, 1.0}, {trigger, :trigger, 0.8}], fn {q, match, score} ->
+      q
+      |> where([p], exists(from(t in Treatment, where: t.incident_id == parent_as(:p).id)))
+      |> tier(1, match, score)
+      |> with_outcomes()
+      |> List.first()
+    end)
+  end
+
   defp tier(query, limit, match, score) do
     query
     |> order_by([p], desc: p.first_seen_at)

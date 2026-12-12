@@ -314,6 +314,58 @@ defmodule Healer.TriageTest do
       assert {:ok, _} = Triage.ingest(signal(p))
     end
 
+    test "a time, kind or severity the database can't store is rejected before the open lock",
+         %{patient: p} do
+      # Another sender holds the open lock: a rejected signal never waits on it.
+      test = self()
+
+      holder =
+        spawn(fn ->
+          :global.set_lock({{Triage, :open}, self()}, [node()])
+          send(test, :locked)
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive :locked
+      on_exit(fn -> Process.exit(holder, :kill) end)
+
+      ancient = DateTime.new!(Date.new!(-9999, 1, 1), ~T[00:00:00], "Etc/UTC")
+
+      for {bad, field} <- [
+            {%{signal(p) | at: ancient}, :at},
+            {%{signal(p) | at: ~U[1969-12-31 23:59:59Z]}, :at},
+            {%{signal(p) | at: ~N[2026-12-10 12:00:00]}, :at},
+            {%{signal(p) | at: nil}, :at},
+            {%{signal(p) | kind: :made_up}, :kind},
+            {%{signal(p) | severity: "error"}, :severity}
+          ] do
+        task = Task.async(fn -> Triage.ingest(bad, "ingest:old-clock") end)
+        assert {:error, {:invalid_signal, ^field}} = Task.await(task, 2_000)
+      end
+
+      Process.exit(holder, :kill)
+      assert {:ok, _} = Triage.ingest(signal(p, %{at: ~U[1970-01-01 00:00:00Z]}))
+    end
+
+    test "a time in another zone is stored as the same instant in UTC", %{patient: p} do
+      berlin = %DateTime{
+        year: 2026,
+        month: 12,
+        day: 10,
+        hour: 13,
+        minute: 0,
+        second: 0,
+        microsecond: {0, 0},
+        time_zone: "Europe/Berlin",
+        zone_abbr: "CET",
+        utc_offset: 3600,
+        std_offset: 0
+      }
+
+      assert {:ok, id} = Triage.ingest(signal(p, %{at: berlin}))
+      assert Incidents.get(id).first_seen_at == ~U[2026-12-10 12:00:00.000000Z]
+    end
+
     test "NUL bytes, invalid UTF-8 and overlong strings are made storable", %{patient: p} do
       bad = %{
         signal(p)
@@ -552,10 +604,11 @@ defmodule Healer.TriageTest do
         :triage,
         triage
         |> Keyword.put(:max_open_per_principal, 3)
-        |> Keyword.put(:max_open_total, open_now + 6)
+        |> Keyword.put(:max_open_total, open_now + 7)
       )
 
-      # The flooding sender names 20 patients; it opens 3, then its own overflow.
+      # The flooding sender names 20 patients; it opens 3, a fourth patient's
+      # fair share (3 / 3 holders = 1), then its own overflow.
       for i <- 1..20,
           do: {:ok, _} = Triage.ingest(signal("#{p}-flood-#{i}", %{}), "ingest:token-1")
 
@@ -564,8 +617,8 @@ defmodule Healer.TriageTest do
           {{:_, :_, :"$1"}, [{:==, :"$1", "ingest:token-1"}], [true]}
         ])
 
-      assert flood == 4
-      assert Registry.count(Healer.IncidentRegistry) == open_now + 4
+      assert flood == 5
+      assert Registry.count(Healer.IncidentRegistry) == open_now + 5
 
       # Another sender still opens its own incident, below the global cap.
       {:ok, id} = Triage.ingest(signal("#{p}-other", %{}), "ingest:token-2")
@@ -576,13 +629,41 @@ defmodule Healer.TriageTest do
       assert Incidents.get(probe_id).source == "probe-src"
     end
 
+    test "a sender's cap is shared between its patients: the largest holder overflows first", %{
+      patient: p,
+      triage: triage
+    } do
+      Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 4))
+      sender = "ingest:shared-collector"
+
+      # One patient behind the sender fills the sender's cap, then overflows.
+      for i <- 1..6, do: {:ok, _} = Triage.ingest(signal("#{p}-a", %{source: "a-#{i}"}), sender)
+
+      # Another patient behind the same sender still opens incidents of its
+      # own, up to its fair share (4 / 2 holders = 2).
+      for i <- 1..2 do
+        {:ok, id} = Triage.ingest(signal("#{p}-b", %{source: "b-#{i}"}), sender)
+        assert %{patient: patient, source: source} = Incidents.get(id)
+        assert {patient, source} == {"#{p}-b", "b-#{i}"}
+      end
+
+      {:ok, id} = Triage.ingest(signal("#{p}-b", %{source: "b-3"}), sender)
+      assert %{patient: "heals.overflow", source: "heals.overflow"} = Incidents.get(id)
+
+      # The largest holder stays in its overflow.
+      {:ok, id} = Triage.ingest(signal("#{p}-a", %{source: "a-7"}), sender)
+      assert Incidents.get(id).source == "heals.overflow"
+    end
+
     test "a capped sender reaches its open overflow without the open lock", %{
       patient: p,
       triage: triage
     } do
       Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 1))
       {:ok, _} = Triage.ingest(signal("#{p}-a", %{}), "ingest:capped")
-      {:ok, overflow} = Triage.ingest(signal("#{p}-b", %{}), "ingest:capped")
+      # b's fair share; then the principal is at twice its cap.
+      {:ok, _} = Triage.ingest(signal("#{p}-b", %{}), "ingest:capped")
+      {:ok, overflow} = Triage.ingest(signal("#{p}-c", %{}), "ingest:capped")
 
       # Another sender holds the lock (opening an incident, say).
       test = self()
@@ -597,7 +678,7 @@ defmodule Healer.TriageTest do
       assert_receive :locked
       on_exit(fn -> Process.exit(holder, :kill) end)
 
-      task = Task.async(fn -> Triage.ingest(signal("#{p}-c", %{}), "ingest:capped") end)
+      task = Task.async(fn -> Triage.ingest(signal("#{p}-d", %{}), "ingest:capped") end)
       assert {:ok, ^overflow} = Task.await(task, 2_000)
     end
 
@@ -632,10 +713,11 @@ defmodule Healer.TriageTest do
 
       assert %{"accepted" => 3} = Jason.decode!(conn.resp_body)
 
-      # One incident of its own, then its overflow: two under this principal.
+      # One incident of its own, a second patient's fair share (1 / 1
+      # holder), then its overflow: three under this principal.
       assert Registry.count_select(Healer.IncidentRegistry, [
                {{:_, :_, :"$1"}, [{:==, :"$1", "ingest:token-1"}], [true]}
-             ]) == 2
+             ]) == 3
     end
 
     test "made-up patient names can't open unbounded incidents: a global cap", %{

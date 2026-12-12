@@ -127,8 +127,7 @@ defmodule Healer.Learning do
   @spec advice(Incident.t()) :: String.t() | nil
   def advice(%Incident{} = i) do
     i
-    |> Similar.find(3)
-    |> Enum.find(&(&1.match in [:fingerprint, :trigger] and &1.outcome != "untreated"))
+    |> Similar.latest_treated()
     |> case do
       nil ->
         nil

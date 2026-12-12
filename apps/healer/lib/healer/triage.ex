@@ -6,9 +6,12 @@ defmodule Healer.Triage do
 
   Every signal, from a probe or from HTTP ingest, comes through here, so this
   is where it is made safe to store (`normalize/1`): an id or patient that
-  doesn't fit its column or holds a NUL byte is rejected; source and subject
-  are cut to #{255} bytes; NUL bytes and invalid UTF-8 in any string become
-  U+FFFD; data strings are capped.
+  doesn't fit its column or holds a NUL byte is rejected, and so is a kind or
+  severity that isn't one of the protocol's, or a time (`at`) that isn't a
+  date-time on or after the Unix epoch (1970); the time is kept as UTC
+  microseconds. So an incident's opening insert never fails on what a
+  sender chose. Source and subject are cut to #{255} bytes; NUL bytes and
+  invalid UTF-8 in any string become U+FFFD; data strings are capped.
 
   A signal's data is bounded too, whoever sent it: at most `data_max_entries`
   entries in any one map or list (default 64), `data_max_elements` values in
@@ -48,6 +51,13 @@ defmodule Healer.Triage do
   may report for many patients can't fill the global cap and stop new
   incidents, and treatments, for everyone else: it takes ten principals at
   their cap to reach the global one, which stays as the last resort.
+
+  A principal's cap is shared fairly between its patients: at the cap, a
+  patient that holds fewer of its open incidents than the cap divided by the
+  number of its patients holding open incidents still opens one (up to twice
+  the cap in all, and within `max_open_total`), so the patients holding the
+  most overflow first and a few of them can't push the sender's other
+  patients into its overflow.
 
   Sources `contract/<rule>` are the healer's own breach signals: from any
   other principal such a signal is rejected (`:reserved_source`).
@@ -135,7 +145,8 @@ defmodule Healer.Triage do
     overflowed = %{signal | source: "heals.overflow", subject: nil}
 
     cond do
-      principal != Health.contract_sender() and principal_count(principal) >= per_principal ->
+      principal != Health.contract_sender() and
+          over_principal_cap?(patient, principal, per_principal) ->
         warn(principal, fn ->
           "triage: #{LogText.quoted(principal)} has #{per_principal} open incidents; signal goes to its overflow"
         end)
@@ -177,6 +188,37 @@ defmodule Healer.Triage do
     )
   end
 
+  # The fair-share rule: when a principal is at max_open_per_principal, a
+  # patient still opens a new incident while it holds fewer of that
+  # principal's open incidents than its fair share, the cap divided by the
+  # number of that principal's patients holding open incidents now. So the
+  # patients with the most incidents overflow first, and a few patients can't
+  # push every other patient behind the same sender into an overflow no
+  # runbook treats. What shares open past the cap is bounded by twice the cap
+  # (newcomers' shares would otherwise add up like a harmonic series), and
+  # by max_open_total and max_open_per_patient as always.
+  defp over_principal_cap?(patient, principal, per_principal) do
+    count = principal_count(principal)
+
+    cond do
+      count < per_principal ->
+        false
+
+      count >= 2 * per_principal ->
+        true
+
+      true ->
+        held =
+          Healer.IncidentRegistry
+          |> Registry.select([{{{:"$1", :_}, :_, :"$2"}, [{:==, :"$2", principal}], [:"$1"]}])
+          |> Enum.frequencies()
+          # The principal's own overflow incident is no patient's share.
+          |> Map.delete(@global_overflow_patient)
+
+        Map.get(held, patient, 0) >= div(per_principal, max(map_size(held), 1))
+    end
+  end
+
   defp principal_count(principal) do
     Registry.count_select(Healer.IncidentRegistry, [
       {{:_, :_, :"$1"}, [{:==, :"$1", principal}], [true]}
@@ -207,12 +249,23 @@ defmodule Healer.Triage do
   @doc "The signal made safe to store, or why it can't be."
   @spec normalize(Signal.t()) :: {:ok, Signal.t()} | {:error, {:invalid_signal, atom()}}
   def normalize(%Signal{} = s) do
+    at = time(s.at)
+
     cond do
       not key?(s.id) ->
         {:error, {:invalid_signal, :id}}
 
       not key?(to_string(s.patient)) ->
         {:error, {:invalid_signal, :patient}}
+
+      s.kind not in Signal.kinds() ->
+        {:error, {:invalid_signal, :kind}}
+
+      s.severity not in Signal.severities() ->
+        {:error, {:invalid_signal, :severity}}
+
+      at == nil ->
+        {:error, {:invalid_signal, :at}}
 
       true ->
         # Copied: the patient becomes an incident key, and every string here
@@ -222,12 +275,30 @@ defmodule Healer.Triage do
            s
            | id: s.id,
              patient: to_string(s.patient),
+             at: at,
              source: field(s.source),
              subject: s.subject && field(s.subject),
              data: data(s.data)
          })}
     end
   end
+
+  # The time as UTC microseconds, or nil when no clock could have meant it:
+  # not a DateTime, or before the Unix epoch. Checked here, before any lock,
+  # with the kind and severity: every column an incident's opening insert
+  # writes is storable once normalize/1 has passed, so an open under the
+  # shared open lock never fails on what the sender chose. (Later times are
+  # clamped to the arrival, Healer.Incident.Case.occurred_at/2.)
+  defp time(%DateTime{} = at) do
+    case DateTime.from_unix(DateTime.to_unix(at, :microsecond), :microsecond) do
+      {:ok, utc} when utc.year >= 1970 -> utc
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp time(_at), do: nil
 
   # Ids and patients are keys: changing them would merge or misroute, so a bad
   # one is refused, not repaired.
