@@ -78,13 +78,18 @@ defmodule HealProbe.VitalsTest do
     start([
       %{name: "us", event: [:vt, :us], measurement: :t, unit: :microsecond, bounds: [1]},
       %{name: "s", event: [:vt, :s], measurement: :t, unit: :second},
-      %{name: "raw", event: [:vt, :raw], measurement: :t, error: fn _, _ -> raise "boom" end}
+      %{name: "raw", event: [:vt, :raw], measurement: :t, error: &failing_error/2}
     ])
 
     :telemetry.execute([:vt, :us], %{t: 500}, %{})
     :telemetry.execute([:vt, :s], %{t: 2}, %{})
     :telemetry.execute([:vt, :raw], %{t: 7}, %{})
     :telemetry.execute([:vt, :raw], %{other: 1}, %{})
+
+    # An error function that raises, exits or throws: the event counts
+    # nothing (not a success), and the handler stays attached.
+    for how <- [:raise, :exit, :throw], do: :telemetry.execute([:vt, :raw], %{t: 9}, %{fail: how})
+
     :ok = Vitals.report()
 
     by = Map.new(readings(), &{&1.source, &1.data})
@@ -92,9 +97,15 @@ defmodule HealProbe.VitalsTest do
     assert by["s"]["value"] == 2000.0
     # The failing error function counted nothing, but the handler stayed.
     assert by["raw"]["count"] == 1
+    assert by["raw"]["value"] == 7.0
     refute Map.has_key?(by["raw"], "unit")
     assert Enum.any?(:telemetry.list_handlers([:vt, :raw]), &(&1.id == {Vitals, "raw"}))
   end
+
+  defp failing_error(_m, %{fail: :raise}), do: raise("boom")
+  defp failing_error(_m, %{fail: :exit}), do: exit(:timeout)
+  defp failing_error(_m, %{fail: :throw}), do: throw(:boom)
+  defp failing_error(_m, _md), do: false
 
   test "an oversized measurement is dropped; the interval's other readings go out" do
     start([%{name: "raw", event: [:vt, :raw], measurement: :t}])

@@ -56,7 +56,16 @@ defmodule HealProbe.Supervisor do
   end
 
   defp collector(opts) do
-    tuning = Keyword.take(opts, [:max_buffer, :max_buffer_bytes, :batch_size, :flush_ms])
+    tuning =
+      Keyword.take(opts, [
+        :max_buffer,
+        :max_buffer_bytes,
+        :batch_size,
+        :flush_ms,
+        :fingerprint_limit,
+        :fingerprint_window_ms
+      ])
+
     {HealProbe.Collector, Keyword.put(tuning, :sink, sink(opts))}
   end
 

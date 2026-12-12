@@ -215,6 +215,58 @@ defmodule HealProbe.QueriesTest do
     assert Enum.all?(tree["children"], &(String.length(&1["id"]) <= 201))
   end
 
+  test "supervision_tree cuts ids by bytes, not graphemes" do
+    # 300 graphemes, each a base letter and 50 combining marks: ~30 KB.
+    heavy = String.duplicate("e" <> String.duplicate("\u0301", 50), 300)
+    agents = for i <- 1..3, do: %{id: {heavy, i}, start: {Agent, :start_link, [fn -> :ok end]}}
+    {:ok, sup} = Supervisor.start_link(agents, strategy: :one_for_one, name: HealsQueriesHeavySup)
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesHeavySup"})
+
+    assert length(tree["children"]) == 3
+
+    for %{"id" => id} <- tree["children"] do
+      assert byte_size(id) <= 200 + byte_size("…")
+      assert String.valid?(id)
+      assert String.ends_with?(id, "…")
+    end
+  end
+
+  test "supervision_tree bounds the whole answer's size, and says when it was cut short" do
+    long = String.duplicate("x", 10_000)
+
+    inner = fn i ->
+      %{
+        id: {:inner, i},
+        start:
+          {Supervisor, :start_link,
+           [
+             for(j <- 1..100, do: %{id: {long, j}, start: {Agent, :start_link, [fn -> :ok end]}}),
+             [strategy: :one_for_one]
+           ]},
+        type: :supervisor
+      }
+    end
+
+    # 10 supervisors of 100 children with long ids: within the 1000 nodes,
+    # but each id is cut to 200 bytes, ~270 KB in all.
+    {:ok, sup} =
+      Supervisor.start_link(Enum.map(1..10, inner),
+        strategy: :one_for_one,
+        name: HealsQueriesBigSup
+      )
+
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    {:ok, tree} = Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesBigSup"})
+
+    assert tree["truncated"] == true
+    size = tree |> HealProtocol.JSON.to_struct() |> Protobuf.encode() |> byte_size()
+    assert size <= 160 * 1024
+  end
+
   test "supervision_tree answers a supervisor of more than 1000 children with counts, never its list" do
     {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one, name: HealsQueriesHugeSup)
     on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)

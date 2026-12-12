@@ -39,7 +39,8 @@ const maxReplicaSets = 100
 // a deployment that has run its revision for longer is not the deploy's
 // fault, and rolling it back would downgrade it for whoever can crash it.
 // Reversible: the undo puts the template it replaced back, unless the
-// template changed again since.
+// template changed again since. Neither ever brings back a template that a
+// deployment isolation would not hold (staysIsolable).
 type RollbackRollout struct {
 	cs kubernetes.Interface
 	ps patients.Set
@@ -117,6 +118,10 @@ func (r *RollbackRollout) Rollback(ctx context.Context, u Undo) error {
 	if !equality.Semantic.DeepEqual(d.Spec.Template, undo.set) {
 		return fmt.Errorf("deployment %s/%s was changed since the rollback; not undone", undo.t.Namespace, undo.t.Name)
 	}
+	// The deployment may have been isolated since the rollback.
+	if err := staysIsolable(d, d.Spec.Template, undo.template); err != nil {
+		return err
+	}
 	d.Spec.Template = undo.template
 	_, err = r.cs.AppsV1().Deployments(undo.t.Namespace).Update(ctx, d, metav1.UpdateOptions{})
 	return err
@@ -190,7 +195,28 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	sort.Slice(older, func(i, j int) bool { return older[i].n > older[j].n })
 	tmpl := *older[0].set.Spec.Template.DeepCopy()
 	delete(tmpl.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	if err := staysIsolable(d, d.Spec.Template, tmpl); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	return tmpl, nil
+}
+
+// staysIsolable refuses to replace a deployment's template (from) with one
+// (to) whose pods an isolate_workload policy of the deployment would no
+// longer hold: one without the heals.dev/patient label the current template
+// carries, or on the host network when the current one isn't. An isolation
+// in place could otherwise be undone by a rollback while it is still
+// recorded as in place. A deployment whose current pods lack the label or
+// use the host network can't be isolated, so it changes nothing there.
+func staysIsolable(d *appsv1.Deployment, from, to corev1.PodTemplateSpec) error {
+	patient := d.Labels[PatientLabel]
+	if from.Labels[PatientLabel] == patient && to.Labels[PatientLabel] != patient {
+		return fmt.Errorf("deployment %s/%s: that template's pods aren't labelled %s=%s, so an isolation of the deployment would not hold them; not rolled back", d.Namespace, d.Name, PatientLabel, patient)
+	}
+	if !from.Spec.HostNetwork && to.Spec.HostNetwork {
+		return fmt.Errorf("deployment %s/%s: that template uses the host network, which an isolation of the deployment would not hold; not rolled back", d.Namespace, d.Name)
+	}
+	return nil
 }
 
 // sameTemplate compares two pod templates ignoring the pod-template-hash

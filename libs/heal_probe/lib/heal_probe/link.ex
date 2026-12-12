@@ -161,7 +161,8 @@ defmodule HealProbe.Link do
     if Application.get_env(:grpc, :max_message_length) == nil,
       do: Application.put_env(:grpc, :max_message_length, @max_message_bytes)
 
-    send(self(), :connect)
+    connect_tag = make_ref()
+    send(self(), {:connect, connect_tag})
 
     {:ok,
      %{
@@ -193,6 +194,10 @@ defmodule HealProbe.Link do
        # Digests of the envelopes refused here this session (handle_info/2).
        refused: MapSet.new(),
        backoff: @min_backoff,
+       # One reconnect timer per link (retry/2): a {:connect, tag} with
+       # another tag is stale and ignored.
+       connect_tag: connect_tag,
+       connect_timer: nil,
        # When the current session was welcomed (retry/2).
        welcomed_at: nil,
        # Delivery acknowledgements (see moduledoc).
@@ -255,7 +260,7 @@ defmodule HealProbe.Link do
        s}
 
   @impl true
-  def handle_info(:connect, %{status: :disconnected} = s) do
+  def handle_info({:connect, tag}, %{status: :disconnected, connect_tag: tag} = s) do
     nonce = :crypto.strong_rand_bytes(16)
 
     partial = Inbound.partial_tracker()
@@ -286,7 +291,7 @@ defmodule HealProbe.Link do
     end
   end
 
-  def handle_info(:connect, s), do: {:noreply, s}
+  def handle_info({:connect, _tag}, s), do: {:noreply, s}
 
   # No Welcome in time: the healer (or whatever answered) is stalled.
   def handle_info({:welcome_deadline, tag}, %{status: :connecting, welcome_tag: tag} = s) do
@@ -302,7 +307,10 @@ defmodule HealProbe.Link do
   # A message from the healer that has begun to arrive and stayed incomplete
   # for longer than @message_timeout: its bytes are held, and grpc does work
   # for each frame of it, so the stream is closed (`HealProbe.Link.Inbound`).
-  def handle_info({:partial_check, partial}, %{inbound_partial: partial} = s) do
+  # Only for the live connection: disconnect/1 clears the tracker, so a check
+  # left over from a closed one does nothing (no second reconnect chain).
+  def handle_info({:partial_check, partial}, %{inbound_partial: partial, status: status} = s)
+      when partial != nil and status != :disconnected do
     since = Inbound.partial_since(partial)
 
     if since != nil and System.monotonic_time(:millisecond) - since > @message_timeout do
@@ -958,11 +966,22 @@ defmodule HealProbe.Link do
     s = s |> end_session() |> cancel_heartbeat()
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
     close(s.channel)
-    %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+    disconnected(s)
   catch
     _, _ ->
       close(Map.get(s, :channel))
-      %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+      disconnected(s)
+  end
+
+  defp disconnected(s) do
+    Map.merge(s, %{
+      status: :disconnected,
+      channel: nil,
+      stream: nil,
+      reader: nil,
+      session_id: nil,
+      inbound_partial: nil
+    })
   end
 
   # A stream that couldn't be opened: its channel is closed before the retry,
@@ -1007,7 +1026,9 @@ defmodule HealProbe.Link do
   end
 
   # A session that lasted @settled_ms resets the backoff; one that ended
-  # sooner (or a connection never welcomed) keeps doubling it.
+  # sooner (or a connection never welcomed) keeps doubling it. A link has
+  # one reconnect timer: a pending one is cancelled and its tag retired, so
+  # two failures in a row never start two reconnect chains.
   defp retry(s, floor \\ 0) do
     welcomed_at = Map.get(s, :welcomed_at)
 
@@ -1016,8 +1037,16 @@ defmodule HealProbe.Link do
 
     s = Map.put(s, :welcomed_at, nil)
     wait = max(if(settled?, do: @min_backoff, else: s.backoff), floor)
-    Process.send_after(self(), :connect, wait + :rand.uniform(div(wait, 4) + 1))
-    %{s | status: :disconnected, backoff: min(wait * 2, @max_backoff)}
+    if timer = Map.get(s, :connect_timer), do: Process.cancel_timer(timer)
+    tag = make_ref()
+    timer = Process.send_after(self(), {:connect, tag}, wait + :rand.uniform(div(wait, 4) + 1))
+
+    Map.merge(s, %{
+      status: :disconnected,
+      backoff: min(wait * 2, @max_backoff),
+      connect_tag: tag,
+      connect_timer: timer
+    })
   end
 
   # Plaintext is only for a healer on this machine: 127.0.0.0/8 or ::1, or a

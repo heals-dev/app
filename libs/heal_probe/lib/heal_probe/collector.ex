@@ -3,10 +3,18 @@ defmodule HealProbe.Collector do
   Buffers signals and hands them to a sink in batches.
 
   The buffer is bounded, by count (`:max_buffer`) and by the signals' encoded
-  bytes (`:max_buffer_bytes`, #{4} MiB, as in the Go link). When it's full the
-  oldest signal is dropped and
-  counted, and the count goes out with the next batch that is delivered
-  (`SignalBatch.dropped`). A signal that could never be sent (over 64 KiB
+  bytes (`:max_buffer_bytes`, #{4} MiB, as in the Go link). When it's full a
+  signal is dropped and counted, and the count goes out with the next batch
+  that is delivered (`SignalBatch.dropped`): the oldest signal of the
+  fingerprint (`HealCore.Signal.fingerprint/1`) with the most signals
+  buffered, or the oldest signal when no fingerprint has more than one. So a
+  flood of one problem (a process crashed over and over, a telemetry rule
+  that matches every request) pushes out its own signals, not other ones.
+
+  Each fingerprint may also add at most `:fingerprint_limit` signals per
+  `:fingerprint_window_ms` (10 a second); the rest in that window are
+  dropped and counted as they arrive. The fingerprints counted in one window
+  are bounded by `:max_buffer`; past that, the new ones share one count. A signal that could never be sent (over 64 KiB
   encoded, see `HealProbe.Clean.sendable?/1`) is dropped and counted as it
   arrives, so it never sits in the buffer while the healer is away. A batch
   the sink can't take, or a sink that raises or exits, leaves it in the buffer.
@@ -19,7 +27,8 @@ defmodule HealProbe.Collector do
 
   Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
   `:max_buffer` (1000), `:max_buffer_bytes` (4 MiB), `:batch_size` (100),
-  `:flush_ms` (500).
+  `:flush_ms` (500), `:fingerprint_limit` (10), `:fingerprint_window_ms`
+  (1000).
   """
   use GenServer
 
@@ -104,9 +113,18 @@ defmodule HealProbe.Collector do
       max_bytes: Keyword.get(opts, :max_buffer_bytes, @max_buffer_bytes),
       batch: Keyword.get(opts, :batch_size, 100),
       every: Keyword.get(opts, :flush_ms, 500),
+      limit: Keyword.get(opts, :fingerprint_limit, 10),
+      window: Keyword.get(opts, :fingerprint_window_ms, 1000),
+      # Signals admitted per fingerprint in the current window (at most :max
+      # fingerprints, then :other), and when that window started.
+      seen: %{},
+      window_at: now(),
       queue: :queue.new(),
+      # Signals in the queue per fingerprint (at most :max entries).
+      held: %{},
       size: 0,
-      # The encoded bytes of the signals in the queue ({signal, bytes} each).
+      # The encoded bytes of the signals in the queue ({signal, bytes,
+      # fingerprint} each).
       bytes: 0,
       dropped: 0,
       sent: 0,
@@ -120,15 +138,39 @@ defmodule HealProbe.Collector do
   @impl true
   def handle_cast({:push, signal}, s) do
     case HealProbe.Clean.wire_size(signal) do
-      {:ok, bytes} -> push(signal, bytes, s)
+      {:ok, bytes} -> admit(signal, bytes, s)
       :error -> {:noreply, %{s | dropped: s.dropped + 1}}
     end
   end
 
-  defp push(signal, bytes, s) do
+  # One fingerprint adds at most :limit signals per window; the rest are
+  # dropped and counted.
+  defp admit(signal, bytes, s) do
+    s = window(s)
+    fp = Signal.fingerprint(signal)
+    key = if Map.has_key?(s.seen, fp) or map_size(s.seen) < s.max, do: fp, else: :other
+
+    case Map.get(s.seen, key, 0) do
+      n when n >= s.limit -> {:noreply, %{s | dropped: s.dropped + 1}}
+      n -> push(signal, bytes, fp, %{s | seen: Map.put(s.seen, key, n + 1)})
+    end
+  end
+
+  defp window(s) do
+    now = now()
+
+    if now - s.window_at >= s.window,
+      do: %{s | seen: %{}, window_at: now},
+      else: s
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp push(signal, bytes, fp, s) do
     s = %{
       s
-      | queue: :queue.in({signal, bytes}, s.queue),
+      | queue: :queue.in({signal, bytes, fp}, s.queue),
+        held: Map.update(s.held, fp, 1, &(&1 + 1)),
         size: s.size + 1,
         bytes: s.bytes + bytes
     }
@@ -137,14 +179,46 @@ defmodule HealProbe.Collector do
     {:noreply, if(s.size >= s.batch, do: deliver(s), else: s)}
   end
 
-  # Drops the oldest past either bound.
+  # Past either bound, drops the oldest signal of the fingerprint with the
+  # most signals buffered, or the oldest signal when none has more than one.
   defp trim(s) do
     if s.size > s.max or (s.bytes > s.max_bytes and s.size > 0) do
-      {{:value, {_signal, bytes}}, queue} = :queue.out(s.queue)
-      trim(%{s | queue: queue, size: s.size - 1, bytes: s.bytes - bytes, dropped: s.dropped + 1})
+      {{_signal, bytes, fp}, queue} = evict(s)
+
+      trim(%{
+        s
+        | queue: queue,
+          held: release(s.held, [fp]),
+          size: s.size - 1,
+          bytes: s.bytes - bytes,
+          dropped: s.dropped + 1
+      })
     else
       s
     end
+  end
+
+  defp evict(s) do
+    case Enum.max_by(s.held, fn {_fp, n} -> n end) do
+      {fp, n} when n > 1 ->
+        {before, [hit | rest]} =
+          s.queue |> :queue.to_list() |> Enum.split_while(fn {_, _, f} -> f != fp end)
+
+        {hit, :queue.from_list(before ++ rest)}
+
+      _ ->
+        {{:value, hit}, queue} = :queue.out(s.queue)
+        {hit, queue}
+    end
+  end
+
+  defp release(held, fps) do
+    Enum.reduce(fps, held, fn fp, held ->
+      case Map.fetch!(held, fp) do
+        1 -> Map.delete(held, fp)
+        n -> Map.put(held, fp, n - 1)
+      end
+    end)
   end
 
   @impl true
@@ -182,7 +256,14 @@ defmodule HealProbe.Collector do
 
     shed = shed()
 
-    {signals, sizes} = front |> :queue.to_list() |> Enum.unzip()
+    {signals, sizes, fps} =
+      front
+      |> :queue.to_list()
+      |> Enum.reduce({[], [], []}, fn {signal, bytes, fp}, {ss, bs, fs} ->
+        {[signal | ss], [bytes | bs], [fp | fs]}
+      end)
+
+    signals = Enum.reverse(signals)
 
     case sink(s, signals, s.dropped + shed) do
       :ok ->
@@ -191,6 +272,7 @@ defmodule HealProbe.Collector do
         %{
           s
           | queue: rest,
+            held: release(s.held, fps),
             size: s.size - n,
             bytes: s.bytes - Enum.sum(sizes),
             sent: s.sent + n,

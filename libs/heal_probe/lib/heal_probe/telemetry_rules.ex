@@ -10,6 +10,11 @@ defmodule HealProbe.TelemetryRules do
   `when` gets `(measurements, metadata)`. The signal's kind is `:telemetry`, its
   source the event name joined with dots. Only numbers, booleans, atoms and
   short strings from measurements and metadata are sent.
+
+  Every event that matches makes a signal, but one rule's signals share one
+  fingerprint, so `HealProbe.Collector` keeps at most 10 of them a second
+  (the rest are counted as dropped) and a full buffer sheds them first: a
+  user who repeats a symptom can't crowd out the patient's other signals.
   """
 
   alias HealCore.Signal

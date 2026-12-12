@@ -8,7 +8,7 @@ defmodule HealProbe.Queries do
   | `vm` | none | OTP release, uptime, process/port/atom counts and limits, memory |
   | `top_processes` | `by`: `memory`, `message_queue_len` or `reductions`; `limit` 1-50 (10) | the top processes |
   | `process_info` | `name`: a registered name | facts about that process |
-  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested (at most 100 per supervisor and 1000 in all; `truncated` when cut short). A supervisor with more than 1000 children is answered with its counts only (`counts`, and `truncated`): its children are never listed |
+  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested (at most 100 per supervisor, and 1000 or about 128 KiB of ids in all; ids cut to 200 bytes; `truncated` when cut short). A supervisor with more than 1000 children is answered with its counts only (`counts`, and `truncated`): its children are never listed |
 
   Never returned: process state, messages or the process dictionary, which
   can hold secrets. Names from the healer are looked up as **existing** atoms
@@ -18,13 +18,19 @@ defmodule HealProbe.Queries do
   @names ["vm", "top_processes", "process_info", "supervision_tree"]
   @max_children 100
   # A supervision_tree answer holds at most @max_nodes children in all, each
-  # id inspected to at most @max_id_chars characters, so one query stays well
-  # under the link's message limit however wide and deep the tree is. An
-  # answer that leaves children out (past @max_children under one supervisor,
-  # or past @max_nodes in all) says so with "truncated" => true; a shortened
-  # id ends in "…".
+  # id inspected and cut to at most @max_id_bytes bytes (bytes, not
+  # graphemes: one grapheme can hold any number of combining marks), and at
+  # most @max_tree_bytes of ids and node overhead in all, so one query stays
+  # well under the healer's message limit (1,310,720 bytes) however wide and
+  # deep the tree is. An answer that leaves children out (past @max_children
+  # under one supervisor, past @max_nodes or @max_tree_bytes in all) says so
+  # with "truncated" => true; a shortened id ends in "…".
   @max_nodes 1_000
-  @max_id_chars 200
+  @max_id_bytes 200
+  @max_tree_bytes 128 * 1024
+  # What a node costs besides its id, counted generously: its keys, type,
+  # running flag and the encoding around them.
+  @node_bytes 64
   # A supervisor's children are listed only when it has at most this many:
   # which_children makes the supervisor build and copy its whole list, so
   # past this only its counts are read (Supervisor.count_children/1, which
@@ -149,7 +155,7 @@ defmodule HealProbe.Queries do
     with {:ok, pid} <- registered(args["supervisor"]),
          {:ok, depth} <- bounded(Map.get(args, "depth", 2), 1, 4, "depth"),
          true <- supervisor?(pid) || {:error, "not a supervisor: " <> args["supervisor"]} do
-      {listing, {_left, cut?}} = listing(pid, depth, {@max_nodes, false})
+      {listing, {_left, _bytes, cut?}} = listing(pid, depth, {@max_nodes, @max_tree_bytes, false})
       tree = Map.put(listing, "supervisor", args["supervisor"])
       {:ok, if(cut?, do: Map.put(tree, "truncated", true), else: tree)}
     end
@@ -157,11 +163,11 @@ defmodule HealProbe.Queries do
 
   # A supervisor's children (%{"children" => ...}), or only their counts
   # (%{"counts" => ...}) when it has more than @max_listed, which sets cut?.
-  defp listing(pid, depth, {left, _cut?} = budget) do
+  defp listing(pid, depth, {left, bytes, _cut?} = budget) do
     case count_children(pid) do
       %{specs: specs} = counts when specs > @max_listed ->
         counts = Map.new(counts, fn {k, v} -> {Atom.to_string(k), v} end)
-        {%{"counts" => counts}, {left, true}}
+        {%{"counts" => counts}, {left, bytes, true}}
 
       _ ->
         {children, budget} = children(pid, depth, budget)
@@ -169,26 +175,31 @@ defmodule HealProbe.Queries do
     end
   end
 
-  # Walks the tree depth first with {nodes left, cut?}: every child described
-  # spends one of the @max_nodes, and cut? is set once a bound left any out.
-  defp children(pid, depth, {left, cut?}) do
+  # Walks the tree depth first with {nodes left, bytes left, cut?}: every
+  # child described spends one of the @max_nodes and its size of the
+  # @max_tree_bytes, and cut? is set once a bound left any out.
+  defp children(pid, depth, {left, bytes, cut?}) do
     {listed, rest} = pid |> which_children() |> Enum.split(@max_children)
 
     {nodes, budget} =
-      Enum.reduce_while(listed, {[], {left, cut? or rest != []}}, fn
-        _child, {acc, {0, _cut?}} ->
-          {:halt, {acc, {0, true}}}
+      Enum.reduce_while(listed, {[], {left, bytes, cut? or rest != []}}, fn
+        child, {acc, {left, bytes, cut?}} ->
+          id = short_id(elem(child, 0))
+          cost = byte_size(id) + @node_bytes
 
-        child, {acc, {left, cut?}} ->
-          {node, budget} = child_node(child, depth, {left - 1, cut?})
-          {:cont, {[node | acc], budget}}
+          if left == 0 or cost > bytes do
+            {:halt, {acc, {left, bytes, true}}}
+          else
+            {node, budget} = child_node(child, id, depth, {left - 1, bytes - cost, cut?})
+            {:cont, {[node | acc], budget}}
+          end
       end)
 
     {Enum.reverse(nodes), budget}
   end
 
-  defp child_node({id, child, type, _modules}, depth, budget) do
-    node = %{"id" => short_id(id), "type" => Atom.to_string(type), "running" => is_pid(child)}
+  defp child_node({_id, child, type, _modules}, id, depth, budget) do
+    node = %{"id" => id, "type" => Atom.to_string(type), "running" => is_pid(child)}
 
     # Only a real supervisor answers :which_children; a worker declared
     # with type :supervisor would crash on it (as in RestartChild).
@@ -213,11 +224,9 @@ defmodule HealProbe.Queries do
   end
 
   defp short_id(id) do
-    text = inspect(id, limit: 20, printable_limit: @max_id_chars)
-
-    if String.length(text) > @max_id_chars,
-      do: String.slice(text, 0, @max_id_chars) <> "…",
-      else: text
+    text = inspect(id, limit: 20, printable_limit: @max_id_bytes)
+    short = HealProbe.Clean.text(text, @max_id_bytes)
+    if byte_size(short) < byte_size(text), do: short <> "…", else: short
   end
 
   defp supervisor?(pid), do: match?({:supervisor, _, _}, :proc_lib.initial_call(pid))
