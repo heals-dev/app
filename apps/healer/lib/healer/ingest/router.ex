@@ -129,18 +129,28 @@ defmodule Healer.Ingest.Router do
     end
   end
 
-  # Alerts left out, logged: those past a patient's fair share within that
-  # patient's own log budget under this sender, the rest (no patient this
-  # sender may name, malformed) within the sender's.
+  # Alerts left out, logged. Past a patient's fair share: for a token that
+  # lists its patients (a bounded set), within that patient's own log budget
+  # under this sender; for one for any patient, whose names the alerts
+  # choose, one line within the sender's. The rest (no patient this sender
+  # may name, malformed) within the sender's too.
   defp alertmanager_left_out(conn, split) do
-    principal = conn.assigns.ingest_grant.principal
+    grant = conn.assigns.ingest_grant
+    principal = grant.principal
 
-    for {part, n} <- split.left_out do
-      name = if part == :others, do: "(other patients)", else: Healer.LogText.quoted(part)
-
-      Healer.Triage.warn({principal, part}, fn ->
-        "ingest: Alertmanager from #{principal}: #{n} alerts of patient #{name} past its share of the notification left out"
-      end)
+    if is_list(grant.patients) do
+      for {part, n} <- split.left_out do
+        Healer.Triage.warn({principal, part}, fn ->
+          "ingest: Alertmanager from #{principal}: #{n} alerts of patient #{Healer.LogText.quoted(part)} past its share of the notification left out"
+        end)
+      end
+    else
+      if split.left_out != %{} do
+        Healer.Triage.warn(principal, fn ->
+          "ingest: Alertmanager from #{principal}: #{Enum.sum(Map.values(split.left_out))} alerts of " <>
+            "#{map_size(split.left_out)} patients past their share of the notification left out"
+        end)
+      end
     end
 
     if split.refused > 0 do

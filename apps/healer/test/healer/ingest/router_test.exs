@@ -431,9 +431,41 @@ defmodule Healer.Ingest.RouterTest do
       end)
 
     assert log =~
-             ~r/ingest: Alertmanager from ingest:shared: \d+ alerts of patient "#{flood}" past its share/
+             ~r/ingest: Alertmanager from ingest:shared: \d+ alerts of 1 patients past their share/
 
     assert [_] = Incidents.for_patient(p)
+
+    # A token that lists its patients: the line is the patient's own. One for
+    # any patient (names the alerts choose): one line however many there are.
+    listed = String.duplicate("e", 40)
+    with_ingest(tokens: [%{id: "listed", token: listed, patients: [flood, p]}])
+    floods = for f <- floods, do: %{f | "fingerprint" => f["fingerprint"] <> "-l"}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        post_json("/ingest/alertmanager", %{"alerts" => floods}, bearer(listed))
+      end)
+
+    assert log =~ ~r/from ingest:listed: \d+ alerts of patient "#{flood}" past its share/
+
+    with_ingest(tokens: [%{id: "shared", token: t, patients: :any}])
+    # 30 names with three large alerts each: past twice the notification's
+    # values, most names have alerts left out.
+    many =
+      for i <- 1..30,
+          j <- 1..3,
+          do:
+            %{alert("#{p}-n#{i}") | "fingerprint" => "n#{i}-#{j}"} |> Map.put("annotations", big)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        conn = post_json("/ingest/alertmanager", %{"alerts" => many}, bearer(t))
+        assert %{"rejected" => rejected} = Jason.decode!(conn.resp_body)
+        assert rejected > 20
+      end)
+
+    lines = log |> String.split("\n") |> Enum.filter(&(&1 =~ "past"))
+    assert length(lines) == 1, log
   end
 
   test "an Alertmanager notification that isn't a JSON object is refused and logged; alerts without a patient are skipped",
