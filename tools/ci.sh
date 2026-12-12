@@ -39,3 +39,7 @@ for p in "${projects[@]}"; do
     mix test --warnings-as-errors --cover
   )
 done
+
+# The dev scripts' safety checks (loopback-only Erlang distribution, no SQL
+# built from probe data), when the whole repo is checked.
+if [ $# -eq 0 ]; then tools/dev/check-dev-scripts.sh; fi

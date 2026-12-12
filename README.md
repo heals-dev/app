@@ -63,7 +63,7 @@ kubeconfig, `~/.kube/heals-kind`; your current kubectl context is untouched):
 
 ```sh
 tools/dev/kind.sh                 # once: cluster + polyglot-shop checkout service
-tools/dev/healer.sh               # terminal 1
+tools/dev/healer.sh --plaintext-act   # terminal 1: heal-k8s may act over loopback
 tools/dev/k8s-probe.sh            # terminal 2: heal-k8s
 tools/dev/k8s-break.sh crash      # terminal 3: or oom; "fix" restores it
 ```
@@ -107,8 +107,9 @@ It prints the environment for the healer (`HEALS_TLS_CERT`, `HEALS_TLS_KEY`,
 `HEALS_TLS_CA`) and the probe options. Without TLS nothing proves who a probe
 is, so a plaintext probe link is an explicit opt-in, on loopback only
 (`HEALS_INSECURE_LOOPBACK=1`), and in that mode treatments are only suggested
-unless `HEALS_INSECURE_LOOPBACK_ACT=1` too. `tools/dev/healer.sh` sets both for
-the demos.
+unless `HEALS_INSECURE_LOOPBACK_ACT=1` too. `tools/dev/healer.sh` turns on
+plaintext on loopback (suggest only); `--plaintext-act` lets it act, for the
+demos that need it.
 
 Probes check the healer's identity, not just the CA and host name: its
 certificate must carry the URI SAN `spiffe://heals.dev/healer` (BEAM probe
@@ -168,8 +169,9 @@ for a Deployment of several replicas: a Deployment-level symptom needs a
 quorum of its current pods (see `probes/heal_k8s/README.md`).
 
 HTTP ingest tokens are at least 32 bytes. Without any token, ingest needs
-`HEALS_INGEST_INSECURE_LOOPBACK=1` (on in dev and test, and set by
-`tools/dev/healer.sh`), stays on loopback, and refuses requests whose `Host`
+`HEALS_INGEST_INSECURE_LOOPBACK=1` (on in test; `tools/dev/healer.sh
+--tokenless-ingest` sets it, and without that flag the script makes a random
+ingest token), stays on loopback, and refuses requests whose `Host`
 isn't a loopback name. After ten failed tokens in a minute from one address,
 further wrong tokens from it get `429` for the rest of that minute; a valid
 token still gets through. Each sender (a token, or tokenless loopback ingest) has its own
@@ -194,7 +196,9 @@ most 64 entries in any one map or list, 512 values in all, and 16 KiB of JSON
 (`:triage` `data_max_entries`, `data_max_elements`, `data_max_bytes`), with
 strings cut to 4096 bytes. The rest is dropped, keeping a map's keys in sorted
 order, and counted under a `"_truncated"` key in the stored data. Stored
-signals are not yet pruned, so these caps are what bounds each row.
+signals are pruned by `Healer.Retention` (`config :healer, :retention`): at most
+30 days and 100,000 per patient by default, in batches; incidents, treatments,
+reports and the intent log are never pruned.
 
 Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
 which kind of probe runs their treatment, by its certificate, not by the
