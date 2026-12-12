@@ -200,32 +200,76 @@ defmodule Healer.Ingest.Router do
   # Only the signals this sender may send, within its rate; the rest count as
   # rejected. Returns {accepted, rejected, limited}: limited is how many of the
   # rejected were over the sender's signal rate.
+  #
+  # A sender that may report for several patients (a collector or an
+  # Alertmanager several patients' apps share) has a bucket per patient
+  # below its own (`patient_signals_per_second`, `patient_signal_burst`),
+  # and what the shared bucket holds goes to the patients in turn: one
+  # patient's flood can't take the whole of it from the others.
   defp record(conn, signals) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
-    principal = conn.assigns.ingest_grant.principal
-    {allowed, refused} = Access.admit(signals, conn.assigns.ingest_grant, cfg)
+    grant = conn.assigns.ingest_grant
+    principal = grant.principal
+    {allowed, refused} = Access.admit(signals, grant, cfg)
+    {shares, over_patient} = patient_shares(allowed, grant)
 
     got =
-      if allowed == [],
+      if shares == [],
         do: 0,
         else:
           Throttle.take(
             {:signals, principal},
-            length(allowed),
+            length(shares),
             rate(:signals_per_second),
             rate(:signal_burst)
           )
 
-    {within, over} = Enum.split(allowed, got)
+    {within, over} = Enum.split(shares, got)
     {accepted, rejected} = Healer.Ingest.record(within, principal)
-    {accepted, rejected + refused + length(over), length(over)}
+    limited = length(over) + over_patient
+    {accepted, rejected + refused + limited, limited}
+  end
+
+  defp patient_shares(allowed, %{patients: patients})
+       when is_list(patients) and length(patients) < 2,
+       do: {allowed, 0}
+
+  defp patient_shares(allowed, grant) do
+    shares =
+      allowed
+      |> Enum.group_by(& &1.patient)
+      |> Map.new(fn {patient, list} ->
+        got =
+          Throttle.take(
+            {:signals, grant.principal, patient},
+            length(list),
+            rate(:patient_signals_per_second),
+            rate(:patient_signal_burst)
+          )
+
+        {patient, got}
+      end)
+
+    {kept, _} =
+      Enum.flat_map_reduce(allowed, shares, fn s, left ->
+        case Map.fetch!(left, s.patient) do
+          0 -> {[], left}
+          n -> {[s], %{left | s.patient => n - 1}}
+        end
+      end)
+
+    # In turns, so what the shared bucket can't hold is spread too.
+    kept = Access.turns(kept)
+    {kept, length(allowed) - length(kept)}
   end
 
   @rate_defaults [
     requests_per_second: 50,
     request_burst: 200,
     signals_per_second: 200,
-    signal_burst: 2_000
+    signal_burst: 2_000,
+    patient_signals_per_second: 50,
+    patient_signal_burst: 500
   ]
 
   defp rate(key) do

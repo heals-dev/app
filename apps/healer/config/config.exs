@@ -135,11 +135,15 @@ config :healer, :http_ingest,
   max_signals: 500,
   # Per sender (each token; tokenless loopback ingest is one sender): token
   # buckets for requests and for signals. Past them: 429 with Retry-After.
+  # A sender for several patients also has a signal bucket per patient,
+  # below its own, so one patient's flood can't use it up for the others.
   rate_limit: [
     requests_per_second: 50,
     request_burst: 200,
     signals_per_second: 200,
-    signal_burst: 2_000
+    signal_burst: 2_000,
+    patient_signals_per_second: 50,
+    patient_signal_burst: 500
   ],
   # A gzip body is inflated to at most this many bytes.
   max_inflated_bytes: 4_000_000,
