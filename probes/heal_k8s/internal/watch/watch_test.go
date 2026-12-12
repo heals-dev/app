@@ -57,7 +57,7 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 
 	s := &sink{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, nil, s.emit) }()
+	go func() { done <- Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, nil, nil, s.emit) }()
 
 	labels := map[string]string{detect.PatientLabel: "checkout"}
 	pod := &corev1.Pod{
@@ -197,7 +197,7 @@ func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
 
 	allow := func(patient, ns string) bool { return patient == "checkout" && ns == "shop" }
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, []string{"attacker", "shop"}, 1, allow, nil, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, []string{"attacker", "shop"}, 1, allow, nil, nil, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	var got []detect.Symptom
@@ -424,7 +424,7 @@ func TestRunNeedsAQuorumForADeployment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, nil, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, []string{"shop"}, 1, allowAll, nil, nil, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	crash := func(name string) {
@@ -466,14 +466,14 @@ func TestOnlyTheGivenNamespacesAreWatched(t *testing.T) {
 			return false, nil, nil
 		})
 	}
-	if err := Run(context.Background(), cs, cs, nil, 1, allowAll, nil, func(detect.Symptom) {}); err == nil {
+	if err := Run(context.Background(), cs, cs, nil, 1, allowAll, nil, nil, func(detect.Symptom) {}); err == nil {
 		t.Fatal("Run with no namespace must refuse, not watch everything")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, []string{"pay", "shop"}, 2, allowAll, nil, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, []string{"pay", "shop"}, 2, allowAll, nil, nil, s.emit) }()
 	time.Sleep(200 * time.Millisecond) // let informers start
 	for _, p := range []*corev1.Pod{crashingPod("elsewhere", "checkout", "evil"), crashingPod("shop", "checkout", "checkout")} {
 		if _, err := cs.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {

@@ -16,7 +16,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
@@ -24,9 +23,9 @@ import (
 // Run watches the given namespaces until ctx is done; there must be at
 // least one. Each gets informers of its own, so nothing outside them is
 // listed or cached. Pods are filtered server-side by the patient label;
-// deployments may carry it on their pod template only, so they are filtered
-// in detect. Both caches keep only the fields detect reads (slimPod,
-// slimDeployment).
+// deployments may carry it on their pod template only, so those with it on
+// neither are dropped before the cache (Cap). Both caches keep only the
+// fields detect reads (slimPod, slimDeployment).
 //
 // allow says whether a (patient, namespace) is configured. Anyone who can
 // create a pod in a watched namespace can set the patient label, so a pod
@@ -40,17 +39,22 @@ import (
 // patients is how many patients are configured: the global lookup budget is
 // sized from it (LookupBudget).
 //
-// podCap bounds how many pods are cached, per patient and namespace and in
-// all (PodCap); nil means DefaultPodsPerShare a share, as if every patient
-// lived in every namespace.
+// podCap and depCap bound how many pods and deployments are cached, per
+// patient and namespace and in all (Cap); nil means DefaultPodsPerShare or
+// DefaultDeploymentsPerShare a share, as if every patient lived in every
+// namespace. Lists are paged and each page capped and slimmed before the
+// next (ListPage).
 func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []string, patients int,
-	allow func(patient, namespace string) bool, podCap *PodCap, emit func(detect.Symptom)) error {
+	allow func(patient, namespace string) bool, podCap, depCap *Cap, emit func(detect.Symptom)) error {
 	if len(namespaces) == 0 {
 		return errors.New("no namespace to watch")
 	}
 	now := time.Now
 	if podCap == nil {
 		podCap = NewPodCap(DefaultPodsPerShare, len(namespaces)*(1+patients), allow, nil)
+	}
+	if depCap == nil {
+		depCap = NewDeploymentCap(DefaultDeploymentsPerShare, len(namespaces)*(1+patients), allow, nil)
 	}
 
 	api := NewAPIOwners(ctx, lookups, patients)
@@ -101,14 +105,14 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 
 	var synced []cache.InformerSynced
 	for _, ns := range namespaces {
-		pods := cache.NewSharedIndexInformer(podListWatch{cs, ns, podCap}, &corev1.Pod{}, 0, cache.Indexers{})
+		pods := cache.NewSharedIndexInformer(podListWatch(cs, ns, podCap, stubPod(allow)), &corev1.Pod{}, 0, cache.Indexers{})
 		if err := pods.SetTransform(stubPod(allow)); err != nil {
 			return err
 		}
-		deps := informers.NewSharedInformerFactoryWithOptions(cs, 0,
-			informers.WithNamespace(ns),
-			informers.WithTransform(slimDeployment),
-		).Apps().V1().Deployments().Informer()
+		deps := cache.NewSharedIndexInformer(deploymentListWatch(cs, ns, depCap), &appsv1.Deployment{}, 0, cache.Indexers{})
+		if err := deps.SetTransform(slimDeployment); err != nil {
+			return err
+		}
 		if _, err := pods.AddEventHandler(podEvents); err != nil {
 			return err
 		}
