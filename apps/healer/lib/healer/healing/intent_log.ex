@@ -69,23 +69,92 @@ defmodule Healer.Healing.IntentLog do
   def verify(opts \\ []) do
     key = key!()
     legacy = legacy_unkeyed_until()
-    entries = IntentEntry |> order_by(:seq) |> Repo.all()
+    anchor = opts[:anchor]
 
-    entries
-    |> Enum.reduce_while({@genesis, 0, false}, fn e, {prev, last_seq, keyed?} ->
-      ok? =
-        e.seq == last_seq + 1 and e.prev_hash == prev and allowed_alg?(e, keyed?, legacy) and
-          e.hash == hash(key, prev, e)
-
-      if ok?,
-        do: {:cont, {e.hash, e.seq, keyed? or e.alg == @keyed}},
-        else: {:halt, {:broken, e.seq}}
+    # Read in pages by seq, so a long chain is never loaded at once.
+    Stream.unfold(0, fn after_seq ->
+      case page(after_seq) do
+        [] -> nil
+        entries -> {entries, List.last(entries).seq}
+      end
     end)
+    |> Stream.flat_map(& &1)
+    |> Enum.reduce_while({@genesis, 0, false, anchor == nil}, &step(&1, &2, key, legacy, anchor))
     |> case do
       {:broken, seq} -> {:error, {:broken_at, seq}}
-      _ -> anchored(entries, opts[:anchor])
+      {_hash, _seq, _keyed?, true} -> :ok
+      _ -> {:error, {:anchor, anchor.seq}}
     end
   end
+
+  defp step(e, {prev, last_seq, keyed?, anchored?}, key, legacy, anchor) do
+    ok? =
+      e.seq == last_seq + 1 and e.prev_hash == prev and allowed_alg?(e, keyed?, legacy) and
+        hash_ok?(key, prev, e)
+
+    if ok?,
+      do: {:cont, {e.hash, e.seq, keyed? or e.alg == @keyed, anchored? or at?(e, anchor)}},
+      else: {:halt, {:broken, e.seq}}
+  end
+
+  defp at?(e, %{seq: seq, hash: hash}), do: e.seq == seq and e.hash == hash
+  defp at?(_e, _anchor), do: false
+
+  defp page(after_seq) do
+    size = Application.get_env(:healer, :intent_log, [])[:verify_page] || 1_000
+    Repo.all(from e in IntentEntry, where: e.seq > ^after_seq, order_by: e.seq, limit: ^size)
+  end
+
+  # The entry's hash over its data as stored, or, for an entry written
+  # before numbers were made canonical (canonical/1), over the data as it
+  # was hashed then: jsonb returns -0.0 as 0.0 and a whole float written
+  # with an exponent (1.0e20) as an integer, so each such number may have
+  # been either. At most #{10} of them are tried both ways.
+  defp hash_ok?(key, prev, e) do
+    e.hash == hash(key, prev, e) or
+      Enum.any?(tl(variants(e.data)), &(e.hash == hash(key, prev, %{e | data: &1})))
+  end
+
+  @max_ambiguous 10
+
+  defp variants(data) do
+    if ambiguous(data) in 1..@max_ambiguous, do: alternatives(data), else: [data]
+  end
+
+  defp ambiguous(%{} = map), do: map |> Map.values() |> ambiguous()
+  defp ambiguous(list) when is_list(list), do: Enum.reduce(list, 0, &(ambiguous(&1) + &2))
+  defp ambiguous(v), do: if(length(number_forms(v)) > 1, do: 1, else: 0)
+
+  # Every combination, the data as stored first.
+  defp alternatives(%{} = map) do
+    map
+    |> Enum.reduce([[]], fn {k, v}, acc ->
+      for kvs <- acc, alt <- alternatives(v), do: [{k, alt} | kvs]
+    end)
+    |> Enum.map(&Map.new/1)
+  end
+
+  defp alternatives(list) when is_list(list) do
+    list
+    |> Enum.reverse()
+    |> Enum.reduce([[]], fn v, acc ->
+      for rest <- acc, alt <- alternatives(v), do: [alt | rest]
+    end)
+  end
+
+  defp alternatives(v), do: number_forms(v)
+
+  # What a stored number may have been when it was hashed.
+  defp number_forms(f) when is_float(f) and f == 0, do: [f, -0.0]
+
+  defp number_forms(n) when is_integer(n) do
+    f = n * 1.0
+    if f == n and Jason.encode!(f) =~ "e", do: [n, f], else: [n]
+  rescue
+    ArithmeticError -> [n]
+  end
+
+  defp number_forms(v), do: [v]
 
   # A keyed entry is always allowed. An unkeyed (legacy) entry only before
   # any keyed one and only up to `legacy_unkeyed_until`, so a chain rewritten
@@ -101,15 +170,6 @@ defmodule Healer.Healing.IntentLog do
     case Application.get_env(:healer, :intent_log, [])[:legacy_unkeyed_until] do
       n when is_integer(n) and n >= 0 -> n
       _ -> 0
-    end
-  end
-
-  defp anchored(_entries, nil), do: :ok
-
-  defp anchored(entries, %{seq: seq, hash: hash}) do
-    case Enum.find(entries, &(&1.seq == seq)) do
-      %IntentEntry{hash: ^hash} -> :ok
-      _ -> {:error, {:anchor, seq}}
     end
   end
 
@@ -228,8 +288,22 @@ defmodule Healer.Healing.IntentLog do
     do: clean(Atom.to_string(atom))
 
   defp stringify(s) when is_binary(s), do: clean(s)
+  defp stringify(f) when is_float(f), do: canonical(f)
   defp stringify(n) when is_number(n) or is_boolean(n) or is_nil(n), do: n
   defp stringify(other), do: clean(inspect(other, limit: 20))
+
+  @doc false
+  # A float as jsonb gives it back, so what is hashed is what is stored:
+  # jsonb has no negative zero, and turns a whole float written with an
+  # exponent (1.0e20) into an integer.
+  @spec canonical(float()) :: number()
+  def canonical(f) when is_float(f) do
+    cond do
+      f == 0 -> 0.0
+      f == trunc(f) and Jason.encode!(f) =~ "e" -> trunc(f)
+      true -> f
+    end
+  end
 
   # Bytes, not graphemes: one grapheme can be a base character and any
   # number of combining marks.

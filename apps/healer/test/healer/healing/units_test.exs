@@ -283,6 +283,56 @@ defmodule Healer.Healing.UnitsTest do
       assert :ok = IntentLog.verify()
     end
 
+    test "numbers jsonb gives back changed (-0.0, 1.0e20) still verify" do
+      data = %{
+        "zero" => -0.0,
+        "big" => 1.0e20,
+        "wide" => 1.5e16,
+        "small" => 1.0e-7,
+        "x" => 123.45
+      }
+
+      {:ok, e} = IntentLog.append(nil, "step_result", %{"vitals" => [data], "v" => -0.0})
+      assert :ok = IntentLog.verify()
+
+      stored = Repo.get_by!(IntentEntry, seq: e.seq)
+      assert stored.data["v"] === 0.0
+      assert [%{"big" => 100_000_000_000_000_000_000, "small" => 1.0e-7}] = stored.data["vitals"]
+    end
+
+    test "an entry hashed with -0.0 or 1.0e20 before numbers were canonical still verifies" do
+      key = Application.get_env(:healer, :intent_log)[:key]
+      at = DateTime.utc_now()
+      prev = IntentLog.head().hash
+      seq = IntentLog.head().seq + 1
+      # As the healer hashed it then; jsonb stores 0.0 and an integer.
+      hashed = [["big", 1.0e20], ["n", 2], ["v", -0.0]]
+      canonical = Jason.encode!([seq, nil, "step_result", hashed, DateTime.to_iso8601(at)])
+
+      Repo.insert!(%IntentEntry{
+        seq: seq,
+        event: "step_result",
+        data: %{"v" => -0.0, "big" => 1.0e20, "n" => 2},
+        at: at,
+        prev_hash: prev,
+        hash: :crypto.mac(:hmac, :sha384, key, prev <> canonical),
+        alg: "hmac-sha384"
+      })
+
+      {:ok, _} = IntentLog.append(nil, "applied", %{step: 0})
+      assert :ok = IntentLog.verify()
+    end
+
+    test "verify reads the chain in pages, and an anchor anywhere in it holds" do
+      put_intent_cfg(verify_page: 2)
+      entries = for i <- 1..5, do: elem(IntentLog.append(nil, "applied", %{step: i}), 1)
+      third = Enum.at(entries, 2)
+      assert :ok = IntentLog.verify()
+      assert :ok = IntentLog.verify(anchor: %{seq: third.seq, hash: third.hash})
+      assert {:error, {:anchor, _}} = IntentLog.verify(anchor: %{seq: third.seq, hash: "x"})
+      assert {:error, {:anchor, _}} = IntentLog.verify(anchor: %{seq: 10_000, hash: third.hash})
+    end
+
     test "the database refuses to change or remove entries" do
       {:ok, a} = IntentLog.append(nil, "proposed", %{})
 
