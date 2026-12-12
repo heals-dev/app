@@ -10,7 +10,12 @@ defmodule Healer.Approvals.Webhook.Sender do
   `max_queue_per_principal` (#{50}: the share of a webhook's of the
   requests charged to one sender, so a sender that reports for many
   patients can't crowd out the others' by flooding requests for its
-  patients),
+  patients). Those two are shared fairly (`Healer.FairShare`): past one,
+  an event is still queued for a treatment's executor (and apart for one
+  a person proposed) within the patient's share, or a patient within the
+  principal's, holding less than the share divided by the number holding
+  events, up to twice the share; so a patient's own requests can't crowd
+  out the event for an operator probe's treatment of it.
   `max_concurrency` (4), `max_concurrency_per_webhook` (1: one slow
   receiver never holds every slot), `max_attempts` (8), `base_ms` (1 s,
   doubled each retry, with up to 25% jitter) up to `max_ms` (60 s),
@@ -24,6 +29,7 @@ defmodule Healer.Approvals.Webhook.Sender do
   require Logger
 
   alias Healer.Approvals.Webhook
+  alias Healer.FairShare
   alias Healer.LogText
 
   @defaults [
@@ -43,9 +49,9 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   @doc """
   Queues an event for a webhook. Never blocks. `about`: the request's
-  `patient` and `principal` (the sender it is charged to), for their
-  shares, and `request` id, to replace a waiting event about the same
-  request.
+  `patient`, `principal` (the sender it is charged to), `executor` and
+  `origin` (the treatment's), for their shares, and `request` id, to
+  replace a waiting event about the same request.
   """
   @spec enqueue(map(), map(), map()) :: :ok
   def enqueue(webhook, payload, about \\ %{}) do
@@ -69,7 +75,8 @@ defmodule Healer.Approvals.Webhook.Sender do
       attempt: 1,
       patient: about[:patient],
       principal: about[:principal],
-      request: about[:request]
+      request: about[:request],
+      lane: {about[:executor], about[:origin] == "operator"}
     }
 
     cond do
@@ -77,8 +84,7 @@ defmodule Healer.Approvals.Webhook.Sender do
         {:noreply, %{s | queue: queue}}
 
       total(s) >= cfg(:max_queue) or held(s, webhook.id) >= cfg(:max_queue_per_webhook) or
-        held(s, {webhook.id, d.patient}) >= cfg(:max_queue_per_patient) or
-          held(s, {webhook.id, :principal, d.principal}) >= cfg(:max_queue_per_principal) ->
+          not Enum.all?(shares(d), &admit?(s, &1)) ->
         Logger.warning(
           "approvals: webhook #{LogText.quoted(webhook.id)} queue full; event dropped"
         )
@@ -86,14 +92,33 @@ defmodule Healer.Approvals.Webhook.Sender do
         {:noreply, s}
 
       true ->
-        s =
-          s
-          |> hold(webhook.id)
-          |> hold({webhook.id, d.patient})
-          |> hold({webhook.id, :principal, d.principal})
-
+        s = Enum.reduce(shares(d), hold(s, webhook.id), &hold_share(&2, &1))
         {:noreply, pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1})}
     end
+  end
+
+  # The shares an event counts in, `{key, sub-key, cap}`: the patient's of
+  # the webhook, between the treatments' executors (and a person's
+  # proposals apart), and the principal's of the webhook, between its
+  # patients. Fair share past the cap (Healer.FairShare).
+  defp shares(d) do
+    [
+      {{d.webhook.id, d[:patient]}, d[:lane], cfg(:max_queue_per_patient)},
+      {{d.webhook.id, :principal, d[:principal]}, d[:patient], cfg(:max_queue_per_principal)}
+    ]
+  end
+
+  defp admit?(s, {key, sub, cap}),
+    do: FairShare.admit?(held(s, key), cap, held(s, {key, sub}), held(s, {key, :holders}))
+
+  defp hold_share(s, {key, sub, _cap}) do
+    s = s |> hold(key) |> hold({key, sub})
+    if held(s, {key, sub}) == 1, do: hold(s, {key, :holders}), else: s
+  end
+
+  defp release_share(s, {key, sub, _cap}) do
+    s = s |> unhold(key) |> unhold({key, sub})
+    if held(s, {key, sub}) == 0, do: unhold(s, {key, :holders}), else: s
   end
 
   # The queue with an event about the same request (still waiting, not yet
@@ -115,12 +140,7 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   defp hold(s, key), do: %{s | held: Map.update(s.held, key, 1, &(&1 + 1))}
 
-  defp release(s, d),
-    do:
-      s
-      |> unhold(d.webhook.id)
-      |> unhold({d.webhook.id, d[:patient]})
-      |> unhold({d.webhook.id, :principal, d[:principal]})
+  defp release(s, d), do: Enum.reduce(shares(d), unhold(s, d.webhook.id), &release_share(&2, &1))
 
   defp unhold(s, key) do
     case held(s, key) do

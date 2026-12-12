@@ -300,8 +300,56 @@ defmodule Healer.Approvals.WebhookTest do
               request: "m#{i}"
             })
 
-      assert Sender.size() == 3
+      # Past its share, each further patient of the sender gets in only
+      # below its fair share, and never past twice the share.
+      assert Sender.size() == 6
       Sender.enqueue(shared, %{"x" => 1}, %{patient: "q", principal: "patient:q", request: "q1"})
+      assert Sender.size() == 7
+    end
+
+    test "a patient's share of a webhook's queue is shared fairly between executors" do
+      approvals = Application.get_env(:healer, :approvals)
+      on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :webhook_delivery,
+          max_queue: 100,
+          max_queue_per_webhook: 50,
+          max_queue_per_patient: 2,
+          max_queue_per_principal: 50,
+          max_concurrency: 1,
+          max_attempts: 1,
+          timeout_ms: 3_000
+        )
+      )
+
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      shared = %{id: "shared-e", url: "http://127.0.0.1:#{port}/", secret: @secret}
+
+      about = fn executor, origin, i ->
+        %{
+          patient: "p",
+          principal: "patient:p",
+          executor: executor,
+          origin: origin,
+          request: "#{executor}-#{origin}-#{i}"
+        }
+      end
+
+      # The patient's own runbooks fill its share...
+      for i <- 1..4, do: Sender.enqueue(shared, %{"n" => i}, about.("patient", "runbook", i))
+      assert Sender.size() == 2
+
+      # ...and the operator probe's treatment of it, and a person's, still
+      # get their events through.
+      Sender.enqueue(shared, %{"k" => 1}, about.("probe:k8s", "runbook", 1))
+      Sender.enqueue(shared, %{"o" => 1}, about.("patient", "operator", 1))
+      assert Sender.size() == 4
+      Sender.enqueue(shared, %{"n" => 5}, about.("patient", "runbook", 5))
       assert Sender.size() == 4
     end
 

@@ -195,6 +195,8 @@ defmodule Healer.Approvals.Webhook do
       __MODULE__.Sender.enqueue(h, payload(h, event, request), %{
         patient: patient,
         principal: principal(request["id"]),
+        executor: request["executor"],
+        origin: get_in(request, ["proposer", "origin"]),
         request: request["id"]
       })
     end

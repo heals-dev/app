@@ -465,12 +465,57 @@ defmodule Healer.ApprovalsTest do
       end
 
       assert {:ok, %{principal: "probe:k8s"}} = open.("#{p}-1", "probe:k8s")
-      assert {:ok, _} = open.("#{p}-2", "probe:k8s")
-      assert {:error, :full} = open.("#{p}-3", "probe:k8s")
+      assert {:ok, _} = open.("#{p}-1", "probe:k8s")
+      assert {:error, :full} = open.("#{p}-1", "probe:k8s")
       # Others still have room, and the healer's own breaches count per patient.
       assert {:ok, _} = open.("#{p}-x", "probe:other")
       sender = Health.contract_sender()
       for i <- 4..6, do: assert({:ok, _} = open.("#{p}-#{i}", sender))
+    end
+
+    test "a principal's share is shared fairly between its patients, up to twice the share",
+         %{patient: p} do
+      put_approvals(max_pending_per_principal: 4)
+
+      open = fn patient ->
+        {:ok, id} = Healer.Triage.ingest(signal(patient), "probe:k8s")
+        {t, nil} = waiting(patient, TestRemedies.Risky, open: false)
+        Approvals.open(t, Healer.Incidents.get(id))
+      end
+
+      # Two patients behind one probe fill its share...
+      for _ <- 1..2, patient <- ["#{p}-a", "#{p}-b"], do: assert({:ok, _} = open.(patient))
+      assert {:error, :full} = open.("#{p}-a")
+
+      # ...and another patient of that probe still gets its fair share
+      # (as many as the others hold), and more patients theirs...
+      assert {:ok, _} = open.("#{p}-c")
+      assert {:ok, _} = open.("#{p}-c")
+      assert {:error, :full} = open.("#{p}-c")
+      assert {:ok, _} = open.("#{p}-d")
+      assert {:ok, _} = open.("#{p}-e")
+
+      # ...never past twice the share.
+      assert {:error, :full} = open.("#{p}-f")
+    end
+
+    test "a patient's share is shared fairly between the senders charged", %{patient: p} do
+      put_approvals(max_pending_per_patient: 2)
+
+      open = fn principal, source ->
+        {:ok, id} = Healer.Triage.ingest(signal(p, %{source: source}), principal)
+        {t, nil} = waiting(p, TestRemedies.Risky, open: false, executor: "probe:k8s")
+        t = Repo.update!(Ecto.Changeset.change(t, origin: "runbook", senders: ["probe:k8s"]))
+        Approvals.open(t, Healer.Incidents.get(id))
+      end
+
+      # A token's distinct incidents fill the patient's share for the executor...
+      assert {:ok, %{principal: "ingest:noisy"}} = open.("ingest:noisy", "S1")
+      assert {:ok, _} = open.("ingest:noisy", "S2")
+      assert {:error, :full} = open.("ingest:noisy", "S3")
+
+      # ...and the operator probe's request for that executor still opens.
+      assert {:ok, %{principal: "probe:k8s"}} = open.("probe:k8s", "K1")
     end
 
     test "a request is charged to the sender the runbook acts on, not the incident's opener",
@@ -527,8 +572,8 @@ defmodule Healer.ApprovalsTest do
       end
 
       assert {:ok, %{principal: "probe:k8s"}} = open.("#{p}-1")
-      assert {:ok, _} = open.("#{p}-2")
-      assert {:error, :full} = open.("#{p}-3")
+      assert {:ok, _} = open.("#{p}-1")
+      assert {:error, :full} = open.("#{p}-1")
     end
 
     test "a waiting treatment without a request gets one: by sweep or on approval",

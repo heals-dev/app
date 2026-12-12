@@ -73,11 +73,12 @@ defmodule Healer.Healing.OrchestrationTest do
         Keyword.merge(Application.fetch_env!(:healer, :healing), changes)
       )
 
-  defp past(p, state, inserted_min_ago, started_min_ago) do
+  defp past(p, state, inserted_min_ago, started_min_ago, principal \\ nil) do
     now = DateTime.utc_now()
 
     Repo.insert!(%Treatment{
       patient: p,
+      principal: principal || "patient:" <> p,
       runbook: "earlier",
       level: 2,
       steps: [],
@@ -107,6 +108,25 @@ defmodule Healer.Healing.OrchestrationTest do
     past(p, "denied", 1, nil)
     crash(p)
     assert length(Healing.treatments(p)) == 2
+  end
+
+  test "proposals per patient are shared fairly between the senders charged", %{patient: p} do
+    put_healing(
+      limits: %{per_patient: 3, per_fingerprint: 2, proposals_per_patient: 2, window_ms: 600_000}
+    )
+
+    # Another sender's proposals fill the patient's room for the executor...
+    past(p, "denied", 1, nil, "ingest:noisy")
+    past(p, "denied", 1, nil, "ingest:noisy")
+
+    # ...and the patient's own probe's incident is still proposed for.
+    crash(p)
+    principal = "patient:" <> p
+    assert [%{principal: ^principal}, _, _] = Healing.treatments(p)
+
+    # Past its own share it is skipped, and never past twice the room.
+    crash(p, "another")
+    assert length(Healing.treatments(p)) == 3
   end
 
   test "budgets count a treatment from its approval, not its proposal", %{patient: p} do
