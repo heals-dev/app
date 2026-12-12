@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Checks the dev scripts' safety properties (tools/dev/check-dev-scripts.sh):
+#
+#   1. every script parses (bash -n)
+#   2. no distributed Erlang node with a fixed cookie or on all interfaces:
+#      no --cookie, no --sname, and each --name node gets $HEALS_DEV_DIST
+#   3. healer.sh turns on neither an acting plaintext link nor tokenless
+#      ingest unless asked, and makes an ingest token instead
+#   4. playground.sh builds no SQL from shell values
+#   5. a node started with $HEALS_DEV_DIST listens on 127.0.0.1 only
+#      (needs elixir and lsof; skipped without)
+#   6. playground.sh's psql_q keeps hostile values data (needs the dev
+#      Postgres, tools/dev/compose.yml; skipped without)
+set -euo pipefail
+dev="$(cd "$(dirname "$0")" && pwd)"
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+ok() { echo "ok:   $*"; }
+
+for f in "$dev"/*.sh; do bash -n "$f" || bad "$f does not parse"; done
+ok "scripts parse"
+
+if grep -nE -- '--cookie|--sname|-setcookie heals|COOKIE:-heals' "$dev"/*.sh | grep -v "^$dev/check-dev-scripts.sh:" | grep -v '^.*env.sh:.*HEALS_DEV_COOKIE:-\$(dev_random_hex'; then
+  bad "a node with a fixed cookie or a short name"
+fi
+while IFS= read -r line; do
+  case "$line" in *'ERL_AFLAGS="$HEALS_DEV_DIST"'*) ;; *) bad "node without HEALS_DEV_DIST: $line" ;; esac
+done < <(grep -nE '(elixir|iex) .*--name ' "$dev"/*.sh | grep -v "^$dev/check-dev-scripts.sh:")
+ok "distributed Erlang: loopback and a per-run cookie"
+
+# healer.sh with stand-ins for docker and mix that print the environment.
+stub="$(mktemp -d)"
+keys_before="$(ls "$dev/keys/ingest.token" 2>/dev/null || true)"
+trap 'rm -rf "$stub"' EXIT
+printf '#!/bin/sh\nexit 0\n' >"$stub/docker"
+printf '#!/bin/sh\n[ "$1" = run ] && env | grep -E "^HEALS_(INSECURE|INGEST)" | sort\nexit 0\n' >"$stub/mix"
+chmod +x "$stub/docker" "$stub/mix"
+run_healer() { env -u HEALS_TLS_CERT -u HEALS_INGEST_TOKEN -u HEALS_INGEST_TOKENS -u HEALS_INSECURE_LOOPBACK_ACT \
+  -u HEALS_INGEST_INSECURE_LOOPBACK PATH="$stub:$PATH" bash "$dev/healer.sh" "$@" 2>/dev/null; }
+out="$(run_healer)"
+case "$out" in *INSECURE_LOOPBACK_ACT=1* | *INGEST_INSECURE_LOOPBACK=1*) bad "healer.sh opts in by default: $out" ;; esac
+case "$out" in *HEALS_INGEST_TOKEN=????????????????????????????????*) ;; *) bad "healer.sh made no ingest token" ;; esac
+[ "$(stat -f %Lp "$dev/keys/ingest.token" 2>/dev/null || stat -c %a "$dev/keys/ingest.token")" = 600 ] || bad "ingest token file is not 0600"
+out="$(run_healer --plaintext-act --tokenless-ingest)"
+case "$out" in *INSECURE_LOOPBACK_ACT=1*INGEST_INSECURE_LOOPBACK=1* | *INGEST_INSECURE_LOOPBACK=1*INSECURE_LOOPBACK_ACT=1*) ;; *) bad "healer.sh opt-ins: $out" ;; esac
+[ -n "$keys_before" ] || rm -f "$dev/keys/ingest.token"
+ok "healer.sh: off unless asked"
+
+# Shell values inside SQL: '$x' or > $x in playground.sh.
+if grep -nE "psql[^_].* -c |(select|where|from| and | or ).*('\\\$[A-Za-z_{]|[<>=] \\\$[A-Za-z_0-9{])" "$dev/playground.sh"; then
+  bad "playground.sh builds SQL from shell values"
+fi
+ok "playground.sh: parameterised SQL"
+
+if command -v lsof >/dev/null && (cd "$dev/../.." && mise exec -- elixir --version >/dev/null 2>&1); then
+  # shellcheck source=/dev/null
+  source "$dev/env.sh"
+  listen="$(cd "$dev/../.." && ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name "check_$$@127.0.0.1" -e \
+    'System.cmd("lsof", ["-nP", "-a", "-p", System.pid(), "-iTCP", "-sTCP:LISTEN"]) |> elem(0) |> IO.write')"
+  addrs="$(echo "$listen" | awk 'NR > 1 {print $9}')"
+  [ -n "$addrs" ] || bad "no distribution listener seen"
+  for a in $addrs; do case "$a" in 127.0.0.1:*) ;; *) bad "node listens on $a" ;; esac; done
+  ok "a dev node listens on loopback only ($addrs)"
+else
+  echo "skip: elixir or lsof missing"
+fi
+
+if docker exec heals-dev-postgres-1 true 2>/dev/null; then
+  pg=heals-dev-postgres-1 db=heals_dev
+  eval "$(sed -n '/^psql_q() {/,/^}/p;/^clean() /p;/^num() /p' "$dev/playground.sh")"
+  evil=$'x\n1; select 1\' --'
+  out="$(psql_q "select $(clean ":'v'"), :'n'::bigint + 1" v="$evil|y" n=41)"
+  [ "$out" = "x 1; select 1' -- y|42" ] || bad "psql_q: [$out]"
+  psql_q "select :'n'::bigint" n="1; select 2" >/dev/null && bad "psql_q took SQL as a number"
+  [ "$(num '1; drop')" = 0 ] || bad "num"
+  ok "psql_q: values stay data"
+else
+  echo "skip: no dev Postgres"
+fi
+
+[ "$fail" = 0 ] && echo "all dev script checks passed"
+exit "$fail"
