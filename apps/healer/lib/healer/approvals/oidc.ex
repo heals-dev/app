@@ -17,8 +17,12 @@ defmodule Healer.Approvals.OIDC do
       configured `audience`;
     * `exp` is in the future, `nbf` (if any) and `iat` not in the future,
       each within `skew_s` (60 s); `iat` at most `max_age_s` (1 hour) ago;
-    * `sub` is a string of 1 to 255 bytes;
-    * the identity maps to an approver who exists and is enabled.
+    * `sub` is UTF-8 text of 1 to 255 bytes with no control character
+      (no NUL, newline or DEL);
+    * the identity maps to an approver who exists and is enabled, and
+      `iat` is later than the last revocation of the approver and of its
+      link (`Healer.Approvals.Approvers`, `not_before`), so a token from
+      before `revoke` doesn't work again once the approver is restored.
 
   ## Mapping to approvers
 
@@ -130,6 +134,7 @@ defmodule Healer.Approvals.OIDC do
          subject: d.claims["sub"],
          via: via,
          group_roles: extra,
+         issued_at: iat(d.claims),
          expires_at: expires_at(d.claims)
        }}
     end
@@ -146,27 +151,33 @@ defmodule Healer.Approvals.OIDC do
   end
 
   @doc """
-  The credential a JWT bearer claims, before anything is verified: `{:ok,
-  key}` when OIDC is on, the token names a configured issuer, and its claims
-  map to an approver that can sign in (a linked subject, or a verified
-  address of an allowed domain); else `:error`. Only for rate limits: the
-  approvals API lets such a request try its own bucket of guesses from its
-  address when that address's bucket is empty, like a personal token
-  (`Approvers.token_credential/1`); `verify/1` then decides.
+  The identity a JWT bearer proves without fetching anything or reading the
+  database: `{:ok, key}` (`"<issuer>|<sub>"`) when OIDC is on, the token
+  names a configured issuer, its signature holds under a key already held
+  for that issuer (`Healer.Approvals.OIDC.Keys.cached_key/3`), and its
+  claims hold (`validate/5`: issuer, audience, times, subject); else
+  `:error`, also when no key is held yet. Only for rate limits: past its
+  address's limit, the approvals API lets such a request spend a bucket of
+  its own identity's, which a forged token can't (`verify/1` then decides
+  whom it maps to).
   """
-  @spec claimed_credential(term()) :: {:ok, String.t()} | :error
-  def claimed_credential(bearer) when is_binary(bearer) do
+  @spec proven_subject(term()) :: {:ok, String.t()} | :error
+  def proven_subject(bearer) when is_binary(bearer) do
     with true <- __MODULE__ in identities(),
          {:ok, d} <- decode(bearer),
          {:ok, p} <- provider(d.claims["iss"]),
-         {:ok, _a, cred, _via} <- map(d.claims, p) do
-      {:ok, cred}
+         {:ok, kind} <- kind(d.header, p),
+         :ok <- alg_allowed(d.header["alg"], p),
+         {:ok, jwk} <- Keys.cached_key(p, d.header["kid"], d.header["alg"]),
+         true <- JWT.verify(d, jwk),
+         :ok <- validate(d.claims, p, kind, System.os_time(:second)) do
+      {:ok, p.issuer <> "|" <> d.claims["sub"]}
     else
       _ -> :error
     end
   end
 
-  def claimed_credential(_bearer), do: :error
+  def proven_subject(_bearer), do: :error
 
   defp identities, do: Application.get_env(:healer, :approvals, [])[:identities] || []
 
@@ -258,7 +269,9 @@ defmodule Healer.Approvals.OIDC do
     end
   end
 
-  defp subject?(sub), do: is_binary(sub) and sub != "" and byte_size(sub) <= 255
+  # As `Approvers.link_oidc/2` takes one (no NUL or other control, 1 to
+  # 255 bytes). Anything else is never looked up.
+  defp subject?(sub), do: Approvers.subject_text?(sub)
 
   defp nonce(_claim, nil), do: :ok
 
@@ -275,19 +288,27 @@ defmodule Healer.Approvals.OIDC do
   defp map(claims, p) do
     Enum.find_value(p.map_by, {:error, :unknown_subject}, fn
       :subject ->
-        case Approvers.oidc_approver(p.issuer, claims["sub"]) do
+        case Approvers.oidc_approver(p.issuer, claims["sub"], iat(claims)) do
           {:ok, a, cred} -> {:ok, a, cred, "subject"}
           :error -> nil
         end
 
       :email ->
         with {:ok, email} <- verified_email(claims, p),
-             %Approver{} = a <- Approvers.unrevoked(email) do
+             %Approver{} = a <- Approvers.unrevoked(email),
+             true <- Approvers.issued_after?(a.not_before, iat(claims)) do
           {:ok, a, "email:" <> email, "email"}
         else
           _ -> nil
         end
     end)
+  end
+
+  defp iat(claims) do
+    case time(claims, "iat", :required) do
+      {:ok, iat} -> iat
+      _ -> nil
+    end
   end
 
   # Only an address the IdP says it verified (`email_verified` exactly

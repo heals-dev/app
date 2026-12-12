@@ -34,6 +34,10 @@ defmodule Healer.Healing.Treatment do
     # Whose signals may trigger it (`senders:`); with the executor, whose
     # failures count when it is verified. nil (older rows): the executor only.
     field :senders, {:array, :string}
+    # The namespace its runbook's plan was filled with ("" for none; nil for
+    # older rows and a person's proposal): `Healer.Approvals` checks a
+    # pending request against the runbook as filled for it.
+    field :namespace, :string
     field :level, :integer
     field :steps, {:array, :map}
     field :state, :string

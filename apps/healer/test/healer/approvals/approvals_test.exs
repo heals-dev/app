@@ -9,7 +9,7 @@ defmodule Healer.ApprovalsTest do
   import Healer.ApprovalFixtures
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Approvers, Request, Webhook}
+  alias Healer.Approvals.{Approvers, Channel, Request, Webhook}
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
   alias Healer.ProbeLink.Session
@@ -172,6 +172,57 @@ defmodule Healer.ApprovalsTest do
       end
     end
 
+    test "an approval from before a revocation, or with a token replaced since, no longer counts",
+         %{patient: p} do
+      for id <- ~w(alice bob carol), do: approver!(id)
+
+      # Revoked, then saved again: alice's earlier approval stays void.
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      :ok = Approvers.revoke("alice", by: "test")
+      approver!("alice")
+      assert %{"remaining" => 2} = Approvals.present(req(r))
+      assert {:waiting, 1} = Healing.approve(t.id, by: "bob")
+      assert state(t) == "awaiting_approval"
+
+      # An approval given with a personal token counts while that token is
+      # carol's; once a new one replaces it, it no longer does.
+      p2 = p <> "-2"
+      degraded(p2)
+      {t2, r2} = waiting(p2, TestRemedies.Purge)
+      {:ok, tok} = Approvers.issue_token("carol", by: "test")
+
+      {:ok, answer} =
+        Channel.API.verify(%{
+          bearer: tok,
+          request_id: r2.id,
+          decision: :approve,
+          steps_hash: r2.steps_hash
+        })
+
+      assert {:ok, %{state: "pending", remaining: 1}} = Healing.decide(answer)
+      assert %{"remaining" => 1} = Approvals.present(req(r2))
+      {:ok, _} = Approvers.issue_token("carol", by: "test")
+      assert %{"remaining" => 2} = Approvals.present(req(r2))
+      assert {:waiting, 1} = Healing.approve(t2.id, by: "bob")
+      assert state(t2) == "awaiting_approval"
+    end
+
+    test "an approver who approved may still deny, which ends the request", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      assert {:error, :already_decided} = Healing.approve(t.id, by: "alice")
+      assert :ok = Healing.deny(t.id, by: "alice", reason: "not me")
+      assert req(r).state == "denied"
+      assert state(t) == "denied"
+
+      assert %{"decisions" => [%{"decision" => "approve"}, %{"decision" => "deny"}]} =
+               Approvals.present(req(r))
+    end
+
     test "a denial's reason of up to 500 bytes is kept", %{patient: p} do
       approver!("alice")
       degraded(p)
@@ -291,6 +342,56 @@ defmodule Healer.ApprovalsTest do
       assert Approvals.changed(r2, t2) == "runbook test/none is gone"
     end
 
+    test "a crash in another namespace of the patient doesn't void a pending request",
+         %{patient: p} do
+      crash = fn ns ->
+        s = Healer.DataCase.signal(p, %{source: "deployment/api", data: %{"namespace" => ns}})
+        {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+        id
+      end
+
+      id = crash.("shop-a")
+
+      rb = %{
+        name: "test/ns-#{p}",
+        patient: p,
+        kind: "crash",
+        executor: "probe:k8s",
+        steps: [%{remedy: "risky", params: %{"n" => "{{namespace}}"}}]
+      }
+
+      Application.put_env(:healer, :runbooks, [rb])
+      degraded(p)
+
+      {t, r} =
+        waiting(p, TestRemedies.Risky,
+          origin: "runbook",
+          runbook: rb.name,
+          executor: "probe:k8s",
+          params: %{"n" => "shop-a"}
+        )
+
+      t = Repo.update!(Ecto.Changeset.change(t, incident_id: id, namespace: "shop-a"))
+      r = Repo.update!(Ecto.Changeset.change(r, steps_hash: Approvals.steps_hash(t)))
+
+      Approvals.sweep()
+      assert req(r).state == "pending"
+
+      # The newest signal now comes from shop-b: the plan for shop-a stands.
+      ^id = crash.("shop-b")
+      assert Approvals.changed(r, t) == nil
+      Approvals.sweep()
+      assert req(r).state == "pending"
+
+      # A runbook that now fills the param otherwise is still a change.
+      Application.put_env(:healer, :runbooks, [
+        %{rb | steps: [%{remedy: "risky", params: %{"n" => "x-{{namespace}}"}}]}
+      ])
+
+      Approvals.sweep()
+      assert %{state: "void", reason: "runbook " <> _} = req(r)
+    end
+
     test "nothing applies because nobody answered", %{patient: p} do
       approver!("alice")
       degraded(p)
@@ -336,6 +437,22 @@ defmodule Healer.ApprovalsTest do
 
       {t2, nil} = waiting(p, TestRemedies.Risky, open: false, executor: "probe:k8s")
       assert {:ok, _} = Approvals.ensure(t2)
+    end
+
+    test "the per-patient bound keeps room for a person's proposal; the total bound still holds",
+         %{patient: p} do
+      put_approvals(max_pending_per_patient: 2)
+      degraded(p)
+      for _ <- 1..2, do: waiting(p, TestRemedies.Risky, origin: "runbook", runbook: "rb")
+      {t, nil} = waiting(p, TestRemedies.Risky, origin: "runbook", runbook: "rb", open: false)
+      assert {:error, :full} = Approvals.ensure(t)
+
+      {t2, nil} = waiting(p, TestRemedies.Risky, open: false)
+      assert {:ok, _} = Approvals.ensure(t2)
+
+      put_approvals(max_pending_per_patient: 2, max_pending_total: 3)
+      {t3, nil} = waiting(p, TestRemedies.Risky, open: false)
+      assert {:error, :full} = Approvals.ensure(t3)
     end
 
     test "requests are bounded per principal: one sender can't fill the queue", %{patient: p} do

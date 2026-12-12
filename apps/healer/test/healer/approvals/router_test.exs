@@ -284,6 +284,35 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 429} = call(:get, "/v1/whoami", nil)
   end
 
+  test "an IPv6 client counts by its /64: new addresses there get no new buckets" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 12]
+    )
+
+    from = fn n, token ->
+      conn(:get, "/v1/whoami")
+      |> Map.put(:remote_ip, {0x2001, 0xDB8, 1, 2, 0, 0, 0, n})
+      |> then(&if(token, do: put_req_header(&1, "authorization", "Bearer " <> token), else: &1))
+      |> Router.call(@opts)
+    end
+
+    # Ten wrong tokens, each from another address of the /64: locked out.
+    for n <- 1..10, do: assert(%{status: 401} = from.(n, "wrong"))
+    assert %{status: 429, resp_body: "too many failed attempts"} = from.(11, "wrong")
+
+    # And the address bucket is the /64's too.
+    assert %{status: 429} = from.(12, nil)
+    assert %{status: 429, resp_body: "too many requests"} = from.(13, nil)
+
+    # Another /64 has its own.
+    conn =
+      conn(:get, "/v1/whoami")
+      |> Map.put(:remote_ip, {0x2001, 0xDB8, 1, 3, 0, 0, 0, 1})
+      |> Router.call(@opts)
+
+    assert conn.status == 401
+  end
+
   test "clients without a credential can't lock approvers on the same address out" do
     Application.put_env(:healer, :approvals_api,
       rate_limit: [per_address_per_second: 0.001, per_address_burst: 3]
@@ -302,6 +331,60 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 200} = call(:post, "/v1/kill-switch", boss, %{on: true})
     assert Application.fetch_env!(:healer, :healing)[:kill_switch]
     assert %{status: 200} = call(:get, "/v1/whoami", boss)
+  end
+
+  test "past the address's limit, made-up token ids cost a bounded number of lookups" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [
+        per_address_per_second: 0.001,
+        per_address_burst: 1,
+        fallback_lookups_per_second: 0.001,
+        fallback_lookups_burst: 3
+      ]
+    )
+
+    alice = token("alice")
+    test = self()
+    handler = "lookups-#{inspect(test)}"
+
+    :telemetry.attach(
+      handler,
+      [:healer, :repo, :query],
+      fn _event, _measure, meta, _ ->
+        if meta.source == "approver_credentials", do: send(test, :lookup)
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    call(:get, "/nope", nil)
+
+    for n <- 1..20 do
+      id = n |> Integer.to_string(16) |> String.pad_leading(24, "0") |> String.downcase()
+      made_up = "heals_#{id}_" <> String.duplicate("A", 43)
+      assert %{status: 429} = call(:get, "/v1/whoami", made_up)
+    end
+
+    lookups = fn ->
+      Stream.repeatedly(fn -> receive(do: (:lookup -> 1), after: (0 -> nil)) end)
+    end
+
+    assert lookups.() |> Enum.take_while(& &1) |> length() == 3
+
+    # Alice, not seen since the start, is past the lookups too...
+    assert %{status: 429} = call(:get, "/v1/whoami", alice)
+
+    # ...until she has signed in (from another address): her credential is
+    # known then, and needs no lookup to spend its own bucket here.
+    conn =
+      conn(:get, "/v1/whoami")
+      |> Map.put(:remote_ip, {10, 0, 0, 7})
+      |> put_req_header("authorization", "Bearer " <> alice)
+      |> Router.call(@opts)
+
+    assert conn.status == 200
+    assert %{status: 200} = call(:get, "/v1/whoami", alice)
   end
 
   test "the kill switch needs its role" do

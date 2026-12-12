@@ -78,6 +78,14 @@ defmodule Healer.Ingest.Throttle do
     do: GenServer.call(__MODULE__, {:take, table(class), key, n, rate, burst})
 
   @doc """
+  Whether the bucket `key` of `class` is held now (`take/5` made it and it
+  was not evicted since), read without a call.
+  """
+  @spec known?(term(), :principal | :open) :: boolean()
+  def known?(key, class \\ :principal) when class in [:principal, :open],
+    do: :ets.member(table(class), key)
+
+  @doc """
   A log line's token from the bucket `key` (`take/5`, class `:principal`):
   `{:ok, dropped}` when the line may be written, with how many lines of
   this key were dropped since the last one written, or `:drop` (counted).

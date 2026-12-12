@@ -15,7 +15,8 @@ defmodule Healer.Approvals do
     * **Distinct people.** `required` approvals from distinct approvers, each
       with the `approve` role for the patient. The proposer can't approve
       their own proposal, and nobody counts twice. Any approver with a role
-      for the patient may deny, with a reason; one denial ends the request.
+      for the patient may deny, with a reason, also after approving it;
+      one denial ends the request.
     * **Relayed answers** (a webhook callback) count, but a request that
       needs two or more approvals needs at least one from an approver signed
       in to the healer itself (API token or IEx).
@@ -25,8 +26,9 @@ defmodule Healer.Approvals do
     * **Audited first.** Every answer and state change is written to the
       intent log before it takes effect.
     * **Bounded.** At most `max_pending_per_patient` (20, counted per
-      patient and executor, so a patient's own app can't fill the room an
-      operator probe's or a person's treatment of it needs),
+      patient and executor, and apart for treatments a person proposed, so
+      a patient's own app can't fill the room an operator probe's or a
+      person's treatment of it needs),
       `max_pending_per_principal` (200: requests charged to one sender, the
       one whose signals the runbook acts on, so a sender that reports for
       many patients can't fill the queue for everyone; a contract breach is
@@ -36,7 +38,10 @@ defmodule Healer.Approvals do
     * **Approvers who still may.** An approval counts only while its
       approver is enabled, not revoked, and still holds the `approve` role
       for the patient: one revoked, disabled or stripped of the role after
-      answering no longer counts toward the request.
+      answering no longer counts toward the request. Nor does one given
+      before the approver's last revocation (`save` doesn't bring it back),
+      or with a credential revoked since (a personal token replaced by a
+      new one): `Approvers.approval_holds?/3`.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -186,10 +191,12 @@ defmodule Healer.Approvals do
   end
 
   # The per-patient count is kept per executor too, like the proposal and
-  # treatment budgets: the patient's own app, flooding its queue with its
-  # own runbooks' requests, must not leave no room for a treatment by the
+  # treatment budgets, and apart for treatments a person proposed (origin
+  # "operator"): the patient's own app, flooding its queue with its own
+  # runbooks' requests, must not leave no room for a treatment by the
   # operator probe (isolating that app, say) or one proposed by a person.
-  defp full?(%Treatment{patient: patient, executor: executor}, principal) do
+  # The total bound counts them all.
+  defp full?(%Treatment{patient: patient, executor: executor, origin: origin}, principal) do
     pending = from(r in Request, where: r.state == "pending")
 
     same_executor =
@@ -197,12 +204,15 @@ defmodule Healer.Approvals do
         do: dynamic([_r, t], is_nil(t.executor)),
         else: dynamic([_r, t], t.executor == ^executor)
 
+    by_person? = origin == "operator"
+
     per_patient =
       from(r in pending,
         join: t in Treatment,
         on: t.id == r.treatment_id,
         where: r.patient == ^patient,
-        where: ^same_executor
+        where: ^same_executor,
+        where: fragment("(coalesce(?, 'runbook') = 'operator')", t.origin) == ^by_person?
       )
       |> Repo.aggregate(:count)
 
@@ -446,7 +456,7 @@ defmodule Healer.Approvals do
            ),
          :ok <- rule(answer.steps_hash in [nil, r.steps_hash], :stale_steps),
          :ok <- rule(not (approve? and a.id == r.proposed_by), :self_approval),
-         :ok <- rule(not decided?(r, a.id), :already_decided),
+         :ok <- rule(not decided?(r, a.id, answer.decision), :already_decided),
          :ok <- rule(approve? or not blank?(answer.reason), :reason_required) do
       rule(not too_many_relayed?(r, answer), :needs_direct_approver)
     end
@@ -462,11 +472,14 @@ defmodule Healer.Approvals do
 
   defp blank?(s), do: not is_binary(s) or String.trim(s) == ""
 
-  defp decided?(r, approver_id),
-    do:
-      Repo.exists?(
-        from d in Decision, where: d.request_id == ^r.id and d.approver_id == ^approver_id
-      )
+  # Nobody approves twice, but an approver who approved (or in whose name
+  # someone did, with a stolen token) may still deny: any approver with a
+  # role for the patient may, and one denial ends the request.
+  defp decided?(r, approver_id, decision) do
+    q = from d in Decision, where: d.request_id == ^r.id and d.approver_id == ^approver_id
+    q = if decision == :deny, do: where(q, [d], d.decision == "deny"), else: q
+    Repo.exists?(q)
+  end
 
   # With two or more approvals needed, at most required - 1 may be relayed.
   defp too_many_relayed?(r, %{decision: :approve, relayed: true}) when r.required >= 2 do
@@ -498,8 +511,12 @@ defmodule Healer.Approvals do
   defp counted(r, approvals) do
     Enum.filter(approvals, fn d ->
       case Approvers.unrevoked(d.approver_id) do
-        nil -> false
-        a -> Approvers.may?(a, :approve, r.patient)
+        nil ->
+          false
+
+        a ->
+          Approvers.may?(a, :approve, r.patient) and
+            Approvers.approval_holds?(a, d.credential, d.at)
       end
     end)
   end
@@ -566,9 +583,19 @@ defmodule Healer.Approvals do
       reason: reason,
       channel: LogText.cap(answer.channel, 64),
       relayed: answer.relayed,
+      credential: credential(answer),
       at: DateTime.utc_now()
     })
   end
+
+  # The credential row the answer was given with: a personal token, or a
+  # linked OIDC subject (not OIDC by email, which has none).
+  defp credential(%{auth: %{method: "token", credential: c}}) when is_binary(c), do: c
+
+  defp credential(%{auth: %{method: "oidc", via: "subject", credential: c}}) when is_binary(c),
+    do: c
+
+  defp credential(_answer), do: nil
 
   # How the approver signed in (Healer.Approvals.Channel.answer/0), capped.
   defp auth(%{auth: %{} = auth}),
@@ -640,11 +667,14 @@ defmodule Healer.Approvals do
   defp runbook_changed(_t, _runbooks), do: nil
 
   # Without its incident a plan can't be filled in again: taken as unchanged
-  # (the steps hash still holds the treatment to what was shown).
+  # (the steps hash still holds the treatment to what was shown). Filled
+  # for the namespace the treatment was proposed for, not the newest
+  # signal's: a crash in another namespace of the patient is not a changed
+  # runbook (older rows, with none stored: the newest signal's).
   defp same_plan?(rb, t) do
     case t.incident_id && Repo.get(Incident, t.incident_id) do
       %Incident{} = i ->
-        {executor, steps} = Runbooks.plan_of(rb, i)
+        {executor, steps} = Runbooks.plan_of(rb, i, t.namespace || :newest)
         Runbooks.dump_executor(executor) == t.executor and normal(steps) == normal(t.steps)
 
       _ ->

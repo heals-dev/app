@@ -32,6 +32,15 @@ defmodule Healer.Approvals.Approvers do
   saved again (`save/2`). A token issued or an OIDC subject linked after
   `revoke/2` is a new credential and works.
 
+  The time of the last `revoke/2` (or `disable/2`) is kept for good
+  (`not_before`, on the approver and on each credential it revoked):
+  `save/2` and `link_oidc/2` don't clear it. An OIDC token issued (`iat`) at
+  or before it is refused, at sign-in and when an answer is checked
+  (`current/3`), so a stolen token doesn't work again once the approver
+  is restored; and an approval given at or before it, or with a credential
+  revoked since (a personal token replaced by `issue_token/2`), no longer
+  counts (`approval_holds?/3`).
+
   ## Identity methods
 
   `authenticate/1` tries each configured method (`:approvals`, `identities:`,
@@ -121,26 +130,74 @@ defmodule Healer.Approvals.Approvers do
 
   defp current_with_credential(id, %{method: method, credential: cred} = auth, extra)
        when is_binary(cred) do
-    if method == "oidc" and auth[:via] == "email",
-      do: id |> unrevoked() |> with_roles(extra),
-      else: id |> with_credential(cred, method) |> with_roles(extra)
+    a =
+      if method == "oidc" and auth[:via] == "email",
+        do: id |> unrevoked() |> issued_after(auth[:issued_at]),
+        else: with_credential(id, cred, method, auth[:issued_at])
+
+    with_roles(a, extra)
   end
 
   defp current_with_credential(_id, _auth, _extra), do: nil
 
-  defp with_credential(id, cred, method) when is_binary(id) do
-    Repo.one(
-      from c in Credential,
-        join: a in Approver,
-        on: a.id == c.approver_id,
-        where:
-          c.id == ^cred and c.approver_id == ^id and c.method == ^method and
-            is_nil(c.revoked_at) and is_nil(a.disabled_at),
-        select: a
-    )
+  # An OIDC token also must be issued after the last revocation of its
+  # credential and of its approver.
+  defp with_credential(id, cred, method, iat) when is_binary(id) do
+    case Repo.one(
+           from c in Credential,
+             join: a in Approver,
+             on: a.id == c.approver_id,
+             where:
+               c.id == ^cred and c.approver_id == ^id and c.method == ^method and
+                 is_nil(c.revoked_at) and is_nil(a.disabled_at),
+             select: {a, c.not_before}
+         ) do
+      {a, nb} when method == "oidc" -> if issued_after?(nb, iat), do: issued_after(a, iat)
+      {a, _nb} -> a
+      nil -> nil
+    end
   end
 
-  defp with_credential(_id, _cred, _method), do: nil
+  defp with_credential(_id, _cred, _method, _iat), do: nil
+
+  defp issued_after(%Approver{not_before: nb} = a, iat), do: if(issued_after?(nb, iat), do: a)
+  defp issued_after(nil, _iat), do: nil
+
+  @doc """
+  Whether a token issued at `iat` (unix seconds) is newer than the
+  revocation time `not_before` (nil: never revoked). A token issued in the
+  same second, or with no `iat`, is not.
+  """
+  @spec issued_after?(DateTime.t() | nil, term()) :: boolean()
+  def issued_after?(nil, _iat), do: true
+
+  def issued_after?(%DateTime{} = nb, iat) when is_integer(iat),
+    do: DateTime.compare(nb, DateTime.from_unix!(iat)) == :lt
+
+  def issued_after?(_nb, _iat), do: false
+
+  @doc """
+  Whether an approval `approver` gave at `at` with `credential` (nil: none
+  of its own, such as the shell, a webhook relay or OIDC by email) still
+  counts: given after the approver's last revocation (`not_before`), and
+  its credential, if any, still active and not revoked since.
+  """
+  @spec approval_holds?(Approver.t(), String.t() | nil, DateTime.t()) :: boolean()
+  def approval_holds?(%Approver{} = a, credential, %DateTime{} = at) do
+    after?(at, a.not_before) and credential_holds?(a.id, credential, at)
+  end
+
+  defp credential_holds?(_id, nil, _at), do: true
+
+  defp credential_holds?(id, cred, at) do
+    case Repo.get(Credential, cred) do
+      %Credential{approver_id: ^id, revoked_at: nil, not_before: nb} -> after?(at, nb)
+      _ -> false
+    end
+  end
+
+  defp after?(_at, nil), do: true
+  defp after?(at, nb), do: DateTime.compare(at, nb) == :gt
 
   defp with_roles(nil, _extra), do: nil
   defp with_roles(a, []), do: a
@@ -251,7 +308,7 @@ defmodule Healer.Approvals.Approvers do
          %Approver{} = a <- Repo.get(Approver, id) || {:error, :not_found} do
       {:ok, _} = IntentLog.append(nil, "approver_disabled", %{approver: id, by: by})
       now = DateTime.utc_now()
-      a |> Ecto.Changeset.change(disabled_at: now) |> Repo.update!()
+      a |> Ecto.Changeset.change(disabled_at: now, not_before: now) |> Repo.update!()
       revoke_all(id, now)
       :ok
     end
@@ -311,7 +368,8 @@ defmodule Healer.Approvals.Approvers do
   defp link(%Credential{approver_id: id, revoked_at: nil} = c, id, _subject, _by), do: {:ok, c.id}
   defp link(%Credential{revoked_at: nil}, _id, _subject, _by), do: {:error, :subject_taken}
 
-  # New, or a revoked link given (back) to this approver.
+  # New, or a revoked link given (back) to this approver. Its `not_before`
+  # stays: tokens issued before it was revoked don't work again.
   defp link(existing, id, subject, by) do
     cred = existing_or_new(existing)
 
@@ -339,7 +397,7 @@ defmodule Healer.Approvals.Approvers do
 
     cond do
       match?({:error, _}, HTTP.allowed(issuer)) -> {:error, :invalid_issuer}
-      sub == "" or not String.printable?(sub) -> {:error, :invalid_subject}
+      not subject_text?(sub) -> {:error, :invalid_subject}
       byte_size(subject) > 255 -> {:error, :too_long}
       true -> {:ok, subject}
     end
@@ -348,13 +406,42 @@ defmodule Healer.Approvals.Approvers do
   defp oidc_subject(_issuer, _sub), do: {:error, :invalid_subject}
 
   @doc """
-  The enabled approver an OIDC identity is linked to:
-  `{:ok, approver, credential_id}` or `:error`.
+  Whether `sub` may be an OIDC subject here: valid UTF-8 of 1 to 255 bytes
+  with no control character (no NUL, newline or DEL), which a text column
+  and a log line both take as it is.
   """
-  @spec oidc_approver(String.t(), term()) :: {:ok, Approver.t(), String.t()} | :error
-  def oidc_approver(issuer, sub) when is_binary(issuer) and is_binary(sub) do
-    subject = issuer <> "|" <> sub
+  @spec subject_text?(term()) :: boolean()
+  def subject_text?(sub) when is_binary(sub) and sub != "" and byte_size(sub) <= 255,
+    do: String.valid?(sub) and not Regex.match?(~r/[\x{0}-\x{1f}\x{7f}-\x{9f}]/u, sub)
 
+  def subject_text?(_sub), do: false
+
+  @doc """
+  The enabled approver an OIDC identity is linked to:
+  `{:ok, approver, credential_id}` or `:error`. A subject `link_oidc/2`
+  would refuse (empty, not printable, too long) is never looked up, and a
+  lookup that fails is `:error`. With `iat` (the token's, unix seconds),
+  only for a token issued after the last revocation of the link and of the
+  approver (`issued_after?/2`).
+  """
+  @spec oidc_approver(String.t(), term(), integer() | :any) ::
+          {:ok, Approver.t(), String.t()} | :error
+  def oidc_approver(issuer, sub, iat \\ :any)
+
+  def oidc_approver(issuer, sub, iat) when is_binary(issuer) and is_binary(sub) do
+    with {:ok, subject} <- oidc_subject(issuer, sub),
+         {:ok, a, c} <- linked_approver(subject),
+         true <-
+           iat == :any or (issued_after?(c.not_before, iat) and issued_after?(a.not_before, iat)) do
+      {:ok, a, c.id}
+    else
+      _ -> :error
+    end
+  end
+
+  def oidc_approver(_issuer, _sub, _iat), do: :error
+
+  defp linked_approver(subject) do
     found =
       Repo.one(
         from c in Credential,
@@ -367,12 +454,12 @@ defmodule Healer.Approvals.Approvers do
       )
 
     case found do
-      {c, a} -> {:ok, a, c.id}
+      {c, a} -> {:ok, a, c}
       nil -> :error
     end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error, ArgumentError] -> :error
   end
-
-  def oidc_approver(_issuer, _sub), do: :error
 
   @doc """
   Revokes every credential of an approver (personal tokens and OIDC links)
@@ -387,7 +474,10 @@ defmodule Healer.Approvals.Approvers do
       now = DateTime.utc_now()
 
       Repo.transaction(fn ->
-        Repo.update_all(from(a in Approver, where: a.id == ^id), set: [revoked_at: now])
+        Repo.update_all(from(a in Approver, where: a.id == ^id),
+          set: [revoked_at: now, not_before: now]
+        )
+
         revoke_all(id, now)
       end)
 
@@ -399,7 +489,7 @@ defmodule Healer.Approvals.Approvers do
     do:
       Repo.update_all(
         from(c in Credential, where: c.approver_id == ^id and is_nil(c.revoked_at)),
-        set: [revoked_at: now]
+        set: [revoked_at: now, not_before: now]
       )
 
   defp revoke_all(id, now, method),
@@ -408,7 +498,7 @@ defmodule Healer.Approvals.Approvers do
         from(c in Credential,
           where: c.approver_id == ^id and c.method == ^method and is_nil(c.revoked_at)
         ),
-        set: [revoked_at: now]
+        set: [revoked_at: now, not_before: now]
       )
 
   @doc "Active credentials of an approver (no secrets)."
@@ -496,6 +586,20 @@ defmodule Healer.Approvals.Approvers do
   end
 
   def token_credential(_bearer), do: :not_token
+
+  @doc """
+  The credential id a bearer names if it has a personal token's form, read
+  from the bearer alone (no lookup): `{:ok, id}` or `:not_token`.
+  """
+  @spec token_id(term()) :: {:ok, String.t()} | :not_token
+  def token_id(bearer) when is_binary(bearer) do
+    case Regex.run(@token_re, bearer) do
+      [_, cred, _secret] -> {:ok, cred}
+      _ -> :not_token
+    end
+  end
+
+  def token_id(_bearer), do: :not_token
 
   defp active_token?(cred),
     do:

@@ -174,7 +174,7 @@ defmodule Healer.Healing.UnitsTest do
 
       templ = %{steps: [%{remedy: "rollback_rollout", params: %{"namespace" => "{{namespace}}"}}]}
 
-      assert {:ok, %{steps: [%{params: %{"namespace" => "shop-a"}}]}} =
+      assert {:ok, %{namespace: "shop-a", steps: [%{params: %{"namespace" => "shop-a"}}]}} =
                Runbooks.match(i, ["probe:k8s"], [rb.(templ)])
 
       # The newest signal of the incident decides: now it comes from shop-b.

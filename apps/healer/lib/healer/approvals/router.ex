@@ -19,12 +19,17 @@ defmodule Healer.Approvals.Router do
   methods (`Healer.Approvals.Approvers`). A request the approver has no role for is
   answered `404`, as if it did not exist.
 
-  Limits: a token bucket per remote address for every request (a personal
-  token naming an active credential, or an OIDC token claiming an approver
-  that can sign in, still gets through when it is empty, within that
-  credential's bucket for the address; a callback for a configured webhook
-  gets through only if its signature holds), and one per
-  token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
+  Limits: a token bucket per remote address (IPv4, or an IPv6 /64, as
+  `Healer.HTTP.Listener` counts connections) for every request. When it is
+  empty, a personal token naming an active credential still gets through
+  within that credential's bucket for the address (an id not seen signing
+  in since the healer started is looked up only within the address's
+  `fallback_lookups_per_second` bucket), an OIDC token whose signature
+  holds under a key already held within its identity's bucket for the
+  address (an unproven one is refused, whatever it claims), and a
+  callback for a configured webhook only if its signature holds; and one per
+  token; failed tokens are counted per address (the same IPv4 or /64,
+  `Healer.Ingest.Throttle`):
   past 10 in a minute, further wrong tokens get `429`, before any key
   derivation. A personal token naming no active credential costs no key
   derivation at all. Bodies are at most
@@ -35,7 +40,7 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
-  alias Healer.HTTP.{Close, Deadline, Watchdog}
+  alias Healer.HTTP.{Close, Deadline, Listener, Watchdog}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
@@ -160,23 +165,24 @@ defmodule Healer.Approvals.Router do
   # a personal token naming an active credential: that request spends the
   # credential's own guess bucket from this address instead (no key
   # derivation to find out), and `authed/2` then checks it as usual. An OIDC
-  # token claiming an approver that can sign in does the same with its
-  # claimed credential (`OIDC.claimed_credential/1`, no signature checked to
-  # find out), and a callback for a configured webhook is let in to have its
-  # signature checked, answered 429 unless it holds. Clients without a
-  # credential can't drain those, so they can't lock real approvers or
-  # webhooks out of the kill switch, approvals and denials.
+  # token does the same with its own identity's bucket, once its signature
+  # holds under a key already held (`fallback_key/2`); one that proves
+  # nothing is refused. A callback for a configured webhook is let in to
+  # have its signature checked, answered 429 unless it holds. Clients
+  # without a credential can't drain those, so they can't lock real
+  # approvers or webhooks out of the kill switch, approvals and denials.
   @doc false
   def limit_address(%{request_path: "/healthz"} = conn, _opts), do: conn
 
   def limit_address(conn, _opts) do
-    key = {:approvals_addr, conn.remote_ip}
+    addr = address(conn)
+    key = {:approvals_addr, addr}
 
     cond do
       Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst), :open) == 1 ->
         conn
 
-      credential_may_pass?(bearer(conn), conn.remote_ip) ->
+      credential_may_pass?(bearer(conn), addr) ->
         conn
 
       callback_for_webhook?(conn) ->
@@ -187,18 +193,53 @@ defmodule Healer.Approvals.Router do
     end
   end
 
-  defp credential_may_pass?(bearer, ip) do
-    case Approvers.token_credential(bearer) do
-      {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
-      :not_token -> oidc_may_pass?(bearer, ip)
-      _ -> false
+  defp credential_may_pass?(bearer, addr) do
+    case fallback_key(bearer, addr) do
+      {:ok, key} -> take_rate({:approvals_guess, key, addr}, :open) == 1
+      :error -> false
     end
   end
 
-  defp oidc_may_pass?(bearer, ip) do
-    case OIDC.claimed_credential(bearer) do
-      {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
-      :error -> false
+  # The key of the bucket a request past its address's limit may spend
+  # instead, proven before any credential's bucket is charged:
+  #
+  #   * an OIDC token: its own identity, once its signature holds under a
+  #     key already held and its claims hold (`OIDC.proven_subject/1`: no
+  #     fetch, no database). A forged or unsigned token naming someone
+  #     proves nothing and spends nothing of theirs: it is refused here.
+  #   * a personal token: its credential id, 96 random bits no one can
+  #     guess, once it is known to name an active credential. A credential
+  #     that signed in since the healer started holds a token bucket
+  #     (`Throttle.known?/2`), so it needs no lookup; any other is looked up
+  #     only within the address's own lookup bucket
+  #     (`fallback_lookups_per_second`), so made-up ids can't make one
+  #     address cost the database a lookup per request.
+  defp fallback_key(bearer, addr) do
+    with :not_token <- Approvers.token_id(bearer),
+         {:ok, subject} <- OIDC.proven_subject(bearer) do
+      {:ok, {:oidc, subject}}
+    else
+      {:ok, cred} -> if active_credential?(bearer, cred, addr), do: {:ok, cred}, else: :error
+      :error -> :error
+    end
+  end
+
+  defp active_credential?(bearer, cred, addr) do
+    cond do
+      Throttle.known?({:approvals_token, cred}) ->
+        true
+
+      Throttle.take(
+        {:approvals_lookup, addr},
+        1,
+        rate(:fallback_lookups_per_second),
+        rate(:fallback_lookups_burst),
+        :open
+      ) == 1 ->
+        match?({:ok, ^cred}, Approvers.token_credential(bearer))
+
+      true ->
+        false
     end
   end
 
@@ -258,10 +299,11 @@ defmodule Healer.Approvals.Router do
   # the token is proven: unproven guesses never use up its approver's
   # allowance.
   defp authed(conn, fun) do
-    peer = {:approvals, conn.remote_ip}
+    addr = address(conn)
+    peer = {:approvals, addr}
     bearer = bearer(conn)
 
-    if Throttle.blocked?(peer) and not may_try?(bearer, conn.remote_ip),
+    if Throttle.blocked?(peer) and not may_try?(bearer, addr),
       do: send_resp(conn, 429, "too many failed attempts"),
       else: authed(conn, peer, bearer, fun)
   end
@@ -295,6 +337,11 @@ defmodule Healer.Approvals.Router do
         end
     end
   end
+
+  # The address every limit here counts under: IPv4, or an IPv6 /64, as
+  # the listener counts connections (`Healer.HTTP.Listener.address/1`), so
+  # one host changing addresses within its /64 gets no fresh buckets.
+  defp address(conn), do: Listener.address(conn.remote_ip)
 
   defp bearer(conn) do
     case get_req_header(conn, "authorization") do
@@ -335,7 +382,9 @@ defmodule Healer.Approvals.Router do
     per_address_per_second: 10,
     per_address_burst: 30,
     per_token_per_second: 5,
-    per_token_burst: 20
+    per_token_burst: 20,
+    fallback_lookups_per_second: 2,
+    fallback_lookups_burst: 10
   ]
 
   defp rate(key) do
