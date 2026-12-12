@@ -71,11 +71,15 @@ defmodule HealProbe.Clean do
   buffer it at all.
   """
   @spec sendable?(Signal.t()) :: boolean()
-  def sendable?(%Signal{} = s) do
-    s |> HealProtocol.Convert.signal_to_wire() |> Protobuf.encode() |> byte_size() <=
-      @max_signal_bytes
+  def sendable?(%Signal{} = s), do: wire_size(s) != :error
+
+  @doc "A sendable signal's size once encoded (`sendable?/1`), or `:error`."
+  @spec wire_size(Signal.t()) :: {:ok, non_neg_integer()} | :error
+  def wire_size(%Signal{} = s) do
+    size = s |> HealProtocol.Convert.signal_to_wire() |> Protobuf.encode() |> byte_size()
+    if size <= @max_signal_bytes, do: {:ok, size}, else: :error
   rescue
-    _ -> false
+    _ -> :error
   end
 
   @doc """

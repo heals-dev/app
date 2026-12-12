@@ -5,16 +5,19 @@ defmodule HealProbe.Link do
   It dials out, opens one `ProbeLink.Connect` stream, sends `Hello` with the
   patient's remedies, and waits for `Welcome`. Then it carries signal batches
   and heartbeats. A reader process consumes the healer's replies. On any
-  failure it reconnects with exponential backoff and jitter; the collector
-  keeps buffering meanwhile.
+  failure it reconnects with exponential backoff and jitter; the backoff is
+  reset only by a session that lasted a minute. Before the `Welcome` only a
+  `Welcome` or a `Refusal` may come: anything else is a misbehaving peer, and
+  the link reconnects. The collector keeps buffering meanwhile.
 
   **Delivery.** When the healer acknowledges batches (protocol 1.2, it says so
   in `Welcome`), every batch carries a `batch_id` and stays pending until its
   `BatchAck`. After a reconnect the pending batches are sent again, in order;
   an ack with `retry` sends the batch again at the next heartbeat. The healer
   ignores signals it already has, so a resend never counts twice. Pending
-  batches are bounded (`:max_pending`, default #{64}): past it the oldest is
-  dropped and reported in the next batch's `dropped`. A batch is sent at most
+  batches are bounded (`:max_pending`, default #{64}, and
+  `:max_pending_bytes` encoded, default #{8} MiB, as in the Go link): past
+  either the oldest is dropped and reported in the next batch's `dropped`. A batch is sent at most
   #{5} times (the first send and the resends), then given up the same way. They live in memory, so
   a restart of the patient loses them.
 
@@ -36,8 +39,9 @@ defmodule HealProbe.Link do
   batches of at most 1 MiB.
 
   Work the healer asks for is bounded: at most #{4} treatments and #{4} queries
-  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals are logged at most
-  #{10} times a minute (the rest are counted in the next log line).
+  at once (one `supervision_tree` among them), at most #{60} queries a minute, and refusals (with results that
+  finished while disconnected) are logged at most #{10} times a minute (the
+  rest are counted in the next log line).
 
   **Inbound messages** are handed from the reader to the link one at a time:
   the reader waits until the link has taken each one (at most #{30} s), so the
@@ -73,6 +77,7 @@ defmodule HealProbe.Link do
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
+  @max_pending_bytes 8 * 1024 * 1024
   @max_batch_attempts 5
   @max_queries_per_minute 60
   @max_refusal_logs_per_minute 10
@@ -92,6 +97,8 @@ defmodule HealProbe.Link do
   # within this (checked every @partial_check_ms), as on the healer's side.
   @message_timeout 5_000
   @partial_check_ms 1_000
+  # A session must last this long before its end resets the backoff.
+  @settled_ms 60_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -186,6 +193,8 @@ defmodule HealProbe.Link do
        # Digests of the envelopes refused here this session (handle_info/2).
        refused: MapSet.new(),
        backoff: @min_backoff,
+       # When the current session was welcomed (retry/2).
+       welcomed_at: nil,
        # Delivery acknowledgements (see moduledoc).
        acks?: false,
        next_batch: 1,
@@ -193,7 +202,10 @@ defmodule HealProbe.Link do
        resend: MapSet.new(),
        attempts: %{},
        lost: 0,
-       max_pending: Keyword.get(opts, :max_pending, @max_pending)
+       max_pending: Keyword.get(opts, :max_pending, @max_pending),
+       max_pending_bytes: Keyword.get(opts, :max_pending_bytes, @max_pending_bytes),
+       # The encoded bytes of each pending batch's signals, by batch id.
+       pending_bytes: %{}
      }}
   end
 
@@ -204,15 +216,18 @@ defmodule HealProbe.Link do
     if unsendable > 0,
       do: Logger.warning("heal_probe: #{unsendable} signals too large or unencodable; dropped")
 
-    [first | rest] = wire |> chunk() |> Enum.map(&%V1.SignalBatch{signals: &1, dropped: 0})
+    chunks = chunk_sized(wire)
+    [first | rest] = Enum.map(chunks, &%V1.SignalBatch{signals: elem(&1, 0), dropped: 0})
     batches = [%{first | dropped: dropped + s.lost + unsendable} | rest]
 
     if s.acks? do
       # From here the link owns the batches: each is sent again until acknowledged.
       {s, kept} =
-        Enum.reduce(batches, {%{s | lost: 0}, []}, fn b, {acc, kept} ->
+        batches
+        |> Enum.zip(Enum.map(chunks, &elem(&1, 1)))
+        |> Enum.reduce({%{s | lost: 0}, []}, fn {b, bytes}, {acc, kept} ->
           b = %{b | batch_id: acc.next_batch}
-          {%{acc | next_batch: acc.next_batch + 1} |> keep(b), [b | kept]}
+          {%{acc | next_batch: acc.next_batch + 1} |> keep(b, bytes), [b | kept]}
         end)
 
       {:reply, :ok, send_all(s, Enum.reverse(kept))}
@@ -303,6 +318,20 @@ defmodule HealProbe.Link do
   end
 
   def handle_info({:partial_check, _partial}, s), do: {:noreply, s}
+
+  # Before the Welcome only a Welcome or a Refusal may come, as in the Go
+  # link: anything else (a step, a query, an ack) is a misbehaving peer, and
+  # the link reconnects with backoff without acting on it.
+  def handle_info({:reply, body}, %{status: :connecting} = s)
+      when not (is_tuple(body) and elem(body, 0) in [:welcome, :refusal]) do
+    kind = if is_tuple(body), do: elem(body, 0), else: :empty
+
+    Logger.warning(
+      "heal_probe: healer #{s.addr} misbehaved (#{kind} before Welcome); reconnecting"
+    )
+
+    {:noreply, s |> disconnect() |> retry()}
+  end
 
   def handle_info({:reply, {:welcome, w}}, s) do
     if own_session?(w.session_id, s.probe_nonce),
@@ -429,12 +458,13 @@ defmodule HealProbe.Link do
     end
   end
 
+  # Bounded like refusals: a session can end with many results still queued.
   def handle_info({:treatment_done, result}, s) do
-    Logger.warning(
-      "heal_probe: treatment #{Clean.quoted(result.treatment_id)} finished while disconnected; result not sent"
-    )
-
-    {:noreply, s}
+    {:noreply,
+     log_limited(
+       s,
+       "treatment #{Clean.quoted(result.treatment_id)} finished while disconnected; result not sent"
+     )}
   end
 
   def handle_info({:query_done, id, result}, s) do
@@ -529,18 +559,22 @@ defmodule HealProbe.Link do
     {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
   end
 
-  # Refusals are logged at most @max_refusal_logs_per_minute times a minute;
-  # the rest are counted and reported with the next line that is logged.
-  defp log_refusal(s, reason) do
+  defp log_refusal(s, reason), do: log_limited(s, "treatment refused by the link: #{reason}")
+
+  # Refusals and results finished while disconnected are logged at most
+  # @max_refusal_logs_per_minute times a minute, together; the rest are
+  # counted and reported with the next line that is logged.
+  defp log_limited(s, line) do
     now = System.monotonic_time(:millisecond)
-    recent = Enum.filter(s.refusal_logs, &(now - &1 < @minute_ms))
+    recent = Enum.filter(Map.get(s, :refusal_logs, []), &(now - &1 < @minute_ms))
+    unlogged = Map.get(s, :refusals_unlogged, 0)
 
     if length(recent) < @max_refusal_logs_per_minute do
-      more = if s.refusals_unlogged > 0, do: " (#{s.refusals_unlogged} more not logged)", else: ""
-      Logger.warning("heal_probe: treatment refused by the link: #{reason}#{more}")
-      %{s | refusal_logs: [now | recent], refusals_unlogged: 0}
+      more = if unlogged > 0, do: " (#{unlogged} more not logged)", else: ""
+      Logger.warning("heal_probe: #{line}#{more}")
+      Map.merge(s, %{refusal_logs: [now | recent], refusals_unlogged: 0})
     else
-      %{s | refusal_logs: recent, refusals_unlogged: s.refusals_unlogged + 1}
+      Map.merge(s, %{refusal_logs: recent, refusals_unlogged: unlogged + 1})
     end
   end
 
@@ -579,12 +613,17 @@ defmodule HealProbe.Link do
         session_id: w.session_id,
         session_live: live,
         heartbeat_ms: hb,
-        backoff: @min_backoff,
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
     }
 
-    # A new session: nothing it refused is remembered yet.
-    {:noreply, s |> Map.put(:refused, MapSet.new()) |> resend_pending()}
+    # A new session: nothing it refused is remembered yet. The backoff is
+    # reset only once the session has lasted (retry/2), so a peer that
+    # welcomes and then misbehaves at once doesn't get fast reconnects.
+    {:noreply,
+     s
+     |> Map.put(:refused, MapSet.new())
+     |> Map.put(:welcomed_at, System.monotonic_time(:millisecond))
+     |> resend_pending()}
   end
 
   defp foreign_welcome(w, s) do
@@ -742,16 +781,34 @@ defmodule HealProbe.Link do
 
   defp answer(s, _id, _result), do: s
 
-  # Bounded: past max_pending the oldest batch is given up and its signals are
-  # reported as dropped in the next batch.
-  defp keep(s, batch) do
+  # Bounded: past max_pending batches, or max_pending_bytes of their
+  # signals, the oldest batch is given up and its signals are reported as
+  # dropped in the next batch. The sizes of batches no longer pending are
+  # forgotten here, so they stay bounded by the pending ones.
+  defp keep(s, batch, bytes) do
+    sizes =
+      s
+      |> Map.get(:pending_bytes, %{})
+      |> Map.take(Map.keys(s.pending))
+      |> Map.put(batch.batch_id, bytes)
+
     s = %{s | pending: Map.put(s.pending, batch.batch_id, batch)}
     s = Map.put(s, :attempts, Map.put(Map.get(s, :attempts, %{}), batch.batch_id, 1))
+    trim_pending(Map.put(s, :pending_bytes, sizes))
+  end
 
-    if map_size(s.pending) > s.max_pending do
-      give_up(s, s.pending |> Map.keys() |> Enum.min(), "no ack")
-    else
+  defp trim_pending(s) do
+    sizes = Map.take(s.pending_bytes, Map.keys(s.pending))
+    max_bytes = Map.get(s, :max_pending_bytes, @max_pending_bytes)
+
+    if map_size(s.pending) > s.max_pending or
+         (map_size(s.pending) > 0 and Enum.sum(Map.values(sizes)) > max_bytes) do
       s
+      |> Map.put(:pending_bytes, sizes)
+      |> give_up(s.pending |> Map.keys() |> Enum.min(), "no ack")
+      |> trim_pending()
+    else
+      Map.put(s, :pending_bytes, sizes)
     end
   end
 
@@ -854,17 +911,20 @@ defmodule HealProbe.Link do
   @doc false
   # Batches of at most @max_batch_bytes; always at least one, maybe empty, so
   # a count of dropped signals still goes out.
-  def chunk([]), do: [[]]
+  def chunk(wire), do: wire |> chunk_sized() |> Enum.map(&elem(&1, 0))
 
-  def chunk(wire) do
-    {chunks, last, _size} =
+  # The same, each batch with the sum of its signals' encoded sizes.
+  defp chunk_sized([]), do: [{[], 0}]
+
+  defp chunk_sized(wire) do
+    {chunks, last, size} =
       Enum.reduce(wire, {[], [], 0}, fn {w, size}, {chunks, cur, total} ->
         if cur != [] and total + size > @max_batch_bytes,
-          do: {[Enum.reverse(cur) | chunks], [w], size},
+          do: {[{Enum.reverse(cur), total} | chunks], [w], size},
           else: {chunks, [w | cur], total + size}
       end)
 
-    Enum.reverse([Enum.reverse(last) | chunks])
+    Enum.reverse([{Enum.reverse(last), size} | chunks])
   end
 
   # Without acks: sent in order; at the first failure the unsent batches are
@@ -946,8 +1006,16 @@ defmodule HealProbe.Link do
     end
   end
 
+  # A session that lasted @settled_ms resets the backoff; one that ended
+  # sooner (or a connection never welcomed) keeps doubling it.
   defp retry(s, floor \\ 0) do
-    wait = max(s.backoff, floor)
+    welcomed_at = Map.get(s, :welcomed_at)
+
+    settled? =
+      welcomed_at != nil and System.monotonic_time(:millisecond) - welcomed_at >= @settled_ms
+
+    s = Map.put(s, :welcomed_at, nil)
+    wait = max(if(settled?, do: @min_backoff, else: s.backoff), floor)
     Process.send_after(self(), :connect, wait + :rand.uniform(div(wait, 4) + 1))
     %{s | status: :disconnected, backoff: min(wait * 2, @max_backoff)}
   end

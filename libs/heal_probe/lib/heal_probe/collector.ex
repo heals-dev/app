@@ -2,7 +2,9 @@ defmodule HealProbe.Collector do
   @moduledoc """
   Buffers signals and hands them to a sink in batches.
 
-  The buffer is bounded. When it's full the oldest signal is dropped and
+  The buffer is bounded, by count (`:max_buffer`) and by the signals' encoded
+  bytes (`:max_buffer_bytes`, #{4} MiB, as in the Go link). When it's full the
+  oldest signal is dropped and
   counted, and the count goes out with the next batch that is delivered
   (`SignalBatch.dropped`). A signal that could never be sent (over 64 KiB
   encoded, see `HealProbe.Clean.sendable?/1`) is dropped and counted as it
@@ -16,7 +18,8 @@ defmodule HealProbe.Collector do
   pile up.
 
   Options: `:sink` (`(signals, dropped) -> :ok | {:error, term}`),
-  `:max_buffer` (1000), `:batch_size` (100), `:flush_ms` (500).
+  `:max_buffer` (1000), `:max_buffer_bytes` (4 MiB), `:batch_size` (100),
+  `:flush_ms` (500).
   """
   use GenServer
 
@@ -28,6 +31,7 @@ defmodule HealProbe.Collector do
   # registered, so a push never sees a bound of 0.
   @shed 1
   @bound 2
+  @max_buffer_bytes 4 * 1024 * 1024
 
   def start_link(opts) do
     :atomics.put(counters(), @bound, 2 * Keyword.get(opts, :max_buffer, 1000))
@@ -88,7 +92,7 @@ defmodule HealProbe.Collector do
   @spec flush() :: :ok
   def flush, do: GenServer.call(__MODULE__, :flush)
 
-  @doc "Counters: buffered, sent, dropped (pending report) and failed deliveries."
+  @doc "Counters: buffered (signals and their encoded bytes), sent, dropped (pending report) and failed deliveries."
   @spec stats() :: map()
   def stats, do: GenServer.call(__MODULE__, :stats)
 
@@ -97,10 +101,13 @@ defmodule HealProbe.Collector do
     state = %{
       sink: Keyword.fetch!(opts, :sink),
       max: Keyword.get(opts, :max_buffer, 1000),
+      max_bytes: Keyword.get(opts, :max_buffer_bytes, @max_buffer_bytes),
       batch: Keyword.get(opts, :batch_size, 100),
       every: Keyword.get(opts, :flush_ms, 500),
       queue: :queue.new(),
       size: 0,
+      # The encoded bytes of the signals in the queue ({signal, bytes} each).
+      bytes: 0,
       dropped: 0,
       sent: 0,
       failed: 0
@@ -112,22 +119,32 @@ defmodule HealProbe.Collector do
 
   @impl true
   def handle_cast({:push, signal}, s) do
-    if HealProbe.Clean.sendable?(signal),
-      do: push(signal, s),
-      else: {:noreply, %{s | dropped: s.dropped + 1}}
+    case HealProbe.Clean.wire_size(signal) do
+      {:ok, bytes} -> push(signal, bytes, s)
+      :error -> {:noreply, %{s | dropped: s.dropped + 1}}
+    end
   end
 
-  defp push(signal, s) do
-    s = %{s | queue: :queue.in(signal, s.queue), size: s.size + 1}
+  defp push(signal, bytes, s) do
+    s = %{
+      s
+      | queue: :queue.in({signal, bytes}, s.queue),
+        size: s.size + 1,
+        bytes: s.bytes + bytes
+    }
 
-    s =
-      if s.size > s.max do
-        %{s | queue: :queue.drop(s.queue), size: s.size - 1, dropped: s.dropped + 1}
-      else
-        s
-      end
-
+    s = trim(s)
     {:noreply, if(s.size >= s.batch, do: deliver(s), else: s)}
+  end
+
+  # Drops the oldest past either bound.
+  defp trim(s) do
+    if s.size > s.max or (s.bytes > s.max_bytes and s.size > 0) do
+      {{:value, {_signal, bytes}}, queue} = :queue.out(s.queue)
+      trim(%{s | queue: queue, size: s.size - 1, bytes: s.bytes - bytes, dropped: s.dropped + 1})
+    else
+      s
+    end
   end
 
   @impl true
@@ -135,8 +152,14 @@ defmodule HealProbe.Collector do
 
   def handle_call(:stats, _from, s),
     do:
-      {:reply, %{buffered: s.size, sent: s.sent, dropped: s.dropped + shed(), failed: s.failed},
-       s}
+      {:reply,
+       %{
+         buffered: s.size,
+         buffered_bytes: s.bytes,
+         sent: s.sent,
+         dropped: s.dropped + shed(),
+         failed: s.failed
+       }, s}
 
   @impl true
   def handle_info(:flush, s) do
@@ -159,10 +182,20 @@ defmodule HealProbe.Collector do
 
     shed = shed()
 
-    case sink(s, :queue.to_list(front), s.dropped + shed) do
+    {signals, sizes} = front |> :queue.to_list() |> Enum.unzip()
+
+    case sink(s, signals, s.dropped + shed) do
       :ok ->
         :atomics.sub(counters(), @shed, shed)
-        %{s | queue: rest, size: s.size - n, sent: s.sent + n, dropped: 0}
+
+        %{
+          s
+          | queue: rest,
+            size: s.size - n,
+            bytes: s.bytes - Enum.sum(sizes),
+            sent: s.sent + n,
+            dropped: 0
+        }
 
       {:error, _} ->
         %{s | failed: s.failed + 1}

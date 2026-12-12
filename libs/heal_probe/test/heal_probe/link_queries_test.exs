@@ -6,10 +6,11 @@ defmodule HealProbe.LinkQueriesTest do
   alias HealProbe.Link
   alias Heals.V1
 
-  # Not connected, so answers are computed but not transmitted.
+  # Not connected (and not waiting for a Welcome, before which these are
+  # refused), so answers are computed but not transmitted.
   defp state(queries \\ %{}),
     do: %{
-      status: :connecting,
+      status: :disconnected,
       session_id: "s",
       session_live: nil,
       queries: queries,
@@ -277,7 +278,8 @@ defmodule HealProbe.LinkQueriesTest do
 
   test "stray messages for another state are ignored" do
     s = state()
-    assert {:noreply, ^s} = Link.handle_info(:connect, s)
+    connecting = %{s | status: :connecting}
+    assert {:noreply, ^connecting} = Link.handle_info(:connect, connecting)
     assert {:noreply, ^s} = Link.handle_info({:heartbeat, make_ref()}, s)
     assert {:noreply, ^s} = Link.handle_info({:reply, {:heartbeat, %V1.Heartbeat{}}}, s)
     assert {:noreply, ^s} = Link.handle_info(:unexpected, s)

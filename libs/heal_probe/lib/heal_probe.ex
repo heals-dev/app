@@ -33,7 +33,10 @@ defmodule HealProbe do
       flip it at runtime with `HealProbe.kill_switch/1`. A switch turned on
       at runtime stays on across probe restarts; `false` here doesn't undo it.
     * `:max_treatments_per_minute`: local rate limit (default 6).
-    * `:max_buffer`, `:batch_size`, `:flush_ms`: collector tuning.
+    * `:max_buffer`, `:max_buffer_bytes`, `:batch_size`, `:flush_ms`:
+      collector tuning (`HealProbe.Collector`).
+    * `:max_pending`, `:max_pending_bytes`: unacknowledged batches the link
+      keeps (`HealProbe.Link`).
 
   The probe dials out; the app opens no port. Links use mutual TLS when `:tls`
   is given. Treatments from the healer run only after the admission checks

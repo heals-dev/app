@@ -31,6 +31,8 @@ defmodule HealProbe.Link.Inbound do
       which is also its send limit (the link sets #{2} MiB, as a batch may be
       1 MiB); without this, a declared 2 MiB message sent a few bytes per
       frame would make grpc copy its growing buffer for every frame;
+    * more than #{8} headers, trailers and errors (interim 1xx responses
+      come as errors, and grpc queues each one) stop the stream;
     * it records since when a message has been incomplete, so the link can
       close a stream whose message stays incomplete for more than #{5} s
       (`partial_since/1`).
@@ -50,6 +52,8 @@ defmodule HealProbe.Link.Inbound do
   @max_elements 200_000
   @framing {__MODULE__, :framing}
   @watch_timeout 5_000
+  @other_events {__MODULE__, :other_events}
+  @max_other_events 8
 
   @enforce_keys [:message, :ticket]
   defstruct [:message, :ticket]
@@ -95,7 +99,9 @@ defmodule HealProbe.Link.Inbound do
   :message_too_large}}`, and `partial` (from `partial_tracker/0`) records
   since when a message has been incomplete. Where the framing stands is read
   from the process's buffer, in the process, so bytes that arrived before the
-  watch began are counted too. `:error` if the process doesn't answer.
+  watch began are counted too, and a declared length over the limit among
+  them stops the process the same way. `:error` if the process doesn't
+  answer or was stopped.
   """
   @spec watch(pid() | nil, :atomics.atomics_ref()) :: :ok | :error
   def watch(pid, partial) when is_pid(pid) do
@@ -106,8 +112,18 @@ defmodule HealProbe.Link.Inbound do
       :sys.replace_state(
         pid,
         fn state ->
-          Process.put(@framing, framing(state))
-          note_partial(partial, Process.get(@framing))
+          case framing(state) do
+            {:ok, framing} ->
+              Process.put(@framing, framing)
+              note_partial(partial, framing)
+
+            # A declared length already in the buffer that is too large stops
+            # the process here, as on_event/2 would have (the exit to self
+            # ends it before this returns, so watch/2 gets an exit).
+            {:error, why} ->
+              Process.exit(self(), {:shutdown, {:misbehaving_peer, why}})
+          end
+
           state
         end,
         @watch_timeout
@@ -135,14 +151,10 @@ defmodule HealProbe.Link.Inbound do
 
   # The framing where grpc's buffer leaves it: what it holds is always the
   # start of the next message (complete ones are taken out at once).
-  defp framing(%{buffer: buffer}) when is_binary(buffer) do
-    case scan(buffer, {:prefix, <<>>, nil}, System.monotonic_time(:millisecond)) do
-      {:ok, framing} -> framing
-      {:error, _why} -> {:prefix, <<>>, nil}
-    end
-  end
+  defp framing(%{buffer: buffer}) when is_binary(buffer),
+    do: scan(buffer, {:prefix, <<>>, nil}, System.monotonic_time(:millisecond))
 
-  defp framing(_state), do: {:prefix, <<>>, nil}
+  defp framing(_state), do: {:ok, {:prefix, <<>>, nil}}
 
   # Runs in the response process for each event, before grpc handles it: a
   # DATA frame moves the framing on. A frame that declares too much stops the
@@ -159,6 +171,21 @@ defmodule HealProbe.Link.Inbound do
       {:error, why} ->
         Process.exit(self(), {:shutdown, {:misbehaving_peer, why}})
     end
+
+    partial
+  end
+
+  # Headers, trailers and errors: a stream has one set of headers, one of
+  # trailers and maybe an error, but interim (1xx) responses each come as an
+  # error that grpc queues here, with no limit of its own. Past a few the
+  # process stops, before grpc queues another.
+  defp on_event(partial, {:in, {:"$gen_call", _from, {:consume_response, {type, _}}}})
+       when type in [:headers, :trailers, :error] do
+    n = Process.get(@other_events, 0) + 1
+    Process.put(@other_events, n)
+
+    if n > @max_other_events,
+      do: Process.exit(self(), {:shutdown, {:misbehaving_peer, :too_many_headers}})
 
     partial
   end
