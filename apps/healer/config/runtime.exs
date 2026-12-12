@@ -8,12 +8,14 @@ if key = System.get_env("HEALS_INTENT_LOG_KEY") do
   config :healer, :intent_log, key: key
 end
 
-if System.get_env("HEALS_KILL_SWITCH") == "1" do
-  config :healer, :healing, kill_switch: true
+# A value that is not recognised stops the healer (Healer.RuntimeConfig):
+# neither may fail open.
+if switch = System.get_env("HEALS_KILL_SWITCH") do
+  if Healer.RuntimeConfig.kill_switch(switch), do: config(:healer, :healing, kill_switch: true)
 end
 
 if mode = System.get_env("HEALS_AUTONOMY") do
-  config :healer, :healing, mode: String.to_existing_atom(mode)
+  config :healer, :healing, mode: Healer.RuntimeConfig.autonomy(mode)
 end
 
 if url = System.get_env("DATABASE_URL") do
@@ -77,19 +79,10 @@ if token = System.get_env("HEALS_INGEST_TOKEN") do
 end
 
 # "checkout,payments=<token>;*=<token>": each token with the patients it may
-# report for ("*" for any).
+# report for ("*" for any). A malformed entry stops the healer, without
+# printing the token (Healer.RuntimeConfig).
 if tokens = System.get_env("HEALS_INGEST_TOKENS") do
-  parsed =
-    for entry <- String.split(tokens, ";", trim: true) do
-      [patients, token] = String.split(entry, "=", parts: 2)
-
-      %{
-        token: token,
-        patients: if(patients == "*", do: :any, else: String.split(patients, ",", trim: true))
-      }
-    end
-
-  config :healer, :http_ingest, tokens: parsed
+  config :healer, :http_ingest, tokens: Healer.RuntimeConfig.ingest_tokens(tokens)
 end
 
 if port = System.get_env("HEALS_INGEST_PORT") do

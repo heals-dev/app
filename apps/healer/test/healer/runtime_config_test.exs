@@ -1,0 +1,61 @@
+defmodule Healer.RuntimeConfigTest do
+  @moduledoc "config/runtime.exs: settings that must not fail open or print a secret."
+  use ExUnit.Case, async: false
+
+  @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS)
+
+  setup do
+    saved = Map.new(@vars, &{&1, System.get_env(&1)})
+
+    on_exit(fn ->
+      for {k, v} <- saved, do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
+    end)
+
+    Enum.each(@vars, &System.delete_env/1)
+  end
+
+  defp healer(env) do
+    Enum.each(env, fn {k, v} -> System.put_env(k, v) end)
+    Config.Reader.read!("config/runtime.exs", env: :test)[:healer] || []
+  end
+
+  test "HEALS_KILL_SWITCH: 1 or true is on, 0, false or empty off, anything else refused" do
+    for v <- ["1", "true", "TRUE"],
+        do: assert(healer(%{"HEALS_KILL_SWITCH" => v})[:healing][:kill_switch])
+
+    for v <- ["0", "false", ""],
+        do: refute(healer(%{"HEALS_KILL_SWITCH" => v})[:healing][:kill_switch])
+
+    for v <- ["yes", "on", "2"] do
+      assert_raise ArgumentError, ~r/HEALS_KILL_SWITCH/, fn ->
+        healer(%{"HEALS_KILL_SWITCH" => v})
+      end
+    end
+  end
+
+  test "HEALS_AUTONOMY: one of the modes, anything else refused" do
+    assert healer(%{"HEALS_AUTONOMY" => "observe"})[:healing][:mode] == :observe
+    assert healer(%{"HEALS_AUTONOMY" => "autopilot"})[:healing][:mode] == :autopilot
+
+    for v <- ["Observe", "obsrve", "ok", "kill_switch"] do
+      assert_raise ArgumentError, ~r/HEALS_AUTONOMY/, fn -> healer(%{"HEALS_AUTONOMY" => v}) end
+    end
+  end
+
+  test "HEALS_INGEST_TOKENS: a malformed entry is refused without printing its token" do
+    secret = "tok_" <> String.duplicate("s", 40)
+
+    assert [%{token: ^secret, patients: ["a", "b"]}, %{token: "t2", patients: :any}] =
+             healer(%{"HEALS_INGEST_TOKENS" => "a,b=#{secret};*=t2"})[:http_ingest][:tokens]
+
+    for bad <- ["#{secret}", "=#{secret}", "a,b=;#{secret}"] do
+      e =
+        assert_raise ArgumentError, fn ->
+          healer(%{"HEALS_INGEST_TOKENS" => bad})
+        end
+
+      refute Exception.message(e) =~ "sss"
+      refute inspect(e) =~ "sss"
+    end
+  end
+end

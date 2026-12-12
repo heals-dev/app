@@ -1,0 +1,59 @@
+defmodule Healer.RuntimeConfig do
+  @moduledoc """
+  Parses the environment settings `config/runtime.exs` reads where a wrong
+  value must stop the healer rather than fail open, and where an error must
+  never print a secret.
+  """
+
+  @doc """
+  `HEALS_KILL_SWITCH`: `1` or `true` is on; `0`, `false` or empty is off.
+  Anything else stops the healer (a typo must not leave the switch off).
+  """
+  @spec kill_switch(String.t()) :: boolean()
+  def kill_switch(value) do
+    case value |> String.trim() |> String.downcase() do
+      v when v in ["1", "true"] -> true
+      v when v in ["0", "false", ""] -> false
+      _ -> raise ArgumentError, "HEALS_KILL_SWITCH must be 1, true, 0, false or empty"
+    end
+  end
+
+  @modes ~w(observe assist autopilot)
+
+  @doc """
+  `HEALS_AUTONOMY`: `observe`, `assist` or `autopilot`. Anything else stops
+  the healer (the policy gate would treat an unknown mode like `assist`).
+  """
+  @spec autonomy(String.t()) :: :observe | :assist | :autopilot
+  def autonomy(value) do
+    case String.trim(value) do
+      v when v in @modes -> String.to_existing_atom(v)
+      _ -> raise ArgumentError, "HEALS_AUTONOMY must be one of #{Enum.join(@modes, ", ")}"
+    end
+  end
+
+  @doc """
+  `HEALS_INGEST_TOKENS`: `"checkout,payments=<token>;*=<token>"`, each token
+  with the patients it may report for (`*`: any). A malformed entry stops
+  the healer, naming the entry by its position, never its content.
+  """
+  @spec ingest_tokens(String.t()) :: [%{token: String.t(), patients: :any | [String.t()]}]
+  def ingest_tokens(value) do
+    value
+    |> String.split(";", trim: true)
+    |> Enum.with_index(1)
+    |> Enum.map(fn {entry, i} ->
+      case String.split(entry, "=", parts: 2) do
+        [patients, token] when patients != "" and token != "" ->
+          %{
+            token: token,
+            patients: if(patients == "*", do: :any, else: String.split(patients, ",", trim: true))
+          }
+
+        _ ->
+          raise ArgumentError,
+                "HEALS_INGEST_TOKENS: entry #{i} is not patients=token (its content is not shown)"
+      end
+    end)
+  end
+end
