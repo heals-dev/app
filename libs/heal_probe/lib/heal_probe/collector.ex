@@ -261,15 +261,7 @@ defmodule HealProbe.Collector do
   defp evict(s) do
     case Enum.max_by(s.in_group, fn {_group, n} -> n end) do
       {group, n} when n > 1 ->
-        # The group's fingerprint with the most, or any of the group's
-        # (the oldest) when none has more than one.
-        hit? =
-          case s.held
-               |> Enum.filter(fn {{g, _fp}, _n} -> g == group end)
-               |> Enum.max_by(fn {_key, n} -> n end) do
-            {key, n} when n > 1 -> &(&1 == key)
-            _ -> &(elem(&1, 0) == group)
-          end
+        hit? = in_group(s.held, group)
 
         {before, [hit | rest]} =
           s.queue |> :queue.to_list() |> Enum.split_while(fn {_, _, k} -> not hit?.(k) end)
@@ -279,6 +271,17 @@ defmodule HealProbe.Collector do
       _ ->
         {{:value, hit}, queue} = :queue.out(s.queue)
         {hit, queue}
+    end
+  end
+
+  # Matches the group's fingerprint with the most signals, or any of the
+  # group's (so its oldest) when none has more than one.
+  defp in_group(held, group) do
+    case held
+         |> Enum.filter(fn {{g, _fp}, _n} -> g == group end)
+         |> Enum.max_by(fn {_key, n} -> n end) do
+      {key, n} when n > 1 -> &(&1 == key)
+      _ -> &(elem(&1, 0) == group)
     end
   end
 
