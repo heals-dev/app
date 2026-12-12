@@ -25,9 +25,13 @@ defmodule Healer.Healing.Contract.Watch do
   and budgets allow. The built-in rule raises nothing: its crashes are
   incidents already.
 
-  Bounded: at most `max_patients` patients a round (the first by name; the
-  rest are logged and skipped), each within the evaluation's own deadline.
-  A round that fails is logged and the next one runs as usual.
+  Bounded and fair: at most `max_patients` patients a round, taken in name
+  order from where the last round stopped (a cursor), so a sender with many
+  sessions can't keep the others out of every round. Patients are evaluated
+  `concurrency` at a time (default 4), each within `patient_timeout_ms`
+  (default 15 s), and a round stops at `round_ms` (default 30 s); the next
+  one carries on from there. A patient whose evaluation or signal fails is
+  logged and skipped; the round carries on with the rest.
   """
   use GenServer
 
@@ -47,7 +51,7 @@ defmodule Healer.Healing.Contract.Watch do
   @impl true
   def init(_opts) do
     schedule()
-    {:ok, %{last: %{}}}
+    {:ok, %{last: %{}, cursor: nil}}
   end
 
   @impl true
@@ -72,16 +76,36 @@ defmodule Healer.Healing.Contract.Watch do
 
   defp sweep(s) do
     now = System.monotonic_time(:millisecond)
+    deadline = now + cfg(:round_ms, 30_000)
     repeat = cfg(:repeat_ms, 30_000)
-
     runbooks = Runbooks.all()
+    {round, all} = patients(s.cursor)
 
-    {sent, last} =
-      Enum.reduce(patients(), {[], %{}}, fn patient, acc ->
-        patient(patient, runbooks, now, repeat, s, acc)
+    {sent, last, cursor, seen} =
+      round
+      |> Task.async_stream(&{&1, evaluated(&1, runbooks)},
+        max_concurrency: cfg(:concurrency, 4),
+        timeout: cfg(:patient_timeout_ms, 15_000),
+        on_timeout: :kill_task,
+        ordered: true,
+        zip_input_on_exit: true
+      )
+      |> Stream.zip(round)
+      |> Enum.reduce_while({[], %{}, s.cursor, MapSet.new()}, fn {result, patient}, acc ->
+        if System.monotonic_time(:millisecond) > deadline do
+          Logger.warning(
+            "healer: contract watch round past #{cfg(:round_ms, 30_000)} ms; it carries on next round"
+          )
+
+          {:halt, acc}
+        else
+          {:cont, consume(result, patient, now, repeat, s, acc)}
+        end
       end)
 
-    {Enum.reverse(sent), %{s | last: last}}
+    # Connected patients this round didn't reach keep their repeat timers.
+    kept = for {p, _} = k <- Map.keys(s.last), p in all, p not in seen, do: k
+    {Enum.reverse(sent), %{s | last: Map.merge(Map.take(s.last, kept), last), cursor: cursor}}
   rescue
     e ->
       Logger.warning(
@@ -100,20 +124,53 @@ defmodule Healer.Healing.Contract.Watch do
       {[], s}
   end
 
-  defp patient(patient, runbooks, now, repeat, s, {sent, last}) do
+  defp consume(
+         {:ok, {patient, {:ok, rules, breached}}},
+         patient,
+         now,
+         repeat,
+         s,
+         {sent, last, _, seen}
+       ) do
+    {sent, last} = patient(patient, rules, breached, now, repeat, s, {sent, last})
+    {sent, last, patient, MapSet.put(seen, patient)}
+  end
+
+  defp consume(other, patient, _now, _repeat, _s, {sent, last, _, seen}) do
+    why =
+      case other do
+        {:ok, {_, {:error, why}}} -> why
+        {:exit, {_, reason}} -> Exception.format_exit(reason)
+        {:exit, reason} -> Exception.format_exit(reason)
+      end
+
+    Logger.warning(
+      "healer: contract watch: #{LogText.quoted(patient)} skipped: #{LogText.quoted(why)}"
+    )
+
+    {sent, last, patient, MapSet.put(seen, patient)}
+  end
+
+  # In a task: the patient's rules and those breached now.
+  defp evaluated(patient, runbooks) do
     contract = Contracts.for_patient(patient)
     rules = contract.rules |> Enum.reject(& &1.builtin) |> Map.new(&{&1.name, &1})
-    breached = breached(patient, Map.keys(rules), Runbooks.contract_senders(patient, runbooks))
+    {:ok, rules, breached(patient, Map.keys(rules), Runbooks.contract_senders(patient, runbooks))}
+  rescue
+    e -> {:error, Exception.message(e)}
+  catch
+    :exit, reason -> {:error, Exception.format_exit(reason)}
+  end
 
+  defp patient(patient, rules, breached, now, repeat, s, {sent, last}) do
     Enum.reduce(breached, {sent, last}, fn evidence, {sent, last} ->
       key = {patient, evidence.rule}
       before = Map.get(s.last, key)
 
-      if before && now - before < repeat do
-        {sent, Map.put(last, key, before)}
-      else
-        signal(patient, rules[evidence.rule], evidence)
-        {[key | sent], Map.put(last, key, now)}
+      cond do
+        before && now - before < repeat -> {sent, Map.put(last, key, before)}
+        signal(patient, rules[evidence.rule], evidence) -> {[key | sent], Map.put(last, key, now)}
+        true -> {sent, last}
       end
     end)
   end
@@ -147,18 +204,30 @@ defmodule Healer.Healing.Contract.Watch do
         data: data(rule, evidence)
       })
 
-    case Triage.ingest(s, Health.contract_sender()) do
+    case safe_ingest(s) do
       {:ok, _incident} ->
         Logger.info(
           "healer: #{LogText.quoted(patient)} contract rule #{LogText.quoted(rule.name)} breached: " <>
             LogText.quoted(Rule.describe(rule))
         )
 
+        true
+
       {:error, why} ->
         Logger.warning(
-          "healer: breach of #{LogText.quoted(rule.name)} not recorded: #{inspect(why)}"
+          "healer: breach of #{LogText.quoted(rule.name)} not recorded: #{LogText.quoted(why)}"
         )
+
+        false
     end
+  end
+
+  # A stuck incident process (a call that times out) is this breach's
+  # failure, never the round's.
+  defp safe_ingest(s) do
+    Triage.ingest(s, Health.contract_sender())
+  catch
+    :exit, reason -> {:error, {:triage_failed, Exception.format_exit(reason)}}
   end
 
   defp data(rule, evidence) do
@@ -171,8 +240,9 @@ defmodule Healer.Healing.Contract.Watch do
   defp scalar(v) when is_atom(v) and not is_boolean(v) and not is_nil(v), do: Atom.to_string(v)
   defp scalar(v), do: v
 
-  # Connected patients with rules of their own, at most max_patients.
-  defp patients do
+  # Connected patients with rules of their own: this round's (at most
+  # max_patients, in name order after `cursor`, wrapping round) and all.
+  defp patients(cursor) do
     max = cfg(:max_patients, 1_000)
 
     patients =
@@ -185,10 +255,11 @@ defmodule Healer.Healing.Contract.Watch do
     if length(patients) > max,
       do:
         Logger.warning(
-          "healer: contract watch: #{length(patients)} patients, only the first #{max} checked"
+          "healer: contract watch: #{length(patients)} patients, #{max} checked this round"
         )
 
-    Enum.take(patients, max)
+    {after_cursor, up_to} = Enum.split_with(patients, &(cursor != nil and &1 > cursor))
+    {Enum.take(after_cursor ++ up_to, max), patients}
   end
 
   defp cfg(key, default),

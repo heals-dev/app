@@ -204,7 +204,13 @@ config :healer, :contract_eval, max_samples: 1_000, timeout_ms: 5_000
 config :healer, :contract_watch,
   interval_ms: if(config_env() == :test, do: nil, else: 5_000),
   repeat_ms: 30_000,
-  max_patients: 1_000
+  # Patients a round, in name order from where the last round stopped;
+  # evaluated `concurrency` at a time, each within patient_timeout_ms, the
+  # round within round_ms (the next carries on).
+  max_patients: 1_000,
+  concurrency: 4,
+  patient_timeout_ms: 15_000,
+  round_ms: 30_000
 
 # Stored signals (Healer.Retention): kept at most max_age_days after they
 # arrived, and at most max_rows_per_patient per patient (the oldest go

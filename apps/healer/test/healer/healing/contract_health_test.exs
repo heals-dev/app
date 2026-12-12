@@ -29,6 +29,15 @@ defmodule Healer.Healing.ContractHealthTest do
     Contracts.put(cs)
   end
 
+  defp contracts!(patients) do
+    {:ok, cs} =
+      Contracts.validate(
+        for q <- patients, do: %{patient: q, rules: [%{name: "lat", vital: "charge", above: 1}]}
+      )
+
+    Contracts.put(cs)
+  end
+
   defp connected(p), do: {:ok, _} = Registry.register(Healer.SessionRegistry, p, %{})
 
   defp vital(p, name, data, opts \\ []) do
@@ -336,6 +345,89 @@ defmodule Healer.Healing.ContractHealthTest do
 
       assert [t] = Healing.treatments(p)
       assert t.decision == "suggest", t.reason
+    end
+
+    test "rounds rotate through the patients past max_patients", %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+
+      Application.put_env(
+        :healer,
+        :contract_watch,
+        Keyword.merge(prev, max_patients: 1, repeat_ms: 0)
+      )
+
+      patients = for i <- 1..3, do: "#{p}-#{i}"
+      contracts!(patients)
+
+      for q <- patients do
+        connected(q)
+        vital(q, "charge", %{"value" => 900})
+      end
+
+      seen = for _ <- 1..3, {q, "lat"} <- Watch.check(), q in patients, do: q
+      assert Enum.sort(seen) == patients
+    end
+
+    test "one stuck patient is skipped; the round carries on", %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      triage = Application.fetch_env!(:healer, :triage)
+
+      on_exit(fn ->
+        Application.put_env(:healer, :contract_watch, prev)
+        Application.put_env(:healer, :triage, triage)
+      end)
+
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :repeat_ms, 0))
+      [a, b] = ["#{p}-a", "#{p}-b"]
+      contracts!([a, b])
+
+      for q <- [a, b] do
+        connected(q)
+        vital(q, "charge", %{"value" => 900})
+      end
+
+      assert {a, "lat"} in Watch.check()
+      # a's breach incident stops answering.
+      [{case_pid, _}] =
+        Registry.select(Healer.IncidentRegistry, [
+          {{{:"$1", :_}, :"$2", :"$3"}, [{:==, :"$1", a}, {:==, :"$3", "healer:contract"}],
+           [{{:"$2", :"$3"}}]}
+        ])
+
+      Application.put_env(:healer, :triage, Keyword.put(triage, :record_timeout_ms, 100))
+      :ok = :sys.suspend(case_pid)
+
+      try do
+        sent = Watch.check()
+        assert {b, "lat"} in sent
+        refute {a, "lat"} in sent
+      after
+        :sys.resume(case_pid)
+      end
+    end
+
+    test "a round stops at its deadline and the next carries on", %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      on_exit(fn -> Application.put_env(:healer, :contract_watch, prev) end)
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}])
+      connected(p)
+      vital(p, "charge", %{"value" => 900})
+
+      Application.put_env(:healer, :contract_watch, Keyword.put(prev, :round_ms, -1))
+      assert Watch.check() == []
+      Application.put_env(:healer, :contract_watch, prev)
+      assert {p, "lat"} in Watch.check()
+    end
+
+    test "nobody but the healer may send a contract/ signal", %{patient: p} do
+      for principal <- ["patient:" <> p, "ingest:token-1", "probe:k8s"] do
+        assert {:error, {:invalid_signal, :reserved_source}} =
+                 Healer.Triage.ingest(
+                   signal(p, %{kind: :vital, source: "contract/lat"}),
+                   principal
+                 )
+      end
     end
 
     test "patients without rules of their own, and past max_patients, are skipped",

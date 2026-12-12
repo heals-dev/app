@@ -49,6 +49,9 @@ defmodule Healer.Triage do
   incidents, and treatments, for everyone else: it takes ten principals at
   their cap to reach the global one, which stays as the last resort.
 
+  Sources `contract/<rule>` are the healer's own breach signals: from any
+  other principal such a signal is rejected (`:reserved_source`).
+
   The healer's own contract breaches (`Healer.Healing.Health.contract_sender/0`)
   are not one untrusted sender: they are exempt from `max_open_per_principal`
   and count per patient only (`max_open_per_patient`; a contract has at
@@ -87,9 +90,10 @@ defmodule Healer.Triage do
   """
   @spec ingest(Signal.t(), String.t() | nil) :: {:ok, Ecto.UUID.t()} | {:error, term()}
   def ingest(%Signal{} = signal, principal \\ nil) do
-    with {:ok, signal} <- normalize(signal) do
+    with {:ok, signal} <- normalize(signal),
+         principal = principal || "patient:" <> signal.patient,
+         :ok <- reserved(signal, principal) do
       key = {signal.patient, Signal.fingerprint(signal)}
-      principal = principal || "patient:" <> signal.patient
 
       case ingest(key, signal, principal, @attempts) do
         {:error, :fingerprint_collision} ->
@@ -101,6 +105,17 @@ defmodule Healer.Triage do
       end
     end
   end
+
+  # The healer's own breach signals (Healer.Healing.Contract.Watch) have
+  # source contract/<rule>: no probe or ingest token may send one, so none
+  # shares (or stalls) a breach incident.
+  defp reserved(%Signal{source: "contract/" <> _}, principal) do
+    if principal == Health.contract_sender(),
+      do: :ok,
+      else: {:error, {:invalid_signal, :reserved_source}}
+  end
+
+  defp reserved(_signal, _principal), do: :ok
 
   @overflow "heals-overflow"
   @global_overflow_patient "heals.overflow"
