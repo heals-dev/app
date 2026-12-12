@@ -362,6 +362,10 @@ defmodule HealProbe.Link do
 
   def handle_info({:reply, _other}, s), do: {:noreply, s}
 
+  # A step whose outcome is unknown (it overran its deadline) is not
+  # answered: the healer times it out and ends the treatment interrupted.
+  def handle_info({:treatment_done, :unknown}, s), do: {:noreply, s}
+
   def handle_info({:treatment_done, result}, %{status: :ready} = s) do
     case transmit(s, {:treatment_result, result}) do
       {:ok, s} -> {:noreply, s}

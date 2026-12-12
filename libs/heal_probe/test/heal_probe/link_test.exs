@@ -263,6 +263,15 @@ defmodule HealProbe.LinkTest do
     assert %{status: :disconnected} = HealProbe.Link.status()
   end
 
+  test "a step whose outcome is unknown is not answered" do
+    start_healer()
+    start_probe()
+    wait_until(fn -> HealProbe.Link.status().status == :ready end)
+    send(Process.whereis(HealProbe.Link), {:treatment_done, :unknown})
+    refute_receive {:healer_got, {:treatment_result, _}}, 300
+    assert %{status: :ready} = HealProbe.Link.status()
+  end
+
   test "a treatment that finishes while disconnected is logged, not lost silently" do
     start_probe()
     Process.sleep(100)

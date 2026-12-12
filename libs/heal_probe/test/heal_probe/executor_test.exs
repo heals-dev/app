@@ -574,9 +574,11 @@ defmodule HealProbe.ExecutorTest do
     end
   end
 
-  test "a remedy that hangs is stopped at the deadline and reported as failed", %{pair: pair} do
-    assert %{outcome: :OUTCOME_FAILED, detail: "timeout"} =
-             send_step(pair, remedy: "sleepy", params: nil)
+  test "a remedy that hangs is stopped at the deadline and not answered: its outcome is unknown",
+       %{pair: pair} do
+    # A failure would have the healer record the treatment as rolled back
+    # while the remedy's change may be in place.
+    assert :unknown = send_step(pair, remedy: "sleepy", params: nil)
 
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
   end
@@ -609,7 +611,7 @@ defmodule HealProbe.ExecutorTest do
     Process.exit(gone, :kill)
     assert_receive {:DOWN, ^ref, :process, ^gone, :killed}
 
-    assert %{outcome: :OUTCOME_FAILED} = Task.await(hold)
+    assert :unknown = Task.await(hold)
 
     assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
              Task.await(queued)
@@ -626,7 +628,7 @@ defmodule HealProbe.ExecutorTest do
     {micros, :ok} = :timer.tc(fn -> Executor.kill_switch(true) end)
     assert micros < 50_000
 
-    assert %TreatmentResult{outcome: :OUTCOME_FAILED} = Task.await(task)
+    assert :unknown = Task.await(task)
     assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
     :ok = Executor.kill_switch(false)
   end
