@@ -288,6 +288,36 @@ defmodule HealProbe.QueriesTest do
     refute_received {:trace, ^sup, :receive, {:"$gen_call", _, :which_children}}
   end
 
+  defmodule SimpleSup do
+    @moduledoc false
+    @behaviour :supervisor
+    @impl true
+    def init(:ok) do
+      child = %{id: :agent, start: {Agent, :start_link, []}}
+      {:ok, {%{strategy: :simple_one_for_one}, [child]}}
+    end
+  end
+
+  test "supervision_tree answers a :simple_one_for_one supervisor of more than 1000 children with counts" do
+    {:ok, sup} = :supervisor.start_link({:local, HealsQueriesSimpleSup}, SimpleSup, :ok)
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    for _ <- 1..1001, do: {:ok, _} = :supervisor.start_child(sup, [fn -> :ok end])
+
+    :erlang.trace(sup, true, [:receive])
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesSimpleSup"})
+
+    :erlang.trace(sup, false, [:receive])
+
+    assert tree["truncated"] == true
+    assert tree["counts"]["specs"] == 1
+    assert tree["counts"]["active"] == 1001
+    refute Map.has_key?(tree, "children")
+    refute_received {:trace, ^sup, :receive, {:"$gen_call", _, :which_children}}
+  end
+
   test "supervision_tree refuses a process that isn't a supervisor" do
     name = :"heals_not_sup_#{System.unique_integer([:positive])}"
     {:ok, _} = start_supervised({Holder, name})
