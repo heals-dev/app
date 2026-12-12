@@ -105,6 +105,11 @@ defmodule Healer.Healing.Runbooks do
   the settle window (`require:`), so it is kept only when the rule is seen
   to be healthy again.
 
+  A contract rule counts readings of every namespace of the patient, so a
+  breach has no namespace: a contract runbook with `namespace:` or a
+  `"namespace"` param is refused when the healer starts (`check/1`), and
+  never matches if it comes from the database.
+
   ## Runbooks in the database
 
   Besides the config runbooks, runbooks can live in the database
@@ -301,6 +306,30 @@ defmodule Healer.Healing.Runbooks do
     config ++ Enum.reject(Library.active(), &MapSet.member?(names, &1.name))
   end
 
+  @doc """
+  Checks the config runbooks when the healer starts: `:ok`, or `{:error,
+  why}` naming the first contract runbook with `namespace:` or a
+  `"namespace"` param. A contract rule has no namespace filter, so such a
+  runbook would act in its namespace on a breach seen in any other.
+  """
+  @spec check([map()]) :: :ok | {:error, String.t()}
+  def check(runbooks \\ Application.get_env(:healer, :runbooks, [])) do
+    case Enum.find(runbooks, &(contract_rule(&1) != nil and namespaced?(&1))) do
+      nil ->
+        :ok
+
+      rb ->
+        {:error,
+         "runbook #{inspect(rb[:name])} treats contract rule #{inspect(contract_rule(rb))} " <>
+           "but names a namespace (namespace: or a \"namespace\" param); contract rules " <>
+           "count readings of every namespace, so remove it or use a kind: runbook"}
+    end
+  end
+
+  defp namespaced?(rb),
+    do:
+      rb[:namespace] != nil or Enum.any?(rb[:steps] || [], &Map.has_key?(params(&1), "namespace"))
+
   # {rb, namespace} when the runbook matches, else nil.
   defp matched(rb, i, senders) do
     case contract_rule(rb) do
@@ -314,7 +343,8 @@ defmodule Healer.Healing.Runbooks do
         end
 
       rule ->
-        if contract_trigger?(rb, rule, i) and Health.contract_sender() in senders and
+        if not namespaced?(rb) and contract_trigger?(rb, rule, i) and
+             Health.contract_sender() in senders and
              Health.breached?(i.patient, rule, senders(rb)),
            do: {rb, if(rb[:exact], do: nil, else: plan_ns(rb, i))}
     end

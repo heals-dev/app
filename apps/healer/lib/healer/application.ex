@@ -36,7 +36,7 @@ defmodule Healer.Application do
   import Bitwise, only: [<<<: 2]
 
   alias Healer.Approvals.{OIDC, Webhook}
-  alias Healer.Healing.{Contracts, Signer}
+  alias Healer.Healing.{Contracts, Runbooks, Signer}
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
@@ -47,6 +47,7 @@ defmodule Healer.Application do
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
+    :ok = check(Runbooks.check())
     # A bad health contract stops the healer here, with the reason.
     :ok = Contracts.load()
 
