@@ -34,7 +34,8 @@ end
 # 2 GiB): probes send batches of at most 1 MiB of signals (plus a few bytes
 # of framing each), and a Hello is bounded far below this
 # (Healer.ProbeLink.Session). Each of a sender's streams may hold one
-# incomplete message for up to twice message_timeout_ms.
+# incomplete message for up to twice message_timeout_ms, and at most
+# max_incomplete_per_peer of them are found so at a check.
 config :grpc, max_message_length: 1_310_720
 
 config :healer, :probe_link,
@@ -83,6 +84,10 @@ config :healer, :probe_link,
   # message_timeout_ms (checked every that long: closed within twice it);
   # until then its bytes are buffered for the stream (Healer.ProbeLink.Server).
   message_timeout_ms: 5_000,
+  # Of a peer's streams, at most this many may be found inside a message at
+  # a check (each holds up to max_message_length until it is complete); one
+  # found past it is closed.
+  max_incomplete_per_peer: 16,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
   # per patient at once). Past it a stream is refused before it is read, and

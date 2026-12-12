@@ -448,6 +448,51 @@ defmodule Healer.ProbeLinkTest do
     Mint.HTTP.close(conn)
   end
 
+  test "a peer's streams past max_incomplete_per_peer inside a message are closed at the first check",
+       %{patient: p} do
+    # Checks every 3 s: a stream inside a message is closed at its second
+    # check (6 s) for the time, and at its first (3 s) when its peer
+    # already has max_incomplete_per_peer such streams.
+    with_probe_link(
+      message_timeout_ms: 3_000,
+      max_incomplete_per_peer: 1,
+      idle_timeout_ms: 60_000
+    )
+
+    stop_supervised!(GRPC.Server.Supervisor)
+    start_supervised!(App.probe_link_server(@port, ip: {127, 0, 0, 1}))
+    patients = [p, p <> "-2"]
+
+    conns =
+      for patient <- patients do
+        {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+
+        {:ok, conn, ref} =
+          Mint.HTTP2.request(
+            conn,
+            "POST",
+            "/heals.v1.ProbeLink/Connect",
+            [{"content-type", "application/grpc+proto"}, {"te", "trailers"}],
+            :stream
+          )
+
+        bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: hello(patient)})
+        {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, [<<0, byte_size(bin)::32>>, bin])
+        eventually(fn -> Registry.lookup(Healer.SessionRegistry, patient) != [] end)
+
+        {:ok, conn} =
+          Mint.HTTP2.stream_request_body(conn, ref, [<<0, 1_048_576::32>>, "x"])
+
+        conn
+      end
+
+    started = System.monotonic_time(:millisecond)
+    live = fn -> Enum.count(patients, &(Registry.lookup(Healer.SessionRegistry, &1) != [])) end
+    assert eventually(fn -> live.() == 1 end, 4_500)
+    assert System.monotonic_time(:millisecond) - started < 5_000
+    Enum.each(conns, &Mint.HTTP.close/1)
+  end
+
   defp closed?(sock, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
