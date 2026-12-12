@@ -19,7 +19,9 @@ defmodule Healer.Approvals.Router do
   methods (`Healer.Approvals.Approvers`). A request the approver has no role for is
   answered `404`, as if it did not exist.
 
-  Limits: a token bucket per remote address for every request, and one per
+  Limits: a token bucket per remote address for every request (a personal
+  token naming an active credential still gets through when it is empty,
+  within that credential's bucket for the address), and one per
   token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
   past 10 in a minute, further wrong tokens get `429`, before any key
   derivation. A personal token naming no active credential costs no key
@@ -134,16 +136,36 @@ defmodule Healer.Approvals.Router do
   end
 
   # One request per remote address within its bucket, before anything else
-  # is read.
+  # is read. Several people can share an address (a proxy or tunnel in
+  # front of the loopback listener), so an empty address bucket doesn't stop
+  # a personal token naming an active credential: that request spends the
+  # credential's own guess bucket from this address instead (no key
+  # derivation to find out), and `authed/2` then checks it as usual. Clients
+  # without a credential can't drain that bucket, so they can't lock real
+  # approvers out of the kill switch, approvals and denials.
   @doc false
   def limit_address(%{request_path: "/healthz"} = conn, _opts), do: conn
 
   def limit_address(conn, _opts) do
     key = {:approvals_addr, conn.remote_ip}
 
-    if Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst), :open) == 1,
-      do: conn,
-      else: too_many(conn) |> halt()
+    cond do
+      Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst), :open) == 1 ->
+        conn
+
+      credential_may_pass?(bearer(conn), conn.remote_ip) ->
+        conn
+
+      true ->
+        too_many(conn) |> halt()
+    end
+  end
+
+  defp credential_may_pass?(bearer, ip) do
+    case Approvers.token_credential(bearer) do
+      {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
+      _ -> false
+    end
   end
 
   defp answer(conn, id, decision) do

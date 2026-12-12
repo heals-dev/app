@@ -284,6 +284,26 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 429} = call(:get, "/v1/whoami", nil)
   end
 
+  test "clients without a credential can't lock approvers on the same address out" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 3]
+    )
+
+    boss = token("boss", ["*=kill_switch"])
+    unknown = "heals_" <> String.duplicate("0", 24) <> "_" <> String.duplicate("A", 43)
+
+    # Requests with no token, or a token naming no credential, drain the
+    # address's bucket...
+    for _ <- 1..3, do: call(:get, "/nope", nil)
+    assert %{status: 429} = call(:get, "/nope", nil)
+    assert %{status: 429} = call(:get, "/v1/whoami", unknown)
+
+    # ...but the approver's own token still gets through, within its bucket.
+    assert %{status: 200} = call(:post, "/v1/kill-switch", boss, %{on: true})
+    assert Application.fetch_env!(:healer, :healing)[:kill_switch]
+    assert %{status: 200} = call(:get, "/v1/whoami", boss)
+  end
+
   test "the kill switch needs its role" do
     tok = token("alice")
     assert %{status: 403} = call(:post, "/v1/kill-switch", tok, %{on: true})
