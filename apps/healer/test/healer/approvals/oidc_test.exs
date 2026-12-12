@@ -544,6 +544,29 @@ defmodule Healer.Approvals.OIDCTest do
       assert Repo.get!(Healer.Healing.Treatment, t.id).state != "awaiting_approval"
     end
 
+    test "group roles end with the token, also for a body that arrives later" do
+      idp = FakeIdP.start!()
+      configure(idp, group_roles: [{"admins", ["*=kill_switch"]}])
+      :ok = linked(idp, "alice", "u", ["*=deny"])
+      now = System.os_time(:second)
+
+      # The earlier of exp and iat + max_age_s, plus the skew.
+      token = FakeIdP.id_token(idp, "u", %{"groups" => ["admins"], "iat" => now - 3_500})
+      assert {:ok, a, auth} = OIDC.verify(token)
+      assert auth.expires_at == now + 100 + 60
+      token = FakeIdP.id_token(idp, "u", %{"groups" => ["admins"], "exp" => now + 30})
+      assert {:ok, a, auth} = OIDC.verify(token)
+      assert auth.expires_at == now + 30 + 60
+
+      assert %{} = a = Approvers.current(a.id, auth, auth.group_roles)
+      assert Approvers.kill_switch?(a)
+
+      # Once it has passed (or without one), the sign-in no longer counts.
+      refute Approvers.current(a.id, %{auth | expires_at: now - 1}, auth.group_roles)
+      refute Approvers.current(a.id, Map.delete(auth, :expires_at), auth.group_roles)
+      refute Approvers.current(a.id, %{auth | expires_at: "never"}, auth.group_roles)
+    end
+
     test "access tokens only when configured, with typ at+jwt and the audience" do
       idp = FakeIdP.start!()
       configure(idp)

@@ -358,6 +358,9 @@ config :healer, :approvals_api,
   # Connections the listener holds at once, and how long one may be silent.
   max_connections: 256,
   read_timeout_ms: 15_000,
+  # A request's headers and body must be in within this long, however
+  # steadily they trickle (Healer.HTTP.Deadline).
+  request_timeout_ms: 30_000,
   start: config_env() != :test
 
 # The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates

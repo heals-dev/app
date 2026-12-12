@@ -33,12 +33,13 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Channel, Webhook}
   alias Healer.Healing
-  alias Healer.HTTP.Close
+  alias Healer.HTTP.{Close, Deadline}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
 
   plug Healer.HTTP.Close
+  plug Deadline, :approvals_api
   plug :match
   plug :limit_address
   plug :dispatch
@@ -266,15 +267,17 @@ defmodule Healer.Approvals.Router do
     end
   end
 
+  # The body, within the request's deadline (`Healer.HTTP.Deadline`): what
+  # it authorises was checked when the headers came in.
   defp body(conn) do
     case read_body(conn, length: @max_body, read_length: @max_body) do
-      {:ok, "", conn} ->
-        {:ok, %{}, Close.read(conn)}
-
       {:ok, raw, conn} ->
-        case Jason.decode(raw) do
-          {:ok, decoded} -> {:ok, decoded, Close.read(conn)}
-          {:error, _} -> {:error, :invalid, Close.read(conn)}
+        conn = Close.read(conn)
+
+        cond do
+          Deadline.passed?(conn) -> {:error, :request_timeout, conn}
+          raw == "" -> {:ok, %{}, conn}
+          true -> json_body(raw, conn)
         end
 
       {:more, _, conn} ->
@@ -282,6 +285,13 @@ defmodule Healer.Approvals.Router do
 
       {:error, _} ->
         {:error, :invalid, conn}
+    end
+  end
+
+  defp json_body(raw, conn) do
+    case Jason.decode(raw) do
+      {:ok, decoded} -> {:ok, decoded, conn}
+      {:error, _} -> {:error, :invalid, conn}
     end
   end
 
@@ -320,6 +330,7 @@ defmodule Healer.Approvals.Router do
     expired: 410,
     invalid: 400,
     too_large: 413,
+    request_timeout: 408,
     steps_hash_required: 422,
     reason_required: 422,
     busy: 503,

@@ -426,6 +426,26 @@ defmodule Healer.Approvals.RouterTest do
     end
   end
 
+  test "a body that arrives past the request's deadline is refused" do
+    boss = token("boss", ["*=kill_switch"])
+
+    late =
+      conn(:post, "/v1/kill-switch", Jason.encode!(%{on: true}))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("authorization", "Bearer " <> boss)
+      |> put_private(:heals_deadline, System.monotonic_time(:millisecond) - 1)
+
+    assert %{status: 408} = Router.call(late, @opts)
+    refute Application.fetch_env!(:healer, :healing)[:kill_switch]
+
+    Application.put_env(:healer, :approvals_api, request_timeout_ms: 1)
+
+    assert %{status: 408} =
+             late_call("/v1/kill-switch", boss, %{on: true}, fn -> Process.sleep(5) end)
+
+    refute Application.fetch_env!(:healer, :healing)[:kill_switch]
+  end
+
   describe "transport" do
     test "plaintext only on loopback; TLS anywhere" do
       assert {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1)

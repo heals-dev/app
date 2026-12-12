@@ -91,7 +91,8 @@ defmodule Healer.Approvals.OIDC do
   @doc """
   The approver behind an OIDC token: `{:ok, approver, auth}` or `:error`.
   `auth` names the credential (for rate limits), the method, the issuer and
-  the subject (for the intent log).
+  the subject (for the intent log), and when the token stops counting
+  (`expires_at`, unix seconds).
   """
   @spec authenticate(String.t()) :: {:ok, Approver.t(), map()} | :error
   def authenticate(bearer) do
@@ -128,9 +129,20 @@ defmodule Healer.Approvals.OIDC do
          issuer: p.issuer,
          subject: d.claims["sub"],
          via: via,
-         group_roles: extra
+         group_roles: extra,
+         expires_at: expires_at(d.claims)
        }}
     end
+  end
+
+  # When the token stops counting (unix seconds): its exp or iat + max_age_s,
+  # whichever is first, plus the skew `validate/5` allows. Its group roles
+  # and the sign-in itself end there, also for a request whose body arrives
+  # later (`Approvers.current/3`).
+  defp expires_at(claims) do
+    {:ok, exp} = time(claims, "exp", :required)
+    {:ok, iat} = time(claims, "iat", :required)
+    min(exp, iat + cfg(:max_age_s)) + cfg(:skew_s)
   end
 
   # Personal tokens and other bearers are not JWTs: refused quietly.
