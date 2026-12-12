@@ -84,9 +84,10 @@ config :healer, :probe_link,
   message_timeout_ms: 5_000,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
-  # per patient at once). Past it a stream is refused before it is read.
-  stream_opens_per_second: 20,
-  stream_opens_burst: 1_000,
+  # per patient at once). Past it a stream is refused before it is read, and
+  # its connection is closed (Healer.ProbeLink.Gate). A connection may have
+  # at most max_streams_per_connection streams open at once (probes open one).
+  max_streams_per_connection: 16,
   # A connection that sends nothing (not even a heartbeat) this long is
   # closed, streams or not; the endpoint holds at most max_connections, and
   # one client certificate at most max_connections_per_peer (TLS only; a
@@ -96,14 +97,19 @@ config :healer, :probe_link,
   max_connections_per_peer: 1_100,
   # Under TLS, a handshake not done in handshake_timeout_ms is ended, and one
   # remote address (an IPv6 address by its first handshake_ipv6_prefix bits)
-  # may have at most max_handshakes_per_address unfinished at once; past it
-  # the address's oldest unfinished handshake is closed
+  # may have at most max_handshakes_per_address unfinished at once, one IPv6
+  # prefix of each max_handshakes_per_ipv6_prefix {bits, max} at most max,
+  # and the endpoint at most max_handshakes in all (nil: an eighth of
+  # max_connections); past one of them the
+  # oldest unfinished handshake under it is closed
   # (Healer.ProbeLink.Transport). A connection counts toward
   # max_connections_per_peer once its handshake is done (it proved its
   # certificate's key, Healer.ProbeLink.Connections); past it, it is closed.
   handshake_timeout_ms: 3_000,
   max_handshakes_per_address: 128,
   handshake_ipv6_prefix: 64,
+  max_handshakes_per_ipv6_prefix: [{56, 256}, {48, 512}],
+  max_handshakes: nil,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a

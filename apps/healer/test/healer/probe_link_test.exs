@@ -293,10 +293,9 @@ defmodule Healer.ProbeLinkTest do
     eventually(fn -> Registry.count(Healer.PendingProbeRegistry) == 2 end)
 
     over = V1.ProbeLink.Stub.connect(channel)
-    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
 
-    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_streams"}}}}] =
-             Enum.to_list(replies)
+    assert {:error, %GRPC.RPCError{status: 8, message: "too_many_streams" <> _}} =
+             GRPC.Stub.recv(over, timeout: 3_000)
   end
 
   test "a message past the sender's rate is dropped before it is decoded", %{
@@ -465,6 +464,56 @@ defmodule Healer.ProbeLinkTest do
     end
   end
 
+  test "a stream past the stream-open rate is refused and its connection closed" do
+    with_probe_link(stream_opens_per_second: 0.001, stream_opens_burst: 1)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+    headers = [{"content-type", "application/grpc"}, {"te", "trailers"}]
+    {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+
+    {:ok, conn, _open} =
+      Mint.HTTP2.request(conn, "POST", "/heals.v1.ProbeLink/Connect", headers, :stream)
+
+    {:ok, conn, over} =
+      Mint.HTTP2.request(conn, "POST", "/heals.v1.ProbeLink/Connect", headers, :stream)
+
+    {conn, response} = until_closed(conn, over, %{}, System.monotonic_time(:millisecond) + 8_000)
+    assert {"grpc-status", "8"} in response.headers
+    refute Mint.HTTP.open?(conn, :write)
+    Mint.HTTP.close(conn)
+  end
+
+  # Collects `ref`'s response until the server stops taking new streams on
+  # the connection (its GOAWAY) or closes it.
+  defp until_closed(conn, ref, acc, deadline) do
+    if not Mint.HTTP.open?(conn, :write) or System.monotonic_time(:millisecond) > deadline do
+      {conn, acc}
+    else
+      receive do
+        message ->
+          case Mint.HTTP2.stream(conn, message) do
+            {:ok, conn, responses} ->
+              until_closed(conn, ref, gather(responses, ref, acc), deadline)
+
+            {:error, conn, _error, responses} ->
+              {conn, gather(responses, ref, acc)}
+
+            :unknown ->
+              until_closed(conn, ref, acc, deadline)
+          end
+      after
+        200 -> until_closed(conn, ref, acc, deadline)
+      end
+    end
+  end
+
+  defp gather(responses, ref, acc) do
+    Enum.reduce(responses, acc, fn
+      {:headers, ^ref, headers}, acc -> Map.update(acc, :headers, headers, &(&1 ++ headers))
+      _, acc -> acc
+    end)
+  end
+
   # One request on a fresh HTTP/2 connection: its status and headers.
   defp raw_request(method, headers) do
     {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
@@ -527,10 +576,50 @@ defmodule Healer.ProbeLinkTest do
 
     # Each one took its token: the burst is gone.
     over = V1.ProbeLink.Stub.connect(channel)
-    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
 
-    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_streams"}}}}] =
-             Enum.to_list(replies)
+    assert {:error, %GRPC.RPCError{status: 8, message: "too_many_streams" <> _}} =
+             GRPC.Stub.recv(over, timeout: 3_000)
+  end
+
+  test "a grpc-timeout the adapter can't read is refused at the gate, unlogged, with its token",
+       %{channel: channel} do
+    with_probe_link(stream_opens_per_second: 0.001, stream_opens_burst: 5)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+    grpc = [{"content-type", "application/grpc"}, {"te", "trailers"}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        for bad <- ["evil", "", "1x", "123456789S", "99999999H"] do
+          assert %{status: 200, headers: headers} =
+                   raw_request("POST", [{"grpc-timeout", bad} | grpc])
+
+          assert {"grpc-status", "3"} in headers
+        end
+      end)
+
+    refute log =~ "evil"
+    refute log =~ "ArgumentError"
+    refute log =~ "FunctionClauseError"
+
+    # Each one took its token: the burst is gone.
+    over = V1.ProbeLink.Stub.connect(channel)
+
+    assert {:error, %GRPC.RPCError{status: 8, message: "too_many_streams" <> _}} =
+             GRPC.Stub.recv(over, timeout: 3_000)
+  end
+
+  test "a well-formed grpc-timeout passes the gate" do
+    for ok <- ["5S", "1193H", "99999999n"] do
+      assert %{status: 200, headers: headers} =
+               raw_request("POST", [
+                 {"grpc-timeout", ok},
+                 {"content-type", "application/grpc"},
+                 {"te", "trailers"}
+               ])
+
+      refute {"grpc-status", "3"} in headers
+    end
   end
 
   test "a grpc-web stream is refused: its framing escapes the incomplete-message deadline", %{

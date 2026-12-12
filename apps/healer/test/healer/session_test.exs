@@ -767,4 +767,73 @@ defmodule Healer.ProbeLink.SessionTest do
       assert %V1.BatchAck{batch_id: 9, accepted: 1, rejected: 1, retry: true} = ack
     end
   end
+
+  # A decoded message with `n` unknown length-delimited fields (number 99).
+  defp with_unknown(module, struct, n) do
+    unknown = :binary.copy(<<0x9A, 0x06, 4, "junk">>, n)
+    module.decode(module.encode(struct) <> unknown)
+  end
+
+  test "a treatment result is handed on once a step, small and its own, without unknown fields",
+       %{patient: p} do
+    s = ready(p)
+    id = "t-#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.register(Healer.TreatmentRegistry, id, p)
+
+    big =
+      with_unknown(
+        V1.TreatmentResult,
+        %V1.TreatmentResult{
+          treatment_id: id,
+          step_index: 0,
+          outcome: :OUTCOME_APPLIED,
+          detail: String.duplicate("d", 100_000),
+          undo_ref: String.duplicate("u", 10_000),
+          duration_ms: 7
+        },
+        1_000
+      )
+
+    assert length(big.__unknown_fields__) == 1_000
+
+    {:cont, [], s} = Session.handle(msg({:treatment_result, big}), s)
+    sid = s.session_id
+    assert_received {:treatment_result, ^sid, r}
+    assert r.__unknown_fields__ == []
+    assert %V1.TreatmentResult{treatment_id: ^id, step_index: 0, duration_ms: 7} = r
+    assert byte_size(r.detail) <= 1024 and :binary.referenced_byte_size(r.detail) <= 1024
+    assert byte_size(r.undo_ref) <= 256 and :binary.referenced_byte_size(r.undo_ref) <= 256
+
+    # The same step again: not handed on. Another step: handed on.
+    {:cont, [], s} = Session.handle(msg({:treatment_result, big}), s)
+    refute_received {:treatment_result, _, _}
+    {:cont, [], _} = Session.handle(msg({:treatment_result, %{big | step_index: 1000}}), s)
+    assert_received {:treatment_result, ^sid, %V1.TreatmentResult{step_index: 1000}}
+  end
+
+  test "a query's first answer is handed on, rebuilt without unknown fields; later ones aren't",
+       %{patient: p} do
+    s = ready(p)
+    id = "q-#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.register(Healer.QueryRegistry, id, p)
+
+    value =
+      with_unknown(Google.Protobuf.Value, %Google.Protobuf.Value{kind: {:number_value, 1.0}}, 100)
+
+    result = %Google.Protobuf.Struct{fields: %{"n" => value}}
+
+    answer =
+      with_unknown(V1.QueryResult, %V1.QueryResult{query_id: id, ok: true, error: "e"}, 1_000)
+
+    answer = %{answer | result: result}
+
+    {:cont, [], s} = Session.handle(msg({:query_result, answer}), s)
+    assert_received {:query_result, ^id, r}
+    assert r.__unknown_fields__ == []
+    assert %Google.Protobuf.Struct{fields: %{"n" => n}} = r.result
+    assert n == %Google.Protobuf.Value{kind: {:number_value, 1.0}}
+
+    {:cont, [], _} = Session.handle(msg({:query_result, answer}), s)
+    refute_received {:query_result, _, _}
+  end
 end

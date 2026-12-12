@@ -8,7 +8,7 @@ defmodule Healer.Application do
       ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
       ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
       ├── Healer.ConnectionRegistry   open probe link TLS connections, by client certificate
-      ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by remote address
+      ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by address, prefix, in all
       ├── Healer.HTTP.ConnectionRegistry  open API and ingest connections, by remote address
       ├── Healer.HTTP.DeadlineRegistry    their request deadlines (Healer.HTTP.Watchdog)
       ├── Healer.HTTP.Watchdog        closes connections whose request is late
@@ -177,9 +177,11 @@ defmodule Healer.Application do
   # included. The buffers are small, and a send waits at most send_timeout
   # before it raises and the stream ends.
   #
-  # Requests: Healer.ProbeLink.Gate runs first, so a request the adapter's
-  # handler would refuse on its own (and log) is refused there, unlogged,
-  # and still takes its stream-open token.
+  # Requests: Healer.ProbeLink.Gate runs first and takes every request's
+  # stream-open token (past it, the request is refused and its connection
+  # closed), so a request the adapter's handler would refuse on its own (and
+  # log) is refused there, unlogged. A connection has at most
+  # max_streams_per_connection streams at once.
   def probe_link_server(port, adapter_opts) do
     cfg = Application.fetch_env!(:healer, :probe_link)
     total = Keyword.get(cfg, :max_connections, 16_384)
@@ -189,6 +191,7 @@ defmodule Healer.Application do
       idle_timeout: Keyword.get(cfg, :connection_idle_timeout_ms, 120_000),
       num_acceptors: acceptors,
       max_connections: max(div(total, acceptors), 1),
+      max_concurrent_streams: Keyword.get(cfg, :max_streams_per_connection, 16),
       send_timeout: Keyword.get(cfg, :send_timeout_ms, 10_000),
       max_stream_buffer_size: Keyword.get(cfg, :max_stream_buffer_bytes, 262_144),
       max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576),
@@ -220,7 +223,8 @@ defmodule Healer.Application do
   # Under TLS a connection holds its slot of max_connections while its
   # handshake runs, before anything proves who it is: Ranch ends a handshake
   # not done in handshake_timeout_ms, and Healer.ProbeLink.Transport (ranch_ssl
-  # with a bound on one address's unfinished handshakes) is the transport.
+  # with bounds on unfinished handshakes: per address, per wider IPv6 prefix,
+  # in all) is the transport.
   # GRPC.Server.Supervisor takes neither option, so its listener's child spec
   # is changed here; any other shape stops the healer rather than run
   # without them.
