@@ -24,6 +24,10 @@ defmodule Healer.Retention do
   what the healer did; an incident keeps its signal count and times when
   its signals go.
 
+  Each bound is its own step: one that fails (a query past its timeout,
+  `query_timeout_ms`, default 5 minutes) is logged and the others still
+  run. The per-sender bound reads an index on (sender, received_at, id).
+
   The rate limits bound how fast a sender can add rows; these bound how many
   stay. An operator who needs signals for longer exports them first.
   """
@@ -42,7 +46,30 @@ defmodule Healer.Retention do
   @doc "Prunes now; returns how many signals were deleted."
   @spec prune(DateTime.t()) :: non_neg_integer()
   def prune(now \\ DateTime.utc_now()) do
-    by_age(now) + by_count() + by_sender() + old_incidents(now)
+    [
+      by_age: fn -> by_age(now) end,
+      by_count: &by_count/0,
+      by_sender: &by_sender/0,
+      old_incidents: fn -> old_incidents(now) end
+    ]
+    |> Enum.map(fn {name, step} -> step(name, step) end)
+    |> Enum.sum()
+  end
+
+  # One bound; a failure is logged and counts nothing, so the next still runs.
+  defp step(name, fun) do
+    fun.()
+  rescue
+    e ->
+      Logger.warning("healer: pruning (#{name}) failed: #{LogText.quoted(Exception.message(e))}")
+      0
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "healer: pruning (#{name}) failed: #{LogText.quoted(Exception.format_exit(reason))}"
+      )
+
+      0
   end
 
   @impl true
@@ -84,19 +111,23 @@ defmodule Healer.Retention do
 
     over =
       Repo.all(
-        from e in SignalEvent,
+        from(e in SignalEvent,
           group_by: e.patient,
           having: count(e.id) > ^max,
           select: e.patient
+        ),
+        opts()
       )
 
     Enum.reduce(over, 0, fn patient, n ->
       senders =
         Repo.all(
-          from e in SignalEvent,
+          from(e in SignalEvent,
             where: e.patient == ^patient,
             group_by: e.sender,
             select: {e.sender, count(e.id)}
+          ),
+          opts()
         )
 
       level = level(Enum.map(senders, &elem(&1, 1)), max)
@@ -129,10 +160,12 @@ defmodule Healer.Retention do
     max = cfg(:max_rows_per_sender, 1_000_000)
 
     Repo.all(
-      from e in SignalEvent,
+      from(e in SignalEvent,
         group_by: e.sender,
         having: count(e.id) > ^max,
         select: e.sender
+      ),
+      opts()
     )
     |> Enum.reduce(0, fn sender, n -> n + keep_newest(dynamic([e], e.sender == ^sender), max) end)
   end
@@ -143,12 +176,14 @@ defmodule Healer.Retention do
       if keep > 0,
         do:
           Repo.one(
-            from e in SignalEvent,
+            from(e in SignalEvent,
               where: ^where,
               order_by: [desc: e.received_at, desc: e.id],
               offset: ^(keep - 1),
               limit: 1,
               select: {e.received_at, e.id}
+            ),
+            opts()
           ),
         else: :all
 
@@ -178,13 +213,15 @@ defmodule Healer.Retention do
 
     ids =
       Repo.all(
-        from i in Incident,
+        from(i in Incident,
           as: :i,
           where:
             i.status == "closed" and i.closed_at < ^cutoff and
               not exists(from t in Treatment, where: t.incident_id == parent_as(:i).id),
           select: i.id,
           limit: ^batch
+        ),
+        opts()
       )
 
     case ids do
@@ -192,7 +229,7 @@ defmodule Healer.Retention do
         0
 
       ids ->
-        {n, _} = Repo.delete_all(from i in Incident, where: i.id in ^ids)
+        {n, _} = Repo.delete_all(from(i in Incident, where: i.id in ^ids), opts())
         if length(ids) < batch, do: n, else: n + old_incidents(now)
     end
   end
@@ -200,17 +237,20 @@ defmodule Healer.Retention do
   # Deletes the rows `query` selects, a batch at a time.
   defp batches(query) do
     batch = cfg(:batch, 10_000)
-    ids = Repo.all(query.() |> limit(^batch))
+    ids = Repo.all(query.() |> limit(^batch), opts())
 
     case ids do
       [] ->
         0
 
       ids ->
-        {n, _} = Repo.delete_all(from e in SignalEvent, where: e.id in ^ids)
+        {n, _} = Repo.delete_all(from(e in SignalEvent, where: e.id in ^ids), opts())
         if length(ids) < batch, do: n, else: n + batches(query)
     end
   end
+
+  # The pruning queries read whole tables: longer than the default 15 s.
+  defp opts, do: [timeout: cfg(:query_timeout_ms, 300_000)]
 
   defp cfg(key, default),
     do: Keyword.get(Application.get_env(:healer, :retention, []), key, default)

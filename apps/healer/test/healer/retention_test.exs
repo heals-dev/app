@@ -87,6 +87,36 @@ defmodule Healer.RetentionTest do
     assert count(p) == 1
   end
 
+  test "one bound that fails doesn't skip the others", %{patient: p, cfg: cfg} do
+    import ExUnit.CaptureLog
+
+    # The per-patient bound can't run (its query can't be built); the
+    # per-sender bound after it still does.
+    Application.put_env(
+      :healer,
+      :retention,
+      Keyword.merge(cfg, max_rows_per_patient: :bad, max_rows_per_sender: 3)
+    )
+
+    for i <- 1..5,
+        do: {:ok, _} = Triage.ingest(signal("#{p}-#{i}", %{id: "s#{i}"}), "ingest:spread")
+
+    log = capture_log(fn -> assert Retention.prune() == 2 end)
+    assert log =~ "pruning (by_count) failed"
+
+    kept =
+      Repo.all(from e in SignalEvent, where: e.sender == "ingest:spread", select: e.signal_id)
+
+    assert Enum.sort(kept) == ["s3", "s4", "s5"]
+  end
+
+  test "the per-sender bound reads an index" do
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "SELECT 1 FROM pg_indexes WHERE tablename = 'signal_events' AND indexdef LIKE '%(sender, received_at, id)%'"
+             )
+  end
+
   test "closed incidents no treatment refers to go after max_age_days", %{patient: p} do
     {:ok, untreated} = Triage.ingest(signal(p, %{source: "a"}))
     {:ok, treated} = Triage.ingest(signal(p, %{source: "b"}))
