@@ -113,6 +113,10 @@ in the watched namespaces, besides watching pods and deployments.
   rolled back, whoever can make its pods crash: the step fails with that
   reason. A revision rolled back to keeps its old ReplicaSet, so it counts
   from when that ReplicaSet was first made.
+- **`heals.dev/no-rollback: "true"`** on a deployment, or on its pod template
+  (which marks that revision only), refuses `rollback_rollout`. Mark a
+  security fix this way: a crash that a client can provoke in the new
+  revision must not bring back the vulnerable one without a person.
 
 ## Isolation
 

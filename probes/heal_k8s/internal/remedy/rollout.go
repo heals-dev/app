@@ -20,6 +20,13 @@ import (
 
 const revisionAnnotation = "deployment.kubernetes.io/revision"
 
+// NoRollbackAnnotation, set to "true" on a deployment or on its pod
+// template, keeps rollback_rollout from returning it to an older revision.
+// On the template it marks the revision itself, for example a security fix:
+// a crash that a client can provoke must not bring back the revision it
+// replaced.
+const NoRollbackAnnotation = "heals.dev/no-rollback"
+
 // maxReplicaSets bounds the ReplicaSets listed to find a previous revision.
 // A deployment keeps revisionHistoryLimit (10 by default) of them; more that
 // match its selector means something else made them, and nothing is guessed.
@@ -138,6 +145,9 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	}
 	if sets.Continue != "" || len(sets.Items) > maxReplicaSets {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: more than %d ReplicaSets match its selector", d.Namespace, d.Name, maxReplicaSets)
+	}
+	if d.Annotations[NoRollbackAnnotation] == "true" || d.Spec.Template.Annotations[NoRollbackAnnotation] == "true" {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s is marked %s; not rolled back", d.Namespace, d.Name, NoRollbackAnnotation)
 	}
 	current := revision(d.Annotations)
 	type rev struct {
