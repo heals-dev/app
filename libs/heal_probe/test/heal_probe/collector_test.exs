@@ -420,7 +420,7 @@ defmodule HealProbe.CollectorTest do
           "p"
         )
 
-      assert {s.subject, s.source, s.data.reason} == {"named", "child", "killed"}
+      assert {s.subject, s.source, s.data.reason} == {~s("named"), ~s("child"), "killed"}
 
       bare = [supervisor: {:local, S}, reason: %RuntimeError{message: "m"}, offender: [id: :c]]
 
@@ -431,6 +431,84 @@ defmodule HealProbe.CollectorTest do
         )
 
       assert s.data.reason == "RuntimeError"
+    end
+
+    test "text never gives the name of an atom, so a text id can't pose as a module" do
+      crash = fn sup, id ->
+        report = [supervisor: sup, reason: :boom, offender: [id: id]]
+
+        {:ok, s} =
+          Signals.from_log_event(
+            %{
+              msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+              meta: %{}
+            },
+            "p"
+          )
+
+        s
+      end
+
+      atom = crash.({:local, MyApp.Sup}, MyApp.Worker)
+      text = crash.({:global, "Elixir.MyApp.Sup"}, "Elixir.MyApp.Worker")
+      via = crash.({:via, Registry, "Elixir.MyApp.Sup"}, "")
+      assert {atom.source, atom.subject} == {"Elixir.MyApp.Worker", "Elixir.MyApp.Sup"}
+      assert {text.source, text.subject} == {~s("Elixir.MyApp.Worker"), ~s("Elixir.MyApp.Sup")}
+      assert {via.source, via.subject} == {~s(""), ~s("Elixir.MyApp.Sup")}
+      refute HealCore.Signal.fingerprint(atom) == HealCore.Signal.fingerprint(text)
+
+      # An atom whose own text is quoted is written as inspect/1 writes it.
+      quoted = crash.({:local, :"\"x\""}, :"\"y\"")
+      assert {quoted.source, quoted.subject} == {~s(:"\\"y\\""), ~s(:"\\"x\\"")}
+      assert crash.({:local, S}, "\"y\"").source == ~s(""y"")
+
+      # Long text keeps both quotes within the name bound.
+      long = crash.({:local, S}, String.duplicate("x", 500))
+      assert byte_size(long.source) == 200 and String.ends_with?(long.source, "x\"")
+    end
+
+    test "no pid, ref or port inside any name: they never make fingerprints" do
+      crash = fn sup, id ->
+        report = [supervisor: sup, reason: :boom, offender: [id: id]]
+
+        {:ok, s} =
+          Signals.from_log_event(
+            %{
+              msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+              meta: %{}
+            },
+            "p"
+          )
+
+        s
+      end
+
+      [port, port2] = for _ <- 1..2, do: Port.open({:spawn, "true"}, [])
+      on_exit(fn -> for p <- [port, port2], Port.info(p), do: Port.close(p) end)
+      other = spawn(fn -> :ok end)
+
+      for {sup, id} <- [
+            {{self(), MyApp.Sup}, {:room, self()}},
+            {{other, MyApp.Sup}, {:room, other}},
+            {{:global, {:room, make_ref()}}, [port, %{at: make_ref()}]},
+            {{:global, {:room, make_ref()}}, [port2, %{at: make_ref()}]}
+          ] do
+        s = crash.(sup, id)
+        refute s.source =~ ~r/PID|Reference|Port/
+        refute s.subject =~ ~r/PID|Reference|Port/
+      end
+
+      a = crash.({self(), MyApp.Sup}, {:room, self()})
+      b = crash.({other, MyApp.Sup}, {:room, other})
+      assert {a.source, a.subject} == {"{:room, :unnamed}", "Elixir.MyApp.Sup"}
+      assert HealCore.Signal.fingerprint(a) == HealCore.Signal.fingerprint(b)
+
+      # Improper lists, deep and wide terms are walked only as far as shown.
+      assert crash.({:local, S}, [self() | self()]).source == "[:unnamed | :unnamed]"
+      wide = crash.({:local, S}, Enum.to_list(1..1_000) |> List.to_tuple())
+      assert wide.source == "{1, 2, 3, 4, 5, ...}"
+      deep = Enum.reduce(1..50, self(), &{&1, &2})
+      assert crash.({:local, S}, deep).source =~ "{50, {49,"
     end
 
     test "a child id or supervisor name with control characters still makes a signal, bounded" do
@@ -448,7 +526,8 @@ defmodule HealProbe.CollectorTest do
       assert {:ok, s} = Signals.from_log_event(event, "p")
       refute s.source =~ <<0x1F>>
       refute s.source =~ "\n"
-      assert String.starts_with?(s.source, "user\uFFFDid\uFFFD")
+      assert String.starts_with?(s.source, "\"user\uFFFDid\uFFFD")
+      assert String.ends_with?(s.source, "\"")
       assert byte_size(s.source) <= 200
       assert s.subject == "sup\uFFFDname"
 

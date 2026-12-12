@@ -77,6 +77,31 @@ defmodule HealProbe.CollectionTest do
     assert Enum.all?(signals, &(String.length(&1.data.reason) <= 200))
   end
 
+  test "crashes under unnamed supervisors carry no pid: every instance gives one fingerprint" do
+    sups =
+      for _ <- 1..2 do
+        {:ok, sup} = Supervisor.start_link([{Agent, fn -> 0 end}], strategy: :one_for_one)
+        {:ok, dyn} = DynamicSupervisor.start_link(strategy: :one_for_one)
+        {:ok, _} = DynamicSupervisor.start_child(dyn, {Agent, fn -> 0 end})
+        {sup, dyn}
+      end
+
+    for {sup, dyn} <- sups do
+      [{_, a, _, _}] = Supervisor.which_children(sup)
+      [{_, b, _, _}] = DynamicSupervisor.which_children(dyn)
+      Process.exit(a, :boom)
+      Process.exit(b, :boom)
+    end
+
+    crashes = Enum.filter(collect(), &(&1.kind == :crash))
+    assert length(crashes) == 4
+    refute inspect(crashes) =~ "PID"
+    assert Enum.all?(crashes, &(&1.subject =~ ~r/^Elixir\.[A-Za-z.]+$/))
+    # The two Supervisor instances share one fingerprint, the two
+    # DynamicSupervisor instances another (or the same).
+    assert crashes |> Enum.map(&Signal.fingerprint/1) |> Enum.uniq() |> length() <= 2
+  end
+
   test "the probe leaves logger settings alone, and removes what it added when it stops" do
     {_, cfg} = Keyword.fetch!(:logger.get_primary_config().filters, :logger_translator)
     assert cfg.sasl == false
