@@ -292,13 +292,11 @@ defmodule HealProtocol.WireCheck do
   defp walk(bin, orig, {fields, singular} = shape, depth, counts, lim, seen, out) do
     with {key, after_key} <- varint(bin),
          {:ok, inner, rest} <- skip(key &&& 7, after_key),
+         :ok <- tag(key, byte_size(bin) - byte_size(after_key), lim),
          {:ok, seen} <- once(singular, key, seen, lim),
          {:ok, counts, change} <-
            top(depth, counts, lim, {byte_size(orig) - byte_size(bin), inner}, fn counts, lim ->
-             if tag?(key, byte_size(bin) - byte_size(after_key)),
-               do:
-                 field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim),
-               else: {:local, "#{lim.label} has an invalid field number"}
+             field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim)
            end) do
       out = keep(out, change, orig, bin, rest, key)
       walk(rest, orig, shape, depth, counts, lim, seen, out)
@@ -307,7 +305,11 @@ defmodule HealProtocol.WireCheck do
 
   # A field number the decoder takes: 1 to 2^29 - 1, in a tag of at most 5
   # bytes.
-  defp tag?(key, size), do: key >>> 3 != 0 and key <= 0xFFFFFFFF and size <= 5
+  defp tag(key, size, lim) do
+    if key >>> 3 != 0 and key <= 0xFFFFFFFF and size <= 5,
+      do: :ok,
+      else: {:local, "#{lim.label} has an invalid field number"}
+  end
 
   # A field of the top-level message, with `:share`: its own counts, and
   # (second walk) its group's share for each of its fields.
