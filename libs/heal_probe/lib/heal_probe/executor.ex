@@ -184,9 +184,7 @@ defmodule HealProbe.Executor do
             {:reply, rejected(envelope, :replay), log_refusal(s, :replay)}
 
           true ->
-            {result, s} = run(step, s)
-            audit(step, result)
-            {:reply, result, s}
+            run_admitted(envelope, step, live?, s)
         end
 
       {:reject, reason, step} ->
@@ -201,6 +199,17 @@ defmodule HealProbe.Executor do
 
         result = rejected(envelope, reason)
         {:reply, result, log_refusal(s, reason)}
+    end
+  end
+
+  defp run_admitted(envelope, step, live?, s) do
+    case run(step, s, live?) do
+      {{:refused, reason}, s} ->
+        {:reply, rejected(envelope, reason), log_refusal(s, reason)}
+
+      {result, s} ->
+        audit(step, result)
+        {:reply, result, s}
     end
   end
 
@@ -246,12 +255,28 @@ defmodule HealProbe.Executor do
 
   defp validate(_step, _s), do: {:error, :unknown_action}
 
-  defp run(%TreatmentStep{action: :ACTION_APPLY} = step, s) do
+  defp run(%TreatmentStep{action: :ACTION_APPLY} = step, s, live?) do
     {name, _} = remedy_name(step.remedy)
 
-    case timed(fn -> HealProbe.Remedies.run(name, params(step)) end, s.run_timeout) do
+    # Remedies.run validates the params once more; the switch and the session
+    # are read again after that, right before the remedy is applied. The tag
+    # tells this refusal from any error the remedy itself returns.
+    tag = make_ref()
+
+    guard = fn ->
+      cond do
+        killed?(s) -> {:error, {tag, :kill_switch}}
+        not live?.() -> {:error, {tag, :replay}}
+        true -> :ok
+      end
+    end
+
+    case timed(fn -> HealProbe.Remedies.run(name, params(step), guard) end, s.run_timeout) do
       {:deadline, _ms} ->
         {:unknown, s}
+
+      {{:error, {:refused, {^tag, reason}}}, _ms} ->
+        {{:refused, reason}, s}
 
       {{:ok, token}, ms} ->
         ref = 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
@@ -263,7 +288,7 @@ defmodule HealProbe.Executor do
     end
   end
 
-  defp run(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref} = step, s) do
+  defp run(%TreatmentStep{action: :ACTION_ROLLBACK, undo_ref: ref} = step, s, _live?) do
     # Used up as the rollback starts, whatever its outcome.
     {{token, _at, _seq}, undo} = Map.pop!(s.undo, ref)
     s = %{s | undo: undo}
