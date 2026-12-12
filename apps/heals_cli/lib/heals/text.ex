@@ -20,7 +20,8 @@ defmodule Heals.Text do
   could otherwise push the rest of a string to the start of a new terminal
   row, where it would look like a row of its own.
 
-  Strings are cut to `max` characters (default #{2_048}), marked with `…`.
+  Strings are cut to `max` characters (default #{2_048}; `:infinity`: not
+  cut), marked with `…`; `cut?/1` says whether any string in a term would be.
   """
 
   @max 2_048
@@ -36,7 +37,7 @@ defmodule Heals.Text do
   @invisible ~r/[\p{Cf}\p{Zl}\p{Zp}\p{Co}\x{a0}\x{1680}\x{2000}-\x{200a}\x{202f}\x{205f}\x{3000}\x{34f}\x{115f}\x{1160}\x{17b4}\x{17b5}\x{180b}-\x{180f}\x{2065}\x{2800}\x{3164}\x{fe00}-\x{fe0f}\x{ffa0}\x{fff0}-\x{fff8}\x{e0000}-\x{e0fff}]/u
 
   @doc "A string safe to print: see the module doc."
-  @spec clean(term(), pos_integer()) :: String.t()
+  @spec clean(term(), pos_integer() | :infinity) :: String.t()
   def clean(term, max \\ @max)
 
   def clean(text, max) when is_binary(text) do
@@ -47,7 +48,9 @@ defmodule Heals.Text do
       |> String.replace(@invisible, &code_point/1)
       |> String.replace(~r/ {2,}/, &"<#{byte_size(&1)} spaces>")
 
-    if String.length(text) > max, do: String.slice(text, 0, max) <> "…", else: text
+    if is_integer(max) and String.length(text) > max,
+      do: String.slice(text, 0, max) <> "…",
+      else: text
   end
 
   def clean(nil, _max), do: ""
@@ -62,9 +65,17 @@ defmodule Heals.Text do
   A decoded JSON answer with every string in it (map keys included)
   cleaned, so nothing printed from it can carry a control sequence.
   """
-  @spec tree(term()) :: term()
-  def tree(s) when is_binary(s), do: clean(s)
-  def tree(list) when is_list(list), do: Enum.map(list, &tree/1)
-  def tree(%{} = map), do: Map.new(map, fn {k, v} -> {tree(k), tree(v)} end)
-  def tree(other), do: other
+  @spec tree(term(), pos_integer() | :infinity) :: term()
+  def tree(term, max \\ @max)
+  def tree(s, max) when is_binary(s), do: clean(s, max)
+  def tree(list, max) when is_list(list), do: Enum.map(list, &tree(&1, max))
+  def tree(%{} = map, max), do: Map.new(map, fn {k, v} -> {tree(k, max), tree(v, max)} end)
+  def tree(other, _max), do: other
+
+  @doc "Whether `tree/1` would cut any string in `term` (map keys included)."
+  @spec cut?(term()) :: boolean()
+  def cut?(s) when is_binary(s), do: String.length(clean(s, :infinity)) > @max
+  def cut?(list) when is_list(list), do: Enum.any?(list, &cut?/1)
+  def cut?(%{} = map), do: Enum.any?(map, fn {k, v} -> cut?(k) or cut?(v) end)
+  def cut?(_other), do: false
 end

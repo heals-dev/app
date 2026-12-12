@@ -3,8 +3,8 @@ defmodule Heals.CLI do
   `heals`: answer a healer's approval requests from a terminal.
 
       heals approvals [--patient <name>]     pending requests you may see
-      heals show <id>                        one request, in full
-      heals approve <id> [--reason <text>] [--steps-hash <hash>]
+      heals show <id> [--full]               one request, in full
+      heals approve <id> [--reason <text>] [--steps-hash <hash>] [--full]
       heals deny <id> --reason <text>
       heals whoami
       heals kill-switch on|off
@@ -33,6 +33,12 @@ defmodule Heals.CLI do
   with `--json`, `--steps-hash` is required: nothing is approved unseen.
   `--json` prints the API's answer as it is, but for control characters.
 
+  What an approval binds (the patient, the executor, the steps and their
+  parameters) is never approved cut short: when any of it is longer than
+  the strings `heals` prints (see below), `approve` refuses unless
+  `--full`, which shows it uncut (as `heals show --full` does) before it is
+  confirmed; `--full` with `--steps-hash` says you saw it so.
+
   Every string the healer sends is cleaned before it is printed
   (`Heals.Text`): control characters, escape sequences and bidirectional
   controls become `?`, and long strings are cut, so what a probe or another
@@ -49,8 +55,8 @@ defmodule Heals.CLI do
   usage: heals <command> [options]
 
     approvals [--patient <name>]          pending requests you may see
-    show <id>                             one request, in full
-    approve <id> [--reason <text>] [--steps-hash <hash>]
+    show <id> [--full]                    one request; --full: the steps uncut
+    approve <id> [--reason <text>] [--steps-hash <hash>] [--full]
     deny <id> --reason <text>
     whoami
     kill-switch on|off
@@ -73,6 +79,7 @@ defmodule Heals.CLI do
     reason: :string,
     steps_hash: :string,
     json: :boolean,
+    full: :boolean,
     help: :boolean,
     login_file: :string,
     issuer: :string,
@@ -214,14 +221,19 @@ defmodule Heals.CLI do
     end
   end
 
-  defp command(["show", id], _opts, ctx) do
-    with {:ok, r} <- call(ctx, :get, "/v1/approvals/" <> seg(id)) do
-      {:ok, if(ctx.json, do: encode(r), else: detail(r))}
+  defp command(["show", id], opts, ctx) do
+    with {:ok, {r, cut?}} <- fetch(ctx, id, opts) do
+      cond do
+        ctx.json -> {:ok, encode(r)}
+        cut? -> {:ok, detail(r) <> "\n" <> cut_note(id)}
+        true -> {:ok, detail(r)}
+      end
     end
   end
 
   defp command(["approve", id], opts, ctx) do
-    with {:ok, r} <- call(ctx, :get, "/v1/approvals/" <> seg(id)),
+    with {:ok, {r, cut?}} <- fetch(ctx, id, opts),
+         :ok <- if(cut?, do: {:error, cut_refusal(id)}, else: :ok),
          :ok <- pinned(opts[:steps_hash], r),
          :ok <- seen(opts[:steps_hash], r, ctx),
          {:ok, result} <-
@@ -324,6 +336,36 @@ defmodule Heals.CLI do
     end
   end
 
+  # What an approval binds besides the request id: the steps hash covers
+  # these (and the level).
+  @bound ["patient", "executor", "steps"]
+
+  # A request, cleaned, and whether any of what an approval binds was cut
+  # short to be shown; with --full that is shown uncut (cleaned all the
+  # same) and nothing is cut.
+  defp fetch(ctx, id, opts) do
+    call(ctx, :get, "/v1/approvals/" <> seg(id), nil, fn
+      %{} = raw ->
+        bound = Map.take(raw, @bound)
+
+        if opts[:full] == true,
+          do: {Map.merge(Heals.Text.tree(raw), Heals.Text.tree(bound, :infinity)), false},
+          else: {Heals.Text.tree(raw), Heals.Text.cut?(bound)}
+
+      other ->
+        {Heals.Text.tree(other), false}
+    end)
+  end
+
+  defp cut_note(id),
+    do:
+      "  (cut short: what an approval binds is longer than shown; heals show #{seg(id)} --full shows it all)"
+
+  defp cut_refusal(id),
+    do:
+      "the steps are longer than heals shows, so they would be approved unseen: " <>
+        "run heals show #{seg(id)} --full to see them all, then approve with --full"
+
   defp pinned(nil, _r), do: :ok
   defp pinned(hash, %{"steps_hash" => hash}), do: :ok
 
@@ -332,7 +374,7 @@ defmodule Heals.CLI do
 
   # --- HTTP -----------------------------------------------------------------
 
-  defp call(ctx, method, path, body \\ nil) do
+  defp call(ctx, method, path, body \\ nil, clean \\ &Heals.Text.tree/1) do
     headers = [{"authorization", "Bearer " <> ctx.token}, {"accept", "application/json"}]
     body = body && JSON.encode!(Map.reject(body, fn {_k, v} -> is_nil(v) end))
 
@@ -341,7 +383,7 @@ defmodule Heals.CLI do
         # Every string in it cleaned once, here: nothing printed from the
         # answer can carry a control sequence (Heals.Text).
         case JSON.decode(resp) do
-          {:ok, decoded} -> {:ok, Heals.Text.tree(decoded)}
+          {:ok, decoded} -> {:ok, clean.(decoded)}
           {:error, _} -> {:error, "the healer's answer is not JSON"}
         end
 
