@@ -2,7 +2,7 @@ defmodule Healer.MTLSTest do
   @moduledoc "Probe identity from client certificates, end to end over TLS."
   use Healer.DataCase, async: false
 
-  alias Healer.ProbeLink.{Connections, Identity, TLS}
+  alias Healer.ProbeLink.{Connections, Identity, TLS, Transport}
   alias Healer.TestPKI
   alias X509.Certificate.Validity
 
@@ -24,14 +24,8 @@ defmodule Healer.MTLSTest do
   defp start_tls_healer(pki) do
     tls = Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
     {:ok, adapter_opts} = TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls)
-
-    start_supervised!(
-      {GRPC.Server.Supervisor,
-       servers: [Healer.ProbeLink.Server],
-       port: @port,
-       start_server: true,
-       adapter_opts: adapter_opts}
-    )
+    # As the healer starts it: its transport and Ranch options included.
+    start_supervised!(Healer.Application.probe_link_server(@port, adapter_opts))
   end
 
   defp start_probe(patient, client) do
@@ -63,6 +57,19 @@ defmodule Healer.MTLSTest do
       )
 
     channel
+  end
+
+  # :ssl options for a raw client connection with `client`'s certificate.
+  defp raw_ssl(client) do
+    [
+      certfile: client[:certfile],
+      keyfile: client[:keyfile],
+      cacertfile: client[:cacertfile],
+      verify: :verify_peer,
+      active: false
+    ] ++
+      HealProtocol.TLS.probe_ssl_opts() ++
+      HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
   end
 
   defp connected?(patient), do: Registry.lookup(Healer.SessionRegistry, patient) != []
@@ -281,20 +288,56 @@ defmodule Healer.MTLSTest do
       start_tls_healer(pki)
       with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
 
-      for client <- [
-            TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}"),
-            TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}")
-          ] do
-        channel = channel(client)
+      channel = channel(TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}"))
 
-        # No Hello sent: the healer refuses and closes without waiting for one.
-        stream = Heals.V1.ProbeLink.Stub.connect(channel)
-        {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+      # No Hello sent: the healer refuses and closes without waiting for one.
+      stream = Heals.V1.ProbeLink.Stub.connect(channel)
+      {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
 
-        assert [{:ok, %{body: {:refusal, %{reason: "not_authorized"}}}}] = Enum.to_list(replies)
-        assert Registry.count(Healer.PendingProbeRegistry) == 0
-        GRPC.Stub.disconnect(channel)
+      assert [{:ok, %{body: {:refusal, %{reason: "not_authorized"}}}}] = Enum.to_list(replies)
+      assert Registry.count(Healer.PendingProbeRegistry) == 0
+      GRPC.Stub.disconnect(channel)
+    end
+
+    test "a denied certificate fails the handshake and holds no connection", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      with_probe_link(deny_ids: ["spiffe://heals.dev/patient/#{p}"])
+      client = TestPKI.client(pki, "revoked", "spiffe://heals.dev/patient/#{p}")
+
+      [{:Certificate, der, _}] = client[:certfile] |> File.read!() |> :public_key.pem_decode()
+      otp = :public_key.pkix_decode_cert(der, :otp)
+      assert {:fail, :certificate_denied} = Connections.verify(otp, :valid_peer, nil)
+
+      # TLS 1.3: the client learns of it on its first read.
+      case :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000) do
+        {:ok, sock} -> assert {:error, _} = :ssl.recv(sock, 0, 2_000)
+        {:error, _} -> :ok
       end
+
+      assert Registry.count(Healer.ConnectionRegistry) == 0
+    end
+
+    test "streams refused for their certificate still take its stream-open tokens", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(stream_opens_per_second: 0.01, stream_opens_burst: 2)
+      start_tls_healer(pki)
+      channel = channel(TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}"))
+
+      reasons =
+        for _ <- 1..3 do
+          stream = Heals.V1.ProbeLink.Stub.connect(channel)
+          {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
+          [{:ok, %{body: {:refusal, %{reason: reason}}}}] = Enum.to_list(replies)
+          reason
+        end
+
+      assert reasons == ["not_authorized", "not_authorized", "too_many_streams"]
+      GRPC.Stub.disconnect(channel)
     end
 
     test "a session is closed when its client certificate expires", %{pki: pki, patient: p} do
@@ -334,6 +377,9 @@ defmodule Healer.MTLSTest do
       assert [{:ok, %{body: {:refusal, %{reason: "certificate_expired"}}}}] =
                Enum.to_list(replies)
 
+      # And the connection is closed: it could only have streams refused.
+      assert Connections.count({:identity, {:patient, p}}) == 1
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 0 end, 3_000)
       GRPC.Stub.disconnect(channel)
     end
 
@@ -440,6 +486,77 @@ defmodule Healer.MTLSTest do
       # A closed connection gives its place back.
       :ssl.close(a)
       eventually(fn -> match?({:open, _}, open.(client)) end)
+    end
+
+    test "a burst of handshakes is counted again once proven: the newest past the limit close",
+         %{pki: pki, patient: p} do
+      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 1_500)
+      start_tls_healer(pki)
+      client = TestPKI.client(pki, "burst", "spiffe://heals.dev/patient/#{p}")
+
+      # All within the proof time: none of them is proven yet, so all are let in.
+      socks =
+        for _ <- 1..4 do
+          {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
+          sock
+        end
+
+      # (TLS 1.3: the client is done before the server has checked its certificate.)
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 4 end, 1_000)
+
+      # Once proven, the two newest are past the share and are closed.
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 2 end, 4_000)
+      [a, b, c, d] = socks
+      assert {:error, :timeout} = :ssl.recv(a, 0, 200)
+      assert {:error, :timeout} = :ssl.recv(b, 0, 200)
+      assert {:error, :closed} = :ssl.recv(c, 0, 200)
+      assert {:error, :closed} = :ssl.recv(d, 0, 200)
+    end
+
+    test "stalled handshakes: ended after handshake_timeout_ms, a few per address", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(handshake_timeout_ms: 1_000, max_handshakes_per_address: 2)
+      start_tls_healer(pki)
+
+      # TCP connections that never send a ClientHello.
+      stalled =
+        for _ <- 1..3 do
+          {:ok, sock} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+          sock
+        end
+
+      started = System.monotonic_time(:millisecond)
+      # One past the share is closed at once; the others wait...
+      outcomes = Enum.map(stalled, &:gen_tcp.recv(&1, 0, 400))
+      assert Enum.count(outcomes, &(&1 == {:error, :closed})) == 1
+      assert Enum.count(outcomes, &(&1 == {:error, :timeout})) == 2
+
+      # ...until the handshake timeout, well before Ranch's default 5 s.
+      for {sock, {:error, :timeout}} <- Enum.zip(stalled, outcomes) do
+        assert {:error, :closed} = :gen_tcp.recv(sock, 0, 3_000)
+      end
+
+      assert System.monotonic_time(:millisecond) - started < 2_500
+
+      # A probe still connects, with its share back.
+      client = TestPKI.client(pki, "after", "spiffe://heals.dev/patient/#{p}")
+      assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
+      assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
+      assert Registry.count(Healer.HandshakeRegistry) == 0
+    end
+
+    test "the listener's child spec: any other shape stops the healer" do
+      assert_raise ArgumentError, fn ->
+        Healer.Application.guard_handshakes(Process.get(:no_spec, %{start: :other}), 1_000)
+      end
+
+      assert Transport.address({0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001}) ==
+               {10, 0, 0, 1}
+
+      assert Transport.address({0x2001, 0xDB8, 1, 2, 3, 4, 5, 6}) ==
+               {:v6, 0x2001, 0xDB8, 1, 2}
     end
 
     test "a multi-patient probe's session is closed when its patient is taken away", %{

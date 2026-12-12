@@ -31,9 +31,11 @@ if config_env() in [:dev, :test] do
 end
 
 # The largest gRPC message the probe link takes or sends (grpc's default is
-# 2 GiB): probes send batches of at most 1 MiB, and a Hello is bounded far
-# below this (Healer.ProbeLink.Session).
-config :grpc, max_message_length: 2 * 1024 * 1024
+# 2 GiB): probes send batches of at most 1 MiB of signals (plus a few bytes
+# of framing each), and a Hello is bounded far below this
+# (Healer.ProbeLink.Session). Each of a sender's streams may hold one
+# incomplete message for up to twice message_timeout_ms.
+config :grpc, max_message_length: 1_310_720
 
 config :healer, :probe_link,
   # With tls, every probe needs a client certificate (spiffe://heals.dev/patient/<name>
@@ -62,8 +64,10 @@ config :healer, :probe_link,
   patient_signals_burst: 250,
   # Sessions one sender may have open, for all its patients together (replicas
   # each have one; a multi-patient probe has one per patient); a Hello past it
-  # is refused.
+  # is refused. A single-patient certificate (spiffe://.../patient/<name>)
+  # needs only one per replica: max_sessions_per_patient.
   max_sessions_per_sender: 1000,
+  max_sessions_per_patient: 128,
   # Bytes of Hello data (remedy descriptors and names) one sender's sessions
   # may keep together; a Hello past it is refused. One Hello is at most 64 KiB
   # (Healer.ProbeLink.Session).
@@ -74,6 +78,10 @@ config :healer, :probe_link,
   # address) may have max_pending_per_peer streams waiting for their Hello.
   hello_timeout_ms: 10_000,
   idle_timeout_ms: nil,
+  # A message that has begun to arrive must be complete within
+  # message_timeout_ms (checked every that long: closed within twice it);
+  # until then its bytes are buffered for the stream (Healer.ProbeLink.Server).
+  message_timeout_ms: 5_000,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
   # per patient at once). Past it a stream is refused before it is read.
@@ -86,9 +94,16 @@ config :healer, :probe_link,
   connection_idle_timeout_ms: 120_000,
   max_connections: 16_384,
   max_connections_per_peer: 1_100,
+  # Under TLS, a handshake not done in handshake_timeout_ms is ended, and one
+  # remote address (an IPv6 /64) may have at most max_handshakes_per_address
+  # unfinished at once; past it a connection is closed before its handshake
+  # (Healer.ProbeLink.Transport).
+  handshake_timeout_ms: 3_000,
+  max_handshakes_per_address: 128,
   # A connection counts toward max_connections_per_peer once it has lived
-  # this long (past Ranch's 5 s handshake timeout): only then has it proved
-  # it holds its certificate's key (Healer.ProbeLink.Connections).
+  # this long (past handshake_timeout_ms): only then has it proved
+  # it holds its certificate's key (Healer.ProbeLink.Connections). Each one
+  # is counted again then: past the limit, the newest are closed.
   handshake_proof_ms: 6_000,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms

@@ -8,6 +8,7 @@ defmodule Healer.Application do
       ├── Healer.PendingProbeRegistry probe streams still waiting for their Hello, by peer
       ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
       ├── Healer.ConnectionRegistry   open probe link TLS connections, by client certificate
+      ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by remote address
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
@@ -22,7 +23,8 @@ defmodule Healer.Application do
       ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
       ├── Healer.Retention            prunes stored signals by age and per patient
       ├── Task                        closes incidents that went quiet while the healer was down
-      ├── GRPC.Server.Supervisor      the ProbeLink endpoint (not started in tests)
+      ├── GRPC.Server.Supervisor      the ProbeLink endpoint (under TLS its Ranch listener
+      │                               directly; not started in tests)
       ├── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
       └── Bandit                      the approvals API (not started in tests)
   """
@@ -53,6 +55,7 @@ defmodule Healer.Application do
         {Registry, keys: :duplicate, name: Healer.PendingProbeRegistry},
         {Registry, keys: :duplicate, name: Healer.DecodeRegistry},
         {Registry, keys: :duplicate, name: Healer.ConnectionRegistry},
+        {Registry, keys: :duplicate, name: Healer.HandshakeRegistry},
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
@@ -147,7 +150,7 @@ defmodule Healer.Application do
   # grpc_server's max_body_size counts every byte of a stream for its whole
   # life (default 4 MiB), so it would cut a healthy probe link after 4 MiB of
   # traffic. Probe streams live for days: it is made effectively unlimited.
-  # One message is bounded by :grpc max_message_length (2 MiB, config.exs), and
+  # One message is bounded by :grpc max_message_length (1.25 MiB, config.exs), and
   # volume by the per-sender message and signal buckets
   # (Healer.ProbeLink.Session).
   @probe_link_body_bytes 1 <<< 62
@@ -181,13 +184,46 @@ defmodule Healer.Application do
       max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576)
     ]
 
-    {GRPC.Server.Supervisor,
-     servers: [Healer.ProbeLink.Server],
-     port: port,
-     start_server: true,
-     max_body_size: @probe_link_body_bytes,
-     exception_log_filter: {Healer.ProbeLink.Server, :log_exception?},
-     adapter_opts: Keyword.merge(connection, adapter_opts)}
+    opts = [
+      servers: [Healer.ProbeLink.Server],
+      port: port,
+      start_server: true,
+      max_body_size: @probe_link_body_bytes,
+      exception_log_filter: {Healer.ProbeLink.Server, :log_exception?},
+      adapter_opts: Keyword.merge(connection, adapter_opts)
+    ]
+
+    if adapter_opts[:cred] do
+      [Healer.ProbeLink.Server]
+      |> GRPC.Server.Supervisor.child_spec(port, opts)
+      |> guard_handshakes(Keyword.get(cfg, :handshake_timeout_ms, 3_000))
+    else
+      {GRPC.Server.Supervisor, opts}
+    end
+  end
+
+  # Under TLS a connection holds its slot of max_connections while its
+  # handshake runs, before anything proves who it is: Ranch ends a handshake
+  # not done in handshake_timeout_ms, and Healer.ProbeLink.Transport (ranch_ssl
+  # with a bound on one address's unfinished handshakes) is the transport.
+  # GRPC.Server.Supervisor takes neither option, so its listener's child spec
+  # is changed here; any other shape stops the healer rather than run
+  # without them.
+  @doc false
+  def guard_handshakes(spec, timeout_ms) do
+    case spec do
+      %{
+        start:
+          {mod, fun,
+           [scheme, endpoint, servers, port, {m, f, [ref, :ranch_ssl, trans, :cowboy_tls, proto]}]}
+      } ->
+        trans = Map.put(trans, :handshake_timeout, timeout_ms)
+        args = [ref, Healer.ProbeLink.Transport, trans, :cowboy_tls, proto]
+        %{spec | start: {mod, fun, [scheme, endpoint, servers, port, {m, f, args}]}}
+
+      other ->
+        raise ArgumentError, "unexpected probe link listener: #{inspect(other)}"
+    end
   end
 
   defp probe_link do

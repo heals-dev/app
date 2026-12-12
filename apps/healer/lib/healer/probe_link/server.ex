@@ -8,24 +8,36 @@ defmodule Healer.ProbeLink.Server do
 
     * Under TLS, a certificate that may report for no one (`:denied`,
       `:expired` or `:unknown`, `Healer.ProbeLink.Identity`) is refused and
-      its stream closed at once, before anything is read.
+      its stream closed at once, before anything is read. A denied one fails
+      the handshake already (`Healer.ProbeLink.Connections`); one that
+      expired or was denied since its connection opened has its connections
+      closed too, a moment after the refusal.
     * A stream lasts no longer than its certificate: it is closed
       (`unauthenticated`) at the certificate's notAfter, and when a check of
       the certificate, every `recheck_ms` (default 60 s), finds it denied
-      (the deny list changed while the stream was open). The handshake
-      checked expiry only when the connection opened.
+      (the deny list changed while the stream was open), and so are the
+      certificate's connections. The handshake checked expiry only when the
+      connection opened.
     * A stream must send its Hello within `hello_timeout_ms` (config
       `:probe_link`, default 10 s), and then some message at least every
       `idle_timeout_ms` (default four heartbeat intervals); otherwise it is
       closed (`deadline_exceeded`).
+    * A message that has begun to arrive must be complete within
+      `message_timeout_ms` (default 5 s; checked every that long, so it is
+      closed within twice that), or the stream is closed
+      (`deadline_exceeded`): until it is complete its bytes are buffered for
+      the stream and charged to no budget. Probes send at most 1 MiB.
     * A peer may have at most `max_pending_per_peer` streams (default 64)
       waiting for their Hello at a time; a peer is its certificate's identity
       under TLS, else its address. A stream past that is refused at once.
-      After a Hello, `max_sessions_per_sender` applies instead.
+      After a Hello, `max_sessions_per_sender` (`max_sessions_per_patient`
+      for a single-patient certificate) applies instead.
     * A peer may open `stream_opens_per_second` streams a second, in bursts
       of up to `stream_opens_burst` (defaults 20 and 1000: a multi-patient
       probe opens one per patient at once); a stream past it is refused at
-      once (`too_many_streams`), before anything is read.
+      once (`too_many_streams`), before anything is read. Every stream takes
+      its token, one that is refused for its certificate included (keyed by
+      the certificate when it has no identity).
     * A stream's recheck also checks that its certificate still allows the
       session's patient (`multi_patient_probes` may have been narrowed).
     * A connection that sends nothing for `connection_idle_timeout_ms`
@@ -55,6 +67,7 @@ defmodule Healer.ProbeLink.Server do
 
   alias Healer.Ingest.Throttle
   alias Healer.ProbeLink.Codec
+  alias Healer.ProbeLink.Connections
   alias Healer.ProbeLink.Identity
   alias Healer.ProbeLink.Session
   alias Heals.V1
@@ -65,18 +78,20 @@ defmodule Healer.ProbeLink.Server do
     identity = Identity.of_cert(cert, tls?())
 
     cond do
-      identity == :expired ->
-        refuse(stream, "certificate_expired", "this probe's certificate has expired")
-
-      identity in [:denied, :unknown] ->
-        refuse(stream, "not_authorized", "this probe's certificate may report for no patient")
-
-      not opened?(identity, stream) ->
+      not opened?(identity, cert, stream) ->
         refuse(
           stream,
           "too_many_streams",
           "this probe may open #{cfg(:stream_opens_per_second, 20)} streams a second"
         )
+
+      identity == :expired ->
+        refuse(stream, "certificate_expired", "this probe's certificate has expired")
+        retire(cert)
+
+      identity in [:denied, :unknown] ->
+        refuse(stream, "not_authorized", "this probe's certificate may report for no patient")
+        if identity == :denied, do: retire(cert)
 
       not pending(identity, stream) ->
         refuse(
@@ -91,11 +106,12 @@ defmodule Healer.ProbeLink.Server do
   end
 
   defp run(requests, stream, identity, cert) do
-    watchdog = watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert)
+    watchdog = watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream)
     Codec.bind(peer(identity, stream))
 
     final =
       Enum.reduce_while(requests, Session.new(stream, identity), fn message, session ->
+        send(watchdog, :got)
         {verdict, replies, next} = Session.handle(message, session)
         Codec.release()
         send(watchdog, :seen)
@@ -115,13 +131,16 @@ defmodule Healer.ProbeLink.Server do
     send(watchdog, {:ready, session.patient})
   end
 
-  # Takes a token from the peer's bucket of stream opens. Under TLS the peer
-  # is a certificate (only an authenticated sender makes that key); else an
-  # address, in the class of keys anyone can make.
-  defp opened?(identity, stream) do
+  # Takes a token from the peer's bucket of stream opens, before anything
+  # else, refusals included. Under TLS the peer is a certificate's identity,
+  # or the certificate itself when it has none (denied, expired or unknown):
+  # only an authenticated sender makes those keys. Else an address, in the
+  # class of keys anyone can make.
+  defp opened?(identity, cert, stream) do
     {key, class} =
       case peer(identity, stream) do
-        {:identity, _} = peer -> {{:probe_streams, peer}, :principal}
+        {:identity, id} = peer when is_tuple(id) -> {{:probe_streams, peer}, :principal}
+        {:identity, _} when is_binary(cert) -> {{:probe_streams, {:cert, hash(cert)}}, :principal}
         peer -> {{:probe_streams, peer}, :open}
       end
 
@@ -173,6 +192,23 @@ defmodule Healer.ProbeLink.Server do
 
   defp peer(identity, _stream), do: {:identity, identity}
 
+  defp hash(der), do: :crypto.hash(:sha256, der)
+
+  # A certificate that expired or was denied after its connections opened:
+  # they are closed (Healer.ProbeLink.Connections.close/1) once this stream's
+  # refusal or error has had time to reach the probe.
+  @retire_ms 1_000
+  defp retire(nil), do: :ok
+
+  defp retire(cert) do
+    spawn(fn ->
+      Process.sleep(@retire_ms)
+      Connections.close(cert)
+    end)
+
+    :ok
+  end
+
   defp refuse(stream, reason, detail) do
     log("probe stream refused: #{reason}")
 
@@ -182,11 +218,12 @@ defmodule Healer.ProbeLink.Server do
   end
 
   # A process that closes the stream when no Hello arrived in time, when no
-  # message arrived for idle_ms once the session is ready, or when the
-  # client certificate (`cert`, nil without TLS) expires or is denied. The
-  # stream's process blocks reading the next message, so the watchdog ends it
-  # from outside; the session's registry entries go with it.
-  defp watch(rpc, hello_ms, idle_ms, cert) do
+  # message arrived for idle_ms once the session is ready, when a message
+  # stays incomplete (`partial/1`), or when the client certificate (`cert`,
+  # nil without TLS) expires or is denied. The stream's process blocks
+  # reading the next message, so the watchdog ends it from outside; the
+  # session's registry entries go with it.
+  defp watch(rpc, hello_ms, idle_ms, cert, stream) do
     spawn(fn ->
       ref = Process.monitor(rpc)
 
@@ -195,6 +232,7 @@ defmodule Healer.ProbeLink.Server do
         Process.send_after(self(), :recheck, recheck_ms())
       end
 
+      Process.send_after(self(), :partial, message_timeout_ms())
       deadline = System.monotonic_time(:millisecond) + hello_ms
 
       loop(%{
@@ -204,18 +242,26 @@ defmodule Healer.ProbeLink.Server do
         patient: nil,
         deadline: deadline,
         idle_ms: idle_ms,
-        cert: cert
+        cert: cert,
+        handler: handler(stream),
+        reading?: true,
+        partial?: false
       })
     end)
   end
+
+  defp handler(%{payload: %{pid: pid}}) when is_pid(pid), do: pid
+  defp handler(_stream), do: nil
 
   defp loop(w) do
     left = max(w.deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      :seen when w.ready? -> loop(%{w | deadline: idle_deadline(w)})
-      :seen -> loop(w)
+      :got -> loop(%{w | reading?: false, partial?: false})
+      :seen when w.ready? -> loop(%{w | deadline: idle_deadline(w), reading?: true})
+      :seen -> loop(%{w | reading?: true})
       {:ready, patient} -> loop(%{w | ready?: true, patient: patient, deadline: idle_deadline(w)})
+      :partial -> partial(w)
       :recheck -> recheck(w)
       {:expire_at, at} -> if expire_at(at) == :expired, do: expired(w), else: loop(w)
       {:DOWN, ref, :process, _, _} when ref == w.ref -> :ok
@@ -229,6 +275,36 @@ defmodule Healer.ProbeLink.Server do
 
   defp idle_deadline(w), do: System.monotonic_time(:millisecond) + w.idle_ms
 
+  # Every message_timeout_ms: a message that has begun to arrive (its length
+  # prefix read) and was still incomplete at the last check too, while the
+  # stream was waiting for it and no message arrived in between, has been
+  # arriving for longer than message_timeout_ms. Its bytes are held for the
+  # stream until it is complete (the adapter's buffers, not yet charged to
+  # any budget), so the stream is closed.
+  defp partial(w) do
+    Process.send_after(self(), :partial, message_timeout_ms())
+    incomplete? = w.reading? and incomplete?(w.handler)
+
+    if incomplete? and w.partial?,
+      do: close(w.rpc, "a message stayed incomplete for #{message_timeout_ms()} ms"),
+      else: loop(%{w | partial?: incomplete?})
+  end
+
+  # Whether the stream's adapter process (GRPC.Server.Adapters.Cowboy.Handler,
+  # a cowboy_loop) is inside a message: it tracks the bytes left of the
+  # message whose prefix it has read. Unknown (any other state, or no answer
+  # in time) counts as not.
+  defp incomplete?(nil), do: false
+
+  defp incomplete?(handler) do
+    case :sys.get_state(handler, 1_000) do
+      {_req, _env, _module, %{frame_remaining: left}, _timeout} -> is_integer(left) and left > 0
+      _ -> false
+    end
+  catch
+    :exit, _ -> false
+  end
+
   # The certificate checked again, as a new stream and its Hello would check
   # it: the deny list, or the patients a multi-patient probe may report for,
   # may have changed since the stream opened.
@@ -236,6 +312,7 @@ defmodule Healer.ProbeLink.Server do
     case Identity.from_der(w.cert) do
       id when id in [:denied, :expired, :unknown] ->
         close(w.rpc, "the client certificate may no longer report (#{id})", :unauthenticated)
+        if id != :unknown, do: retire(w.cert)
 
       id ->
         if w.patient && not Identity.allows?(id, w.patient) do
@@ -251,7 +328,10 @@ defmodule Healer.ProbeLink.Server do
     end
   end
 
-  defp expired(w), do: close(w.rpc, "the client certificate expired", :unauthenticated)
+  defp expired(w) do
+    close(w.rpc, "the client certificate expired", :unauthenticated)
+    retire(w.cert)
+  end
 
   # `:expired` once `at` has passed; until then a timer for it, in steps of
   # at most ~49 days (the longest an Erlang timer runs). No notAfter (an
@@ -288,6 +368,8 @@ defmodule Healer.ProbeLink.Server do
   end
 
   defp recheck_ms, do: cfg(:recheck_ms, 60_000)
+
+  defp message_timeout_ms, do: cfg(:message_timeout_ms, 5_000)
 
   defp cfg(key, default),
     do: Keyword.get(Application.fetch_env!(:healer, :probe_link), key, default)

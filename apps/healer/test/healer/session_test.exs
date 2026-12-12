@@ -227,6 +227,29 @@ defmodule Healer.ProbeLink.SessionTest do
     Enum.each([a, b], &Session.close/1)
   end
 
+  test "a single-patient certificate has at most max_sessions_per_patient sessions",
+       %{patient: p} do
+    with_probe_link(max_sessions_per_patient: 2, multi_patient_probes: %{"k8s" => :any})
+
+    cert = fn -> Session.new(nil, {:patient, p}) end
+    {:cont, _, one} = Session.handle(hello(p), cert.())
+    {:cont, _, two} = Session.handle(hello(p), cert.())
+
+    assert {:halt, [%{body: {:refusal, %{reason: "too_many_sessions"}}}], _} =
+             Session.handle(hello(p), cert.())
+
+    # A multi-patient probe keeps max_sessions_per_sender (default 1000).
+    k8s = Session.new(nil, {:probe, "k8s"})
+
+    opened =
+      for i <- 1..3 do
+        {:cont, _, s} = Session.handle(hello("#{p}-k#{i}"), k8s)
+        s
+      end
+
+    Enum.each([one, two | opened], &Session.close/1)
+  end
+
   test "a sender's sessions keep at most max_hello_bytes_per_sender of Hello data",
        %{patient: p} do
     {:ok, d} = Remedy.descriptor(RestartChild)
@@ -345,8 +368,23 @@ defmodule Healer.ProbeLink.SessionTest do
 
     Session.close(s)
 
-    # And no probe-link message may be larger than 2 MiB (grpc's default is 2 GiB).
-    assert Application.fetch_env!(:grpc, :max_message_length) <= 2 * 1024 * 1024
+    # And no probe-link message may be much larger than the 1 MiB batches
+    # probes send (grpc's default is 2 GiB): 1.25 MiB.
+    max = Application.fetch_env!(:grpc, :max_message_length)
+    assert max <= 1_310_720
+
+    # A probe's largest batch fits: 1 MiB of signals at their 64 KiB cap...
+    big = signal(p, %{data: %{"pad" => String.duplicate("x", 65_000)}})
+    wire = Convert.signal_to_wire(big)
+    n = div(1024 * 1024, byte_size(V1.Signal.encode(wire)))
+    batch = %V1.SignalBatch{signals: List.duplicate(wire, n), batch_id: 1, dropped: 99}
+    assert byte_size(V1.ProbeMessage.encode(msg({:signals, batch}))) < max
+
+    # ...or of the smallest signals, with framing for each.
+    small = Convert.signal_to_wire(signal(p, %{subject: "s"}))
+    n = div(1024 * 1024, byte_size(V1.Signal.encode(small)))
+    batch = %V1.SignalBatch{signals: List.duplicate(small, n), batch_id: 1, dropped: 99}
+    assert byte_size(V1.ProbeMessage.encode(msg({:signals, batch}))) < max
   end
 
   test "a Hello's version, vitals and unknown fields are bounded before the version is parsed",

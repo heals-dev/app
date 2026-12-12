@@ -33,7 +33,7 @@ defmodule Healer.ProbeLinkTest do
     channel: channel,
     patient: p
   } do
-    # Six batches of about 1 MiB each: every message is under the 2 MiB cap,
+    # Six batches of about 1 MiB each: every message is under the 1.25 MiB cap,
     # the stream as a whole is well past 4 MiB.
     pad = String.duplicate("x", 1_000_000)
 
@@ -412,6 +412,40 @@ defmodule Healer.ProbeLinkTest do
     # The replies can't go out: a send gives up, the stream ends, and the
     # session with it.
     assert eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) == [] end, 3_000)
+    Mint.HTTP.close(conn)
+  end
+
+  test "a stream whose message stays incomplete is closed within twice message_timeout_ms", %{
+    patient: p
+  } do
+    with_probe_link(message_timeout_ms: 300, idle_timeout_ms: 60_000)
+    stop_supervised!(GRPC.Server.Supervisor)
+    start_supervised!(App.probe_link_server(@port, ip: {127, 0, 0, 1}))
+
+    {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+
+    {:ok, conn, ref} =
+      Mint.HTTP2.request(
+        conn,
+        "POST",
+        "/heals.v1.ProbeLink/Connect",
+        [{"content-type", "application/grpc+proto"}, {"te", "trailers"}],
+        :stream
+      )
+
+    bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: hello(p)})
+    {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, [<<0, byte_size(bin)::32>>, bin])
+    eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) != [] end)
+
+    # Waiting between messages is no partial message: the session stays.
+    Process.sleep(800)
+    assert Registry.lookup(Healer.SessionRegistry, p) != []
+
+    # A message that declares 1 MiB and sends 1 KiB of it, then nothing.
+    {:ok, conn} =
+      Mint.HTTP2.stream_request_body(conn, ref, [<<0, 1_048_576::32>>, :binary.copy("x", 1024)])
+
+    eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) == [] end, 1_500)
     Mint.HTTP.close(conn)
   end
 

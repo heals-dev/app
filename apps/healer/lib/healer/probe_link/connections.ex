@@ -18,10 +18,19 @@ defmodule Healer.ProbeLink.Connections do
   before CertificateVerify proves the client holds the key: the certificate
   is only claimed then, and certificates aren't secret. So only connections
   that have lived past `handshake_proof_ms` (default #{6_000}, longer than
-  Ranch's #{5_000} ms handshake timeout, which ends any handshake not done by
-  then) count against the limit: those finished their handshake, so they
+  `handshake_timeout_ms`, default #{3_000}, which ends any handshake not
+  done by then, `Healer.ProbeLink.Transport`) count against the limit: those finished their handshake, so they
   proved the key. Stalled handshakes with a copy of another probe's
-  certificate never count, and can't lock that probe out.
+  certificate never count, and can't lock that probe out. A burst of
+  handshakes all admitted before any of them was proven is counted again
+  as each one becomes proven: one with `max_connections_per_peer` older
+  proven connections of its certificate before it is closed then, so the
+  newest connections past the limit go.
+
+  A certificate on the deny list (`:denied`, `Healer.ProbeLink.Identity`)
+  fails the handshake: it holds no connection at all. One that expires or is
+  denied while its connections are open has them closed (`close/1`) when a
+  stream on them is refused or closed for it (`Healer.ProbeLink.Server`).
   """
 
   alias Healer.ProbeLink.Identity
@@ -37,27 +46,81 @@ defmodule Healer.ProbeLink.Connections do
 
   def verify(cert, :valid_peer, state) do
     der = :public_key.pkix_encode(:OTPCertificate, cert, :otp)
-    if admit(peer(der)), do: {:valid, state}, else: {:fail, :too_many_connections}
+
+    case peer(der) do
+      :denied -> {:fail, :certificate_denied}
+      key -> if admit(key, der), do: {:valid, state}, else: {:fail, :too_many_connections}
+    end
   end
 
-  # The certificate's identity when it has one, else the certificate itself.
+  # The certificate's identity when it has one, else the certificate itself;
+  # `:denied` for one on the deny list.
   defp peer(der) do
     case Identity.from_der(der) do
       id when is_tuple(id) -> {:identity, id}
-      _ -> {:cert, :crypto.hash(:sha256, der)}
+      :denied -> :denied
+      _ -> {:cert, hash(der)}
     end
   end
 
   # Count the proven ones, then register (the registration is this
   # connection's, and is proven only later).
-  defp admit(key) do
+  defp admit(key, der) do
     if proven(key) >= max() do
       false
     else
-      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, now())
+      {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, {now(), hash(der)})
+      recount_when_proven(key, self())
       true
     end
   end
+
+  # A burst of handshakes all see no proven connection, so the limit is
+  # checked again once this one is proven: if older connections of `key`
+  # already take the whole share, it is closed (the newest go first).
+  defp recount_when_proven(key, conn) do
+    ms = proof_ms()
+
+    spawn(fn ->
+      Process.sleep(ms)
+      recount(key, conn)
+    end)
+  end
+
+  defp recount(key, conn) do
+    before = now() - proof_ms()
+
+    older =
+      Healer.ConnectionRegistry
+      |> Registry.lookup(key)
+      |> Enum.filter(fn {_pid, {at, _hash}} -> at <= before end)
+      |> Enum.sort_by(fn {pid, {at, _hash}} -> {at, pid} end)
+      |> Enum.find_index(fn {pid, _} -> pid == conn end)
+
+    if older != nil and older >= max(), do: Process.exit(conn, :kill)
+    :ok
+  end
+
+  @doc """
+  Closes every connection that presented the DER certificate `der` (one
+  that expired or was denied after its connections opened): a stream on
+  them would only be refused.
+  """
+  @spec close(binary()) :: :ok
+  def close(der) do
+    hash = der |> :public_key.pkix_decode_cert(:otp) |> otp_hash()
+
+    Healer.ConnectionRegistry
+    |> Registry.select([{{:_, :"$1", {:_, :"$2"}}, [{:==, :"$2", {:const, hash}}], [:"$1"]}])
+    |> Enum.each(&Process.exit(&1, :kill))
+  rescue
+    _ -> :ok
+  end
+
+  # As the handshake hashes it: the certificate OTP decoded, encoded again.
+  defp otp_hash(cert), do: hash(:public_key.pkix_encode(:OTPCertificate, cert, :otp))
+
+  defp hash(der), do: :crypto.hash(:sha256, der)
 
   # Connections of `key` older than the handshake timeout: they finished it.
   defp proven(key) do
@@ -65,7 +128,7 @@ defmodule Healer.ProbeLink.Connections do
 
     Healer.ConnectionRegistry
     |> Registry.lookup(key)
-    |> Enum.count(fn {_pid, at} -> at <= before end)
+    |> Enum.count(fn {_pid, {at, _hash}} -> at <= before end)
   end
 
   defp now, do: System.monotonic_time(:millisecond)
