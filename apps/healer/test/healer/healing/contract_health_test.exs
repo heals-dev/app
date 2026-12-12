@@ -223,6 +223,28 @@ defmodule Healer.Healing.ContractHealthTest do
       assert e =~ ~s("cumulative" => true)
     end
 
+    test "a reading's size is its text's: short numbers that print long are no reading",
+         %{patient: p} do
+      contract!(p, [%{name: "f", adapter: __MODULE__.Adapter, args: %{"answer" => "fetched"}}])
+      connected(p)
+
+      # 1.0e308 is a few bytes in jsonb but 309 digits as text.
+      vital(p, "x", %{
+        "value" => 1.0e308,
+        "count" => 1.0e-300,
+        "errors" => 12.5,
+        "bounds" => List.duplicate(1.0e308, 64),
+        "buckets" => List.duplicate(1.0e30, 8)
+      })
+
+      assert %{verdict: :healthy, evidence: e} = rules(Health.evaluate(p))["f"]
+      assert e =~ ~s("value" => nil)
+      assert e =~ ~s("count" => nil)
+      assert e =~ ~s("errors" => 12.5)
+      assert e =~ ~s("bounds" => nil)
+      assert e =~ ~s("buckets" => 8)
+    end
+
     test "an evaluation past its deadline is unknown", %{patient: p} do
       prev = Application.get_env(:healer, :contract_eval)
       Application.put_env(:healer, :contract_eval, timeout_ms: 100)
