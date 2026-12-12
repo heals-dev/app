@@ -87,6 +87,7 @@ defmodule HealProbe.Link do
   @send_timeout 15_000
   @handoff_timeout 30_000
   @max_inbound_per_minute 1200
+  @max_refused 1_000
   # A message from the healer that has begun to arrive must be complete
   # within this (checked every @partial_check_ms), as on the healer's side.
   @message_timeout 5_000
@@ -182,6 +183,8 @@ defmodule HealProbe.Link do
        # The id of the supervision_tree query running, if any.
        tree_query: nil,
        treatments: MapSet.new(),
+       # Digests of the envelopes refused here this session (handle_info/2).
+       refused: MapSet.new(),
        backoff: @min_backoff,
        # Delivery acknowledgements (see moduledoc).
        acks?: false,
@@ -379,23 +382,37 @@ defmodule HealProbe.Link do
     {:noreply, log_refusal(s, :bad_signature)}
   end
 
+  #
+  # A step refused here was never verified, so its nonce isn't spent; the
+  # envelope is remembered instead (its payload's digest, for the session),
+  # and sent again it is refused as a replay: the healer was told it didn't
+  # run, so it never runs later. Past @max_refused such envelopes in one
+  # session the session ends, so what is remembered stays bounded.
   def handle_info({:reply, {:treatment, %V1.TreatmentRequest{envelope: envelope}}}, s) do
-    if MapSet.size(s.treatments) >= @max_treatments do
-      send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
-      {:noreply, log_refusal(s, :rate_limited)}
-    else
-      link = self()
-      # The step must have been issued for this session (protocol 1.3).
-      session_id = s.session_id
-      live = s.session_live
-      live? = fn -> live != nil and :atomics.get(live, 1) == 1 and Process.alive?(link) end
+    refused = Map.get(s, :refused, MapSet.new())
+    digest = :crypto.hash(:sha256, envelope.payload || "")
 
-      {pid, _ref} =
-        spawn_monitor(fn ->
-          send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
-        end)
+    cond do
+      MapSet.member?(refused, digest) ->
+        send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :replay)})
+        {:noreply, log_refusal(s, :replay)}
 
-      {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
+      MapSet.size(s.treatments) >= @max_treatments ->
+        send(self(), {:treatment_done, HealProbe.Executor.refuse(envelope, :rate_limited)})
+        s = s |> Map.put(:refused, MapSet.put(refused, digest)) |> log_refusal(:rate_limited)
+
+        if MapSet.size(s.refused) > @max_refused do
+          Logger.warning(
+            "heal_probe: healer #{s.addr} sent #{@max_refused} steps past the limit in flight; reconnecting"
+          )
+
+          {:noreply, s |> disconnect() |> retry()}
+        else
+          {:noreply, s}
+        end
+
+      true ->
+        run_treatment(envelope, s)
     end
   end
 
@@ -497,6 +514,21 @@ defmodule HealProbe.Link do
     %{s | heartbeat_timer: nil, heartbeat_tag: nil}
   end
 
+  defp run_treatment(envelope, s) do
+    link = self()
+    # The step must have been issued for this session (protocol 1.3).
+    session_id = s.session_id
+    live = s.session_live
+    live? = fn -> live != nil and :atomics.get(live, 1) == 1 and Process.alive?(link) end
+
+    {pid, _ref} =
+      spawn_monitor(fn ->
+        send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
+      end)
+
+    {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
+  end
+
   # Refusals are logged at most @max_refusal_logs_per_minute times a minute;
   # the rest are counted and reported with the next line that is logged.
   defp log_refusal(s, reason) do
@@ -551,7 +583,8 @@ defmodule HealProbe.Link do
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
     }
 
-    {:noreply, resend_pending(s)}
+    # A new session: nothing it refused is remembered yet.
+    {:noreply, s |> Map.put(:refused, MapSet.new()) |> resend_pending()}
   end
 
   defp foreign_welcome(w, s) do

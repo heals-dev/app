@@ -391,6 +391,44 @@ defmodule HealProbe.ExecutorTest do
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
   end
 
+  test "a step refused unverified past the cutoff never runs later in the session", %{pair: pair} do
+    other = Envelope.generate_keypair(:ml_dsa_87)
+
+    for _ <- 1..10,
+        do: Executor.handle(Envelope.sign(step([]), "healer-1", other), "sess")
+
+    genuine = Envelope.sign(step([]), "healer-1", pair)
+
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} =
+             Executor.handle(genuine, "sess")
+
+    :sys.replace_state(Executor, fn st ->
+      %{st | bad_signatures: Enum.map(st.bad_signatures, &DateTime.add(&1, -61))}
+    end)
+
+    # The same envelope once the cutoff has passed: a replay, and nothing ran.
+    assert %{reject_reason: :REJECT_REASON_REPLAY} = Executor.handle(genuine, "sess")
+    assert tally() == 0
+
+    # Another step still runs, and on a new session nothing is remembered.
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+
+    assert %{reject_reason: :REJECT_REASON_REPLAY} =
+             Executor.handle(Envelope.sign(step([]), "healer-1", pair), "new")
+
+    assert {"new", remembered} = :sys.get_state(Executor).refused
+    assert MapSet.size(remembered) == 0
+  end
+
+  test "past 1000 remembered refusals, every step of the session is refused", %{pair: pair} do
+    :sys.replace_state(Executor, fn st ->
+      %{st | refused: {"sess", MapSet.new(1..1000)}}
+    end)
+
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
+    assert tally() == 0
+  end
+
   test "each admission check refuses, in order, and nothing runs", %{pair: pair} do
     other = Envelope.generate_keypair(:ml_dsa_87)
     past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))
