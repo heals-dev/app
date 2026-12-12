@@ -84,12 +84,25 @@ tools/dev/ingest-demo.sh          # sample Alertmanager and OTLP JSON payloads
   (the default) or JSON, gzip allowed (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`;
   OTLP/gRPC isn't served). Error logs and error spans become signals; the
   patient is the `heals.patient` resource attribute or `service.name`.
+- The patient name comes from the sender's payload. A collector or
+  Alertmanager shared by several patients' apps forwards whatever name an
+  app sets, so it must set `heals.patient` (or the `heals_patient` label)
+  itself from a source it trusts, overwriting the app's; better still, give
+  each patient its own token, scoped to that patient.
 - Set `HEALS_INGEST_TOKEN` to require `Authorization: Bearer <token>` (one
   token for every patient), or `HEALS_INGEST_TOKENS="checkout,payments=<token>;*=<token>"`
   so each token reports only for its own patients. Off loopback, ingest needs
   TLS and a token; an empty token is refused. Ingest can't send the probe
   kinds `crash` and `supervisor_gave_up` unless allowed (`allow_probe_kinds`,
   or a token's `probe_kinds: true`), and a request carries at most 500 signals.
+- Each token is one sender (principal): the short form is `ingest:token`; a
+  `tokens:` entry is `ingest:<id>` with its `id:` (`[a-z0-9._-]`, at most 32),
+  else `ingest:` and the first 12 hex digits of the token's SHA-256. Its place
+  in the list never names it, so removing a token hands its principal to no
+  other. Tokens and ids must be unique. Upgrading from a release that named
+  entries `ingest:token-1`, `ingest:token-2`, ... by position: a runbook whose
+  `senders:` names one of those needs `id: "token-N"` on that token's entry,
+  or it stops matching.
 - Bodies are bounded before they're decoded: gzip inflates to at most 4 MB
   (`max_inflated_bytes`), JSON nests at most 32 deep and holds at most 100,000
   values, and an OTLP protobuf holds at most 10,000 resources, scopes and
@@ -132,19 +145,23 @@ is their hex, a ".", and 16 random bytes in hex, and a probe drops any
 `Welcome` whose session id doesn't start with its own nonce. The healer
 refuses a `Hello` without a 16-byte nonce (`missing_probe_nonce`).
 
-Every probe bounds its link the same way: connecting (TCP and TLS) and the
-`Welcome` each have a 10 s deadline; a signal over 64 KiB encoded is dropped
-and counted, and batches carry at most 1 MiB (the Go link, which heal-k8s
-uses, also bounds its buffer to 4 MiB and its unacknowledged batches to
-8 MiB, dropping and counting the oldest); a message from the healer may be
+Every probe bounds its link: connecting (TCP and TLS) and the `Welcome` each
+have a 10 s deadline; a signal over 64 KiB encoded is dropped and counted, and
+batches carry at most 1 MiB. Only the Go link, which heal-k8s uses, also
+bounds the bytes it holds: its buffer to 4 MiB and its unacknowledged batches
+to 8 MiB, dropping and counting the oldest. A message from the healer may be
 at most 4 MiB; the kill switch never waits for a running step and is read
 again right before a remedy runs. A plaintext healer name must resolve only
 to loopback addresses, and the probe dials that address. The healer takes at
 most `signals_per_second` (200) signals from one sender, in bursts up to
 `signals_burst` (1000), across all its sessions, so reconnecting doesn't
 refill the bucket (a multi-patient probe's certificate is one sender; any other
-probe is its patient, shared by its replicas); the rest are rejected in the
-`BatchAck`, never stored. A sender may have at most `max_sessions_per_sender`
+probe is its patient, shared by its replicas). Of a multi-patient probe's
+signals, one patient's take at most `patient_signals_per_second` (50, bursts
+of `patient_signals_burst`, 250), so one patient's pods can't use up what the
+others need. Signals over a bucket are rejected in the `BatchAck`, which asks
+the probe to send the batch again later (signals already stored are ignored
+by id). A sender may have at most `max_sessions_per_sender`
 (1000) sessions open, for all its patients together; a `Hello` past that is
 refused (`too_many_sessions`). A `Hello` may carry at most 64 remedies of
 16 KiB each, 64 queries, names of 255 bytes, and 64 KiB of remedies and
@@ -158,7 +175,10 @@ issued before the probe's nonce store started. Keep the healer's
 `step_timeout_ms` at 300 s or less (default 15 s). A step that gets no answer in time is
 recorded as `unknown`, not failed: a late `APPLIED` from the bound session
 within `late_result_ms` (60 s) is undone, and with no answer the treatment
-ends `interrupted` and the patient is frozen. The BEAM probe and heal-k8s
+ends `interrupted` and the patient is frozen for that executor. The freeze,
+the treatment budget and the proposal cap count one executor's treatments of
+the patient (`patient`, `probe`, or one probe's principal): a patient's own
+app can't use them up for heal-k8s, or heal-k8s for the app. The BEAM probe and heal-k8s
 send no answer for a step whose outcome they don't know (it overran their
 deadline, or a Kubernetes call timed out), so it ends this way too, never
 as a failure that would be recorded as rolled back.
@@ -201,9 +221,15 @@ most 64 entries in any one map or list, 512 values in all, and 16 KiB of JSON
 (`:triage` `data_max_entries`, `data_max_elements`, `data_max_bytes`), with
 strings cut to 4096 bytes. The rest is dropped, keeping a map's keys in sorted
 order, and counted under a `"_truncated"` key in the stored data. Stored
-signals are pruned by `Healer.Retention` (`config :healer, :retention`): at most
-30 days and 100,000 per patient by default, in batches; incidents, treatments,
-reports and the intent log are never pruned.
+signals are pruned by `Healer.Retention` (`config :healer, :retention`), in
+batches: at most 30 days (`max_age_days`); at most 100,000 per patient
+(`max_rows_per_patient`), and past that the senders with the most rows give
+theirs up first, oldest first, so a flood evicts its own sender's signals; and
+at most 1,000,000 per sender for all its patients (`max_rows_per_sender`). A
+closed incident that no treatment refers to is deleted `max_age_days` after it
+closed. Treatments, treated incidents, reports and the intent log are never
+pruned; an incident that had no treatment gets a report only within
+`:learning` `untreated_reports_per_hour` (100, all patients together).
 
 Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
 which kind of probe runs their treatment, by its certificate, not by the
