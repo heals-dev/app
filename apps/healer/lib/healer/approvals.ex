@@ -25,10 +25,11 @@ defmodule Healer.Approvals do
     * **Audited first.** Every answer and state change is written to the
       intent log before it takes effect.
     * **Bounded.** At most `max_pending_per_patient` (20),
-      `max_pending_per_principal` (200: requests for incidents one sender
-      opened, so a sender that reports for many patients can't fill the
-      queue for everyone; the healer's own contract breaches count per
-      patient only) and `max_pending_total` (1000) pending requests; past
+      `max_pending_per_principal` (200: requests charged to one sender, the
+      one whose signals the runbook acts on, so a sender that reports for
+      many patients can't fill the queue for everyone; a contract breach is
+      charged to the probe that will act, and counts per patient only when
+      there is none) and `max_pending_total` (1000) pending requests; past
       that a treatment that needs people is denied (`approval_queue_full`).
     * **Approvers who still may.** An approval counts only while its
       approver is enabled, not revoked, and still holds the `approve` role
@@ -146,7 +147,7 @@ defmodule Healer.Approvals do
     reversible? = Enum.all?(t.steps, &(&1["reversibility"] != "forward_only"))
     {required, expiry_ms} = requirement(t.patient, t.level || 0, reversible?)
 
-    principal = opener(incident)
+    principal = charged(t, incident)
 
     if full?(t.patient, principal) do
       {:error, :full}
@@ -195,6 +196,50 @@ defmodule Healer.Approvals do
     per_patient >= cfg(:max_pending_per_patient, 20) or total >= cfg(:max_pending_total, 1_000) or
       per_principal >= cfg(:max_pending_per_principal, 200)
   end
+
+  # Who a request is charged to (`max_pending_per_principal`): a sender the
+  # treatment's runbook allows whose signals are in the incident (the
+  # opener, if it is one), not whoever opened the incident first, or a
+  # sender at its cap could get another sender's treatment denied by
+  # opening the incident before it. A breach of a contract (the healer's own
+  # incident) is charged to the principal of the session that will act,
+  # which reported the readings. Only when there is neither: the opener.
+  defp charged(t, incident) do
+    opener = opener(incident)
+    contract? = opener == Health.contract_sender()
+    allowed = if contract?, do: [], else: allowed_senders(t, incident)
+
+    cond do
+      contract? -> session_principal(t) || opener
+      opener in allowed -> opener
+      allowed != [] -> hd(allowed)
+      true -> opener
+    end
+  end
+
+  defp allowed_senders(%Treatment{} = t, %Incident{id: id}) when is_binary(id) do
+    who = Enum.map(t.senders || [], &Runbooks.load_executor/1)
+
+    Repo.all(
+      from e in Healer.Incidents.SignalEvent,
+        where: e.incident_id == ^id,
+        group_by: e.sender,
+        order_by: min(e.received_at),
+        limit: 64,
+        select: e.sender
+    )
+    |> Enum.filter(fn sender -> Enum.any?(who, &Runbooks.allows?(&1, sender, t.patient)) end)
+  end
+
+  defp allowed_senders(_t, _incident), do: []
+
+  defp session_principal(%Treatment{session_id: sid, patient: patient}) when is_binary(sid) do
+    Healer.SessionRegistry
+    |> Registry.lookup(patient)
+    |> Enum.find_value(fn {_pid, meta} -> if meta[:session_id] == sid, do: meta[:principal] end)
+  end
+
+  defp session_principal(_t), do: nil
 
   # The principal whose signal opened the incident (Healer.Triage registers
   # each open incident with it), or, once closed, the first sender stored.

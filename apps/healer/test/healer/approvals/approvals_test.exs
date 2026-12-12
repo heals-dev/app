@@ -340,6 +340,64 @@ defmodule Healer.ApprovalsTest do
       for i <- 4..6, do: assert({:ok, _} = open.("#{p}-#{i}", sender))
     end
 
+    test "a request is charged to the sender the runbook acts on, not the incident's opener",
+         %{patient: p} do
+      put_approvals(max_pending_per_principal: 1)
+
+      # A token at its cap...
+      {:ok, id0} = Healer.Triage.ingest(signal("#{p}-0"), "ingest:noisy")
+      {t0, nil} = waiting("#{p}-0", TestRemedies.Risky, open: false)
+      {:ok, %{principal: "ingest:noisy"}} = Approvals.open(t0, Healer.Incidents.get(id0))
+
+      # ...opens the victim's incident first; the patient's own probe then
+      # reports the same problem, and its runbook (senders: patient) acts.
+      {:ok, id} = Healer.Triage.ingest(signal(p), "ingest:noisy")
+      {:ok, ^id} = Healer.Triage.ingest(signal(p), "patient:" <> p)
+      {t, nil} = waiting(p, TestRemedies.Risky, open: false)
+
+      assert {:ok, %{principal: principal}} = Approvals.open(t, Healer.Incidents.get(id))
+      assert principal == "patient:" <> p
+    end
+
+    test "a contract breach is charged to the probe that will act", %{patient: p} do
+      put_approvals(max_pending_per_principal: 2)
+      link = Application.fetch_env!(:healer, :probe_link)
+      on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+      Application.put_env(
+        :healer,
+        :probe_link,
+        Keyword.put(link, :multi_patient_probes, %{"k8s" => :any})
+      )
+
+      {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Risky)
+
+      open = fn patient ->
+        hello = %Heals.V1.Hello{
+          probe_nonce: :crypto.strong_rand_bytes(16),
+          patient: patient,
+          probe_kind: "k8s",
+          protocol_version: HealProtocol.version(),
+          remedies: [HealProtocol.Convert.descriptor_to_wire(d)]
+        }
+
+        {:cont, [%{body: {:welcome, w}}], _} =
+          Healer.ProbeLink.Session.handle(
+            %Heals.V1.ProbeMessage{body: {:hello, hello}},
+            Healer.ProbeLink.Session.new(nil, {:probe, "k8s"})
+          )
+
+        {:ok, id} = Healer.Triage.ingest(signal(patient), Health.contract_sender())
+        {t, nil} = waiting(patient, TestRemedies.Risky, open: false)
+        t = Repo.update!(Ecto.Changeset.change(t, session_id: w.session_id, executor: "probe"))
+        Approvals.open(t, Healer.Incidents.get(id))
+      end
+
+      assert {:ok, %{principal: "probe:k8s"}} = open.("#{p}-1")
+      assert {:ok, _} = open.("#{p}-2")
+      assert {:error, :full} = open.("#{p}-3")
+    end
+
     test "a waiting treatment without a request gets one: by sweep or on approval",
          %{patient: p} do
       approver!("alice")

@@ -273,8 +273,8 @@ config :healer, :approvals,
   required: [reversible: 1, forward_only: 2, level_4: 2],
   patients: [],
   max_pending_per_patient: 20,
-  # Requests for incidents one sender opened (the healer's own breaches
-  # count per patient only).
+  # Requests charged to one sender: the one whose signals the runbook acts
+  # on (a contract breach: the probe that will act).
   max_pending_per_principal: 200,
   max_pending_total: 1_000,
   # How often expired requests and changed plans are swept (nil: never; tests
