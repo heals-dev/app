@@ -113,7 +113,7 @@ defmodule Healer.Ingest.Throttle do
   """
   @spec known?(term(), class()) :: boolean()
   def known?(key, class) when class in @classes,
-    do: :ets.member(table(class), key)
+    do: :ets.member(table(class), key(key))
 
   @doc """
   A log line's token from the bucket `key` (`take/5`, class `:principal`):

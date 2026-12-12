@@ -302,6 +302,16 @@ defmodule Healer.Ingest.LimitsTest do
       assert [{{:peer, {:sha256, _}}, 1, _}] = :ets.tab2list(Throttle)
     end
 
+    test "every reader finds a long key where take/5 put it" do
+      # An identity over 255 bytes (issuer|subject), as a signed-in approver's.
+      identity = String.duplicate("i", 200) <> "|" <> String.duplicate("s", 200)
+      key = {:approvals_signed_in, identity}
+      refute Throttle.known?(key, :approvals)
+      assert 1 = Throttle.take(key, 1, 0.001, 1, :approvals)
+      assert Throttle.known?(key, :approvals)
+      refute Throttle.room?(key, 0.001, 1, :approvals)
+    end
+
     test "keys anyone can make never push out a sender's bucket" do
       assert 5 = Throttle.take({:requests, "sender"}, 5, 0.001, 5)
       for i <- 1..10_001, do: Throttle.take({:addr, i}, 1, 0.001, 1, :open)
