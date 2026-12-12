@@ -200,6 +200,62 @@ defmodule HealProtocol.WireCheckTest do
       assert kept == batch([big])
     end
 
+    test "with shares, the totals cut the largest top-level fields, not the whole" do
+      small = fn id -> V1.Signal.encode(%V1.Signal{id: id, data: wide(2)}) end
+      big = V1.Signal.encode(%V1.Signal{id: "big", data: wide(40)})
+      bin = ld(1, small.("a")) <> ld(1, big) <> ld(1, small.("b")) <> ld(1, small.("c"))
+      {:ok, %{elements: all}} = WireCheck.measure(V1.SignalBatch, bin)
+      {:ok, %{elements: one_small}} = WireCheck.measure(V1.SignalBatch, ld(1, small.("a")))
+      max = all - 10
+      opts = [skip: [V1.Signal], max_elements: max]
+
+      # Without shares, the total refuses every signal.
+      assert {:error, "message has more than " <> _} =
+               WireCheck.measure(V1.SignalBatch, bin, opts)
+
+      # With them, only the big one gives up what is past its share.
+      assert {:ok, %{skipped: 1, elements: kept, bin: out}} =
+               WireCheck.measure(V1.SignalBatch, bin, [share: true] ++ opts)
+
+      assert kept == 3 * one_small
+      ids = Enum.map(V1.SignalBatch.decode(out).signals, & &1.id)
+      assert ids == ["a", "b", "c"]
+
+      # Within the totals, shares change nothing.
+      assert {:ok, %{skipped: 0, bin: ^bin}} =
+               WireCheck.measure(V1.SignalBatch, bin, share: true, skip: [V1.Signal])
+
+      # Items too: the share is a whole number of them, so four signals of
+      # one item each in a total of three get none.
+      items = [skip: [V1.Signal], items: {[V1.Signal], 3}, share: true]
+      assert {:ok, %{items: 0, skipped: 4}} = WireCheck.measure(V1.SignalBatch, bin, items)
+    end
+
+    test "with utf8, a string that isn't UTF-8 leaves out its record only" do
+      ok = V1.Signal.encode(%V1.Signal{id: "ok", data: wide(1)})
+      bad_id = ld(1, <<0xFF, 0xFE>>)
+      bad_key = ld(6, ld(1, ld(1, <<0xC3>>) <> ld(2, <<>>)))
+      opts = [skip: [V1.Signal], utf8: true]
+
+      for bad <- [bad_id, bad_key] do
+        bin = ld(1, ok) <> ld(1, bad) <> ld(1, ok)
+        assert_raise Protobuf.DecodeError, fn -> V1.SignalBatch.decode(bin) end
+        assert {:ok, %{skipped: 0}} = WireCheck.measure(V1.SignalBatch, bin, skip: [V1.Signal])
+
+        assert {:ok, %{skipped: 1, bin: out}} = WireCheck.measure(V1.SignalBatch, bin, opts)
+        assert out == ld(1, ok) <> ld(1, ok)
+        assert length(V1.SignalBatch.decode(out).signals) == 2
+      end
+
+      # A repeated string, and outside anything skippable: refused.
+      hello = ld(6, "vital") <> ld(6, <<0xFF>>)
+
+      assert {:error, "message has a string that isn't UTF-8"} =
+               WireCheck.measure(V1.Hello, hello, utf8: true)
+
+      assert :ok = WireCheck.check(V1.Hello, hello)
+    end
+
     test "after a record is left out, the fields kept cost no heap of their own" do
       # A dropped record, then 300,000 known scalars (which count toward no
       # bound): kept as one slice, not one each.

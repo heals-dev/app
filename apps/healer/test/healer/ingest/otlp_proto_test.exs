@@ -161,7 +161,7 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert conn.resp_body =~ "4000000 bytes once inflated"
   end
 
-  test "an OTLP protobuf with too many records is refused before it is decoded", %{patient: p} do
+  test "an OTLP protobuf with too many records is cut before it is decoded", %{patient: p} do
     record = %LogRecord{
       severity_number: :SEVERITY_NUMBER_ERROR,
       body: %AnyValue{value: {:string_value, "x"}}
@@ -176,11 +176,17 @@ defmodule Healer.Ingest.OTLPProtoTest do
       ]
     }
 
+    # 10,003 items: the last three records are left out, the rest decoded.
     body = :zlib.gzip(ExportLogsServiceRequest.encode(many))
     conn = proto("/v1/logs", body, [{"content-encoding", "gzip"}])
-    assert conn.status == 413
-    assert conn.resp_body =~ "more than 10000 items"
-    assert Incidents.for_patient(p) == []
+    assert conn.status == 200
+
+    assert %ExportLogsServiceResponse{partial_success: %{rejected_log_records: rejected}} =
+             ExportLogsServiceResponse.decode(conn.resp_body)
+
+    assert rejected >= 3
+    assert [%{signal_count: count}] = Incidents.for_patient(p)
+    assert count == 10_001 - rejected
 
     assert {:ok, _, 0} = Limits.check_otlp(:logs, ExportLogsServiceRequest.encode(logs(p)))
     assert :error = Limits.check_otlp(:logs, <<0xFF, 0xFF, 0xFF>>)
@@ -225,6 +231,58 @@ defmodule Healer.Ingest.OTLPProtoTest do
     # A refused export is logged, naming its sender.
     log = capture_log(fn -> assert proto("/v1/logs", <<0xFF, 0xFF>>).status == 400 end)
     assert log =~ "ingest: OTLP logs from ingest:loopback: export refused (400)"
+  end
+
+  test "one app's records past the totals don't refuse the others in a collector's export",
+       %{patient: p} do
+    tiny = %LogRecord{severity_number: :SEVERITY_NUMBER_INFO}
+
+    flood = %ResourceLogs{
+      resource: resource(p <> "-flood"),
+      scope_logs: [%ScopeLogs{log_records: List.duplicate(tiny, 10_000)}]
+    }
+
+    shared = %ExportLogsServiceRequest{resource_logs: [flood | logs(p).resource_logs]}
+
+    conn =
+      proto("/v1/logs", :zlib.gzip(ExportLogsServiceRequest.encode(shared)), [
+        {"content-encoding", "gzip"}
+      ])
+
+    assert conn.status == 200
+
+    # The flood's last records are left out (its share is what the other
+    # resource doesn't need); the other app's error opens its incident.
+    assert %ExportLogsServiceResponse{partial_success: %{rejected_log_records: rejected}} =
+             ExportLogsServiceResponse.decode(conn.resp_body)
+
+    assert rejected >= 6
+    assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
+  end
+
+  test "a string that isn't UTF-8 leaves out its record, not the export", %{patient: p} do
+    bad = %LogRecord{
+      severity_number: :SEVERITY_NUMBER_ERROR,
+      body: %AnyValue{value: {:string_value, "INVALID!"}}
+    }
+
+    other = %ResourceLogs{
+      resource: resource(p <> "-bad"),
+      scope_logs: [%ScopeLogs{log_records: [bad]}]
+    }
+
+    body =
+      %ExportLogsServiceRequest{resource_logs: [other | logs(p).resource_logs]}
+      |> ExportLogsServiceRequest.encode()
+      |> :binary.replace("INVALID!", <<0xFF, 0xFE, "INVALI">>)
+
+    conn = proto("/v1/logs", body)
+    assert conn.status == 200
+
+    assert %ExportLogsServiceResponse{partial_success: %{rejected_log_records: 1}} =
+             ExportLogsServiceResponse.decode(conn.resp_body)
+
+    assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
   end
 
   test "deeply nested or huge JSON is refused before it is decoded" do

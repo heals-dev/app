@@ -15,14 +15,19 @@ defmodule Healer.Ingest.Limits do
       events, links, nested array and kvlist values included, and every field
       the schema doesn't know, which the decoder keeps one by one) and #{32}
       levels of nesting, all counted on the wire before the request is
-      decoded. A message field that isn't repeated (a resource, scope,
+      decoded. The two totals are shared between the request's resources:
+      when it holds more, the smallest resources keep all they hold and the
+      largest are cut to one level, their records past it left out and
+      counted, so one app behind a shared collector can't use them up and
+      have the other apps' records refused with its own. A message field that isn't repeated (a resource, scope,
       status, attribute value, array or kvlist) may appear once per message:
       the decoder merges repeats into one another, which costs time quadratic
       in their number, and no OTLP encoder sends one twice. A resource,
       scope or record (a log record, span, metric or data point) that nests
-      deeper, or holds more than #{10_000} elements of its own, is left out
-      and counted, and the rest of the request is kept: one app's record in
-      a collector's batch doesn't refuse the other apps' records with it.
+      deeper, or holds more than #{10_000} elements of its own, or a string
+      that isn't UTF-8 (which the decoder refuses), is left out and counted,
+      and the rest of the request is kept: one app's record in a
+      collector's batch doesn't refuse the other apps' records with it.
 
   The inflated size of a gzip body is bounded too (`Healer.Ingest.Body`).
   """
@@ -129,8 +134,9 @@ defmodule Healer.Ingest.Limits do
   (default #{@max_otlp_items}), at most `max_elements` message elements of
   any kind at any depth (default #{@max_values}), and at most `max_depth`
   levels of nesting (default #{@max_depth}). A resource, scope or record
-  nesting deeper, or holding more than `max_record_elements` elements of
-  its own (default #{@max_record_elements}), is left out: `{:ok, body,
+  nesting deeper, holding more than `max_record_elements` elements of its
+  own (default #{@max_record_elements}) or a string that isn't UTF-8, or
+  past its resource's share of the totals, is left out: `{:ok, body,
   skipped}` gives the request without them, to decode. `:error` when it
   isn't valid protobuf.
   """
@@ -144,6 +150,8 @@ defmodule Healer.Ingest.Limits do
         max_depth: Keyword.get(opts, :max_depth, @max_depth),
         skip: @items,
         max_item_elements: Keyword.get(opts, :max_record_elements, @max_record_elements),
+        share: true,
+        utf8: true,
         label: "OTLP request"
       )
 
