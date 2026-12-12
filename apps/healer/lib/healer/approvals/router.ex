@@ -19,12 +19,14 @@ defmodule Healer.Approvals.Router do
   methods (`Healer.Approvals.Approvers`). A request the approver has no role for is
   answered `404`, as if it did not exist.
 
-  Limits: a token bucket per remote address for every request (a personal
+  Limits: a token bucket per remote address (IPv4, or an IPv6 /64, as
+  `Healer.HTTP.Listener` counts connections) for every request (a personal
   token naming an active credential, or an OIDC token claiming an approver
   that can sign in, still gets through when it is empty, within that
   credential's bucket for the address; a callback for a configured webhook
   gets through only if its signature holds), and one per
-  token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
+  token; failed tokens are counted per address (the same IPv4 or /64,
+  `Healer.Ingest.Throttle`):
   past 10 in a minute, further wrong tokens get `429`, before any key
   derivation. A personal token naming no active credential costs no key
   derivation at all. Bodies are at most
@@ -35,7 +37,7 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
-  alias Healer.HTTP.{Close, Deadline, Watchdog}
+  alias Healer.HTTP.{Close, Deadline, Listener, Watchdog}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
@@ -170,13 +172,14 @@ defmodule Healer.Approvals.Router do
   def limit_address(%{request_path: "/healthz"} = conn, _opts), do: conn
 
   def limit_address(conn, _opts) do
-    key = {:approvals_addr, conn.remote_ip}
+    addr = address(conn)
+    key = {:approvals_addr, addr}
 
     cond do
       Throttle.take(key, 1, rate(:per_address_per_second), rate(:per_address_burst), :open) == 1 ->
         conn
 
-      credential_may_pass?(bearer(conn), conn.remote_ip) ->
+      credential_may_pass?(bearer(conn), addr) ->
         conn
 
       callback_for_webhook?(conn) ->
@@ -258,10 +261,11 @@ defmodule Healer.Approvals.Router do
   # the token is proven: unproven guesses never use up its approver's
   # allowance.
   defp authed(conn, fun) do
-    peer = {:approvals, conn.remote_ip}
+    addr = address(conn)
+    peer = {:approvals, addr}
     bearer = bearer(conn)
 
-    if Throttle.blocked?(peer) and not may_try?(bearer, conn.remote_ip),
+    if Throttle.blocked?(peer) and not may_try?(bearer, addr),
       do: send_resp(conn, 429, "too many failed attempts"),
       else: authed(conn, peer, bearer, fun)
   end
@@ -295,6 +299,11 @@ defmodule Healer.Approvals.Router do
         end
     end
   end
+
+  # The address every limit here counts under: IPv4, or an IPv6 /64, as
+  # the listener counts connections (`Healer.HTTP.Listener.address/1`), so
+  # one host changing addresses within its /64 gets no fresh buckets.
+  defp address(conn), do: Listener.address(conn.remote_ip)
 
   defp bearer(conn) do
     case get_req_header(conn, "authorization") do

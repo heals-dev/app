@@ -284,6 +284,35 @@ defmodule Healer.Approvals.RouterTest do
     assert %{status: 429} = call(:get, "/v1/whoami", nil)
   end
 
+  test "an IPv6 client counts by its /64: new addresses there get no new buckets" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [per_address_per_second: 0.001, per_address_burst: 12]
+    )
+
+    from = fn n, token ->
+      conn(:get, "/v1/whoami")
+      |> Map.put(:remote_ip, {0x2001, 0xDB8, 1, 2, 0, 0, 0, n})
+      |> then(&if(token, do: put_req_header(&1, "authorization", "Bearer " <> token), else: &1))
+      |> Router.call(@opts)
+    end
+
+    # Ten wrong tokens, each from another address of the /64: locked out.
+    for n <- 1..10, do: assert(%{status: 401} = from.(n, "wrong"))
+    assert %{status: 429, resp_body: "too many failed attempts"} = from.(11, "wrong")
+
+    # And the address bucket is the /64's too.
+    assert %{status: 429} = from.(12, nil)
+    assert %{status: 429, resp_body: "too many requests"} = from.(13, nil)
+
+    # Another /64 has its own.
+    conn =
+      conn(:get, "/v1/whoami")
+      |> Map.put(:remote_ip, {0x2001, 0xDB8, 1, 3, 0, 0, 0, 1})
+      |> Router.call(@opts)
+
+    assert conn.status == 401
+  end
+
   test "clients without a credential can't lock approvers on the same address out" do
     Application.put_env(:healer, :approvals_api,
       rate_limit: [per_address_per_second: 0.001, per_address_burst: 3]
