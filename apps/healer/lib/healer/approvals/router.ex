@@ -33,10 +33,12 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{Approvers, Channel, Webhook}
   alias Healer.Healing
+  alias Healer.HTTP.Close
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
 
+  plug Healer.HTTP.Close
   plug :match
   plug :limit_address
   plug :dispatch
@@ -267,12 +269,12 @@ defmodule Healer.Approvals.Router do
   defp body(conn) do
     case read_body(conn, length: @max_body, read_length: @max_body) do
       {:ok, "", conn} ->
-        {:ok, %{}, conn}
+        {:ok, %{}, Close.read(conn)}
 
       {:ok, raw, conn} ->
         case Jason.decode(raw) do
-          {:ok, decoded} -> {:ok, decoded, conn}
-          {:error, _} -> {:error, :invalid, conn}
+          {:ok, decoded} -> {:ok, decoded, Close.read(conn)}
+          {:error, _} -> {:error, :invalid, Close.read(conn)}
         end
 
       {:more, _, conn} ->

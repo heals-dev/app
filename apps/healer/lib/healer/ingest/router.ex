@@ -27,6 +27,7 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
+  alias Healer.HTTP.Close
   alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
   @malformed "malformed export: a field of the wrong type"
@@ -38,6 +39,7 @@ defmodule Healer.Ingest.Router do
              length: 4_000_000
            )
 
+  plug Close
   plug :match
   plug :authorize
   plug :slot
@@ -87,16 +89,18 @@ defmodule Healer.Ingest.Router do
     send_resp(conn, 404, "not found")
   end
 
-  # Malformed or oversized bodies: answer with the parser's status, no details.
+  # Malformed or oversized bodies: answer with the parser's status, no
+  # details, and close (the rest of an oversized body is not drained).
   @impl Plug.ErrorHandler
-  def handle_errors(conn, _error), do: send_resp(conn, conn.status, "bad request")
+  def handle_errors(conn, _error),
+    do: conn |> Close.close() |> send_resp(conn.status, "bad request")
 
   # Only the Alertmanager route has a JSON body to parse; OTLP reads its own
   # (protobuf or JSON, maybe gzip). Nothing else is read: /healthz skips the
   # token check and the rate limit, so its body must never be read or decoded.
   @doc false
   def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts),
-    do: Plug.Parsers.call(conn, @parsers)
+    do: conn |> Plug.Parsers.call(@parsers) |> Close.read()
 
   def parse(conn, _opts), do: conn
 
@@ -247,6 +251,7 @@ defmodule Healer.Ingest.Router do
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
+         conn = Close.read(conn),
          {:ok, export} <- otlp_decode(encoding, kind, body),
          {:ok, {signals, skipped}} <- convert(fn -> apply(OTLP, kind, [export]) end) do
       {accepted, rejected, limited} = record(conn, signals)
