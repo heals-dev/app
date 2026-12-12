@@ -264,24 +264,50 @@ defmodule HealProbe.Executor do
   end
 
   # The remedy runs in its own process with a deadline, so a stuck remedy
-  # can't hold the executor forever.
+  # can't hold the executor forever. That process is monitored, not linked:
+  # a remedy that links a helper which crashes fails its step, and never
+  # takes the executor (with its nonces, undo tokens and rate limit) down.
   defp timed(fun, timeout) do
     started = System.monotonic_time(:millisecond)
-    task = Task.async(fn -> safe(fun) end)
+    parent = self()
+    tag = make_ref()
+    callers = [parent | Process.get(:"$callers", [])]
+
+    {pid, mon} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        send(parent, {tag, safe(fun)})
+      end)
 
     outcome =
-      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-        {:ok, value} -> value
-        nil -> {:error, :timeout}
+      receive do
+        {^tag, value} ->
+          Process.demonitor(mon, [:flush])
+          value
+
+        {:DOWN, ^mon, :process, ^pid, reason} ->
+          {:error, {:down, reason}}
+      after
+        timeout ->
+          Process.exit(pid, :kill)
+          Process.demonitor(mon, [:flush])
+
+          # It may have answered just before it was killed.
+          receive do
+            {^tag, value} -> value
+          after
+            0 -> {:error, :timeout}
+          end
       end
 
     {outcome, System.monotonic_time(:millisecond) - started}
   end
 
+  # An exception is kept whole here; only its type ever leaves (short/1).
   defp safe(fun) do
     fun.()
   rescue
-    e -> {:error, {:raised, Exception.message(e)}}
+    e -> {:error, e}
   catch
     kind, reason -> {:error, {kind, reason}}
   end
@@ -391,5 +417,7 @@ defmodule HealProbe.Executor do
   defp keys(%{} = pinned), do: {:ok, pinned}
   defp keys(paths) when is_list(paths), do: Keys.read_pinned(paths)
 
-  defp short(reason), do: reason |> inspect(limit: 5) |> HealProbe.Clean.text(200)
+  # Only the reason's type goes to the healer and the log, as for crash
+  # signals: an exception message or an error term can quote application data.
+  defp short(reason), do: HealProbe.Clean.reason_type(reason)
 end

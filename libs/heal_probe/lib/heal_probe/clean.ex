@@ -89,6 +89,24 @@ defmodule HealProbe.Clean do
   def quoted(term),
     do: term |> inspect(limit: 5, printable_limit: @name_chars) |> text(2 * @name_chars)
 
+  @doc """
+  Only the type of an error or crash reason, as bounded text: an exception's
+  module, an atom, or the leading atom of a tuple (unwrapped up to three
+  levels, so `{{:badmatch, value}, stacktrace}` is `"badmatch"`); `"other"`
+  for anything else. Data terms and exception messages can quote process
+  state or secrets, so they never leave the app.
+  """
+  @spec reason_type(term()) :: String.t()
+  def reason_type(reason), do: reason |> tag(3) |> text(@name_chars)
+
+  defp tag(%{__exception__: true, __struct__: module}, _depth), do: inspect(module)
+  defp tag(reason, _depth) when is_atom(reason) and not is_nil(reason), do: Atom.to_string(reason)
+
+  defp tag(reason, depth) when is_tuple(reason) and tuple_size(reason) > 0 and depth > 0,
+    do: tag(elem(reason, 0), depth - 1)
+
+  defp tag(_reason, _depth), do: "other"
+
   # Atoms are kept as atoms (fingerprints use their string form) unless their
   # text needs cleaning.
   defp name(a) when is_atom(a) do
