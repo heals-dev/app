@@ -21,7 +21,11 @@ defmodule Healer.ProbeLink.Connections do
   Ranch's #{5_000} ms handshake timeout, which ends any handshake not done by
   then) count against the limit: those finished their handshake, so they
   proved the key. Stalled handshakes with a copy of another probe's
-  certificate never count, and can't lock that probe out.
+  certificate never count, and can't lock that probe out. A burst of
+  handshakes all admitted before any of them was proven is counted again
+  as each one becomes proven: one with `max_connections_per_peer` older
+  proven connections of its certificate before it is closed then, so the
+  newest connections past the limit go.
 
   A certificate on the deny list (`:denied`, `Healer.ProbeLink.Identity`)
   fails the handshake: it holds no connection at all. One that expires or is
@@ -66,8 +70,35 @@ defmodule Healer.ProbeLink.Connections do
       false
     else
       {:ok, _} = Registry.register(Healer.ConnectionRegistry, key, {now(), hash(der)})
+      recount_when_proven(key, self())
       true
     end
+  end
+
+  # A burst of handshakes all see no proven connection, so the limit is
+  # checked again once this one is proven: if older connections of `key`
+  # already take the whole share, it is closed (the newest go first).
+  defp recount_when_proven(key, conn) do
+    ms = proof_ms()
+
+    spawn(fn ->
+      Process.sleep(ms)
+      recount(key, conn)
+    end)
+  end
+
+  defp recount(key, conn) do
+    before = now() - proof_ms()
+
+    older =
+      Healer.ConnectionRegistry
+      |> Registry.lookup(key)
+      |> Enum.filter(fn {_pid, {at, _hash}} -> at <= before end)
+      |> Enum.sort_by(fn {pid, {at, _hash}} -> {at, pid} end)
+      |> Enum.find_index(fn {pid, _} -> pid == conn end)
+
+    if older != nil and older >= max(), do: Process.exit(conn, :kill)
+    :ok
   end
 
   @doc """

@@ -494,6 +494,31 @@ defmodule Healer.MTLSTest do
       eventually(fn -> match?({:open, _}, open.(client)) end)
     end
 
+    test "a burst of handshakes is counted again once proven: the newest past the limit close",
+         %{pki: pki, patient: p} do
+      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 1_500)
+      start_tls_healer(pki)
+      client = TestPKI.client(pki, "burst", "spiffe://heals.dev/patient/#{p}")
+
+      # All within the proof time: none of them is proven yet, so all are let in.
+      socks =
+        for _ <- 1..4 do
+          {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
+          sock
+        end
+
+      # (TLS 1.3: the client is done before the server has checked its certificate.)
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 4 end, 1_000)
+
+      # Once proven, the two newest are past the share and are closed.
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) == 2 end, 4_000)
+      [a, b, c, d] = socks
+      assert {:error, :timeout} = :ssl.recv(a, 0, 200)
+      assert {:error, :timeout} = :ssl.recv(b, 0, 200)
+      assert {:error, :closed} = :ssl.recv(c, 0, 200)
+      assert {:error, :closed} = :ssl.recv(d, 0, 200)
+    end
+
     test "a multi-patient probe's session is closed when its patient is taken away", %{
       pki: pki,
       patient: p
