@@ -16,6 +16,7 @@ import (
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -33,10 +34,30 @@ type Remedy interface {
 	Rollback(ctx context.Context, u Undo) error
 }
 
-// Target is a validated deployment plus the remedy's own params.
+// Target is a validated object plus the remedy's own params. UID and
+// Patient pin the object Validate checked: Apply and Rollback read it again
+// by name and refuse it unless it is still that object (same UID) and still
+// labelled for that patient.
 type Target struct {
 	Namespace, Name string
+	UID             types.UID
+	Patient         string
 	Params          map[string]any
+}
+
+// targetOf is the Target for obj, which Validate found labelled for patient.
+func targetOf(obj metav1.Object, patient string, params map[string]any) Target {
+	return Target{Namespace: obj.GetNamespace(), Name: obj.GetName(), UID: obj.GetUID(), Patient: patient, Params: params}
+}
+
+// same refuses obj, read again by t's name, unless it is the object t was
+// validated on: the same UID (not one deleted and made again under that
+// name) and still labelled for t's patient.
+func same(kind string, obj metav1.Object, t Target) error {
+	if obj.GetUID() != t.UID || obj.GetLabels()[PatientLabel] != t.Patient || t.Patient == "" {
+		return fmt.Errorf("%s %s/%s is not the one validated: replaced, or no longer labelled %s=%s", kind, t.Namespace, t.Name, PatientLabel, t.Patient)
+	}
+	return nil
 }
 
 // Undo is opaque to everything but the remedy that made it.
@@ -83,16 +104,12 @@ func deployment(ctx context.Context, cs kubernetes.Interface, ps patients.Set, p
 	if err != nil {
 		return nil, err
 	}
-	list, err := cs.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{LabelSelector: PatientLabel + "=" + patient})
-	if err != nil {
-		return nil, err
+	// One Get by name, never a list of everything labelled for the patient.
+	d, err := cs.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil || d.Labels[PatientLabel] != patient || d.Namespace != ns {
+		return nil, fmt.Errorf("no deployment %s/%s labelled %s=%s", ns, name, PatientLabel, patient)
 	}
-	for _, d := range list.Items {
-		if d.Name == name && d.Namespace == ns {
-			return &d, nil
-		}
-	}
-	return nil, fmt.Errorf("no deployment %s/%s labelled %s=%s", ns, name, PatientLabel, patient)
+	return d, nil
 }
 
 // namespace is the one namespace a remedy may act in for patient: never an

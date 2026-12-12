@@ -26,8 +26,18 @@ defmodule HealProbe.ExecutorTest do
       do: {:ok, %{by: round(by)}}
 
     def validate(%{"boom" => true}), do: {:ok, :boom}
+    def validate(%{"leak" => true}), do: {:ok, :leak}
+    def validate(%{"link_crash" => true}), do: {:ok, :link_crash}
     def validate(_), do: {:error, :need_positive_by}
     def apply(:boom), do: raise("remedy blew up")
+    def apply(:leak), do: {:error, {:db_down, "postgres://app:hunter2@db/prod"}}
+
+    # A helper the remedy links crashes: only the remedy's own process goes.
+    def apply(:link_crash) do
+      spawn_link(fn -> exit({:helper_died, "hunter2"}) end)
+      Process.sleep(:infinity)
+    end
+
     def apply(%{by: by}), do: {:ok, Agent.get_and_update(__MODULE__, &{by, &1 + by})}
     def rollback(by), do: Agent.update(__MODULE__, &(&1 - by))
   end
@@ -298,6 +308,26 @@ defmodule HealProbe.ExecutorTest do
     assert tally() == 0
   end
 
+  test "after 10 bad signatures in a minute, steps are refused unverified until it passes",
+       %{pair: pair} do
+    other = Envelope.generate_keypair(:ml_dsa_87)
+
+    for _ <- 1..10 do
+      assert %{reject_reason: :REJECT_REASON_BAD_SIGNATURE} =
+               Executor.handle(Envelope.sign(step([]), "healer-1", other), "sess")
+    end
+
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
+    assert tally() == 0
+
+    # A minute later they count no more.
+    :sys.replace_state(Executor, fn st ->
+      %{st | bad_signatures: Enum.map(st.bad_signatures, &DateTime.add(&1, -61))}
+    end)
+
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
   test "each admission check refuses, in order, and nothing runs", %{pair: pair} do
     other = Envelope.generate_keypair(:ml_dsa_87)
     past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))
@@ -350,8 +380,29 @@ defmodule HealProbe.ExecutorTest do
     assert %{outcome: :OUTCOME_FAILED, detail: detail} =
              send_step(pair, params: JSON.to_struct(%{"boom" => true}))
 
-    assert detail =~ "remedy blew up"
+    # Only the exception's type leaves the probe, never its message.
+    assert detail == "RuntimeError"
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "an error term's data never reaches the healer, only its type", %{pair: pair} do
+    assert %{outcome: :OUTCOME_FAILED, detail: "db_down"} =
+             send_step(pair, params: JSON.to_struct(%{"leak" => true}))
+  end
+
+  test "a remedy whose linked helper crashes fails its step; the executor and its state stay",
+       %{pair: pair} do
+    executor = Process.whereis(Executor)
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+
+    assert %{outcome: :OUTCOME_FAILED, detail: "down"} =
+             send_step(pair, params: JSON.to_struct(%{"link_crash" => true}))
+
+    assert Process.whereis(Executor) == executor
+
+    # The rate limit still counts both steps: two more, then refused.
+    for _ <- 1..2, do: assert(%{outcome: :OUTCOME_APPLIED} = send_step(pair))
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
   end
 
   test "a forward-only remedy applies but can't be rolled back", %{pair: pair} do
@@ -367,7 +418,7 @@ defmodule HealProbe.ExecutorTest do
     assert %{outcome: :OUTCOME_APPLIED, undo_ref: ref} =
              send_step(pair, remedy: "restart_child", params: params)
 
-    assert %{outcome: :OUTCOME_FAILED, detail: ":forward_only"} =
+    assert %{outcome: :OUTCOME_FAILED, detail: "forward_only"} =
              send_step(pair,
                remedy: "restart_child",
                action: :ACTION_ROLLBACK,
@@ -427,7 +478,7 @@ defmodule HealProbe.ExecutorTest do
     %{undo_ref: ref} = send_step(pair, remedy: "stuck", params: nil)
     undo = [remedy: "stuck", action: :ACTION_ROLLBACK, undo_ref: ref, params: nil]
 
-    assert %{outcome: :OUTCOME_FAILED, detail: ":stuck"} = send_step(pair, undo)
+    assert %{outcome: :OUTCOME_FAILED, detail: "stuck"} = send_step(pair, undo)
 
     # A rollback that failed can't be run a second time.
     assert %{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_INVALID_PARAMS} =
@@ -524,7 +575,7 @@ defmodule HealProbe.ExecutorTest do
   end
 
   test "a remedy that hangs is stopped at the deadline and reported as failed", %{pair: pair} do
-    assert %{outcome: :OUTCOME_FAILED, detail: ":timeout"} =
+    assert %{outcome: :OUTCOME_FAILED, detail: "timeout"} =
              send_step(pair, remedy: "sleepy", params: nil)
 
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)

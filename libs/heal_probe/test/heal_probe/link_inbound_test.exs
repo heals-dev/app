@@ -98,7 +98,7 @@ defmodule HealProbe.LinkInboundTest do
                       {:shutdown, {:misbehaving_peer, :inbound_backlog}}}
     end
 
-    test "at most 8 MiB wait to be taken" do
+    test "a message over 64 KiB stops it undecoded" do
       {pid, ref} = response_process()
 
       big = fn n ->
@@ -107,11 +107,29 @@ defmodule HealProbe.LinkInboundTest do
         })
       end
 
-      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
-      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
+      assert byte_size(big.(65_000)) <= 64 * 1024
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(65_000)))
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :message_too_large}}} =
+               StreamResponseProcess.consume(pid, :data, frame(big.(64 * 1024)))
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    end
+
+    test "at most 1 MiB waits to be taken" do
+      {pid, ref} = response_process()
+
+      big = fn n ->
+        V1.HealerMessage.encode(%V1.HealerMessage{
+          body: {:refusal, %V1.Refusal{detail: String.duplicate("x", n)}}
+        })
+      end
+
+      for _ <- 1..16,
+          do: assert(:ok = StreamResponseProcess.consume(pid, :data, frame(big.(65_000))))
 
       assert {:error, {:shutdown, {:misbehaving_peer, :inbound_backlog}}} =
-               StreamResponseProcess.consume(pid, :data, frame(big.(400_000)))
+               StreamResponseProcess.consume(pid, :data, frame(big.(65_000)))
 
       assert_receive {:DOWN, ^ref, :process, ^pid, _}
     end
@@ -155,6 +173,36 @@ defmodule HealProbe.LinkInboundTest do
       # The link dials again; it never became ready on that Welcome.
       assert_receive {:hello, _healer, _hello}, 5_000
       refute Link.status().status == :ready
+    end
+
+    test "a disconnect ends the stream's response process and its buffered data", %{
+      healer: healer,
+      welcome: welcome
+    } do
+      %{stream: %{payload: %{stream_response_pid: old}}} = :sys.get_state(Link)
+      ref = Process.monitor(old)
+
+      # A Welcome for another session: the link drops the connection.
+      foreign = %{welcome | session_id: Base.encode16(<<9::128>>, case: :lower) <> ".x"}
+      send(healer, {:send, [%V1.HealerMessage{body: {:welcome, foreign}}]})
+
+      assert_receive {:DOWN, ^ref, :process, ^old, _}, 5_000
+      assert_receive {:hello, _healer, _hello}, 5_000
+    end
+
+    test "close/1 ends a channel's connection and any stream response process left over" do
+      {:ok, channel} =
+        GRPC.Stub.connect("127.0.0.1:#{@port}", adapter: GRPC.Client.Adapters.Mint)
+
+      conn = channel.adapter_payload.conn_pid
+      stream = V1.ProbeLink.Stub.connect(channel, codec: Inbound)
+      stream = GRPC.Stub.send_request(stream, %V1.ProbeMessage{body: {:hello, %V1.Hello{}}})
+      response = stream.payload.stream_response_pid
+      refs = Enum.map([conn, response], &Process.monitor/1)
+
+      assert :ok = Link.close(channel)
+      for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 5_000)
+      refute Process.info(self(), :links) |> elem(1) |> Enum.member?(response)
     end
 
     test "a healer that floods a stalled link is cut off", %{healer: healer, welcome: welcome} do

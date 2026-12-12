@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -16,6 +18,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -46,11 +49,16 @@ const (
 	MaxRulePorts   = 8   // per rule
 	MaxPeerLabels  = 8   // per pods selector
 	maxIsolations  = 100 // heal-k8s policies listed per namespace and patient
+	maxPolicies    = 500 // policies listed per namespace to find others that select the target
 	minIPv4Prefix  = 8   // a wider CIDR is not isolation
 	minIPv6Prefix  = 16
 	dnsNamespace   = "kube-system"
 	dnsPodLabelKey = "k8s-app"
 	dnsPodLabelVal = "kube-dns"
+	// cleanupTimeout bounds undoing a half-made isolation. The cleanup runs
+	// even when the step's own context has ended: that is often why the
+	// isolation failed halfway.
+	cleanupTimeout = 10 * time.Second
 )
 
 // Isolation configures isolate_workload.
@@ -125,6 +133,7 @@ func (r *IsolateWorkload) Validate(ctx context.Context, patient string, params m
 		return Target{}, err
 	}
 	var ns string
+	var pods labels.Set // the labels of the pods the policy will select
 	switch kind {
 	case "deployment":
 		d, err := deployment(ctx, r.cs, r.ps, patient, params)
@@ -134,18 +143,21 @@ func (r *IsolateWorkload) Validate(ctx context.Context, patient string, params m
 		if _, err := deploymentPods(d, patient); err != nil {
 			return Target{}, err
 		}
-		ns, plan.uid = d.Namespace, d.UID
+		ns, plan.uid, pods = d.Namespace, d.UID, labels.Set(d.Spec.Template.Labels)
 	case "pod":
 		p, err := patientPod(ctx, r.cs, r.ps, patient, params, name)
 		if err != nil {
 			return Target{}, err
 		}
-		ns, plan.uid = p.Namespace, p.UID
+		ns, plan.uid, pods = p.Namespace, p.UID, isolatedPod(p.Labels, "pending")
 	}
 	if existing, err := r.isolatedBy(ctx, ns, patient, workload); err != nil {
 		return Target{}, err
 	} else if existing != "" {
 		return Target{}, fmt.Errorf("%s is already isolated by networkpolicy %s/%s", workload, ns, existing)
+	}
+	if err := r.nothingElseOpens(ctx, ns, workload, pods); err != nil {
+		return Target{}, err
 	}
 	return Target{Namespace: ns, Name: name, Params: map[string]any{"isolation": plan}}, nil
 }
@@ -162,6 +174,7 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 	// The target is read again: it must still be the one validated.
 	var selector *metav1.LabelSelector
 	var owner metav1.OwnerReference
+	var pods labels.Set
 	switch plan.kind {
 	case "deployment":
 		d, err := r.cs.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
@@ -174,10 +187,23 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		if selector, err = deploymentPods(d, plan.patient); err != nil {
 			return nil, err
 		}
+		pods = labels.Set(d.Spec.Template.Labels)
 		owner = metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID}
 	case "pod":
+		p, err := r.cs.CoreV1().Pods(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if p.UID != plan.uid || p.Labels[PatientLabel] != plan.patient {
+			return nil, fmt.Errorf("pod %s/%s changed since validation", t.Namespace, t.Name)
+		}
+		pods = isolatedPod(p.Labels, id)
 		selector = &metav1.LabelSelector{MatchLabels: map[string]string{PatientLabel: plan.patient, IsolationLabel: id}}
 		owner = metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: t.Name, UID: plan.uid}
+	}
+	// Checked again just before the policy is made.
+	if err := r.nothingElseOpens(ctx, t.Namespace, plan.kind+"/"+t.Name, pods); err != nil {
+		return nil, err
 	}
 
 	policy := &networkingv1.NetworkPolicy{
@@ -197,6 +223,12 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 	}
 	created, err := r.cs.NetworkingV1().NetworkPolicies(t.Namespace).Create(ctx, policy, metav1.CreateOptions{})
 	if err != nil {
+		// The API server may have made it and the answer been lost (the
+		// context ended, say): delete it by its name and id, never leave a
+		// half-made isolation that blocks the next one.
+		if cerr := r.cleanup(ctx, isolationUndo{namespace: t.Namespace, policy: policy.Name, id: id}); cerr != nil {
+			return nil, fmt.Errorf("%w; and networkpolicy %s/%s may remain: %v", err, t.Namespace, policy.Name, cerr)
+		}
 		return nil, err
 	}
 	undo := isolationUndo{namespace: t.Namespace, policy: created.Name, policyUID: created.UID, id: id}
@@ -210,7 +242,9 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		})
 		if _, err := r.cs.CoreV1().Pods(t.Namespace).Patch(ctx, t.Name, types.JSONPatchType, patch, metav1.PatchOptions{}); err != nil {
 			// Nothing is left behind: the policy selects no pod yet.
-			_ = r.deletePolicy(ctx, undo)
+			if cerr := r.cleanup(ctx, undo); cerr != nil {
+				return nil, fmt.Errorf("label pod %s/%s: %w; and networkpolicy %s/%s could not be deleted: %v", t.Namespace, t.Name, err, t.Namespace, undo.policy, cerr)
+			}
 			return nil, fmt.Errorf("label pod %s/%s: %w", t.Namespace, t.Name, err)
 		}
 		undo.pod, undo.podUID = t.Name, plan.uid
@@ -263,11 +297,87 @@ func (r *IsolateWorkload) deletePolicy(ctx context.Context, undo isolationUndo) 
 	if err != nil {
 		return err
 	}
-	if p.UID != undo.policyUID || p.Annotations[IsolationIDAnnotation] != undo.id || p.Labels[ManagedByLabel] != managedBy {
+	// No UID only after a Create whose answer was lost: the random id alone
+	// then names the policy.
+	if (undo.policyUID != "" && p.UID != undo.policyUID) || undo.id == "" || p.Annotations[IsolationIDAnnotation] != undo.id || p.Labels[ManagedByLabel] != managedBy {
 		return fmt.Errorf("networkpolicy %s/%s is not the one this isolation made", undo.namespace, undo.policy)
 	}
 	uid, rv := p.UID, p.ResourceVersion
 	return api.Delete(ctx, undo.policy, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+}
+
+// cleanup deletes the policy of a half-made isolation, with a context of its
+// own: the step's may have ended, which is often why it failed. A policy
+// that is not there is no error.
+func (r *IsolateWorkload) cleanup(ctx context.Context, undo isolationUndo) error {
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if err := r.deletePolicy(ctx, undo); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// cleanupContext keeps ctx's values but not its cancellation or deadline,
+// and has a bound of its own.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
+
+// isolatedPod is a pod's labels as the isolation's policy will see them.
+func isolatedPod(podLabels map[string]string, id string) labels.Set {
+	out := labels.Set{IsolationLabel: id}
+	for k, v := range podLabels {
+		if k != IsolationLabel {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// nothingElseOpens refuses an isolation that would not cut the workload
+// off. NetworkPolicies add up: traffic that any policy selecting a pod
+// allows stays allowed, whatever another one denies. So a policy in the
+// namespace that selects pods with these labels and has
+// an allow rule (ingress or egress) is named and the isolation refused, not
+// reported as applied. At most maxPolicies are listed; more is refused.
+// Policies outside the NetworkPolicy API (a plugin's own, cluster-wide
+// ones) are not seen.
+func (r *IsolateWorkload) nothingElseOpens(ctx context.Context, ns, workload string, pods labels.Set) error {
+	list, err := r.cs.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{Limit: maxPolicies})
+	if err != nil {
+		return err
+	}
+	if list.Continue != "" || len(list.Items) > maxPolicies {
+		return fmt.Errorf("namespace %s: more than %d networkpolicies, so whether others keep %s open can't be told", ns, maxPolicies, workload)
+	}
+	var open []string
+	for _, p := range list.Items {
+		sel, err := metav1.LabelSelectorAsSelector(&p.Spec.PodSelector)
+		if (err != nil || sel.Matches(pods)) && allows(&p) {
+			open = append(open, p.Name)
+		}
+	}
+	if len(open) > 0 {
+		sort.Strings(open)
+		return fmt.Errorf("networkpolicies %s in %s also select %s and allow traffic; policies add up, so it would not be cut off: remove or narrow them first", strings.Join(open, ", "), ns, workload)
+	}
+	return nil
+}
+
+// allows says whether a policy has a rule that lets traffic in or out of
+// the pods it selects. One with only policy types and no rules only denies.
+func allows(p *networkingv1.NetworkPolicy) bool {
+	ingress, egress := len(p.Spec.PolicyTypes) == 0, len(p.Spec.PolicyTypes) == 0 && len(p.Spec.Egress) > 0
+	for _, t := range p.Spec.PolicyTypes {
+		switch t {
+		case networkingv1.PolicyTypeIngress:
+			ingress = true
+		case networkingv1.PolicyTypeEgress:
+			egress = true
+		}
+	}
+	return (ingress && len(p.Spec.Ingress) > 0) || (egress && len(p.Spec.Egress) > 0)
 }
 
 // isolatedBy names the heal-k8s policy that already isolates workload in ns
@@ -443,6 +553,12 @@ func parseRule(m map[string]any) (allowRule, error) {
 		prefix, err := netip.ParsePrefix(s)
 		if err != nil || prefix != prefix.Masked() {
 			return allowRule{}, fmt.Errorf("cidr %q is not a network in CIDR form", s)
+		}
+		// An IPv4-mapped IPv6 network (::ffff:0:0/96 and inside it) is an
+		// IPv4 network in disguise: Go's net.IPNet, which some network
+		// plugins use, reads ::ffff:0:0/96 as 0.0.0.0/0. Write it as IPv4.
+		if prefix.Addr().Is4In6() {
+			return allowRule{}, fmt.Errorf("cidr %q is IPv4-mapped; give the IPv4 network", s)
 		}
 		minBits := minIPv4Prefix
 		if prefix.Addr().Is6() {

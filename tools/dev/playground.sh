@@ -65,7 +65,23 @@ need() {
   [ ${#missing[@]} -eq 0 ] || die "missing: ${missing[*]} (install them, then run again)"
 }
 
-psql_q() { docker exec -i "$pg" psql -U heals -d "$db" -At -F '|' -c "$1" 2>/dev/null; }
+# psql_q SQL [name=value ...]: runs SQL with psql variables. A value is
+# only ever used as :'name' (a quoted literal, cast where a number is
+# needed), never pasted into the SQL text: what the database returns (a
+# probe's signal source or subject) and what the user types are data, not
+# SQL. psql interpolates variables only in what it reads, so SQL goes in on
+# stdin, not -c. Text columns are read through clean(), which turns control
+# characters and the field separator into spaces, so one row is one line.
+psql_q() {
+  local sql="$1" vars=()
+  shift
+  for v in "$@"; do vars+=(-v "$v"); done
+  docker exec -i "$pg" psql -U heals -d "$db" -X -q -At -F '|' -v ON_ERROR_STOP=1 ${vars[@]+"${vars[@]}"} 2>/dev/null <<<"$sql"
+}
+# clean(text) for psql_q's SQL.
+clean() { echo "regexp_replace($1, '[[:cntrl:]|]', ' ', 'g')"; }
+# A mark read back from the database: digits only, or 0.
+num() { case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 
 # mix and elixir from mise when they aren't on PATH (tools/dev/env.sh does
 # the same with shell functions; the healer must run as a plain process here).
@@ -332,23 +348,24 @@ last_seq=0
 marks() {
   last_inc="$(psql_q "select coalesce(max(floor(extract(epoch from inserted_at)*1000000)),0)::bigint from incidents")"
   last_seq="$(psql_q "select coalesce(max(seq),0) from intent_log")"
-  last_inc="${last_inc:-0}"
-  last_seq="${last_seq:-0}"
+  last_inc="$(num "$last_inc")"
+  last_seq="$(num "$last_seq")"
 }
 
 events() { # [patient]
-  local p="${1:-}" filter_i="" filter_t=""
-  [ -n "$p" ] && filter_i="and patient = '$p'" && filter_t="and t.patient = '$p'"
+  local p="${1:-}"
   local rows
   rows="$(psql_q "select floor(extract(epoch from inserted_at)*1000000)::bigint, to_char(first_seen_at, 'HH24:MI:SS.MS'),
-      patient, kind, source, coalesce(subject, ''), severity, substr(id::text, 1, 8)
-    from incidents where floor(extract(epoch from inserted_at)*1000000) > $last_inc $filter_i order by inserted_at")"
+      $(clean patient), $(clean kind), $(clean source), $(clean "coalesce(subject, '')"), $(clean severity), substr(id::text, 1, 8)
+    from incidents where floor(extract(epoch from inserted_at)*1000000) > :'last_inc'::bigint
+      and (:'p' = '' or patient = :'p') order by inserted_at" last_inc="$last_inc" p="$p")"
   while IFS='|' read -r mark at patient kind source subject severity id; do
     [ -n "$mark" ] || continue
     printf '%s  %-13s incident %s opened: %s %s %s (%s)\n' "$at" "$patient" "$id" "$kind" "$source" "$subject" "$severity"
-    last_inc="$mark"
+    last_inc="$(num "$mark")"
   done <<<"$rows"
-  rows="$(psql_q "select l.seq, to_char(l.at, 'HH24:MI:SS.MS'), coalesce(t.patient, '?'), coalesce(t.runbook, ''), l.event,
+  rows="$(psql_q "select l.seq, to_char(l.at, 'HH24:MI:SS.MS'), $(clean "coalesce(t.patient, '?')"), $(clean "coalesce(t.runbook, '')"), $(clean l.event),
+      regexp_replace(
       case l.event
         when 'proposed' then 'decision ' || t.decision || coalesce(' (' || (l.data->>'why') || ')', '') || ', executor ' || coalesce(t.executor, '')
         when 'apply_intent' then 'step ' || coalesce(l.data->>'step', '?') || ' ' || coalesce(l.data->>'remedy', '') || ' ' || coalesce((l.data->'params')::text, '')
@@ -356,13 +373,13 @@ events() { # [patient]
         when 'verifying' then 'grace ' || coalesce(l.data->>'grace_ms', '?') || ' ms, settle ' || coalesce(l.data->>'settle_ms', '?') || ' ms'
         when 'kept' then 'verdict ' || coalesce(l.data->>'verdict', '')
         else left(l.data::text, 120)
-      end
+      end, '[[:cntrl:]|]', ' ', 'g')
     from intent_log l left join treatments t on t.id = l.treatment_id
-    where l.seq > $last_seq $filter_t order by l.seq")"
+    where l.seq > :'last_seq'::bigint and (:'p' = '' or t.patient = :'p') order by l.seq" last_seq="$last_seq" p="$p")"
   while IFS='|' read -r seq at patient runbook event detail; do
     [ -n "$seq" ] || continue
     printf '%s  %-13s %-15s %-34s %s\n' "$at" "$patient" "$event" "$runbook" "$detail"
-    last_seq="$seq"
+    last_seq="$(num "$seq")"
     case "$event" in kept | rolled_back | interrupted | rollback_failed | undo_failed | not_healthy) last_terminal="$event" ;; esac
   done <<<"$rows"
 }
@@ -396,14 +413,14 @@ svc_call() { # method service path
 
 # The fault's incidents (opened since inc0), with their treatments.
 summary() { # inc0
-  psql_q "select substr(i.id::text, 1, 8), i.patient, i.kind || ' ' || i.source || coalesce(' ' || i.subject, ''),
+  psql_q "select substr(i.id::text, 1, 8), $(clean i.patient), $(clean "i.kind || ' ' || i.source || coalesce(' ' || i.subject, '')"),
       i.signal_count, i.status,
-      coalesce((select string_agg(t.runbook || ' ' || t.state, ', ') from treatments t where t.incident_id = i.id), 'none')
-    from incidents i where floor(extract(epoch from i.inserted_at)*1000000) > $1 order by i.inserted_at"
+      $(clean "coalesce((select string_agg(t.runbook || ' ' || t.state, ', ') from treatments t where t.incident_id = i.id), 'none')")
+    from incidents i where floor(extract(epoch from i.inserted_at)*1000000) > :'inc0'::bigint order by i.inserted_at" inc0="$(num "$1")"
 }
 
 open_since() { # inc0
-  psql_q "select count(*) from incidents where status = 'open' and floor(extract(epoch from inserted_at)*1000000) > $1"
+  psql_q "select count(*) from incidents where status = 'open' and floor(extract(epoch from inserted_at)*1000000) > :'inc0'::bigint" inc0="$(num "$1")"
 }
 
 report() { # incident-id full|short (short: the header and the treatments)
@@ -478,8 +495,8 @@ fault() {
     say "the Scribe's reports (mix healer.learning report)"
     local rows
     rows="$(psql_q "select i.id, (select count(*) from treatments t where t.incident_id = i.id) from incidents i
-      where status = 'closed' and floor(extract(epoch from i.inserted_at)*1000000) > $inc0
-      order by 2 desc, i.inserted_at")"
+      where status = 'closed' and floor(extract(epoch from i.inserted_at)*1000000) > :'inc0'::bigint
+      order by 2 desc, i.inserted_at" inc0="$(num "$inc0")")"
     while IFS='|' read -r id treated; do
       [ -n "$id" ] || continue
       echo

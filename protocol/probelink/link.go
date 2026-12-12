@@ -58,14 +58,22 @@ const ProtocolVersion = "1.3"
 // ends the session like a lost connection, and the link reconnects with
 // backoff); a signal over MaxSignalBytes once encoded is dropped and counted
 // when it is enqueued; a batch carries at most MaxBatchBytes; a message from
-// the healer may be at most MaxRecvBytes.
+// the healer may be at most MaxRecvBytes (64 KiB, as in the SDKs: nothing
+// the healer sends needs more; step params are at most 4 KiB).
 const (
 	ConnectTimeout = 10 * time.Second
 	WelcomeTimeout = 10 * time.Second
 	SendTimeout    = 10 * time.Second
 	MaxSignalBytes = 64 << 10
 	MaxBatchBytes  = 1 << 20
-	MaxRecvBytes   = 4 << 20
+	MaxRecvBytes   = 64 << 10
+	// MaxBatchAttempts bounds the sends of one pending batch (the first and
+	// the resends after reconnects or retry acks): past it the batch is given
+	// up and its signals reported as dropped, as in the SDKs.
+	MaxBatchAttempts = 5
+	// MaxDataDepth bounds the nesting of a signal's data (Structs and lists);
+	// deeper values are cut, as in the SDKs.
+	MaxDataDepth = 16
 )
 
 // Config for one patient's link.
@@ -118,6 +126,9 @@ type Link struct {
 	nextBatch uint64
 	pending   map[uint64]*healsv1.SignalBatch
 	resend    map[uint64]bool
+	attempts  map[uint64]int // sends of each pending batch
+
+	refusals uint64 // Hellos refused, for the log's rate
 
 	// slots holds one token for each treatment step running (MaxTreatments).
 	slots chan struct{}
@@ -154,13 +165,17 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, attempts: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
 // signal over MaxSignalBytes once encoded could never be sent: it is dropped
 // and counted here, so it never sits in the buffer while the healer is away.
+// A signal with a string that isn't valid UTF-8 is buffered as a copy with
+// those bytes made U+FFFD: proto3 can't encode it as it is, and the batch it
+// went into would fail on every reconnect.
 func (l *Link) Enqueue(s *healsv1.Signal) {
+	s = validUTF8(s)
 	sz := proto.Size(s)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -269,9 +284,8 @@ func (l *Link) session(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if r := first.GetRefusal(); r != nil {
-		l.cfg.Log.Warn("healer refused this probe", "patient", l.cfg.Patient, "reason", LogString(r.GetReason()), "detail", LogString(r.GetDetail()))
-		return &refusal{reason: r.GetReason(), detail: r.GetDetail()}
+	if err := l.refused(first); err != nil {
+		return err
 	}
 	w := first.GetWelcome()
 	if w == nil {
@@ -539,14 +553,32 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	b.BatchId = l.nextBatch
 	l.nextBatch++
 	l.pending[b.BatchId] = b
+	l.attempts[b.BatchId] = 1
 	if len(l.pending) > l.cfg.MaxPending {
-		oldest := l.pendingIDs()[0]
-		gone := l.pending[oldest]
-		delete(l.pending, oldest)
-		delete(l.resend, oldest)
-		l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
-		l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", oldest, "signals", len(gone.GetSignals()))
+		l.giveUp(l.pendingIDs()[0], "no ack for batch; signals dropped")
 	}
+	return true
+}
+
+// giveUp forgets a pending batch and counts its signals as dropped. Callers
+// hold mu.
+func (l *Link) giveUp(id uint64, why string) {
+	gone := l.pending[id]
+	delete(l.pending, id)
+	delete(l.resend, id)
+	delete(l.attempts, id)
+	l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
+	l.cfg.Log.Warn(why, "patient", l.cfg.Patient, "batch", id, "signals", len(gone.GetSignals()))
+}
+
+// again counts one more send of a pending batch, or gives it up once it was
+// sent MaxBatchAttempts times. Callers hold mu.
+func (l *Link) again(id uint64) bool {
+	if l.attempts[id] >= MaxBatchAttempts {
+		l.giveUp(id, "batch sent too often without an ack; signals dropped")
+		return false
+	}
+	l.attempts[id]++
 	return true
 }
 
@@ -562,6 +594,7 @@ func (l *Link) ack(a *healsv1.BatchAck) {
 	}
 	delete(l.pending, a.GetBatchId())
 	delete(l.resend, a.GetBatchId())
+	delete(l.attempts, a.GetBatchId())
 }
 
 // pendingIDs, oldest first. Callers hold mu.
@@ -580,6 +613,9 @@ func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
+		if l.acks && !l.again(id) {
+			continue
+		}
 		b := l.pending[id]
 		if !l.acks {
 			b = &healsv1.SignalBatch{Signals: b.GetSignals(), Dropped: b.GetDropped()}
@@ -588,6 +624,7 @@ func (l *Link) resendPending(stream linkStream) error {
 	}
 	if !l.acks {
 		l.pending = map[uint64]*healsv1.SignalBatch{}
+		l.attempts = map[uint64]int{}
 	}
 	l.resend = map[uint64]bool{}
 	l.mu.Unlock()
@@ -598,7 +635,7 @@ func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
-		if l.resend[id] {
+		if l.resend[id] && l.again(id) {
 			batches = append(batches, l.pending[id])
 		}
 	}
@@ -614,6 +651,24 @@ func send(stream linkStream, batches []*healsv1.SignalBatch) error {
 		}
 	}
 	return nil
+}
+
+// refused is the error for a Refusal answering Hello, nil for anything
+// else. It logs the first refusal and every 100th: the link retries for
+// good, and the healer's strings are not to fill the log.
+func (l *Link) refused(m *healsv1.HealerMessage) error {
+	r := m.GetRefusal()
+	if r == nil {
+		return nil
+	}
+	l.mu.Lock()
+	l.refusals++
+	n := l.refusals
+	l.mu.Unlock()
+	if n == 1 || n%100 == 0 {
+		l.cfg.Log.Warn("healer refused this probe", "patient", l.cfg.Patient, "reason", LogString(r.GetReason()), "detail", LogString(r.GetDetail()), "refusals", n)
+	}
+	return &refusal{reason: r.GetReason(), detail: r.GetDetail()}
 }
 
 func (l *Link) setStatus(status, session string) {

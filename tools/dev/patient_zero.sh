@@ -5,10 +5,12 @@
 #   PatientZero.status()
 #   HealProbe.remedies()
 #
-# DEV ONLY. This uses plain distributed Erlang with a shared cookie, which
-# gives full remote code execution to anyone who has the cookie. Production
-# uses mTLS and a narrow protocol instead (docs/09-security-model.md).
+# DEV ONLY. This is plain distributed Erlang, which gives full remote code
+# execution to anyone who has the cookie. So the node and epmd listen on
+# 127.0.0.1 only, and the cookie is random for each run unless
+# HEALS_DEV_COOKIE is set (env.sh). Production uses mTLS and a narrow
+# protocol instead (docs/09-security-model.md).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../../patients/patient_zero"
-iex --sname patient_zero --cookie "${HEALS_DEV_COOKIE:-heals-dev-only}" -S mix
+ERL_AFLAGS="$HEALS_DEV_DIST" iex --name patient_zero@127.0.0.1 -S mix

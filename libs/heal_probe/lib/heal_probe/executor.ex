@@ -39,6 +39,10 @@ defmodule HealProbe.Executor do
 
   @default_rate 6
   @window_ms 60_000
+  # Bad signatures a minute: past it, steps are refused (rate_limited)
+  # without a signature check until the minute has passed, so a flood of
+  # forged envelopes costs no verifying. The same bound as the SDKs.
+  @max_bad_signatures 10
   @run_timeout 10_000
   @skew_seconds 30
   @max_undo 1_000
@@ -124,6 +128,7 @@ defmodule HealProbe.Executor do
            max_undo: Keyword.get(opts, :max_undo, @max_undo),
            undo_ttl_ms: Keyword.get(opts, :undo_ttl_ms, @undo_ttl_ms),
            recent: [],
+           bad_signatures: [],
            refusal_logs: [],
            refusals_unlogged: 0
          }}
@@ -148,6 +153,12 @@ defmodule HealProbe.Executor do
     now = DateTime.utc_now()
     s = prune(s, now)
 
+    if length(s.bad_signatures) >= @max_bad_signatures,
+      do: {:reply, rejected(envelope, :rate_limited), log_refusal(s, :rate_limited)},
+      else: admit_and_run(envelope, session_id, live?, s, now)
+  end
+
+  defp admit_and_run(envelope, session_id, live?, s, now) do
     case Admission.check(envelope, Map.put(context(s, now), :session_id, session_id)) do
       {:ok, step} ->
         s = %{spend(s, step) | recent: [now | s.recent]}
@@ -172,6 +183,12 @@ defmodule HealProbe.Executor do
         # A step refused past the session check uses up its nonce too: sent
         # again later in the session, it is a replay, not a second chance.
         s = if step && Admission.spends_nonce?(reason), do: spend(s, step), else: s
+
+        s =
+          if reason == :bad_signature,
+            do: %{s | bad_signatures: [now | s.bad_signatures]},
+            else: s
+
         result = rejected(envelope, reason)
         {:reply, result, log_refusal(s, reason)}
     end
@@ -264,24 +281,50 @@ defmodule HealProbe.Executor do
   end
 
   # The remedy runs in its own process with a deadline, so a stuck remedy
-  # can't hold the executor forever.
+  # can't hold the executor forever. That process is monitored, not linked:
+  # a remedy that links a helper which crashes fails its step, and never
+  # takes the executor (with its nonces, undo tokens and rate limit) down.
   defp timed(fun, timeout) do
     started = System.monotonic_time(:millisecond)
-    task = Task.async(fn -> safe(fun) end)
+    parent = self()
+    tag = make_ref()
+    callers = [parent | Process.get(:"$callers", [])]
+
+    {pid, mon} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        send(parent, {tag, safe(fun)})
+      end)
 
     outcome =
-      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-        {:ok, value} -> value
-        nil -> {:error, :timeout}
+      receive do
+        {^tag, value} ->
+          Process.demonitor(mon, [:flush])
+          value
+
+        {:DOWN, ^mon, :process, ^pid, reason} ->
+          {:error, {:down, reason}}
+      after
+        timeout ->
+          Process.exit(pid, :kill)
+          Process.demonitor(mon, [:flush])
+
+          # It may have answered just before it was killed.
+          receive do
+            {^tag, value} -> value
+          after
+            0 -> {:error, :timeout}
+          end
       end
 
     {outcome, System.monotonic_time(:millisecond) - started}
   end
 
+  # An exception is kept whole here; only its type ever leaves (short/1).
   defp safe(fun) do
     fun.()
   rescue
-    e -> {:error, {:raised, Exception.message(e)}}
+    e -> {:error, e}
   catch
     kind, reason -> {:error, {kind, reason}}
   end
@@ -375,6 +418,7 @@ defmodule HealProbe.Executor do
       s
       | nonces: Map.reject(s.nonces, fn {_, until} -> DateTime.compare(until, now) == :lt end),
         recent: Enum.filter(s.recent, &(DateTime.compare(&1, cutoff) == :gt)),
+        bad_signatures: Enum.filter(s.bad_signatures, &(DateTime.compare(&1, cutoff) == :gt)),
         undo: Map.filter(s.undo, fn {_, {_, at, _}} -> at > kept_since end)
     }
   end
@@ -391,5 +435,7 @@ defmodule HealProbe.Executor do
   defp keys(%{} = pinned), do: {:ok, pinned}
   defp keys(paths) when is_list(paths), do: Keys.read_pinned(paths)
 
-  defp short(reason), do: reason |> inspect(limit: 5) |> HealProbe.Clean.text(200)
+  # Only the reason's type goes to the healer and the log, as for crash
+  # signals: an exception message or an error term can quote application data.
+  defp short(reason), do: HealProbe.Clean.reason_type(reason)
 end

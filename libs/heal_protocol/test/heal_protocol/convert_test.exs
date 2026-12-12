@@ -213,6 +213,23 @@ defmodule HealProtocol.ConvertTest do
     refute HealProtocol.serves?("2.0")
     refute HealProtocol.serves?("")
     refute HealProtocol.serves?("one.three")
+    refute HealProtocol.serves?("+1.3")
+  end
+
+  test "a peer's protocol version is bounded before it is split or parsed" do
+    # Megabytes of digits or dots: refused at once, never parsed as a bignum.
+    for huge <- [
+          "1." <> String.duplicate("9", 2_000_000),
+          String.duplicate("9", 2_000_000) <> ".3",
+          String.duplicate(".", 2_000_000)
+        ] do
+      {us, false} = :timer.tc(fn -> HealProtocol.serves?(huge) end)
+      assert us < 50_000
+    end
+
+    refute HealProtocol.serves?("1.1234567")
+    assert HealProtocol.serves?("1.123456")
+    refute HealProtocol.serves?("1.3." <> String.duplicate("0", 40))
   end
 
   test "rejection reasons map to wire enums" do

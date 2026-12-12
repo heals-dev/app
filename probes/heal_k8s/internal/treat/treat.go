@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/remedy"
 	"github.com/heals-dev/app/protocol/admission"
@@ -36,6 +38,11 @@ import (
 const (
 	MaxUndo = 1000
 	UndoTTL = 24 * time.Hour
+	// MaxBadSignatures a minute, per patient: past it the patient's steps
+	// are refused (rate_limited) without being verified until the minute
+	// has passed, so a flood of forged envelopes costs no signature checks.
+	// The same bound as the SDKs.
+	MaxBadSignatures = 10
 )
 
 // Config for the executor.
@@ -62,6 +69,7 @@ type Executor struct {
 	started time.Time // when nonces was created; steps issued before it are refused
 	nonces  map[string]time.Time
 	recent  map[string][]time.Time
+	badSigs map[string][]time.Time // per patient, the last minute's bad signatures
 	undo    map[string]undoEntry
 	undoSeq uint64
 	// killing is the local kill switch. It is atomic so turning it on never
@@ -104,7 +112,7 @@ func New(cfg Config) *Executor {
 	if cfg.UndoTTL <= 0 {
 		cfg.UndoTTL = UndoTTL
 	}
-	e := &Executor{cfg: cfg, started: cfg.Now(), turns: map[string]*turn{}, nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, undo: map[string]undoEntry{}}
+	e := &Executor{cfg: cfg, started: cfg.Now(), turns: map[string]*turn{}, nonces: map[string]time.Time{}, recent: map[string][]time.Time{}, badSigs: map[string][]time.Time{}, undo: map[string]undoEntry{}}
 	e.killing.Store(cfg.KillSwitch)
 	return e
 }
@@ -131,7 +139,11 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 	e.mu.Lock()
 	now := e.cfg.Now()
 	e.prune(now)
+	flooded := len(e.badSigs[patient]) >= MaxBadSignatures
 	e.mu.Unlock()
+	if flooded {
+		return rejected(env, nil, admission.RateLimited)
+	}
 
 	var target remedy.Target
 	step, reason := admission.Admit(env, admission.Context{
@@ -158,6 +170,14 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		if spent := e.record(patient, step, now, reason == ""); reason == "" {
 			reason = spent
 		}
+	}
+	if reason == admission.BadSignature {
+		e.mu.Lock()
+		e.badSigs[patient] = append(e.badSigs[patient], now)
+		if len(e.badSigs[patient]) == MaxBadSignatures {
+			e.cfg.Log.Warn("too many bad signatures; refusing this patient's steps unverified for a minute", "patient", patient)
+		}
+		e.mu.Unlock()
 	}
 	if reason != "" {
 		e.cfg.Log.Warn("treatment refused", "patient", patient, "reason", reason)
@@ -356,6 +376,19 @@ func (e *Executor) prune(now time.Time) {
 			e.recent[p] = kept
 		}
 	}
+	for p, times := range e.badSigs {
+		kept := times[:0]
+		for _, t := range times {
+			if now.Sub(t) < time.Minute {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(e.badSigs, p)
+		} else {
+			e.badSigs[p] = kept
+		}
+	}
 	for ref, u := range e.undo {
 		if now.Sub(u.at) >= e.cfg.UndoTTL {
 			delete(e.undo, ref)
@@ -369,10 +402,18 @@ func newRef() string {
 	return hex.EncodeToString(b)
 }
 
+// short is an error as a result detail: valid UTF-8 (proto3 refuses to
+// send anything else, and a result that can't be sent ends the session and
+// leaves the treatment interrupted) and at most 200 bytes, cut on a
+// character boundary.
 func short(err error) string {
-	s := fmt.Sprint(err)
+	s := strings.ToValidUTF8(fmt.Sprint(err), "\uFFFD")
 	if len(s) > 200 {
-		s = s[:200]
+		n := 200
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
 	}
 	return s
 }

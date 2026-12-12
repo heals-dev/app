@@ -310,7 +310,11 @@ func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 		}
 	}
 
-	if old != nil && pod.Status.Phase == corev1.PodRunning && ready(old) && !ready(pod) {
+	// A pod being deleted fails its readiness probe as it drains: that is
+	// the deletion, not a symptom, and must never count towards its
+	// Deployment's quorum (deleting pods would be enough to reach it).
+	terminating := pod.DeletionTimestamp != nil
+	if old != nil && !terminating && pod.Status.Phase == corev1.PodRunning && ready(old) && !ready(pod) {
 		s := base
 		s.Kind, s.Subject, s.Severity, s.Reason = "vital", "readiness", "warning", "NotReady"
 		out = append(out, s)
@@ -321,7 +325,10 @@ func PodSymptoms(old, pod *corev1.Pod, owners Owners, now time.Time) []Symptom {
 		o := workload(pod, owners)
 		for i := range out {
 			out[i].Source = o.source
-			if o.tmpl != nil && !speaksForOwner(out[i], pod, o.tmpl) {
+			if terminating {
+				// Whatever a pod being deleted reports speaks only for it.
+				out[i].Source = self
+			} else if o.tmpl != nil && !speaksForOwner(out[i], pod, o.tmpl) {
 				out[i].Source = self
 			} else if o.vote != nil {
 				v := *o.vote

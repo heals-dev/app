@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -79,13 +80,19 @@ func (s *SetFlag) Validate(ctx context.Context, patient string, params map[strin
 			return Target{}, fmt.Errorf("flag %q has no variant %q", ch.flag, ch.variant)
 		}
 	}
-	return Target{Namespace: cm.Namespace, Name: cm.Name, Params: map[string]any{"change": ch}}, nil
+	return targetOf(cm, patient, map[string]any{"change": ch}), nil
 }
 
 func (s *SetFlag) Apply(ctx context.Context, t Target) (Undo, error) {
-	ch := t.Params["change"].(flagChange)
+	ch, ok := t.Params["change"].(flagChange)
+	if !ok {
+		return nil, errors.New("not a set_flag target")
+	}
 	cm, err := s.cs.CoreV1().ConfigMaps(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 	if err != nil {
+		return nil, err
+	}
+	if err := same("configmap", cm, t); err != nil {
 		return nil, err
 	}
 	set := map[string]json.RawMessage{}
@@ -99,7 +106,7 @@ func (s *SetFlag) Apply(ctx context.Context, t Target) (Undo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return flagUndo{t: t, key: ch.key, flag: ch.flag, before: before}, nil
+	return flagUndo{t: t, key: ch.key, flag: ch.flag, before: before, set: set}, nil
 }
 
 func (s *SetFlag) Rollback(ctx context.Context, u Undo) error {
@@ -111,8 +118,30 @@ func (s *SetFlag) Rollback(ctx context.Context, u Undo) error {
 	if err != nil {
 		return err
 	}
+	if err := same("configmap", cm, undo.t); err != nil {
+		return err
+	}
+	// Only what this remedy set is put back: a field someone changed since
+	// is theirs now.
+	_, flag, err := readFlag(cm, undo.key, undo.flag)
+	if err != nil {
+		return err
+	}
+	for field, value := range undo.set {
+		if !sameJSON(flag[field], value) {
+			return fmt.Errorf("flag %q: %s changed since it was set; not undone", undo.flag, field)
+		}
+	}
 	_, err = s.write(ctx, cm, undo.key, undo.flag, undo.before)
 	return err
+}
+
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // flagUndo holds the fields as they were; a nil value means the field was
@@ -121,6 +150,7 @@ type flagUndo struct {
 	t         Target
 	key, flag string
 	before    map[string]json.RawMessage
+	set       map[string]json.RawMessage // what Apply set, checked before the undo
 }
 
 // write sets fields on one flag (nil removes the field) and returns what
@@ -182,16 +212,13 @@ func configMap(ctx context.Context, cs kubernetes.Interface, ps patients.Set, pa
 	if err != nil {
 		return nil, err
 	}
-	list, err := cs.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{LabelSelector: PatientLabel + "=" + patient})
-	if err != nil {
-		return nil, err
+	// One Get by name: a list of every ConfigMap labelled for the patient,
+	// with all their data, could be as large as whoever makes them wants.
+	c, err := cs.CoreV1().ConfigMaps(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil || c.Labels[PatientLabel] != patient || c.Namespace != ns {
+		return nil, fmt.Errorf("no configmap %s/%s labelled %s=%s", ns, name, PatientLabel, patient)
 	}
-	for _, c := range list.Items {
-		if c.Name == name && c.Namespace == ns {
-			return &c, nil
-		}
-	}
-	return nil, fmt.Errorf("no configmap %s/%s labelled %s=%s", ns, name, PatientLabel, patient)
+	return c, nil
 }
 
 func mustJSON(v any) json.RawMessage {

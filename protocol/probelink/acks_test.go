@@ -205,3 +205,38 @@ func TestOldHealerGetsNoIdsAndNothingIsKept(t *testing.T) {
 		t.Fatalf("batch id %d, pending %d; want 0 and 0", b.GetBatchId(), l.Stats().Pending)
 	}
 }
+
+// countingStream counts the batches sent on it.
+type countingStream struct {
+	linkStream
+	sent int
+}
+
+func (c *countingStream) Send(*healsv1.ProbeMessage) error { c.sent++; return nil }
+
+// A pending batch is sent at most MaxBatchAttempts times (the first send and
+// the resends after reconnects or retry acks); then it is given up and its
+// signals reported as dropped.
+func TestAPendingBatchIsSentAtMostMaxBatchAttemptsTimes(t *testing.T) {
+	l := New(testConfig("127.0.0.1:1"))
+	l.acks = true
+	b := &healsv1.SignalBatch{Signals: []*healsv1.Signal{sig("a"), sig("b")}}
+	if !l.keep(b) {
+		t.Fatal("not kept")
+	}
+	s := &countingStream{}
+	for i := 0; i < MaxBatchAttempts+2; i++ {
+		if i%2 == 0 {
+			_ = l.resendPending(s)
+		} else {
+			l.ack(&healsv1.BatchAck{BatchId: b.GetBatchId(), Retry: true})
+			_ = l.resendRetries(s)
+		}
+	}
+	if s.sent != MaxBatchAttempts-1 {
+		t.Errorf("resent %d times, want %d", s.sent, MaxBatchAttempts-1)
+	}
+	if st := l.Stats(); st.Pending != 0 || st.Dropped != 2 {
+		t.Errorf("stats: %+v", st)
+	}
+}

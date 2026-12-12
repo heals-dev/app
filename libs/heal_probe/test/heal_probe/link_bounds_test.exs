@@ -145,6 +145,24 @@ defmodule HealProbe.LinkBoundsTest do
     end
   end
 
+  describe "refused Hellos" do
+    import ExUnit.CaptureLog
+
+    test "are logged the first time and every 100th" do
+      refusal = %V1.Refusal{reason: "nope"}
+
+      log =
+        capture_log(fn ->
+          Enum.reduce(1..250, connecting(), fn _, s ->
+            {:noreply, s} = Link.handle_info({:reply, {:refusal, refusal}}, s)
+            %{s | status: :connecting}
+          end)
+        end)
+
+      assert length(String.split(log, "healer refused this probe")) - 1 == 3
+    end
+  end
+
   describe "plaintext only to loopback, after resolving" do
     test "a name is dialled at the loopback address it resolves to" do
       to = fn ips -> fn _host -> ips end end
@@ -188,7 +206,7 @@ defmodule HealProbe.LinkBoundsTest do
       assert_receive :connect, 1_000
     end
 
-    test "the largest message the healer may send is 4 MiB unless the app set its own" do
+    test "grpc's message limit is 2 MiB unless the app set its own" do
       previous = Application.get_env(:grpc, :max_message_length)
       Application.delete_env(:grpc, :max_message_length)
 
@@ -200,7 +218,7 @@ defmodule HealProbe.LinkBoundsTest do
 
       Process.flag(:trap_exit, true)
       {:ok, _} = Link.init(patient: "p", healer: "127.0.0.1:1", insecure_loopback: true)
-      assert Application.get_env(:grpc, :max_message_length) == 4 * 1024 * 1024
+      assert Application.get_env(:grpc, :max_message_length) == 2 * 1024 * 1024
 
       Application.put_env(:grpc, :max_message_length, 1234)
       {:ok, _} = Link.init(patient: "p", healer: "127.0.0.1:1", insecure_loopback: true)
@@ -288,6 +306,44 @@ defmodule HealProbe.LinkBoundsTest do
                )
     end
 
+    test "a batch is sent at most 5 times, then given up and counted lost" do
+      test = self()
+
+      counting = %{
+        __interface__: %{
+          send_request: fn stream, %V1.ProbeMessage{body: body}, _opts ->
+            with {:signals, b} <- body, do: send(test, {:sent, b.batch_id})
+            stream
+          end
+        }
+      }
+
+      ok = raw("ok", %{"n" => 1})
+
+      {:reply, :ok, s} =
+        Link.handle_call(
+          {:send, [ok], 0},
+          self(),
+          sendable(%{acks?: true, stream: counting, heartbeat_tag: :hb})
+        )
+
+      assert_receive {:sent, 1}
+
+      s =
+        Enum.reduce(1..6, s, fn _, s ->
+          {:noreply, s} =
+            Link.handle_info({:reply, {:batch_ack, %V1.BatchAck{batch_id: 1, retry: true}}}, s)
+
+          {:noreply, s} = Link.handle_info({:heartbeat, :hb}, s)
+          s
+        end)
+
+      for _ <- 1..4, do: assert_receive({:sent, 1})
+      refute_receive {:sent, 1}, 50
+      assert s.pending == %{}
+      assert s.lost == 1
+    end
+
     test "a link that doesn't answer send_batch in time is an error, not an exit" do
       {:ok, stuck} = Agent.start_link(fn -> :ok end)
       Process.register(stuck, Link)
@@ -323,6 +379,12 @@ defmodule HealProbe.LinkBoundsTest do
         )
 
       s
+    end
+
+    test "NUL becomes U+FFFD, as in the SDKs" do
+      clean = Clean.signal(signal(%{source: "a\0b", data: %{"k\0" => "v\0"}}))
+      assert clean.source == "a�b"
+      assert clean.data == %{"k�" => "v�"}
     end
 
     test "invalid UTF-8 becomes U+FFFD, and the signal encodes" do

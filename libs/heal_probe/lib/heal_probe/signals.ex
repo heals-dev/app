@@ -19,8 +19,6 @@ defmodule HealProbe.Signals do
   alias HealCore.Signal
   alias HealProbe.Clean
 
-  @reason_limit 200
-
   @doc "A signal for `event`, or `:ignore`."
   @spec from_log_event(:logger.log_event(), String.t()) :: {:ok, Signal.t()} | :ignore
   def from_log_event(%{msg: {:report, report}} = event, patient) do
@@ -115,20 +113,8 @@ defmodule HealProbe.Signals do
   defp name(other) when is_pid(other) or is_reference(other) or is_nil(other), do: "unnamed"
   defp name(other), do: other |> inspect(limit: 5) |> Clean.text(100)
 
-  # Only the type of a reason: data terms and exception messages can quote
-  # process state or secrets, so they never leave the app. Nested reasons such
-  # as {{:badmatch, value}, stacktrace} are unwrapped to their leading tag.
-  defp short(reason), do: reason |> tag(3) |> limit()
-
-  defp tag(%{__exception__: true, __struct__: module}, _depth), do: inspect(module)
-  defp tag(reason, _depth) when is_atom(reason) and not is_nil(reason), do: Atom.to_string(reason)
-
-  defp tag(reason, depth) when is_tuple(reason) and tuple_size(reason) > 0 and depth > 0,
-    do: tag(elem(reason, 0), depth - 1)
-
-  defp tag(_reason, _depth), do: "other"
-
-  defp limit(s), do: Clean.text(s, @reason_limit)
+  # Only the type of a reason (`HealProbe.Clean.reason_type/1`).
+  defp short(reason), do: Clean.reason_type(reason)
 
   defp event_time(%{meta: %{time: us}}) when is_integer(us),
     do: DateTime.from_unix!(us, :microsecond)

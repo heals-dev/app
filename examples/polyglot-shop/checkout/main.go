@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -151,8 +152,30 @@ func main() {
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, status()) })
 
-	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	addr, err := listenAddr(os.Getenv("LISTEN_ADDR"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("listening on %s", addr)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(srv.ListenAndServe())
+}
+
+// defaultListenAddr is loopback: run outside a cluster, checkout's fault
+// switches (POST /fault/...) are for this machine only. The cluster's
+// manifests set LISTEN_ADDR=:8080, where the Service and the kubelet's
+// probes reach the pod.
+const defaultListenAddr = "127.0.0.1:8080"
+
+// listenAddr is LISTEN_ADDR as host:port, or the default when it is empty.
+func listenAddr(v string) (string, error) {
+	if v == "" {
+		return defaultListenAddr, nil
+	}
+	if _, port, err := net.SplitHostPort(v); err != nil || port == "" {
+		return "", fmt.Errorf("LISTEN_ADDR %q is not host:port (\":8080\" for every interface)", v)
+	}
+	return v, nil
 }
 
 type order struct {

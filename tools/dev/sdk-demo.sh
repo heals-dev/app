@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The Go SDK, end to end. Start the healer first (tools/dev/healer.sh); it
+# The Go SDK, end to end. Start the healer first, allowed to act on a
+# plaintext loopback link (tools/dev/healer.sh --plaintext-act); it
 # writes its signing key to tools/dev/keys/, which checkout pins.
 #
 # checkout runs with its payment gateway down: every order fails and the SDK

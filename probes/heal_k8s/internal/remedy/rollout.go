@@ -11,6 +11,7 @@ import (
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -25,44 +26,72 @@ const revisionAnnotation = "deployment.kubernetes.io/revision"
 const maxReplicaSets = 100
 
 // RollbackRollout returns a deployment to its previous revision, like
-// `kubectl rollout undo`. The usual fix for a crash loop after a bad deploy.
-// Reversible: the undo puts the template it replaced back.
+// `kubectl rollout undo`. The usual fix for a crash loop after a bad deploy,
+// so only after one: the revision it runs must have been rolled out within
+// params.rollout_within_minutes (default 60, at most 1440). A crash loop in
+// a deployment that has run its revision for longer is not the deploy's
+// fault, and rolling it back would downgrade it for whoever can crash it.
+// Reversible: the undo puts the template it replaced back, unless the
+// template changed again since.
 type RollbackRollout struct {
 	cs kubernetes.Interface
 	ps patients.Set
 }
 
+// DefaultRolloutWindow is how recent a rollout must be for rollback_rollout
+// when params don't say; MaxRolloutWindow bounds what params may say.
+const (
+	DefaultRolloutWindow = time.Hour
+	MaxRolloutWindow     = 24 * time.Hour
+)
+
 func (r *RollbackRollout) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("rollback_rollout", 2, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
-		"Return a deployment to its previous revision.")
+		"Return a deployment to its previous revision, after a recent rollout.")
 }
 
 func (r *RollbackRollout) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
+	window := DefaultRolloutWindow
+	if v, ok := params["rollout_within_minutes"]; ok && v != nil {
+		m, isNum := v.(float64)
+		if !isNum || m != float64(int(m)) || m < 1 || time.Duration(m)*time.Minute > MaxRolloutWindow {
+			return Target{}, fmt.Errorf("rollout_within_minutes must be a whole number from 1 to %d", int(MaxRolloutWindow/time.Minute))
+		}
+		window = time.Duration(m) * time.Minute
+	}
 	d, err := deployment(ctx, r.cs, r.ps, patient, params)
 	if err != nil {
 		return Target{}, err
 	}
-	if _, err := previous(ctx, r.cs, d); err != nil {
+	if _, err := previous(ctx, r.cs, d, window); err != nil {
 		return Target{}, err
 	}
-	return Target{Namespace: d.Namespace, Name: d.Name}, nil
+	return targetOf(d, patient, map[string]any{"window": window}), nil
 }
 
 func (r *RollbackRollout) Apply(ctx context.Context, t Target) (Undo, error) {
+	window, ok := t.Params["window"].(time.Duration)
+	if !ok {
+		return nil, errors.New("not a rollback_rollout target")
+	}
 	d, err := r.cs.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
-	prev, err := previous(ctx, r.cs, d)
+	if err := same("deployment", d, t); err != nil {
+		return nil, err
+	}
+	prev, err := previous(ctx, r.cs, d, window)
 	if err != nil {
 		return nil, err
 	}
 	replaced := *d.Spec.Template.DeepCopy()
 	d.Spec.Template = prev
-	if _, err := r.cs.AppsV1().Deployments(t.Namespace).Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+	updated, err := r.cs.AppsV1().Deployments(t.Namespace).Update(ctx, d, metav1.UpdateOptions{})
+	if err != nil {
 		return nil, err
 	}
-	return templateUndo{t, replaced}, nil
+	return templateUndo{t, replaced, *updated.Spec.Template.DeepCopy()}, nil
 }
 
 func (r *RollbackRollout) Rollback(ctx context.Context, u Undo) error {
@@ -74,6 +103,13 @@ func (r *RollbackRollout) Rollback(ctx context.Context, u Undo) error {
 	if err != nil {
 		return err
 	}
+	if err := same("deployment", d, undo.t); err != nil {
+		return err
+	}
+	// A deploy since then is someone's newer intent: it stays.
+	if !equality.Semantic.DeepEqual(d.Spec.Template, undo.set) {
+		return fmt.Errorf("deployment %s/%s was changed since the rollback; not undone", undo.t.Namespace, undo.t.Name)
+	}
 	d.Spec.Template = undo.template
 	_, err = r.cs.AppsV1().Deployments(undo.t.Namespace).Update(ctx, d, metav1.UpdateOptions{})
 	return err
@@ -81,13 +117,15 @@ func (r *RollbackRollout) Rollback(ctx context.Context, u Undo) error {
 
 type templateUndo struct {
 	t        Target
-	template corev1.PodTemplateSpec
+	template corev1.PodTemplateSpec // replaced, put back by the undo
+	set      corev1.PodTemplateSpec // as Apply left it
 }
 
 // previous is the pod template of the newest revision older than the one the
-// deployment runs now. Only the ReplicaSets the deployment's selector matches
-// are listed, at most maxReplicaSets of them.
-func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment) (corev1.PodTemplateSpec, error) {
+// deployment runs now, which must have been rolled out within window (its
+// ReplicaSet made since then). Only the ReplicaSets the deployment's
+// selector matches are listed, at most maxReplicaSets of them.
+func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment, window time.Duration) (corev1.PodTemplateSpec, error) {
 	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
 	if err != nil || d.Spec.Selector == nil || selector.Empty() {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no usable selector", d.Namespace, d.Name)
@@ -107,13 +145,21 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 		set appsv1.ReplicaSet
 	}
 	var older []rev
+	var rolledOut time.Time
 	for _, rs := range sets.Items {
 		if !metav1.IsControlledBy(&rs, d) {
 			continue
 		}
-		if n := revision(rs.Annotations); n > 0 && n < current {
+		n := revision(rs.Annotations)
+		if n > 0 && n < current {
 			older = append(older, rev{n, rs})
 		}
+		if n > 0 && n == current {
+			rolledOut = rs.CreationTimestamp.Time
+		}
+	}
+	if rolledOut.IsZero() || time.Since(rolledOut) > window {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: no rollout within the last %s, so a crash loop isn't the deploy's; not rolled back", d.Namespace, d.Name, window)
 	}
 	if len(older) == 0 {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no previous revision", d.Namespace, d.Name)
@@ -146,12 +192,15 @@ func (r *RestartRollout) Validate(ctx context.Context, patient string, params ma
 	if err != nil {
 		return Target{}, err
 	}
-	return Target{Namespace: d.Namespace, Name: d.Name}, nil
+	return targetOf(d, patient, nil), nil
 }
 
 func (r *RestartRollout) Apply(ctx context.Context, t Target) (Undo, error) {
 	d, err := r.cs.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 	if err != nil {
+		return nil, err
+	}
+	if err := same("deployment", d, t); err != nil {
 		return nil, err
 	}
 	if d.Spec.Template.Annotations == nil {

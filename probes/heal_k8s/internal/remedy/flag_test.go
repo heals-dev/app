@@ -3,12 +3,16 @@ package remedy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const flagsJSON = `{
@@ -126,5 +130,72 @@ func TestSetFlagRefusals(t *testing.T) {
 	c, _ := cs.CoreV1().ConfigMaps("shop").Get(ctx, "broken", metav1.GetOptions{})
 	if c.Data[DefaultFlagKey] != "{not json" {
 		t.Fatal("a refused change must leave the ConfigMap untouched")
+	}
+}
+
+// The ConfigMap is found with one Get by name: never a list of every
+// ConfigMap labelled for the patient, with all their data.
+func TestSetFlagReadsTheConfigMapByName(t *testing.T) {
+	ctx, cs := context.Background(), flagCluster()
+	cs.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("listed")
+	})
+	if _, err := Catalogue(cs, testPatients)["set_flag"].Validate(ctx, "checkout", map[string]any{"configmap": "flags", "flag": "banner", "variant": "b"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Apply and Rollback refuse a ConfigMap replaced or relabelled since, and the
+// undo leaves a flag field that someone changed again.
+func TestSetFlagRechecksTheConfigMap(t *testing.T) {
+	ctx := context.Background()
+	params := map[string]any{"configmap": "flags", "flag": "banner", "variant": "b"}
+	recreate := func(cs *fake.Clientset, labels map[string]string) {
+		c, _ := cs.CoreV1().ConfigMaps("shop").Get(ctx, "flags", metav1.GetOptions{})
+		_ = cs.CoreV1().ConfigMaps("shop").Delete(ctx, "flags", metav1.DeleteOptions{})
+		c.UID, c.ResourceVersion, c.Labels = "cm-2", "", labels
+		if _, err := cs.CoreV1().ConfigMaps("shop").Create(ctx, c, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, labels := range []map[string]string{{PatientLabel: "checkout"}, {}} {
+		cs := flagCluster()
+		r := Catalogue(cs, testPatients)["set_flag"]
+		target, err := r.Validate(ctx, "checkout", params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recreate(cs, labels)
+		if _, err := r.Apply(ctx, target); err == nil {
+			t.Errorf("apply reached a ConfigMap replaced since validation (labels %v)", labels)
+		}
+
+		cs = flagCluster()
+		r = Catalogue(cs, testPatients)["set_flag"]
+		target, _ = r.Validate(ctx, "checkout", params)
+		undo, err := r.Apply(ctx, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recreate(cs, labels)
+		if err := r.Rollback(ctx, undo); err == nil {
+			t.Errorf("the undo reached a ConfigMap replaced since (labels %v)", labels)
+		}
+	}
+
+	// Someone set the variant again: the undo leaves it.
+	cs := flagCluster()
+	r := Catalogue(cs, testPatients)["set_flag"]
+	target, _ := r.Validate(ctx, "checkout", params)
+	undo, _ := r.Apply(ctx, target)
+	again, _ := r.Validate(ctx, "checkout", map[string]any{"configmap": "flags", "flag": "banner", "variant": "a"})
+	if _, err := r.Apply(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rollback(ctx, undo); err == nil || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("want a refusal, got %v", err)
+	}
+	if f := flagOf(flagDoc(t, cs, "flags"), "banner"); f["defaultVariant"] != "a" {
+		t.Fatalf("the later change was undone: %v", f)
 	}
 }

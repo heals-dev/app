@@ -14,7 +14,8 @@ defmodule HealProbe.Link do
   an ack with `retry` sends the batch again at the next heartbeat. The healer
   ignores signals it already has, so a resend never counts twice. Pending
   batches are bounded (`:max_pending`, default #{64}): past it the oldest is
-  dropped and reported in the next batch's `dropped`. They live in memory, so
+  dropped and reported in the next batch's `dropped`. A batch is sent at most
+  #{5} times (the first send and the resends), then given up the same way. They live in memory, so
   a restart of the patient loses them.
 
   With `tls: [certfile:, keyfile:, cacertfile:]` the link uses mutual TLS: the
@@ -49,8 +50,8 @@ defmodule HealProbe.Link do
   Below the reader, grpc decodes and queues the healer's messages as they
   arrive. `HealProbe.Link.Inbound`, the stream's codec, checks each one on the
   wire before it is decoded (a repeated singular message field, which the
-  decoder would merge in quadratic time, is refused) and bounds that queue
-  (#{64} messages, #{8} MiB): past either, the stream is reset and the link
+  decoder would merge in quadratic time, is refused, and so is one over
+  #{64} KiB) and bounds that queue (#{64} messages, #{1} MiB): past either, the stream is reset and the link
   reconnects.
   """
   use GenServer
@@ -70,11 +71,14 @@ defmodule HealProbe.Link do
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
+  @max_batch_attempts 5
   @max_queries_per_minute 60
   @max_refusal_logs_per_minute 10
   @minute_ms 60_000
   @connect_timeout 10_000
-  @max_receive_bytes 4 * 1024 * 1024
+  # grpc applies one limit to what is sent and received: it must fit a batch
+  # (at most 1 MiB). What the healer sends is held to 64 KiB by the codec.
+  @max_message_bytes 2 * 1024 * 1024
   @welcome_timeout 10_000
   @max_signal_bytes 64 * 1024
   @max_batch_bytes 1024 * 1024
@@ -136,10 +140,12 @@ defmodule HealProbe.Link do
   defp start(opts, addr, tls) do
     Process.flag(:trap_exit, true)
 
-    # The largest message the healer may send: grpc's own default is 2 GiB.
-    # It is an application-wide grpc setting, so an app that set its own keeps it.
+    # The largest message grpc sends or buffers: its own default is 2 GiB.
+    # It is an application-wide grpc setting, so an app that set its own keeps
+    # it. A message from the healer is refused past 64 KiB whatever this is
+    # (HealProbe.Link.Inbound).
     if Application.get_env(:grpc, :max_message_length) == nil,
-      do: Application.put_env(:grpc, :max_message_length, @max_receive_bytes)
+      do: Application.put_env(:grpc, :max_message_length, @max_message_bytes)
 
     send(self(), :connect)
 
@@ -173,6 +179,7 @@ defmodule HealProbe.Link do
        next_batch: 1,
        pending: %{},
        resend: MapSet.new(),
+       attempts: %{},
        lost: 0,
        max_pending: Keyword.get(opts, :max_pending, @max_pending)
      }}
@@ -225,7 +232,7 @@ defmodule HealProbe.Link do
     nonce = :crypto.strong_rand_bytes(16)
 
     with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
-         {:ok, stream} <- open_stream(channel, s, nonce) do
+         {:ok, stream} <- open_stream(channel, s, nonce) |> closing_on_error(channel) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
       tag = make_ref()
@@ -271,21 +278,28 @@ defmodule HealProbe.Link do
     if ack.retry and Map.has_key?(s.pending, ack.batch_id) do
       {:noreply, %{s | resend: MapSet.put(s.resend, ack.batch_id)}}
     else
-      {:noreply,
-       %{
-         s
-         | pending: Map.delete(s.pending, ack.batch_id),
-           resend: MapSet.delete(s.resend, ack.batch_id)
-       }}
+      s = %{
+        s
+        | pending: Map.delete(s.pending, ack.batch_id),
+          resend: MapSet.delete(s.resend, ack.batch_id)
+      }
+
+      {:noreply, forget_attempts(s, ack.batch_id)}
     end
   end
 
+  # Logged the first time and every 100th, as in the SDKs: the link retries
+  # for good, and the healer's strings are not to fill the log.
   def handle_info({:reply, {:refusal, r}}, s) do
-    Logger.warning(
-      "heal_probe: healer refused this probe: #{Clean.quoted(r.reason)} (#{Clean.quoted(r.detail)})"
-    )
+    n = Map.get(s, :hello_refusals, 0) + 1
 
-    {:noreply, s |> disconnect() |> retry(@max_backoff)}
+    if n == 1 or rem(n, 100) == 0 do
+      Logger.warning(
+        "heal_probe: healer refused this probe: #{Clean.quoted(r.reason)} (#{Clean.quoted(r.detail)}); refusals: #{n}"
+      )
+    end
+
+    {:noreply, s |> Map.put(:hello_refusals, n) |> disconnect() |> retry(@max_backoff)}
   end
 
   # A read-only question from the healer, answered in a separate process with
@@ -649,24 +663,46 @@ defmodule HealProbe.Link do
   # reported as dropped in the next batch.
   defp keep(s, batch) do
     s = %{s | pending: Map.put(s.pending, batch.batch_id, batch)}
+    s = Map.put(s, :attempts, Map.put(Map.get(s, :attempts, %{}), batch.batch_id, 1))
 
     if map_size(s.pending) > s.max_pending do
-      oldest = s.pending |> Map.keys() |> Enum.min()
-      {gone, pending} = Map.pop(s.pending, oldest)
-
-      Logger.warning(
-        "heal_probe: no ack for batch #{oldest}; #{length(gone.signals)} signals dropped"
-      )
-
-      %{
-        s
-        | pending: pending,
-          resend: MapSet.delete(s.resend, oldest),
-          lost: s.lost + length(gone.signals) + gone.dropped
-      }
+      give_up(s, s.pending |> Map.keys() |> Enum.min(), "no ack")
     else
       s
     end
+  end
+
+  defp give_up(s, id, why) do
+    {gone, pending} = Map.pop(s.pending, id)
+
+    Logger.warning("heal_probe: #{why} for batch #{id}; #{length(gone.signals)} signals dropped")
+
+    %{
+      s
+      | pending: pending,
+        resend: MapSet.delete(s.resend, id),
+        lost: s.lost + length(gone.signals) + gone.dropped
+    }
+    |> forget_attempts(id)
+  end
+
+  defp forget_attempts(s, id),
+    do: Map.put(s, :attempts, Map.delete(Map.get(s, :attempts, %{}), id))
+
+  # Counts one more send of each batch; one already sent @max_batch_attempts
+  # times is given up instead, as in the SDKs.
+  defp again(s, batches) do
+    {s, out} =
+      Enum.reduce(batches, {s, []}, fn b, {s, out} ->
+        attempts = Map.get(s, :attempts, %{})
+        n = Map.get(attempts, b.batch_id, 1)
+
+        if n >= @max_batch_attempts,
+          do: {give_up(s, b.batch_id, "sent #{n} times without an ack"), out},
+          else: {Map.put(s, :attempts, Map.put(attempts, b.batch_id, n + 1)), [b | out]}
+      end)
+
+    {s, Enum.reverse(out)}
   end
 
   # After Welcome: everything still pending goes again, oldest first. A healer
@@ -674,16 +710,19 @@ defmodule HealProbe.Link do
   defp resend_pending(s) do
     batches = s.pending |> Map.values() |> Enum.sort_by(& &1.batch_id)
 
-    s =
-      if s.acks?, do: %{s | resend: MapSet.new()}, else: %{s | pending: %{}, resend: MapSet.new()}
-
-    batches = if s.acks?, do: batches, else: Enum.map(batches, &%{&1 | batch_id: 0})
-    send_all(s, batches)
+    if s.acks? do
+      {s, batches} = again(%{s | resend: MapSet.new()}, batches)
+      send_all(s, batches)
+    else
+      s = Map.put(%{s | pending: %{}, resend: MapSet.new()}, :attempts, %{})
+      send_all(s, Enum.map(batches, &%{&1 | batch_id: 0}))
+    end
   end
 
   defp resend_retries(s) do
     batches = s.resend |> Enum.sort() |> Enum.flat_map(&List.wrap(s.pending[&1]))
-    send_all(%{s | resend: MapSet.new()}, batches)
+    {s, batches} = again(%{s | resend: MapSet.new()}, batches)
+    send_all(s, batches)
   end
 
   # Sends in order; stops at the first failure (the link is then reconnecting).
@@ -775,10 +814,53 @@ defmodule HealProbe.Link do
   defp disconnect(s) do
     s = s |> end_session() |> cancel_heartbeat()
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
-    if s.channel, do: GRPC.Stub.disconnect(s.channel)
+    close(s.channel)
     %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
   catch
-    _, _ -> %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+    _, _ ->
+      close(Map.get(s, :channel))
+      %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+  end
+
+  # A stream that couldn't be opened: its channel is closed before the retry,
+  # or grpc's supervisor would keep (and redial) it for good.
+  defp closing_on_error({:ok, _} = ok, _channel), do: ok
+
+  defp closing_on_error(error, channel) do
+    close(channel)
+    error
+  end
+
+  @doc false
+  # Ends everything a connection left behind: grpc's stream response
+  # processes (linked to the link, holding whatever the healer sent but
+  # nobody read; grpc stops them only when they are read to the end) and the
+  # channel's connection process. The link has one stream at a time, so on
+  # a disconnect every such process linked to it is stale.
+  @spec close(GRPC.Channel.t() | nil) :: :ok
+  def close(channel) do
+    {:links, links} = Process.info(self(), :links)
+
+    for pid <- links, is_pid(pid), stream_response?(pid) do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    if channel, do: GRPC.Stub.disconnect(channel)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp stream_response?(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} ->
+        Keyword.get(dict, :"$initial_call") ==
+          {GRPC.Client.Adapters.Mint.StreamResponseProcess, :init, 1}
+
+      nil ->
+        false
+    end
   end
 
   defp retry(s, floor \\ 0) do
