@@ -9,6 +9,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -520,5 +521,65 @@ func TestRollbackNeverLeavesAnIsolationsPods(t *testing.T) {
 	}
 	if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img != "checkout:v1" {
 		t.Errorf("after a refused undo image is %s, want checkout:v1", img)
+	}
+}
+
+// A deployment isolated now is not rolled back, nor is a rollback undone
+// while it is: the template put back may carry pod labels that another
+// policy in the namespace opens, and policies add up, so the isolation would
+// end while still recorded as in place.
+func TestRollbackRefusesAnIsolatedDeployment(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
+	params := map[string]any{"workload": "deployment/checkout"}
+	target, err := r.Validate(ctx, "checkout", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolate := func(t *testing.T) {
+		t.Helper()
+		policy := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+			Name: isolationPrefix + "x", Namespace: "shop",
+			// Of another patient's label: any isolation of the deployment counts.
+			Labels:      map[string]string{ManagedByLabel: managedBy, PatientLabel: "payments"},
+			Annotations: map[string]string{IsolatesAnnotation: "deployment/checkout"},
+		}}
+		if _, err := cs.NetworkingV1().NetworkPolicies("shop").Create(ctx, policy, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unisolate := func(t *testing.T) {
+		t.Helper()
+		if err := cs.NetworkingV1().NetworkPolicies("shop").Delete(ctx, isolationPrefix+"x", metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	isolate(t)
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "isolated") {
+		t.Errorf("validate while isolated: want a refusal, got %v", err)
+	}
+	if _, err := r.Apply(ctx, target); err == nil || !strings.Contains(err.Error(), "isolated") {
+		t.Errorf("apply while isolated: want a refusal, got %v", err)
+	}
+	if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img != "checkout:v2" {
+		t.Fatalf("an isolated deployment was rolled back to %s", img)
+	}
+
+	unisolate(t)
+	undo, err := r.Apply(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolate(t)
+	if err := r.Rollback(ctx, undo); err == nil || !strings.Contains(err.Error(), "isolated") {
+		t.Errorf("undo while isolated: want a refusal, got %v", err)
+	}
+	if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img != "checkout:v1" {
+		t.Errorf("an isolated deployment's rollback was undone to %s", img)
+	}
+	unisolate(t)
+	if err := r.Rollback(ctx, undo); err != nil {
+		t.Errorf("undo once the isolation is gone: %v", err)
 	}
 }
