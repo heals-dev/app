@@ -8,16 +8,22 @@ defmodule Healer.ProbeLink.Transport do
   and send nothing. Ranch ends a handshake not done within
   `handshake_timeout_ms` (config `:probe_link`, default #{3_000}), and one
   address may have at most `max_handshakes_per_address` (default #{128})
-  unfinished at once; a connection past it is closed before its handshake
-  starts. An IPv6 address counts by its /64, which one host usually holds
-  whole. Finished connections don't count: probes behind one NAT address
-  share it (their certificates have limits of their own,
-  `Healer.ProbeLink.Connections`).
+  unfinished at once. A connection past it closes that address's oldest
+  unfinished handshake, not itself: a probe's handshake takes a few round
+  trips, so stalled connections sharing its address (pods behind one SNAT
+  address or one node prefix) can't keep it out. An IPv6 address counts by
+  its first `handshake_ipv6_prefix` bits (default #{64}; 128 counts each
+  address alone, for nodes whose pods share a /64). Finished connections
+  don't count: probes behind one NAT address share it (their certificates
+  have limits of their own, `Healer.ProbeLink.Connections`, checked here
+  once the handshake is done).
 
   Every other function is `:ranch_ssl`'s.
   """
 
-  import Bitwise, only: [>>>: 2, &&&: 2]
+  import Bitwise, only: [>>>: 2, <<<: 2, &&&: 2, |||: 2]
+
+  alias Healer.ProbeLink.Connections
 
   @registry Healer.HandshakeRegistry
 
@@ -34,19 +40,25 @@ defmodule Healer.ProbeLink.Transport do
 
   @doc false
   def handshake(socket, opts, timeout) do
-    case admit(socket) do
-      {:ok, key} ->
-        result = :ranch_ssl.handshake(socket, opts, timeout)
-        if key, do: Registry.unregister(@registry, key)
-        result
+    key = admit(socket)
+    result = :ranch_ssl.handshake(socket, opts, timeout)
+    if key, do: Registry.unregister(@registry, key)
+    finished(result)
+  end
 
-      :refused ->
-        {:error, :too_many_handshakes}
+  # The client has proved its key: its certificate's share is checked now.
+  # Past it, Ranch closes the connection.
+  defp finished({:ok, ssl} = result) do
+    case Connections.finished(ssl) do
+      :ok -> result
+      error -> error
     end
   end
 
+  defp finished(other), do: other
+
   @doc false
-  # A refused connection's handshake never started, and ssl can't close a
+  # A connection whose handshake never started, and ssl can't close a
   # socket in that state ({:error, :notsup_on_transport_accept_socket}):
   # Ranch would crash on it, and log every refusal.
   def close(socket) do
@@ -62,37 +74,51 @@ defmodule Healer.ProbeLink.Transport do
     :ok
   end
 
-  # Register first, then count, and take it back if over: concurrent
-  # handshakes can't all see room. The entry goes with the process.
+  # Register first, then count: past the share, the oldest of the others
+  # are ended (`{:shutdown, _}`: Ranch doesn't log it). Concurrent ones
+  # pick the same oldest, so the count comes back to the share. The entry
+  # goes with the process.
   defp admit(socket) do
     case :ranch_ssl.peername(socket) do
       {:ok, {ip, _port}} ->
-        key = address(ip)
-        {:ok, _} = Registry.register(@registry, key, nil)
-
-        if length(Registry.lookup(@registry, key)) > max() do
-          Registry.unregister(@registry, key)
-          :refused
-        else
-          {:ok, key}
-        end
+        cfg = Application.fetch_env!(:healer, :probe_link)
+        key = address(ip, Keyword.get(cfg, :handshake_ipv6_prefix, 64))
+        {:ok, _} = Registry.register(@registry, key, :erlang.unique_integer([:monotonic]))
+        evict(key, Keyword.get(cfg, :max_handshakes_per_address, 128))
+        key
 
       _ ->
-        {:ok, nil}
+        nil
+    end
+  end
+
+  defp evict(key, max) do
+    entries = Registry.lookup(@registry, key)
+    over = length(entries) - max
+
+    if over > 0 do
+      me = self()
+
+      entries
+      |> Enum.reject(fn {pid, _} -> pid == me end)
+      |> Enum.sort_by(fn {_pid, at} -> at end)
+      |> Enum.take(over)
+      |> Enum.each(fn {pid, _} -> Process.exit(pid, {:shutdown, :handshake_evicted}) end)
     end
   end
 
   @doc false
-  # The key an address counts under: an IPv4 address, or an IPv6 /64.
-  def address({0, 0, 0, 0, 0, 0xFFFF, hi, lo}),
-    do: address({hi >>> 8, hi &&& 255, lo >>> 8, lo &&& 255})
+  # The key an address counts under: an IPv4 address, or the first
+  # `prefix` bits of an IPv6 one.
+  def address(ip, prefix \\ 64)
 
-  def address({_, _, _, _} = ip), do: ip
-  def address({a, b, c, d, _, _, _, _}), do: {:v6, a, b, c, d}
+  def address({0, 0, 0, 0, 0, 0xFFFF, hi, lo}, _prefix),
+    do: {hi >>> 8, hi &&& 255, lo >>> 8, lo &&& 255}
 
-  defp max do
-    :healer
-    |> Application.fetch_env!(:probe_link)
-    |> Keyword.get(:max_handshakes_per_address, 128)
+  def address({_, _, _, _} = ip, _prefix), do: ip
+
+  def address({_, _, _, _, _, _, _, _} = ip, prefix) when prefix in 0..128 do
+    bits = ip |> Tuple.to_list() |> Enum.reduce(0, fn part, acc -> acc <<< 16 ||| part end)
+    {:v6, prefix, bits >>> (128 - prefix)}
   end
 end

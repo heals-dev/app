@@ -95,16 +95,15 @@ config :healer, :probe_link,
   max_connections: 16_384,
   max_connections_per_peer: 1_100,
   # Under TLS, a handshake not done in handshake_timeout_ms is ended, and one
-  # remote address (an IPv6 /64) may have at most max_handshakes_per_address
-  # unfinished at once; past it a connection is closed before its handshake
-  # (Healer.ProbeLink.Transport).
+  # remote address (an IPv6 address by its first handshake_ipv6_prefix bits)
+  # may have at most max_handshakes_per_address unfinished at once; past it
+  # the address's oldest unfinished handshake is closed
+  # (Healer.ProbeLink.Transport). A connection counts toward
+  # max_connections_per_peer once its handshake is done (it proved its
+  # certificate's key, Healer.ProbeLink.Connections); past it, it is closed.
   handshake_timeout_ms: 3_000,
   max_handshakes_per_address: 128,
-  # A connection counts toward max_connections_per_peer once it has lived
-  # this long (past handshake_timeout_ms): only then has it proved
-  # it holds its certificate's key (Healer.ProbeLink.Connections). Each one
-  # is counted again then: past the limit, the newest are closed.
-  handshake_proof_ms: 6_000,
+  handshake_ipv6_prefix: 64,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a
