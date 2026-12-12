@@ -39,7 +39,7 @@ defmodule Healer.Triage do
   can't overrun either cap.
 
   Each incident also counts against the principal whose signal opened it: an
-  HTTP ingest token (`ingest:token-N`), tokenless loopback ingest
+  HTTP ingest token (`ingest:<id>`, `Healer.Ingest.Access`), tokenless loopback ingest
   (`ingest:loopback`), a multi-patient probe's certificate (`probe:<id>`),
   a single-patient probe's certificate (`patient:<name>`), or a plaintext
   loopback probe (`loopback:<name>`). A principal has at most `max_open_per_principal`

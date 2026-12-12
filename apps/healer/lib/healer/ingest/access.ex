@@ -7,9 +7,13 @@ defmodule Healer.Ingest.Access do
 
       config :healer, :http_ingest,
         tokens: [
-          %{token: "...", patients: ["checkout", "payments"]},
+          %{token: "...", patients: ["checkout", "payments"], id: "shop-collector"},
           %{token: "...", patients: :any, probe_kinds: true}
         ]
+
+  Each entry is the sender `ingest:<id>` (in triage's caps, and for a
+  runbook's `senders:`), or without `id:` `ingest:` and the first 12 hex
+  digits of its token's SHA-256; the short form is `ingest:token`.
 
   `token: "..."` is the short form of one token for every patient
   (`patients: :any`). Tokens are at least #{32} bytes. Without any token,
@@ -39,9 +43,12 @@ defmodule Healer.Ingest.Access do
   @type grant :: %{patients: :any | [String.t()], probe_kinds: boolean(), principal: String.t()}
 
   @doc "The configured tokens, normalised. Raises on a malformed entry."
-  # Each token is a principal for triage's caps (`Healer.Triage`): the short
-  # form is `ingest:token`, entries of `tokens` are `ingest:token-1`, ... in
-  # order. The token itself never leaves this module.
+  # Each token is a principal for triage's caps (`Healer.Triage`) and for
+  # runbooks' `senders:`: the short form is `ingest:token`; an entry of
+  # `tokens` is `ingest:<id>` with its `id:`, else `ingest:` and the first 12
+  # hex digits of the token's SHA-256. Never its place in the list: removing
+  # or reordering an entry would hand one token's principal to another. The
+  # token itself never leaves this module.
   @spec tokens(keyword()) :: [
           %{
             token: String.t(),
@@ -67,16 +74,16 @@ defmodule Healer.Ingest.Access do
           ]
       end
 
-    entries =
-      (cfg[:tokens] || [])
-      |> Enum.with_index(1)
-      |> Enum.map(fn {e, i} -> Map.put(entry(e), :principal, "ingest:token-#{i}") end)
-
-    short ++ entries
+    short ++ Enum.map(cfg[:tokens] || [], &entry/1)
   end
 
   defp entry(%{token: token, patients: patients} = e),
-    do: %{token: token, patients: patients, probe_kinds: Map.get(e, :probe_kinds) == true}
+    do: %{
+      token: token,
+      patients: patients,
+      probe_kinds: Map.get(e, :probe_kinds) == true,
+      principal: "ingest:" <> (Map.get(e, :id) || fingerprint(token))
+    }
 
   defp entry(other),
     do:
@@ -85,17 +92,46 @@ defmodule Healer.Ingest.Access do
         "http_ingest token entry needs token and patients: #{inspect(Map.drop(other, [:token]))}"
       )
 
+  defp fingerprint(token) when is_binary(token),
+    do: :crypto.hash(:sha256, token) |> Base.encode16(case: :lower) |> binary_part(0, 12)
+
+  defp fingerprint(_token), do: "invalid"
+
   @doc "Checks the token config at startup."
   @spec validate(keyword()) :: :ok | {:error, String.t()}
   def validate(cfg) do
-    Enum.reduce_while(tokens(cfg), :ok, fn e, :ok ->
-      case check(e) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
+    with :ok <- ids(cfg[:tokens] || []),
+         tokens = tokens(cfg),
+         :ok <- unique(tokens) do
+      Enum.reduce_while(tokens, :ok, fn e, :ok ->
+        case check(e) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+    end
   rescue
     e in ArgumentError -> {:error, Exception.message(e)}
+  end
+
+  @id_re ~r/\A[a-z0-9][a-z0-9._-]{0,31}\z/
+
+  defp ids(entries) do
+    if Enum.all?(entries, &(not is_map(&1) or valid_id?(Map.get(&1, :id)))),
+      do: :ok,
+      else: {:error, "HTTP ingest token id must match #{Regex.source(@id_re)}"}
+  end
+
+  defp valid_id?(nil), do: true
+  defp valid_id?(id), do: is_binary(id) and Regex.match?(@id_re, id) and id != "token"
+
+  # Two entries with one principal would share caps and runbook senders.
+  defp unique(tokens) do
+    principals = Enum.map(tokens, & &1.principal)
+
+    if length(Enum.uniq(principals)) == length(principals),
+      do: :ok,
+      else: {:error, "HTTP ingest tokens must differ, and so must their ids"}
   end
 
   defp check(e) do

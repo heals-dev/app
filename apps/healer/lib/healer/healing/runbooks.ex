@@ -34,7 +34,7 @@ defmodule Healer.Healing.Runbooks do
       The treatment binds only to a session of that kind.
     * `senders:` whose signals may trigger it: a list of `:patient`, `:probe`,
       `:ingest` (any HTTP ingest token or tokenless loopback ingest) or exact
-      principals such as `"probe:k8s"` or `"ingest:token-1"`. The default is
+      principals such as `"probe:k8s"` or `"ingest:shop-collector"`. The default is
       `[executor]`: the kind of probe that will act must itself have reported
       the failure. A runbook matches only an incident with a signal from one
       of them in the health window (`config :healer, :healing, window_ms:`),
