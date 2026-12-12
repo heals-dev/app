@@ -13,6 +13,22 @@ defmodule HealProbe.Remedy.RestartChild do
   they arrive as JSON, `%{"supervisor" => "Elixir.MyApp.Sup", "child" =>
   "Elixir.MyApp.Worker"}`: names are matched against existing atoms only, so a
   treatment can never create one.
+
+  Which supervisors it may touch:
+
+    * only one that belongs to the same OTP application as the probe (the
+      patient's own), never one of OTP's or a library's;
+    * never the probe's own tree (`HealProbe.Supervisor` and below), nor a
+      child whose subtree holds the probe: restarting it would reset the
+      probe's rate limit and undo data;
+    * when the application configures a list, only those:
+      `config :heal_probe, HealProbe.Remedy.RestartChild, supervisors: [MyApp.Sup]`;
+    * never a `:temporary` child: its spec goes with it, so it could not be
+      started again.
+
+  The stop and the start run in a process of their own, which the
+  executor's deadline does not kill: a child whose shutdown outlasts the
+  deadline is still started again once it has stopped.
   """
   @behaviour HealCore.Remedy
 
@@ -39,7 +55,10 @@ defmodule HealProbe.Remedy.RestartChild do
   def validate(%{supervisor: sup, child: child} = params) when is_atom(sup) do
     with pid when is_pid(pid) <- Process.whereis(sup),
          true <- supervisor?(pid) || {:error, {:not_a_supervisor, sup}},
-         true <- has_child?(pid, child) || {:error, {:unknown_child, sup, child}} do
+         :ok <- allowed(sup, pid),
+         {:ok, child_pid} <- find_child(pid, sup, child),
+         :ok <- not_holding_probe(sup, child, child_pid),
+         :ok <- restartable(pid, sup, child) do
       {:ok, Map.take(params, [:supervisor, :child])}
     else
       nil -> {:error, {:not_running, sup}}
@@ -51,6 +70,23 @@ defmodule HealProbe.Remedy.RestartChild do
 
   @impl true
   def apply(%{supervisor: sup, child: child}) do
+    # Not linked: killed at the executor's deadline, this process must not
+    # take the pair with it, or the child would stay stopped for good.
+    caller = self()
+    tag = make_ref()
+    {pid, mon} = spawn_monitor(fn -> send(caller, {tag, restart(sup, child)}) end)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(mon, [:flush])
+        result
+
+      {:DOWN, ^mon, :process, ^pid, reason} ->
+        {:error, {:restart_failed, reason}}
+    end
+  end
+
+  defp restart(sup, child) do
     :ok = Supervisor.terminate_child(sup, child)
 
     case Supervisor.restart_child(sup, child) do
@@ -73,7 +109,80 @@ defmodule HealProbe.Remedy.RestartChild do
   # process that isn't a supervisor could crash it.
   defp supervisor?(pid), do: match?({:supervisor, _, _}, :proc_lib.initial_call(pid))
 
-  defp has_child?(sup, child) do
-    sup |> Supervisor.which_children() |> Enum.any?(fn {id, _, _, _} -> id == child end)
+  defp find_child(sup_pid, sup, child) do
+    case Enum.find(Supervisor.which_children(sup_pid), &match?({^child, _, _, _}, &1)) do
+      {_, child_pid, _, _} -> {:ok, child_pid}
+      nil -> {:error, {:unknown_child, sup, child}}
+    end
+  end
+
+  # Only the patient's own supervisors: the probe's application, and the
+  # configured list when there is one. Never the probe's own tree.
+  defp allowed(sup, pid) do
+    probe = probe()
+    listed = Keyword.get(Application.get_env(:heal_probe, __MODULE__, []), :supervisors)
+
+    cond do
+      probe == nil ->
+        {:error, {:not_allowed, sup}}
+
+      pid == probe or probe in ancestors(pid) ->
+        {:error, {:not_allowed, sup}}
+
+      :application.get_application(pid) != :application.get_application(probe) ->
+        {:error, {:not_allowed, sup}}
+
+      listed != nil and sup not in listed ->
+        {:error, {:not_allowed, sup}}
+
+      true ->
+        :ok
+    end
+  end
+
+  # A child whose subtree holds the probe (the probe itself, or a supervisor
+  # above it) can't be restarted by a treatment.
+  defp not_holding_probe(sup, child, child_pid) when is_pid(child_pid) do
+    probe = probe()
+
+    if child_pid == probe or child_pid in ancestors(probe),
+      do: {:error, {:not_allowed, sup, child}},
+      else: :ok
+  end
+
+  defp not_holding_probe(_sup, _child, _not_running), do: :ok
+
+  # The root of the probe's tree: its supervisor, or the remedy registry
+  # when that runs on its own.
+  defp probe, do: Process.whereis(HealProbe.Supervisor) || Process.whereis(HealProbe.Remedies)
+
+  # A temporary child's spec is deleted when it is stopped, so it could
+  # never be started again.
+  defp restartable(pid, sup, child) do
+    case :supervisor.get_childspec(pid, child) do
+      {:ok, %{restart: :temporary}} -> {:error, {:temporary_child, sup, child}}
+      {:ok, {_id, _start, :temporary, _, _, _}} -> {:error, {:temporary_child, sup, child}}
+      {:ok, _} -> :ok
+      {:error, _} -> {:error, {:unknown_child, sup, child}}
+    end
+  end
+
+  # The supervisors above a process, as pids: proc_lib keeps them, by name
+  # or pid, in its "$ancestors".
+  defp ancestors(nil), do: []
+
+  defp ancestors(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} ->
+        dict
+        |> Keyword.get(:"$ancestors", [])
+        |> Enum.map(fn
+          name when is_atom(name) -> Process.whereis(name)
+          p -> p
+        end)
+
+      nil ->
+        []
+    end
   end
 end

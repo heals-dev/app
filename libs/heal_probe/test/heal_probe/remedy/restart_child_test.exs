@@ -21,11 +21,33 @@ defmodule HealProbe.Remedy.RestartChildTest do
             restart: :transient,
             type: :supervisor
           },
-          %{id: :flaky, start: {HealProbe.Remedy.RestartChildTest, :start_flaky, []}}
+          %{id: :flaky, start: {HealProbe.Remedy.RestartChildTest, :start_flaky, []}},
+          %{id: :once, start: {Agent, :start_link, [fn -> :ok end]}, restart: :temporary},
+          %{
+            id: :slow_stop,
+            start: {HealProbe.Remedy.RestartChildTest.SlowStop, :start_link, []},
+            shutdown: 5_000
+          }
         ],
         strategy: :one_for_one
       )
     end
+  end
+
+  # Takes a while to stop, like a listener draining its connections.
+  defmodule SlowStop do
+    @moduledoc false
+    use GenServer
+    def start_link, do: GenServer.start_link(__MODULE__, :ok)
+
+    @impl true
+    def init(:ok) do
+      Process.flag(:trap_exit, true)
+      {:ok, :ok}
+    end
+
+    @impl true
+    def terminate(_reason, _state), do: Process.sleep(300)
   end
 
   # A subtree that gives up as soon as its only child dies.
@@ -64,6 +86,85 @@ defmodule HealProbe.Remedy.RestartChildTest do
     new = worker_pid()
     assert new != old
     assert Agent.get(new, & &1) == :fresh
+  end
+
+  test "refuses the probe's own tree and its own processes" do
+    remedies = Process.whereis(HealProbe.Remedies)
+
+    for child <- [HealProbe.Executor, HealProbe.Remedies] do
+      assert {:error, {:not_allowed, HealProbe.Supervisor}} =
+               HealProbe.run(:restart_child, %{supervisor: HealProbe.Supervisor, child: child})
+    end
+
+    assert Process.whereis(HealProbe.Remedies) == remedies
+  end
+
+  test "refuses a child whose subtree holds the probe" do
+    stop_supervised!(HealProbe)
+
+    outer =
+      start_supervised!(%{
+        id: :outer,
+        type: :supervisor,
+        start:
+          {Supervisor, :start_link,
+           [[{HealProbe, remedies: [RestartChild]}], [strategy: :one_for_one, name: :outer_sup]]}
+      })
+
+    probe = Process.whereis(HealProbe.Supervisor)
+
+    assert {:error, {:not_allowed, :outer_sup, HealProbe}} =
+             HealProbe.run(:restart_child, %{supervisor: :outer_sup, child: HealProbe})
+
+    assert Process.whereis(HealProbe.Supervisor) == probe
+    assert Process.alive?(outer)
+  end
+
+  test "refuses supervisors of other applications" do
+    assert {:error, {:not_allowed, :kernel_sup}} =
+             HealProbe.run(:restart_child, %{supervisor: :kernel_sup, child: :code_server})
+
+    assert {:error, {:unknown_name, _}} =
+             RestartChild.validate(%{
+               "supervisor" => "kernel_sup_#{System.unique_integer()}",
+               "child" => "x"
+             })
+  end
+
+  test "with a configured list, only the supervisors on it" do
+    Application.put_env(:heal_probe, RestartChild, supervisors: [SomeOtherSup])
+    on_exit(fn -> Application.delete_env(:heal_probe, RestartChild) end)
+
+    assert {:error, {:not_allowed, Sup}} =
+             HealProbe.run(:restart_child, %{supervisor: Sup, child: :worker})
+
+    Application.put_env(:heal_probe, RestartChild, supervisors: [Sup])
+    assert {:ok, _} = HealProbe.run(:restart_child, %{supervisor: Sup, child: :worker})
+  end
+
+  test "refuses a temporary child, which could not be started again" do
+    assert {:error, {:temporary_child, Sup, :once}} =
+             HealProbe.run(:restart_child, %{supervisor: Sup, child: :once})
+
+    assert is_pid(child_pid(:once))
+  end
+
+  test "the child is started again even when the remedy is killed while it stops" do
+    old = child_pid(:slow_stop)
+    remedy = spawn(fn -> HealProbe.run(:restart_child, %{supervisor: Sup, child: :slow_stop}) end)
+    Process.sleep(50)
+    # As the executor does at its deadline.
+    Process.exit(remedy, :kill)
+
+    wait_until(fn -> match?(pid when is_pid(pid) and pid != old, child_pid(:slow_stop)) end)
+  end
+
+  defp wait_until(fun, tries \\ 100) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("the child was not started again")
+      true -> Process.sleep(20) && wait_until(fun, tries - 1)
+    end
   end
 
   test "is forward-only" do
