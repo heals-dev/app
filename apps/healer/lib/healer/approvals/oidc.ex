@@ -304,9 +304,18 @@ defmodule Healer.Approvals.OIDC do
   defp rule(true, _why), do: :ok
   defp rule(_false, why), do: {:error, why}
 
+  # An ID token for this client (OpenID Connect Core 3.1.3.7): its `aud`
+  # holds `client_id`; other audiences are trusted only with `azp` naming
+  # this client, and without `azp` the client must be its only audience. A
+  # token carrying an access token's claims (`scp`, `appid`, `cid`, as
+  # Microsoft Entra and Okta write them) is not taken as an ID token.
   defp audience(claims, p, :id_token) do
-    with :ok <- rule(p.client_id in auds(claims["aud"]), :wrong_audience) do
-      rule(claims["azp"] in [nil, p.client_id], :wrong_azp)
+    only? = claims["aud"] in [p.client_id, [p.client_id]]
+
+    with :ok <- rule(p.client_id in auds(claims["aud"]), :wrong_audience),
+         :ok <- rule(claims["azp"] in [nil, p.client_id], :wrong_azp),
+         :ok <- rule(claims["azp"] != nil or only?, :untrusted_audience) do
+      rule(not Enum.any?(~w(scp appid cid), &Map.has_key?(claims, &1)), :access_token_claims)
     end
   end
 
