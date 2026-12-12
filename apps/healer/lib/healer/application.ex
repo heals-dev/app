@@ -176,6 +176,10 @@ defmodule Healer.Application do
   # a connection) and every send_reply wait for it forever, a treatment step
   # included. The buffers are small, and a send waits at most send_timeout
   # before it raises and the stream ends.
+  #
+  # Requests: Healer.ProbeLink.Gate runs first, so a request the adapter's
+  # handler would refuse on its own (and log) is refused there, unlogged,
+  # and still takes its stream-open token.
   def probe_link_server(port, adapter_opts) do
     cfg = Application.fetch_env!(:healer, :probe_link)
     total = Keyword.get(cfg, :max_connections, 16_384)
@@ -187,7 +191,12 @@ defmodule Healer.Application do
       max_connections: max(div(total, acceptors), 1),
       send_timeout: Keyword.get(cfg, :send_timeout_ms, 10_000),
       max_stream_buffer_size: Keyword.get(cfg, :max_stream_buffer_bytes, 262_144),
-      max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576)
+      max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576),
+      middlewares: [
+        Healer.ProbeLink.Gate,
+        GRPC.Server.Adapters.Cowboy.Router,
+        :cowboy_handler
+      ]
     ]
 
     opts = [
