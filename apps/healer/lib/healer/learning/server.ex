@@ -6,6 +6,8 @@ defmodule Healer.Learning.Server do
       (`Healer.Learning.Candidates`), moves a learned runbook between assist
       and auto (`Healer.Learning.Track`), and writes the incident's report if
       the incident has closed meanwhile;
+    * `[:healer, :treatment, :ended]` (denied, expired or void, never
+      run): writes the incident's report if it waited for that treatment;
     * `[:healer, :incident, :closed]`: writes the incident's report
       (`Healer.Learning.Scribe`), unless a treatment of it is still in flight
       (then the treatment's end writes it).
@@ -29,7 +31,11 @@ defmodule Healer.Learning.Server do
   alias Healer.LogText
   alias Healer.Repo
 
-  @events [[:healer, :treatment, :finished], [:healer, :incident, :closed]]
+  @events [
+    [:healer, :treatment, :finished],
+    [:healer, :treatment, :ended],
+    [:healer, :incident, :closed]
+  ]
   @sweep 100
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -50,6 +56,11 @@ defmodule Healer.Learning.Server do
   @doc false
   def handle_event([:healer, :treatment, :finished], _m, %{treatment: t}, _cfg),
     do: if(enabled?(), do: GenServer.cast(__MODULE__, {:finished, t}))
+
+  # A treatment that ended without running (denied, expired, void): only
+  # the report, which may have waited for it.
+  def handle_event([:healer, :treatment, :ended], _m, %{treatment: t}, _cfg),
+    do: if(enabled?() and t.incident_id, do: GenServer.cast(__MODULE__, {:closed, t.incident_id}))
 
   def handle_event([:healer, :incident, :closed], _m, %{incident: i}, _cfg),
     do: if(enabled?(), do: GenServer.cast(__MODULE__, {:closed, i.id}))

@@ -327,6 +327,28 @@ defmodule Healer.Learning.LearningTest do
       assert e.data["by"] == "heals" and e.data["not_kept"] == 2
     end
 
+    test "a state change read before a concurrent retire never brings the runbook back",
+         %{patient: p} do
+      rb = learned(p, "auto")
+      # Read as auto (the learning server's after_run), then retired beside it
+      # (mix healer.learning retire), then the stale demotion is written.
+      {:ok, _} = Learning.retire(rb.name, by: "bob")
+      assert {:error, {:changed, "retired"}} = Candidates.set_state(rb, "assist")
+      assert Repo.get!(Runbook, rb.id).state == "retired"
+      assert "runbook_state_conflict" in events()
+
+      # The same for a candidate decided between the read and the write.
+      {{:ok, c}, _, _} = kept_candidate(p, %{source: "race"})
+
+      Repo.update_all(from(x in Healer.Learning.Candidate, where: x.id == ^c.id),
+        set: [state: "rejected"]
+      )
+
+      assert {:error, {:not_pending, "rejected"}} = Learning.promote(c.id, by: "bob")
+      assert {:error, {:not_pending, "rejected"}} = Learning.reject(c.id, by: "bob")
+      refute Repo.exists?(from r in Runbook, where: r.candidate_id == ^c.id)
+    end
+
     test "graduation is off by default", %{patient: p} do
       rb = learned(p, "assist")
       t = runs(rb, incident(p), List.duplicate("kept", 6))
@@ -547,6 +569,52 @@ defmodule Healer.Learning.LearningTest do
       i = incident(p, %{source: "c"})
       treatment(i, %{state: "denied", approved: false})
       assert {:ok, %{outcome: "denied"}} = Scribe.write(i.id)
+    end
+
+    test "waits while a treatment waits for people; its end, run or not, writes it",
+         %{patient: p} do
+      learning(enabled: true)
+
+      for {waiting, ending} <- [{"awaiting_approval", "denied"}, {"suggested", "expired"}] do
+        i = incident(p, %{source: "w-#{waiting}"})
+        t = treatment(i, %{state: waiting, approved: false})
+        assert {:error, :in_flight} = Scribe.write(i.id)
+
+        Healing.set_state!(t, ending, "test")
+        Learning.Server.sync()
+        assert %{outcome: outcome} = Repo.get_by!(Learning.Report, incident_id: i.id)
+        assert outcome == Learning.Similar.outcome(ending)
+      end
+    end
+
+    test "says how many treatments there were, keeps those that ran, and its outcome is over all",
+         %{patient: p} do
+      i = incident(p)
+      now = DateTime.utc_now()
+      at = fn n -> DateTime.add(now, n - 100, :second) end
+      ran = treatment(i, %{state: "kept", inserted_at: at.(0), approved: false})
+
+      for n <- 1..25,
+          do: treatment(i, %{state: "denied", inserted_at: at.(n), approved: false})
+
+      # The newest ran last and was rolled back.
+      treatment(i, %{state: "rolled_back", inserted_at: at.(30), approved: false})
+
+      {:ok, r} = Scribe.write(i.id)
+      assert r.report["treatments_total"] == 27
+      assert r.report["treatments_truncated"] == true
+      ids = Enum.map(r.report["treatments"], & &1["id"])
+      assert length(ids) == 20 and ran.id in ids
+      assert r.outcome == "rolled_back"
+      assert Enum.all?(r.report["treatments"], &(&1["intent_truncated"] == false))
+    end
+
+    test "format characters (bidi, zero-width) never reach the Markdown as they are" do
+      for c <- ["\u202E", "\u200B", "\u2066", "\uFEFF"] do
+        refute Scribe.code("abc" <> c <> "def") =~ c
+      end
+
+      assert Scribe.code("a\u202Eb") == "`a?b`"
     end
 
     test "a peer's strings stay one code span in Markdown", %{patient: p} do

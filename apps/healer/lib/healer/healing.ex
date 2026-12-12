@@ -280,8 +280,17 @@ defmodule Healer.Healing do
 
     t = t |> Ecto.Changeset.change(changes) |> Repo.update!()
 
-    if state in @finished,
-      do: :telemetry.execute([:healer, :treatment, :finished], %{}, %{treatment: t})
+    cond do
+      state in @finished ->
+        :telemetry.execute([:healer, :treatment, :finished], %{}, %{treatment: t})
+
+      # Ended without running: the incident's report may have waited for it.
+      state in @unrun ->
+        :telemetry.execute([:healer, :treatment, :ended], %{}, %{treatment: t})
+
+      true ->
+        :ok
+    end
 
     t
   end

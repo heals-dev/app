@@ -281,46 +281,58 @@ defmodule Healer.Learning.Candidates do
 
       now = DateTime.utc_now()
 
-      {:ok, rb} =
-        Repo.transaction(fn ->
-          rb =
-            Repo.insert!(%Runbook{
-              name: name,
-              patient: c.patient,
-              kind: c.kind,
-              source: c.source,
-              subject: c.subject,
-              reason:
-                LogText.cap(
-                  "Learned from #{c.kept_count} kept treatment(s); promoted by #{by}.",
-                  255
-                ),
-              steps: c.steps,
-              executor: c.executor,
-              senders: c.senders,
-              origin: "learned",
-              state: "assist",
-              candidate_id: c.id,
-              promoted_by: by,
-              state_changed_at: now
-            })
+      promoted = Repo.transaction(fn -> insert_promoted(c, name, by, now) end)
 
-          c
-          |> Ecto.Changeset.change(
-            state: "promoted",
-            decided_by: by,
-            decided_at: now,
-            runbook: name
-          )
-          |> Repo.update!()
+      case promoted do
+        {:ok, rb} ->
+          Library.invalidate()
+          Logger.info("learning: #{LogText.quoted(by)} promoted #{LogText.quoted(name)} (assist)")
+          {:ok, rb}
 
-          rb
-        end)
-
-      Library.invalidate()
-      Logger.info("learning: #{LogText.quoted(by)} promoted #{LogText.quoted(name)} (assist)")
-      {:ok, rb}
+        {:error, :not_pending} ->
+          conflict(c.id, "promote")
+      end
     end
+  end
+
+  # In one transaction: the candidate, still pending (a concurrent reject or
+  # promote wins otherwise), becomes promoted, and its runbook is inserted.
+  defp insert_promoted(c, name, by, now) do
+    {n, _} =
+      Repo.update_all(
+        from(x in Candidate, where: x.id == ^c.id and x.state == "pending"),
+        set: [state: "promoted", decided_by: by, decided_at: now, runbook: name]
+      )
+
+    if n != 1, do: Repo.rollback(:not_pending)
+
+    Repo.insert!(%Runbook{
+      name: name,
+      patient: c.patient,
+      kind: c.kind,
+      source: c.source,
+      subject: c.subject,
+      reason:
+        LogText.cap("Learned from #{c.kept_count} kept treatment(s); promoted by #{by}.", 255),
+      steps: c.steps,
+      executor: c.executor,
+      senders: c.senders,
+      origin: "learned",
+      state: "assist",
+      candidate_id: c.id,
+      promoted_by: by,
+      state_changed_at: now
+    })
+  end
+
+  # The candidate was decided by someone else between the read and the write.
+  defp conflict(id, action) do
+    state = Repo.one(from x in Candidate, where: x.id == ^id, select: x.state)
+
+    {:ok, _} =
+      IntentLog.append(nil, "candidate_conflict", %{candidate: id, action: action, found: state})
+
+    {:error, {:not_pending, state}}
   end
 
   @doc "A human sets a pending candidate aside; it is never proposed again."
@@ -334,15 +346,20 @@ defmodule Healer.Learning.Candidates do
       {:ok, _} =
         IntentLog.append(nil, "candidate_rejected", %{candidate: c.id, by: by, reason: reason})
 
-      c
-      |> Ecto.Changeset.change(state: "rejected", decided_by: by, decided_at: DateTime.utc_now())
-      |> Repo.update()
+      {n, _} =
+        Repo.update_all(
+          from(x in Candidate, where: x.id == ^c.id and x.state == "pending"),
+          set: [state: "rejected", decided_by: by, decided_at: DateTime.utc_now()]
+        )
+
+      if n == 1, do: {:ok, Repo.get!(Candidate, c.id)}, else: conflict(c.id, "reject")
     end
   end
 
   @doc "A human retires a database runbook: it never matches again."
   @spec retire(String.t(), keyword()) ::
-          {:ok, Runbook.t()} | {:error, :invalid_by | :not_found | :retired}
+          {:ok, Runbook.t()}
+          | {:error, :invalid_by | :not_found | :retired | {:changed, String.t()}}
   def retire(name, opts) do
     with {:ok, by} <- human(opts[:by]) do
       case Repo.get_by(Runbook, name: to_string(name)) do
@@ -353,25 +370,55 @@ defmodule Healer.Learning.Candidates do
           {:error, :retired}
 
         rb ->
-          {:ok, _} =
-            IntentLog.append(nil, "runbook_retired", %{runbook: rb.name, by: by, was: rb.state})
-
-          rb = set_state(rb, "retired")
-          Logger.info("learning: #{LogText.quoted(by)} retired #{LogText.quoted(rb.name)}")
-          {:ok, rb}
+          retire_runbook(rb, by)
       end
     end
   end
 
+  defp retire_runbook(rb, by) do
+    {:ok, _} =
+      IntentLog.append(nil, "runbook_retired", %{runbook: rb.name, by: by, was: rb.state})
+
+    with {:ok, rb} <- set_state(rb, "retired") do
+      Logger.info("learning: #{LogText.quoted(by)} retired #{LogText.quoted(rb.name)}")
+      {:ok, rb}
+    end
+  end
+
   @doc false
+  # Moves a runbook from the state it was read in to `state`, only if it is
+  # still in it: another writer (the learning server, `mix healer.learning`
+  # beside it) may have changed it since. A change that lost the race is
+  # written to the intent log too (`runbook_state_conflict`), after the entry
+  # that announced it.
+  @spec set_state(Runbook.t(), String.t()) ::
+          {:ok, Runbook.t()} | {:error, {:changed, String.t()}}
   def set_state(%Runbook{} = rb, state) do
-    rb =
-      rb
-      |> Ecto.Changeset.change(state: state, state_changed_at: DateTime.utc_now())
-      |> Repo.update!()
+    now = DateTime.utc_now()
+
+    {n, _} =
+      Repo.update_all(
+        from(r in Runbook, where: r.id == ^rb.id and r.state == ^rb.state),
+        set: [state: state, state_changed_at: now]
+      )
 
     Library.invalidate()
-    rb
+
+    if n == 1 do
+      {:ok, %{rb | state: state, state_changed_at: now}}
+    else
+      current = Repo.one(from r in Runbook, where: r.id == ^rb.id, select: r.state)
+
+      {:ok, _} =
+        IntentLog.append(nil, "runbook_state_conflict", %{
+          runbook: rb.name,
+          expected: rb.state,
+          to: state,
+          found: current
+        })
+
+      {:error, {:changed, current}}
+    end
   end
 
   # A person's name: a non-empty string, never heals itself.

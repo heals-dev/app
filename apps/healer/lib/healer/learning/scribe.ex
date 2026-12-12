@@ -1,17 +1,24 @@
 defmodule Healer.Learning.Scribe do
   @moduledoc """
   The Scribe: when an incident closes, and no treatment of it is still in
-  flight, it writes the post-incident report (`Healer.Learning.Report`). No
-  model: the report is built from what the healer recorded.
+  flight or waiting for people (`awaiting_approval`, `suggested`: it may
+  still run), it writes the post-incident report (`Healer.Learning.Report`).
+  The end of such a treatment (any end: kept, rolled back, denied, expired,
+  void) writes it then. No model: the report is built from what the healer
+  recorded.
 
     * the incident: patient, fingerprint, kind, source, subject, severity,
       first and last seen, closed;
     * signals: how many, by kind and by sender (the #{20} biggest senders);
-    * each treatment (at most #{20}): who proposed it (runbook, operator), the
+    * the treatments: how many in all (`treatments_total`), whether some
+      were left out (`treatments_truncated`), and the outcome over all of
+      them; then at most #{20}, those that ran first, then the newest, each
+      with who proposed it (runbook, operator), the
       policy decision and why, level, steps with their reversibility and
       outcome, approvals (who, when), the verification verdict, the outcome
       (`kept`, `rolled_back`, `frozen`, `denied`, `not_run`), the advice it
-      carried, and its intent log entries (seq, event, hash; at most #{50});
+      carried, and its intent log entries (seq, event, hash; at most #{50},
+      with `intent_total` and `intent_truncated`);
     * similar past incidents (`Healer.Learning.Similar`) and their outcomes.
 
   Stored once per incident; the database refuses changes, except `summary`,
@@ -19,7 +26,8 @@ defmodule Healer.Learning.Scribe do
   `render/1` turns a report into Markdown. Every string that came from a peer
   is capped in bytes (`Healer.LogText.cap/2`) and, in Markdown, set in a code
   span with backticks and control characters replaced, so it can't add
-  headings, links or lines.
+  headings, links or lines; format characters (bidirectional overrides,
+  zero-width ones) become `?`, so a name can't show as another.
   """
 
   import Ecto.Query
@@ -30,7 +38,8 @@ defmodule Healer.Learning.Scribe do
   alias Healer.LogText
   alias Healer.Repo
 
-  @active ~w(approved applying verifying rolling_back)
+  # Running, or waiting for people (it may still run): the report waits.
+  @active ~w(approved applying verifying rolling_back awaiting_approval suggested)
   @max_treatments 20
   @max_senders 20
   @max_entries 50
@@ -86,7 +95,8 @@ defmodule Healer.Learning.Scribe do
   @doc "The report's content, as stored (string keys)."
   @spec build(Incident.t()) :: map()
   def build(%Incident{} = i) do
-    treatments = treatments(i.id)
+    {treatments, total} = treatments(i.id)
+    states = all_states(i.id)
 
     %{
       "version" => 1,
@@ -104,7 +114,9 @@ defmodule Healer.Learning.Scribe do
       },
       "signals" => signals(i.id),
       "treatments" => treatments,
-      "outcome" => outcome(treatments),
+      "treatments_total" => total,
+      "treatments_truncated" => total > length(treatments),
+      "outcome" => outcome(Enum.map(states, &Similar.outcome/1)),
       "similar" => similar(i)
     }
   end
@@ -137,15 +149,38 @@ defmodule Healer.Learning.Scribe do
     }
   end
 
+  @ran ~w(approved applying verifying kept rolling_back rolled_back rollback_failed interrupted)
+
+  # At most @max_treatments: those that ran first, then the newest; shown
+  # in the order they were proposed. And how many there are in all.
   defp treatments(id) do
-    from(t in Treatment,
-      where: t.incident_id == ^id,
-      order_by: [asc: t.inserted_at],
-      limit: @max_treatments
-    )
-    |> Repo.all()
-    |> Enum.map(&treatment/1)
+    total = Repo.aggregate(from(t in Treatment, where: t.incident_id == ^id), :count)
+
+    kept =
+      from(t in Treatment,
+        where: t.incident_id == ^id,
+        order_by: [
+          desc: t.state in ^@ran,
+          desc: t.inserted_at
+        ],
+        limit: @max_treatments
+      )
+      |> Repo.all()
+      |> Enum.sort_by(& &1.inserted_at, DateTime)
+      |> Enum.map(&treatment/1)
+
+    {kept, total}
   end
+
+  # Every treatment's state, in the order proposed: the outcome is over all.
+  defp all_states(id),
+    do:
+      Repo.all(
+        from t in Treatment,
+          where: t.incident_id == ^id,
+          order_by: [asc: t.inserted_at],
+          select: t.state
+      )
 
   defp treatment(%Treatment{} = t) do
     entries =
@@ -155,6 +190,11 @@ defmodule Healer.Learning.Scribe do
         limit: @max_entries
       )
       |> Repo.all()
+
+    intent_total =
+      if length(entries) < @max_entries,
+        do: length(entries),
+        else: Repo.aggregate(from(e in IntentEntry, where: e.treatment_id == ^t.id), :count)
 
     %{
       "id" => t.id,
@@ -177,6 +217,8 @@ defmodule Healer.Learning.Scribe do
       "verdict" => verdict(entries),
       "advice" => t.advice && cap(t.advice, @detail),
       "proposed_at" => iso(t.inserted_at),
+      "intent_total" => intent_total,
+      "intent_truncated" => intent_total > length(entries),
       "intent" =>
         Enum.map(entries, fn e ->
           %{
@@ -211,9 +253,7 @@ defmodule Healer.Learning.Scribe do
   # frozen wins; then the latest treatment that ran; then the latest that didn't.
   defp outcome([]), do: "untreated"
 
-  defp outcome(ts) do
-    outcomes = Enum.map(ts, & &1["outcome"])
-
+  defp outcome(outcomes) do
     cond do
       "frozen" in outcomes -> "frozen"
       ran = Enum.find(Enum.reverse(outcomes), &(&1 in ["kept", "rolled_back"])) -> ran
@@ -386,6 +426,7 @@ defmodule Healer.Learning.Scribe do
       |> to_string()
       |> LogText.cap(@detail)
       |> String.replace(~r/[\p{Cc}\p{Zl}\p{Zp}]/u, " ")
+      |> String.replace(~r/\p{Cf}/u, "?")
       |> String.replace("`", "'")
       |> String.replace("|", "\\|")
 

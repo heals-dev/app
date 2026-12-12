@@ -63,13 +63,17 @@ defmodule Healer.Learning.Track do
           of_last: window
         })
 
-      Candidates.set_state(rb, "assist")
+      case Candidates.set_state(rb, "assist") do
+        {:ok, _} ->
+          Logger.warning(
+            "learning: #{LogText.quoted(rb.name)} demoted to assist: #{bad} of its last #{window} runs not kept"
+          )
 
-      Logger.warning(
-        "learning: #{LogText.quoted(rb.name)} demoted to assist: #{bad} of its last #{window} runs not kept"
-      )
+          :demoted
 
-      :demoted
+        {:error, _changed} ->
+          :unchanged
+      end
     else
       :unchanged
     end
@@ -104,9 +108,14 @@ defmodule Healer.Learning.Track do
         kept_in_a_row: n
       })
 
-    Candidates.set_state(rb, "auto")
-    Logger.info("learning: #{LogText.quoted(rb.name)} graduated to auto after #{n} kept runs")
-    :graduated
+    case Candidates.set_state(rb, "auto") do
+      {:ok, _} ->
+        Logger.info("learning: #{LogText.quoted(rb.name)} graduated to auto after #{n} kept runs")
+        :graduated
+
+      {:error, _changed} ->
+        :unchanged
+    end
   end
 
   # A runbook's last `n` finished treatments, newest first, since `since`.
