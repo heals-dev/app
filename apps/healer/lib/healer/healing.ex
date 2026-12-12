@@ -91,12 +91,14 @@ defmodule Healer.Healing do
   alias Healer.Approvals.{Channel, Request}
 
   alias Healer.Healing.{
+    Evidence,
     Executor,
     Health,
     IntentEntry,
     IntentLog,
     Policy,
     Runbooks,
+    Security,
     Signer,
     Treatment
   }
@@ -775,6 +777,10 @@ defmodule Healer.Healing do
   # incident, outside this process. What it finds is recorded by commit/2.
   @doc false
   def evaluate(incident) do
+    # A security incident freezes its patient for auto-heal, whether or not
+    # a runbook treats it (Healer.Healing.Security).
+    Security.freeze(incident)
+
     with false <- busy?(incident, nil),
          {:ok, plan} <- Runbooks.match(incident, senders(incident), free_runbooks(incident)),
          plan = Map.put(plan, :principal, charged(incident, plan)),
@@ -1006,9 +1012,12 @@ defmodule Healer.Healing do
     steps = Enum.map(plan.steps, &%{remedy: &1.remedy, params: &1.params})
     session = bind(incident.patient, plan.executor, Enum.map(steps, & &1.remedy))
     descriptors = descriptors(session)
+
+    {security?, steps, evidence} = secure_steps(incident, steps, descriptors)
+
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
 
-    ctx = context(incident, descriptors, plan)
+    ctx = context(incident, descriptors, Map.put(plan, :security?, security?))
 
     {decision, why} =
       steps
@@ -1018,6 +1027,10 @@ defmodule Healer.Healing do
         state: plan[:state],
         level: Policy.level(known),
         reversible?: Enum.all?(known, &(&1.reversibility != :forward_only))
+      })
+      |> Policy.secure(%{
+        security?: security?,
+        frozen?: security? or Security.frozen?(incident.patient)
       })
 
     advice = Map.get_lazy(plan, :advice, fn -> advice(incident) end)
@@ -1044,7 +1057,9 @@ defmodule Healer.Healing do
               "params" => st.params,
               "reversibility" => d && Atom.to_string(d.reversibility)
             }
+            |> then(&if(st[:added], do: Map.put(&1, "added", st.added), else: &1))
           end),
+        security: security?,
         state: "void",
         session_id: session && session[:session_id],
         decision: Atom.to_string(decision),
@@ -1064,7 +1079,9 @@ defmodule Healer.Healing do
         steps: t.steps,
         origin: t.origin,
         by: t.proposed_by,
-        advice: advice
+        advice: advice,
+        security: security?,
+        evidence: evidence
       })
 
     case proposed do
@@ -1079,6 +1096,17 @@ defmodule Healer.Healing do
         )
 
         set_state!(t, "void", "intent_log_unavailable")
+    end
+  end
+
+  # A security incident: it freezes the patient, and its treatment captures
+  # evidence first where the bound probe offers it (Healer.Healing.Evidence).
+  defp secure_steps(incident, steps, descriptors) do
+    if Security.freeze(incident) do
+      {added, why} = Evidence.plan(steps, descriptors)
+      {true, added ++ steps, why}
+    else
+      {false, steps, nil}
     end
   end
 
@@ -1167,6 +1195,9 @@ defmodule Healer.Healing do
     %{
       mode: Map.get(cfg(:modes), incident.patient, cfg(:mode)),
       kill_switch?: cfg(:kill_switch),
+      # A security incident's treatment doesn't wait for a degraded verdict
+      # (Policy, rule 3).
+      security?: Map.get(scope, :security?, false) == true,
       signer_ready?: Signer.ready?(),
       plaintext_link?: not TLS.acting?(Application.fetch_env!(:healer, :probe_link)),
       verdict:
@@ -1280,7 +1311,8 @@ defmodule Healer.Healing do
 
       scope = %{
         senders: Enum.map(t.senders || [], &Runbooks.load_executor/1),
-        executor: Runbooks.load_executor(t.executor)
+        executor: Runbooks.load_executor(t.executor),
+        security?: t.security
       }
 
       Policy.recheck(steps, context(t, descriptors(session), scope))

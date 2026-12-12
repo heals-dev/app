@@ -22,7 +22,8 @@ defmodule Healer.Healing.Executor do
      principal the runbook leaves out can't have the treatment undone.
      `:healthy` keeps the treatment; anything else rolls it back, except a
      treatment with a containment step (config `:healing`,
-     `containment_remedies`, default `isolate_workload`): it cuts off a
+     `containment_remedies`, default `isolate_workload`, `deny_egress`,
+     `quarantine_pod`): it cuts off a
      workload that may be compromised rather than repairing it, so the
      contained workload, or its siblings, looking unhealthy is no reason to
      let it out. Such a treatment is kept (`contained`, with the verdict),
@@ -51,6 +52,12 @@ defmodule Healer.Healing.Executor do
   An outcome or reject reason this healer doesn't know (a newer probe, or
   a bad one) is recorded as `unrecognized` and counts as a failure.
 
+  Evidence a step brings (`TreatmentResult.evidence`: a security
+  treatment's first steps) is kept before the next step is sent
+  (`Healer.Healing.Evidence`); an evidence step without evidence, or whose
+  evidence can't be kept, fails, so nothing acts before its evidence is
+  recorded.
+
   A probe's strings are capped as its result comes in, before they reach the
   intent log, the treatment or a log line: `detail` at 1024 bytes and
   `undo_ref` at 256, both cut on a character boundary. A probe's own
@@ -62,7 +69,7 @@ defmodule Healer.Healing.Executor do
   require Logger
 
   alias Healer.Healing
-  alias Healer.Healing.{Health, IntentLog, Runbooks, Signer, Treatment}
+  alias Healer.Healing.{Evidence, Health, IntentLog, Runbooks, Signer, Treatment}
   alias Healer.LogText
   alias HealProtocol.{Convert, JSON}
   alias Heals.V1
@@ -227,7 +234,9 @@ defmodule Healer.Healing.Executor do
   defp contains?(s), do: Enum.any?(s.applied, &containment?(Enum.at(s.t.steps, &1)))
 
   defp containment?(step),
-    do: step["remedy"] in (cfg(:containment_remedies) || ["isolate_workload"])
+    do:
+      step["remedy"] in (cfg(:containment_remedies) ||
+                           ["isolate_workload", "deny_egress", "quarantine_pod"])
 
   defp apply_step(%{t: t} = s, i) do
     step = Enum.at(t.steps, i)
@@ -243,7 +252,34 @@ defmodule Healer.Healing.Executor do
     send_step(s, i, :ACTION_APPLY, step["remedy"], step["params"], "")
   end
 
+  # An applied step that brought evidence (a security treatment's first
+  # steps, Healer.Healing.Evidence) has it kept before anything else runs; an
+  # evidence step without evidence, or whose evidence can't be kept, fails,
+  # and the treatment goes no further.
   defp applied(s, i, r) do
+    case keep_evidence(s, i, r) do
+      :ok ->
+        record_applied(s, i, r)
+
+      {:error, why} ->
+        rollback(failed(s, i, "evidence_#{why}"), "step #{i}: evidence #{why}")
+    end
+  end
+
+  defp keep_evidence(s, i, r) do
+    cond do
+      r.evidence != nil ->
+        with {:ok, _} <- Evidence.store(s.t.id, i, r.evidence), do: :ok
+
+      Enum.at(s.t.steps, i)["added"] == "evidence" ->
+        {:error, :no_evidence}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp record_applied(s, i, r) do
     log(s, "applied", %{
       step: i,
       undo_ref: r.undo_ref,
@@ -311,14 +347,15 @@ defmodule Healer.Healing.Executor do
     step = Enum.at(s.t.steps, i)
 
     cond do
-      step["reversibility"] == "forward_only" ->
-        log(s, "cannot_undo", %{step: i, remedy: step["remedy"]})
-        next_undo(%{s | applied: rest}, status)
-
-      # Containment: only a person lifts it, never a rollback.
+      # Containment: only a person lifts it, never a rollback; a forward-only
+      # one (quarantine_pod) is containment kept too, not just not undone.
       containment?(step) ->
         log(s, "containment_kept", %{step: i, remedy: step["remedy"]})
         next_undo(%{s | applied: rest, contained: [i | s.contained]}, status)
+
+      step["reversibility"] == "forward_only" ->
+        log(s, "cannot_undo", %{step: i, remedy: step["remedy"]})
+        next_undo(%{s | applied: rest}, status)
 
       true ->
         s = %{s | applied: rest, index: {:undoing, i, status}}

@@ -57,6 +57,10 @@ defmodule Healer.Healing.Treatment do
     # When it was approved (by the gate or by people): budgets and the
     # cooldown count from here. nil: not approved (yet), or an older row.
     field :started_at, :utc_datetime_usec
+    # Whether its incident is a security incident (Healer.Healing.Security):
+    # it never runs without a person's approval, and its first steps capture
+    # evidence where the executor offers it.
+    field :security, :boolean, default: false
     timestamps()
   end
 end

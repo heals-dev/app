@@ -130,7 +130,13 @@ defmodule Healer.Learning.Candidates do
   end
 
   defp upsert(t, i) do
-    steps = Enum.map(t.steps, &%{"remedy" => &1["remedy"], "params" => &1["params"] || %{}})
+    # The evidence steps the healer adds to a security treatment
+    # (Healer.Healing.Evidence) are the healer's, not the treatment's plan.
+    steps =
+      t.steps
+      |> Enum.reject(& &1["added"])
+      |> Enum.map(&%{"remedy" => &1["remedy"], "params" => &1["params"] || %{}})
+
     executor = t.executor || "patient"
     senders = t.senders || [executor]
     hash = steps_hash(steps, executor, senders)

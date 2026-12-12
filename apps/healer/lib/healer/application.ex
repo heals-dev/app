@@ -37,7 +37,7 @@ defmodule Healer.Application do
   import Bitwise, only: [<<<: 2]
 
   alias Healer.Approvals.{OIDC, Webhook}
-  alias Healer.Healing.{Contracts, Runbooks, Signer}
+  alias Healer.Healing.{Contracts, Runbooks, Security, Signer}
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
@@ -49,6 +49,7 @@ defmodule Healer.Application do
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
     :ok = check(Runbooks.check())
+    :ok = check(Security.check())
     # A bad health contract stops the healer here, with the reason.
     :ok = Contracts.load()
 

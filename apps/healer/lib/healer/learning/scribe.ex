@@ -14,8 +14,10 @@ defmodule Healer.Learning.Scribe do
       were left out (`treatments_truncated`), and the outcome over all of
       them; then at most #{20}, those that ran first, then the newest, each
       with who proposed it (runbook, operator), the
-      policy decision and why, level, steps with their reversibility and
-      outcome, approvals (who, when: from their own entries, however many
+      policy decision and why, level, whether it was a security
+      incident's, steps with their reversibility and outcome, the evidence
+      captured before it acted (`Healer.Healing.Evidence`: at most #{4}
+      captures, each with its SHA-384), approvals (who, when: from their own entries, however many
       others there are), the verification verdict, the outcome
       (`kept`, `rolled_back`, `frozen`, `denied`, `not_run`), the advice it
       carried, and its intent log entries (seq, event, hash; at most #{50},
@@ -51,7 +53,7 @@ defmodule Healer.Learning.Scribe do
 
   import Ecto.Query
 
-  alias Healer.Healing.{IntentEntry, Treatment}
+  alias Healer.Healing.{Evidence, IntentEntry, Treatment}
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Ingest.Throttle
   alias Healer.Learning.{Report, Similar}
@@ -65,6 +67,8 @@ defmodule Healer.Learning.Scribe do
   @max_entries 50
   @field 255
   @detail 1_024
+  @max_evidence 4
+  @max_log_lines 50
 
   @doc """
   Writes the report of a closed incident, if it has none yet. Returns the
@@ -273,6 +277,12 @@ defmodule Healer.Learning.Scribe do
       "executor" => cap(t.executor || "patient"),
       "senders" => Enum.map(t.senders || [], &cap/1),
       "steps" => Enum.map(t.steps, &step/1),
+      "security" => t.security == true,
+      "evidence" =>
+        Enum.map(
+          Evidence.for_treatment(t.id, @max_evidence),
+          &%{"step" => &1.step, "sha384" => &1.sha384, "bytes" => &1.bytes, "data" => &1.data}
+        ),
       "approvals" =>
         for(
           %{event: "approved"} = e <- decisive,
@@ -458,6 +468,7 @@ defmodule Healer.Learning.Scribe do
         "- Treatment: #{code(t["id"])}, proposed #{t["proposed_at"]} by #{proposer(t)}",
         "- Decision: #{t["decision"]} (#{code(t["reason"] || "")}), level #{t["level"]}, state #{t["state"]}",
         "- Executor: #{code(t["executor"])}; senders: #{Enum.map_join(t["senders"], ", ", &code/1)}",
+        security_md(t["security"]),
         "- Approvals: #{approvals(t["approvals"])}",
         "- Verification: #{t["verdict"] || "none"}",
         if(t["advice"], do: "- Advice: #{code(t["advice"])}", else: []),
@@ -470,6 +481,7 @@ defmodule Healer.Learning.Scribe do
           "| #{k} | #{code(st["remedy"])} | #{code(Jason.encode!(st["params"]))} | #{st["reversibility"] || "-"} | #{code(st["outcome"] || "-")}#{if st["detail"], do: " " <> code(st["detail"])} |"
         end),
         "",
+        evidence_md(t["evidence"] || []),
         "Intent log: " <>
           Enum.map_join(
             t["intent"],
@@ -485,6 +497,75 @@ defmodule Healer.Learning.Scribe do
       ]
     end)
   end
+
+  defp security_md(true), do: "- Security incident: every treatment waits for people"
+  defp security_md(_), do: []
+
+  # Evidence is data from a probe, and through it from the patient's own
+  # containers: every string of it in a code span (code/1), log lines each
+  # on its own, whatever their shape. Anything that isn't the shape a
+  # capture has is left out.
+  defp evidence_md([]), do: []
+
+  defp evidence_md(list) do
+    [
+      "Evidence captured before it acted:",
+      "",
+      Enum.map(list, fn e ->
+        d = map(e["data"])
+
+        [
+          "- Step #{e["step"]}: #{code(text(d["workload"]))} in #{code(text(d["namespace"]))}, " <>
+            "captured #{code(text(d["captured_at"]))}, #{e["bytes"]} bytes, SHA-384 #{code(e["sha384"])}",
+          Enum.map(list(d["pods"]), &pod_md(map(&1))),
+          omitted(d["pods_omitted"], "pods")
+        ]
+      end),
+      ""
+    ]
+  end
+
+  defp pod_md(p) do
+    [
+      "  - Pod #{code(text(p["name"]))} on #{code(text(p["node"]))}, #{code(text(p["phase"]))}, " <>
+        "service account #{code(text(p["service_account"]))}",
+      "    - Labels: #{code(text(p["labels"]))}",
+      "    - Spec: #{code(text(p["spec"]))}",
+      Enum.map(list(p["images"]), fn i ->
+        i = map(i)
+
+        "    - Image of #{code(text(i["container"]))}: #{code(text(i["image"]))}, digest #{code(text(i["image_id"]))}"
+      end),
+      Enum.map(list(p["network_policies"]), fn np ->
+        np = map(np)
+        "    - NetworkPolicy #{code(text(np["name"]))}: #{code(text(np["spec"]))}"
+      end),
+      Enum.map(list(p["logs"]), &log_md(map(&1)))
+    ]
+  end
+
+  defp log_md(%{"error" => error} = l) when is_binary(error),
+    do: "    - Log of #{code(text(l["container"]))}: not read (#{code(error)})"
+
+  defp log_md(l) do
+    lines = l["lines"] |> text() |> String.split("\n", trim: true) |> Enum.take(-@max_log_lines)
+
+    [
+      "    - Log of #{code(text(l["container"]))}, last #{length(lines)} lines:",
+      Enum.map(lines, &"      - #{code(&1)}")
+    ]
+  end
+
+  defp omitted(n, what) when is_number(n) and n > 0, do: "  - #{trunc(n)} #{what} left out"
+  defp omitted(_n, _what), do: []
+
+  defp map(%{} = m), do: m
+  defp map(_v), do: %{}
+  defp list(l) when is_list(l), do: l
+  defp list(_v), do: []
+  defp text(v) when is_binary(v), do: v
+  defp text(v) when is_number(v) or is_boolean(v), do: to_string(v)
+  defp text(_v), do: ""
 
   defp proposer(%{"origin" => "operator", "proposed_by" => by}), do: "operator #{code(by || "")}"
   defp proposer(%{"runbook" => rb}), do: "runbook #{code(rb)}"

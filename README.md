@@ -478,12 +478,14 @@ token or an operator probe needs that sender named, for example
 `senders: ["ingest:collector"]`, or the rule is breached.
 
 A treatment that applied a containment step (`:healing`
-`containment_remedies`, default `isolate_workload`) is kept whatever the
+`containment_remedies`, default `isolate_workload`, `deny_egress`,
+`quarantine_pod`) is kept whatever the
 verdict after the settle window, with a `contained` entry and the verdict: a
 workload cut off because it may be compromised, or its siblings, crashing is
 no reason to let it out again. A person lifts it (heal-k8s: delete its
-`heals-isolate-<id>` NetworkPolicy). A rollback never undoes a containment
-step either: when a later step is refused or fails, the kill switch comes
+`heals-isolate-<id>` or `heals-deny-egress-<id>` NetworkPolicy; a
+quarantined pod's labels are recorded on it). A rollback never undoes a
+containment step either, a forward-only one included: when a later step is refused or fails, the kill switch comes
 on between steps, or the isolation is answered late, the other steps are
 undone and the treatment ends `kept` ("containment kept; only a person
 lifts it"). A final approval the gate refuses is
@@ -497,6 +499,52 @@ rolling it back), at evaluation or at a person's final approval; a
 treatment by any other executor still holds off every other, so two outside
 executors never act on a patient at once. The last check before a learned
 runbook runs reads its state from the database, not the runbook cache.
+
+Security response (`Healer.Healing.Security`, `Healer.Healing.Evidence`;
+`heals-dev/docs`: `23-security-response.md`): your detectors detect; heals
+contains, restores known-good and leaves proof. An incident is a security
+incident by rule, never by guess: it holds a signal from a sender listed
+in `:healing` `security_signals` (`%{sender: "ingest:falco"}`, or narrowed
+to `sources:` and/or `kinds:`, such as `%{sender: "ingest:alertmanager",
+sources: ["KyvernoPrivilegedContainer"]}`), or from an HTTP ingest token
+entry with `security: true`. A rule always names its exact sender, so
+another sender (the patient's own app) can't make its signals pass for a
+detector's. At most 64 rules, with at most 64 sources and kinds of 255
+bytes each; a malformed rule stops the healer at start. For a security
+incident:
+
+- every treatment waits for a person's approval, whatever its level or the
+  heal mode (the gate's `:auto` becomes `:approve`, why `security`), and
+  its approval request goes out through the approval channels as any other,
+  with `"security": true` in its view;
+- the patient is frozen for auto-heal: every treatment of it, by any
+  executor and for any incident, waits for approval (why
+  `security_freeze`) until a person lifts it with
+  `Healer.Healing.Security.lift(patient, by: "<who>")` in the healer's
+  shell. Approved treatments still run: the freeze stops healing without a
+  person, not the response. Freezes are kept in `security_freezes`, and
+  each freeze and lift is written to the intent log. A security signal that
+  arrives after a lift freezes the patient again; older ones don't;
+- evidence comes first: when the bound probe offers `capture_evidence`
+  (heal-k8s), the healer puts one evidence step first for each pod or
+  deployment the steps name (at most 3), in the steps the approver sees
+  and approves. It captures the pod spec, image digests, the last log
+  lines of each container and the NetworkPolicies that select the pod
+  (bounded by heal-k8s to 96 KiB). The healer keeps it bounded again (128
+  KiB of JSON, strings at most 16 KiB) in `treatment_evidence`, writes its
+  SHA-384 to the intent log (`evidence`), and only then sends the next
+  step; an evidence step that brings none, or whose evidence can't be kept,
+  fails and nothing acts. The incident report shows it with every string,
+  log lines one by one, in a code span. The approval request never carries
+  it.
+
+heal-k8s offers the containment for it: `quarantine_pod` takes a pod out
+of its Services and ReplicaSet while it keeps running (forward-only, with
+the labels taken off recorded on the pod), and `deny_egress` denies a pod's
+or deployment's egress with a plain NetworkPolicy (reversible); see
+`probes/heal_k8s/README.md`. heal-k8s opens a session for every patient it
+watches at start, so these are offered when the incident came from ingest
+alone (Falco, Hubble, Kyverno).
 
 Approvals (`Healer.Approvals`, the `heals` CLI and the approvals API): the
 API's rate limits and its failed-token lockout count an IPv6 client by its

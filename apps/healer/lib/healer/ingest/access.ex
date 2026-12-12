@@ -8,8 +8,12 @@ defmodule Healer.Ingest.Access do
       config :healer, :http_ingest,
         tokens: [
           %{token: "...", patients: ["checkout", "payments"], id: "shop-collector"},
-          %{token: "...", patients: :any, probe_kinds: true}
+          %{token: "...", patients: :any, probe_kinds: true},
+          %{token: "...", patients: ["payments"], id: "falco", security: true}
         ]
+
+  An entry with `security: true` is a security source: every signal it
+  sends makes its incident a security incident (`Healer.Healing.Security`).
 
   Each entry is the sender `ingest:<id>` (in triage's caps, and for a
   runbook's `senders:`), or without `id:` `ingest:` and the first 12 hex
@@ -87,7 +91,8 @@ defmodule Healer.Ingest.Access do
       token: token,
       patients: patients,
       probe_kinds: Map.get(e, :probe_kinds) == true,
-      principal: "ingest:" <> (Map.get(e, :id) || fingerprint(token))
+      principal: "ingest:" <> (Map.get(e, :id) || fingerprint(token)),
+      security: Map.get(e, :security) == true
     }
 
   defp entry(other),

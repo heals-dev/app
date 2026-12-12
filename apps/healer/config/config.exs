@@ -267,7 +267,15 @@ config :healer, :healing,
   # Remedies that contain rather than repair: a treatment that applied one
   # is kept whatever the verdict after the settle window (a compromised
   # workload crashing must not undo its own isolation); a person lifts it.
-  containment_remedies: ["isolate_workload"],
+  containment_remedies: ["isolate_workload", "deny_egress", "quarantine_pod"],
+  # The security class (Healer.Healing.Security): rules naming the senders,
+  # and optionally the sources or kinds, whose signals make an incident a
+  # security incident. Every treatment of one waits for approval, captures
+  # evidence first, and freezes the patient for auto-heal until a person
+  # lifts it. An ingest token with security: true is such a sender too.
+  # [%{sender: "ingest:falco"},
+  #  %{sender: "ingest:alertmanager", sources: ["KyvernoPrivilegedContainer"]}]
+  security_signals: [],
   # Treatments that acted, per patient and per fingerprint, and proposals of
   # any outcome per patient (denied ones too) and per sender charged (all
   # its patients), within window_ms; counted from approval.
