@@ -417,6 +417,8 @@ func TestIsolateParamsAreValidatedAndCapped(t *testing.T) {
 		"everything v6":       {"allow_egress": rule(map[string]any{"cidr": "::/0"})},
 		"too wide v4":         {"allow_egress": rule(map[string]any{"cidr": "10.0.0.0/7"})},
 		"too wide v6":         {"allow_egress": rule(map[string]any{"cidr": "fc00::/15"})},
+		"v4-mapped, all":      {"allow_egress": rule(map[string]any{"cidr": "::ffff:0:0/96"})},
+		"v4-mapped, narrow":   {"allow_egress": rule(map[string]any{"cidr": "::ffff:10.0.0.0/120"})},
 		"not canonical":       {"allow_egress": rule(map[string]any{"cidr": "10.1.2.3/8"})},
 		"not a cidr":          {"allow_egress": rule(map[string]any{"cidr": "example.com"})},
 		"cidr not string":     {"allow_egress": rule(map[string]any{"cidr": float64(10)})},

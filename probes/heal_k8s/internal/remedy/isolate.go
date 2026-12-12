@@ -444,6 +444,12 @@ func parseRule(m map[string]any) (allowRule, error) {
 		if err != nil || prefix != prefix.Masked() {
 			return allowRule{}, fmt.Errorf("cidr %q is not a network in CIDR form", s)
 		}
+		// An IPv4-mapped IPv6 network (::ffff:0:0/96 and inside it) is an
+		// IPv4 network in disguise: Go's net.IPNet, which some network
+		// plugins use, reads ::ffff:0:0/96 as 0.0.0.0/0. Write it as IPv4.
+		if prefix.Addr().Is4In6() {
+			return allowRule{}, fmt.Errorf("cidr %q is IPv4-mapped; give the IPv4 network", s)
+		}
 		minBits := minIPv4Prefix
 		if prefix.Addr().Is6() {
 			minBits = minIPv6Prefix
