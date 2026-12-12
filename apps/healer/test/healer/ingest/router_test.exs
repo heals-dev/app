@@ -46,6 +46,40 @@ defmodule Healer.Ingest.RouterTest do
     on_exit(fn -> Application.put_env(:healer, :http_ingest, cfg) end)
   end
 
+  test "a sender has a bounded number of requests in decode at once", %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :http_ingest)
+    Application.put_env(:healer, :http_ingest, Keyword.put(cfg, :max_decodes_per_sender, 1))
+    on_exit(fn -> Application.put_env(:healer, :http_ingest, cfg) end)
+    body = %{"version" => "4", "alerts" => [alert(p)]}
+
+    # Another request of the same sender, still being decoded.
+    test = self()
+
+    holder =
+      spawn_link(fn ->
+        Registry.register(Healer.DecodeRegistry, {:ingest, "ingest:loopback"}, 1)
+        send(test, :holding)
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive :holding
+    conn = post_json("/ingest/alertmanager", body)
+    assert conn.status == 429
+    assert Incidents.for_patient(p) == []
+
+    # Once it is done, and after each request, the slot is free again.
+    Process.unlink(holder)
+    Process.exit(holder, :kill)
+
+    eventually(fn ->
+      Registry.lookup(Healer.DecodeRegistry, {:ingest, "ingest:loopback"}) == []
+    end)
+
+    assert post_json("/ingest/alertmanager", body).status == 200
+    assert post_json("/ingest/alertmanager", body).status == 200
+    assert Registry.lookup(Healer.DecodeRegistry, {:ingest, "ingest:loopback"}) == []
+  end
+
   test "an Alertmanager webhook opens an incident; re-sends don't double count", %{patient: p} do
     body = %{"version" => "4", "alerts" => [alert(p), %{alert(p) | "status" => "resolved"}]}
 

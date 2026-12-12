@@ -14,6 +14,12 @@ defmodule Healer.Ingest.Router do
   patients and kinds it may report (`Healer.Ingest.Access`); other signals are
   counted as rejected. Bodies are capped at 4 MB.
 
+  A sender (its token, or tokenless loopback ingest) may have at most
+  `max_decodes_per_sender` requests (config `:http_ingest`, default 4) being
+  read, decoded and recorded at once; one past that gets `429` before its
+  body is read. One request is bounded (4 MB, and the element limits of
+  `Healer.Ingest.Limits`), so this bounds what one sender holds decoded.
+
   JSON responses report what happened: `{"accepted": n, "rejected": n,
   "skipped": n}`. OTLP protobuf requests get the OTLP export response, with
   `partial_success` when something could not be stored.
@@ -33,8 +39,22 @@ defmodule Healer.Ingest.Router do
 
   plug :match
   plug :authorize
+  plug :slot
   plug :parse
   plug :dispatch
+
+  @slot {__MODULE__, :slot}
+
+  # The decode slot taken in slot/2 is given back however the request ends.
+  @impl Plug
+  def call(conn, opts) do
+    super(conn, opts)
+  after
+    case Process.delete(@slot) do
+      nil -> :ok
+      key -> Registry.unregister(Healer.DecodeRegistry, key)
+    end
+  end
 
   get "/healthz" do
     send_resp(conn, 200, "ok")
@@ -73,6 +93,31 @@ defmodule Healer.Ingest.Router do
     do: Plug.Parsers.call(conn, @parsers)
 
   def parse(conn, _opts), do: conn
+
+  @doc false
+  # One of the sender's decode slots, before its body is read. Register
+  # first, then count, and take it back if over: concurrent requests can't
+  # all see room.
+  def slot(%{assigns: %{ingest_grant: grant}} = conn, _opts) do
+    key = {:ingest, grant.principal}
+    {:ok, _} = Registry.register(Healer.DecodeRegistry, key, 1)
+    Process.put(@slot, key)
+    max = Application.fetch_env!(:healer, :http_ingest)[:max_decodes_per_sender] || 4
+
+    if length(Registry.lookup(Healer.DecodeRegistry, key)) > max do
+      Registry.unregister(Healer.DecodeRegistry, key)
+      Process.delete(@slot)
+
+      conn
+      |> put_resp_header("retry-after", "1")
+      |> send_resp(429, "too many requests at once")
+      |> halt()
+    else
+      conn
+    end
+  end
+
+  def slot(conn, _opts), do: conn
 
   @doc false
   def authorize(%{request_path: "/healthz"} = conn, _opts), do: conn

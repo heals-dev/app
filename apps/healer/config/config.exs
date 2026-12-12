@@ -111,6 +111,9 @@ config :healer, :http_ingest,
   ],
   # A gzip body is inflated to at most this many bytes.
   max_inflated_bytes: 4_000_000,
+  # Requests one sender may have read, decoded and recorded at once; past
+  # it: 429 before the body is read.
+  max_decodes_per_sender: 4,
   start: config_env() != :test
 
 config :healer, :triage,
