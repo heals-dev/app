@@ -16,12 +16,12 @@
 # Every process it starts is stopped at the end. Nothing else may listen on
 # 7443, 7480, 7490 or 7491.
 #
-# DEV ONLY: distributed Erlang with the dev cookie, plaintext loopback probe
+# DEV ONLY: distributed Erlang (loopback only, a random cookie per run; see
+# env.sh), plaintext loopback probe
 # link, secrets in a temporary folder.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-cookie="${HEALS_DEV_COOKIE:-heals-dev-only}"
 work="$(mktemp -d)"
 chmod 700 "$work"
 healer_pid=""
@@ -83,7 +83,7 @@ echo "starting the healer (log: $work/healer.log)"
 HEALS_INSECURE_LOOPBACK=1 HEALS_INSECURE_LOOPBACK_ACT=1 HEALS_INGEST_INSECURE_LOOPBACK=1 \
   HEALS_APPROVALS_TLS_CERT="$certs/healer.crt" HEALS_APPROVALS_TLS_KEY="$certs/healer.key" \
   HEALS_APPROVAL_WEBHOOKS_FILE="$work/webhooks.json" \
-  mise exec -- elixir --name heals_healer@127.0.0.1 --cookie "$cookie" -S mix run --no-halt \
+  ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name heals_healer@127.0.0.1 -S mix run --no-halt \
   >"$work/healer.log" 2>&1 &
 healer_pid=$!
 for _ in $(seq 1 150); do
@@ -100,5 +100,5 @@ for _ in $(seq 1 50); do nc -z 127.0.0.1 7491 2>/dev/null && break; sleep 0.1; d
 
 cd "$root/patients/patient_zero"
 HEALS_URL=https://localhost:7490 HEALS_CA="$certs/ca.crt" DEMO_TOKENS="$work/tokens" \
-  mise exec -- elixir --name approvals_demo@127.0.0.1 --cookie "$cookie" \
+  ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name approvals_demo@127.0.0.1 \
   -S mix run --no-start ../../tools/dev/approvals_demo.exs

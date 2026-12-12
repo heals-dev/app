@@ -11,11 +11,11 @@
 #   3. the same failure again: the learned runbook proposes, alice approves; kept
 #   4. the report and similar incidents
 #
-# DEV ONLY: distributed Erlang with the dev cookie, plaintext loopback probe link.
+# DEV ONLY: distributed Erlang (loopback only, a random cookie per run; see
+# env.sh), plaintext loopback probe link.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-cookie="${HEALS_DEV_COOKIE:-heals-dev-only}"
 out="$(mktemp)"
 log="$(mktemp)"
 healer_pid=""
@@ -38,7 +38,7 @@ mix ecto.migrate --quiet
 
 echo "starting the healer (log: $log)"
 HEALS_INSECURE_LOOPBACK=1 HEALS_INSECURE_LOOPBACK_ACT=1 HEALS_INGEST_INSECURE_LOOPBACK=1 \
-  mise exec -- elixir --name heals_healer@127.0.0.1 --cookie "$cookie" -S mix run --no-halt >"$log" 2>&1 &
+  ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name heals_healer@127.0.0.1 -S mix run --no-halt >"$log" 2>&1 &
 healer_pid=$!
 for _ in $(seq 1 150); do
   nc -z 127.0.0.1 7443 2>/dev/null && break
@@ -47,7 +47,7 @@ for _ in $(seq 1 150); do
 done
 
 cd "$root/patients/patient_zero"
-LEARNING_DEMO_OUT="$out" mise exec -- elixir --name learning_demo@127.0.0.1 --cookie "$cookie" \
+LEARNING_DEMO_OUT="$out" ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name learning_demo@127.0.0.1 \
   -S mix run --no-start ../../tools/dev/learning_demo.exs
 incident="$(cat "$out")"
 

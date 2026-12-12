@@ -33,12 +33,12 @@
 # Every process and container it starts is stopped at the end. Nothing else
 # may listen on 7443, 7480, 7490 or 7492.
 #
-# DEV ONLY: distributed Erlang with the dev cookie, plaintext loopback probe
+# DEV ONLY: distributed Erlang (loopback only, a random cookie per run; see
+# env.sh), plaintext loopback probe
 # link, throwaway identities.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-cookie="${HEALS_DEV_COOKIE:-heals-dev-only}"
 idp_kind="${HEALS_DEMO_IDP:-keycloak}"
 keycloak_image="quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43"
 container="heals-oidc-demo-keycloak"
@@ -157,7 +157,7 @@ HEALS_INSECURE_LOOPBACK=1 HEALS_INSECURE_LOOPBACK_ACT=1 HEALS_INGEST_INSECURE_LO
   HEALS_OIDC_ISSUER="$issuer" HEALS_OIDC_CLIENT_ID=heals-cli HEALS_OIDC_CA="$certs/ca.crt" \
   HEALS_OIDC_MAP_BY=subject,email HEALS_OIDC_EMAIL_DOMAINS=example.com \
   HEALS_OIDC_GROUP_ROLES='oncall:oidc_demo=approve' \
-  mise exec -- elixir --name heals_healer@127.0.0.1 --cookie "$cookie" -S mix run --no-halt --no-compile \
+  ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name heals_healer@127.0.0.1 -S mix run --no-halt --no-compile \
   >"$work/healer.log" 2>&1 &
 healer_pid=$!
 for _ in $(seq 1 150); do
@@ -227,7 +227,7 @@ ls -l "$work/sessions" | tail -n +2 | awk '{print "  " $1 "  " $NF}'
 
 cd "$root/patients/patient_zero"
 HEALS_URL=https://localhost:7490 HEALS_CA="$certs/ca.crt" DEMO_SESSIONS="$work/sessions" \
-  mise exec -- elixir --name oidc_demo@127.0.0.1 --cookie "$cookie" \
+  ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name oidc_demo@127.0.0.1 \
   -S mix run --no-start ../../tools/dev/oidc_demo.exs
 
 echo
