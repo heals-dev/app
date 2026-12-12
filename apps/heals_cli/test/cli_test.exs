@@ -17,6 +17,7 @@ defmodule Heals.CLITest do
   @request %{
     "id" => "11111111-1111-1111-1111-111111111111",
     "patient" => "checkout",
+    "executor" => "probe:k8s",
     "state" => "pending",
     "level" => 3,
     "reversible" => false,
@@ -256,7 +257,8 @@ defmodule Heals.CLITest do
     }
 
     assert {:ok, text} = run(["approve", id, "--reason", "fine"], answers)
-    assert text =~ "Approved:\n  step 1       purge"
+    assert text =~ "Approved:\n  request      #{id}\n  patient      checkout\n"
+    assert text =~ "  executor     probe:k8s\n  level        3\n  step 1       purge"
     assert text =~ "steps hash #{@hash}"
     assert text =~ "Recorded: 1 more approval(s) needed."
     assert_received {:sent, :post, _, _, %{"steps_hash" => @hash, "reason" => "fine"}, _}
@@ -292,6 +294,11 @@ defmodule Heals.CLITest do
     assert_received {:sent, :get, _, _, _, _}
     assert_received {:said, shown}
     assert shown =~ "step 1       purge" and shown =~ @hash
+    # And what the hash binds besides the steps.
+    assert shown =~ "Request #{id}"
+    assert shown =~ "patient      checkout"
+    assert shown =~ "executor     probe:k8s"
+    assert shown =~ "level        3, forward-only"
     assert_received {:asked, "Approve exactly these steps? [y/N] "}
     assert_received {:sent, :post, _, _, _, _}
 

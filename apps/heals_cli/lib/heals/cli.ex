@@ -225,7 +225,7 @@ defmodule Heals.CLI do
              steps_hash: r["steps_hash"],
              reason: opts[:reason]
            }) do
-      shown = "Approved:\n" <> steps(r) <> "\n  steps hash #{r["steps_hash"]}\n"
+      shown = "Approved:\n" <> bound(r) <> steps(r) <> "\n  steps hash #{r["steps_hash"]}\n"
       {:ok, if(ctx.json, do: encode(result), else: shown <> outcome(result))}
     end
   end
@@ -286,8 +286,11 @@ defmodule Heals.CLI do
   defp seen(nil, _r, %{json: true}),
     do: {:error, "approve --json needs --steps-hash: run heals show <id> to see the steps first"}
 
+  # The whole request is shown, not only its steps: the hash binds the
+  # patient, the executor and the level too, and steps can name no target
+  # at all, so an approver handed an id must see what it is for.
   defp seen(nil, r, ctx) do
-    ctx.say.("Approving:\n" <> steps(r) <> "\n  steps hash #{r["steps_hash"]}")
+    ctx.say.("Approving:\n" <> detail(r))
 
     case ctx.confirm.("Approve exactly these steps? [y/N] ") do
       true ->
@@ -402,6 +405,7 @@ defmodule Heals.CLI do
       proposed by  #{proposer["origin"]} #{proposer["runbook"]} #{proposer["by"]}
       gate         #{gate["decision"]}: #{gate["why"]}
       level        #{r["level"]}, #{rev(r["reversible"])}
+      executor     #{r["executor"] || "-"}
     #{steps(r)}
       steps hash   #{r["steps_hash"]}
       approvals    #{r["required"] - r["remaining"]} of #{r["required"]}
@@ -410,6 +414,12 @@ defmodule Heals.CLI do
       timeline     #{Enum.map_join(r["timeline"] || [], ", ", &"#{&1["seq"]} #{&1["event"]}")}\
     """
   end
+
+  # What an approval is bound to besides its steps.
+  defp bound(r),
+    do:
+      "  request      #{r["id"]}\n  patient      #{r["patient"]}\n" <>
+        "  executor     #{r["executor"] || "-"}\n  level        #{r["level"]}\n"
 
   defp steps(r) do
     (r["steps"] || [])
