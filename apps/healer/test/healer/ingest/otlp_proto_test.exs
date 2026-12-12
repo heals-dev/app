@@ -260,6 +260,54 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
   end
 
+  test "one app's many resources share its own part of the totals, not the others'",
+       %{patient: p} do
+    # 5,000 resources of one record each (15,000 items) and the victim's
+    # one: shared per resource, each would get 1 item and the victim's
+    # records would go.
+    tiny = %ResourceLogs{
+      resource: resource(p <> "-flood"),
+      scope_logs: [%ScopeLogs{log_records: [%LogRecord{severity_number: :SEVERITY_NUMBER_INFO}]}]
+    }
+
+    shared = %ExportLogsServiceRequest{
+      resource_logs: List.duplicate(tiny, 5_000) ++ logs(p).resource_logs
+    }
+
+    conn =
+      proto("/v1/logs", :zlib.gzip(ExportLogsServiceRequest.encode(shared)), [
+        {"content-encoding", "gzip"}
+      ])
+
+    assert conn.status == 200
+    assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
+  end
+
+  test "resources are shared by patient, as OTLP reads it on the wire" do
+    enc = fn attrs ->
+      ResourceLogs.encode(%ResourceLogs{resource: %Resource{attributes: attrs}})
+    end
+
+    int = %KeyValue{key: "service.name", value: %AnyValue{value: {:int_value, 7}}}
+
+    assert Limits.patient(enc.([kv("service.name", "a")]), :any) == "a"
+    assert Limits.patient(enc.([kv("service.name", "a"), kv("heals.patient", "b")]), :any) == "b"
+
+    assert Limits.patient(enc.([kv("heals.patient", "b"), kv("heals.patient", "c")]), :any) ==
+             :invalid
+
+    assert Limits.patient(
+             enc.([kv("heals.patient", "b"), kv("service.name", "s"), kv("service.name", "s")]),
+             :any
+           ) == :invalid
+
+    assert Limits.patient(enc.([kv("heals.patient", "b")]), ["a"]) == :not_allowed
+    assert Limits.patient(enc.([kv("heals.patient", "a")]), ["a"]) == "a"
+    assert Limits.patient(enc.([kv("other", "a")]), :any) == nil
+    assert Limits.patient(enc.([int]), :any) == nil
+    assert Limits.patient(<<0x0A, 5, 1>>, :any) == :invalid
+  end
+
   test "a string that isn't UTF-8 leaves out its record, not the export", %{patient: p} do
     bad = %LogRecord{
       severity_number: :SEVERITY_NUMBER_ERROR,

@@ -269,6 +269,30 @@ defmodule HealProtocol.WireCheckTest do
       end
     end
 
+    test "with groups, many fields of one group share its part only" do
+      small = fn id, patient -> ld(1, V1.Signal.encode(%V1.Signal{id: id, patient: patient})) end
+      flood = Enum.map_join(1..50, &small.("f#{&1}", "flood"))
+      bin = flood <> small.("v", "victim")
+      opts = [skip: [V1.Signal], items: {[V1.Signal], 20}, share: true]
+
+      # Each field its own group: 51 fields in a total of 20 get none.
+      assert {:ok, %{items: 0, skipped: 51}} = WireCheck.measure(V1.SignalBatch, bin, opts)
+
+      # By patient: the victim keeps its one; the flood shares the other 19.
+      group = fn signal -> V1.Signal.decode(signal).patient end
+
+      assert {:ok, %{items: 1, skipped: 50, bin: out}} =
+               WireCheck.measure(V1.SignalBatch, bin, [group: group] ++ opts)
+
+      assert [%{id: "v"}] = V1.SignalBatch.decode(out).signals
+    end
+
+    test "delimited/3 folds over length-delimited fields only" do
+      bin = ld(1, "a") <> <<2 <<< 3 ||| 0, 5>> <> ld(3, "b")
+      assert [{3, "b"}, {1, "a"}] = WireCheck.delimited(bin, [], &[{&1, &2} | &3])
+      assert :error = WireCheck.delimited(<<0x0A, 5, 1>>, [], &[{&1, &2} | &3])
+    end
+
     test "with utf8, a string that isn't UTF-8 leaves out its record only" do
       ok = V1.Signal.encode(%V1.Signal{id: "ok", data: wide(1)})
       bad_id = ld(1, <<0xFF, 0xFE>>)

@@ -15,10 +15,14 @@ defmodule Healer.Ingest.Limits do
       events, links, nested array and kvlist values included, and every field
       the schema doesn't know, which the decoder keeps one by one) and #{32}
       levels of nesting, all counted on the wire before the request is
-      decoded. The two totals are shared between the request's resources:
-      when it holds more, the smallest resources keep all they hold and the
-      largest are cut to one level, their records past it left out and
-      counted, so one app behind a shared collector can't use them up and
+      decoded. The two totals are shared between the request's patients
+      (a resource's `heals.patient`, else `service.name`; names the
+      sender's token may not report for count as one patient, and so do
+      resources that name none or repeat one), then each patient's part
+      between its own resources: when the request holds more, the smallest
+      keep all they hold and the largest are cut to one level, their
+      records past it left out and counted, so one app behind a shared
+      collector can't use them up, however many resources it sends, and
       have the other apps' records refused with its own. A message field that isn't repeated (a resource, scope,
       status, attribute value, array or kvlist) may appear once per message:
       the decoder merges repeats into one another, which costs time quadratic
@@ -107,6 +111,8 @@ defmodule Healer.Ingest.Limits do
   # Resources, scopes and records: the request's top-level items. The walk
   # itself (singular message fields once, elements, depth) is
   # `HealProtocol.WireCheck`, with the schema from the generated modules.
+  alias HealProtocol.WireCheck
+
   @roots %{
     logs: Opentelemetry.Proto.Collector.Logs.V1.ExportLogsServiceRequest,
     traces: Opentelemetry.Proto.Collector.Trace.V1.ExportTraceServiceRequest,
@@ -142,18 +148,22 @@ defmodule Healer.Ingest.Limits do
   past its resource's share of the totals, is left out: `{:ok, body,
   skipped}` gives the request without them, to decode. `:error` when it
   isn't valid protobuf.
+
+  The totals are shared by patient (`patient/2`); `patients:` is the list
+  of names the sender may report for (default `:any`).
   """
   @spec check_otlp(:logs | :traces | :metrics, binary(), keyword()) ::
           {:ok, binary(), non_neg_integer()} | {:error, String.t()} | :error
   def check_otlp(kind, body, opts \\ []) when kind in [:logs, :traces, :metrics] do
     result =
-      HealProtocol.WireCheck.measure(@roots[kind], body,
+      WireCheck.measure(@roots[kind], body,
         items: {@items, Keyword.get(opts, :max_items, @max_otlp_items)},
         max_elements: Keyword.get(opts, :max_elements, @max_values),
         max_depth: Keyword.get(opts, :max_depth, @max_depth),
         skip: @items,
         max_item_elements: Keyword.get(opts, :max_record_elements, @max_record_elements),
         share: true,
+        group: &patient(&1, Keyword.get(opts, :patients, :any)),
         utf8: true,
         label: "OTLP request"
       )
@@ -163,4 +173,73 @@ defmodule Healer.Ingest.Limits do
       other -> other
     end
   end
+
+  @doc false
+  # Whose a resource (ResourceLogs, ResourceSpans or ResourceMetrics, as
+  # bytes) is, read on the wire the way `Healer.Ingest.OTLP` reads it:
+  # `heals.patient`, else `service.name`, as a string. A name the sender may
+  # not report for is `:not_allowed`; a resource that repeats either
+  # attribute (which OTLP skips) or isn't valid protobuf is `:invalid`, one
+  # that names none (or not as a string) `nil`. All of each are one
+  # patient, so names a sender may not use can't take more than one share.
+  @spec patient(binary(), :any | [String.t()]) :: String.t() | :not_allowed | :invalid | nil
+  def patient(resource, patients) do
+    found =
+      WireCheck.delimited(resource, %{}, fn
+        1, res, acc -> attributes(res, acc)
+        _field, _bytes, acc -> acc
+      end)
+
+    cond do
+      found == :error or Map.has_key?(found, :invalid) -> :invalid
+      Enum.any?(found, fn {_key, names} -> length(names) > 1 end) -> :invalid
+      true -> found |> Map.get("heals.patient", found["service.name"]) |> named(patients)
+    end
+  end
+
+  defp named([name], patients), do: allowed(name, patients)
+  defp named(nil, _patients), do: nil
+
+  @identity ["heals.patient", "service.name"]
+
+  # Resource field 1: its attributes, each a KeyValue (key 1, value 2).
+  defp attributes(_res, :error), do: :error
+
+  defp attributes(res, acc) do
+    WireCheck.delimited(res, acc, fn
+      1, kv, acc -> attribute(kv, acc)
+      _field, _bytes, acc -> acc
+    end)
+  end
+
+  defp attribute(_kv, :error), do: :error
+
+  defp attribute(kv, acc) do
+    case WireCheck.delimited(kv, %{}, fn n, bytes, a -> Map.put(a, n, bytes) end) do
+      %{1 => key} = fields when key in @identity ->
+        name = fields |> Map.get(2, "") |> string_value()
+        Map.update(acc, key, [name], &[name | &1])
+
+      :error ->
+        Map.put(acc, :invalid, true)
+
+      _other ->
+        acc
+    end
+  end
+
+  # AnyValue field 1, string_value; any other value names no patient here.
+  defp string_value(any) do
+    case WireCheck.delimited(any, nil, fn
+           1, s, _ -> s
+           _n, _b, a -> a
+         end) do
+      s when is_binary(s) -> s
+      _ -> nil
+    end
+  end
+
+  defp allowed(nil, _patients), do: nil
+  defp allowed(name, :any), do: name
+  defp allowed(name, patients), do: if(name in patients, do: name, else: :not_allowed)
 end

@@ -352,10 +352,13 @@ defmodule Healer.Ingest.Router do
 
   # Counted on the wire before anything is built (Healer.Ingest.Limits). A
   # protobuf record past a limit is left out and counted as rejected; the
-  # rest is decoded. A refused export is logged within the sender's log
+  # rest is decoded. The totals are shared by patient, the names this
+  # sender may not use counting as one. A refused export is logged within the sender's log
   # budget, so whoever runs a shared collector can see whose it was.
   defp otlp_decode(conn, :protobuf, kind, body) do
-    with {:ok, body, left_out} <- Limits.check_otlp(kind, body),
+    patients = conn.assigns.ingest_grant.patients
+
+    with {:ok, body, left_out} <- Limits.check_otlp(kind, body, patients: patients),
          {:ok, export} <- OTLPProto.decode(kind, body) do
       if left_out > 0, do: warn(conn, kind, "#{left_out} records past a limit left out")
       {:ok, export, left_out}
