@@ -273,6 +273,26 @@ defmodule Healer.Learning.LearningTest do
       assert Healing.treatments(p) == []
     end
 
+    test "the last check before a run reads the runbook's state from the database",
+         %{patient: p} do
+      learning(cache_ms: 60_000)
+      healing = Application.fetch_env!(:healer, :healing)
+      on_exit(fn -> Application.put_env(:healer, :healing, healing) end)
+      Application.put_env(:healer, :healing, Keyword.put(healing, :cooldown_ms, 0))
+
+      rb = learned(p, "auto")
+      Library.invalidate()
+      i = incident(p, %{status: "open"})
+      signal_from(i, "patient:" <> p)
+      assert {:propose, _, %{state: "auto"} = plan} = Healing.evaluate(i)
+
+      # Retired behind the cache's back: the cache still says auto.
+      Repo.update_all(from(r in Runbook, where: r.id == ^rb.id), set: [state: "retired"])
+      assert [%{state: "auto"}] = Library.active()
+      assert Healing.commit(i, plan) == nil
+      assert Healing.treatments(p) == []
+    end
+
     test "a retired runbook never matches", %{patient: p} do
       {{:ok, c}, i, _} = kept_candidate(p)
       {:ok, rb} = Learning.promote(c.id, by: "bob")
@@ -333,6 +353,33 @@ defmodule Healer.Learning.LearningTest do
       learning(cache_ms: 0)
       learned(p, "auto")
       assert length(Library.active()) == 2
+    end
+
+    test "a load that overlaps a change never stores the old list", %{patient: p} do
+      learning(cache_ms: 60_000)
+      rb = learned(p, "auto")
+      Library.invalidate()
+      me = self()
+      id = {__MODULE__, :overlap, p}
+
+      # Right after the load reads the runbooks (still auto), and before it
+      # stores them, the runbook is retired and the cache cleared.
+      :telemetry.attach(
+        id,
+        [:healer, :repo, :query],
+        fn _event, _measure, meta, _ ->
+          if self() == me and meta.source == "runbooks" and Process.delete(id) do
+            Repo.update_all(from(r in Runbook, where: r.id == ^rb.id), set: [state: "retired"])
+            Library.invalidate()
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      Process.put(id, true)
+      assert [%{state: "auto"}] = Library.active()
+      assert Library.active() == []
     end
 
     test "demotion: rolled back twice in its last five runs drops it to assist", %{patient: p} do

@@ -771,9 +771,9 @@ defmodule Healer.Healing do
   end
 
   # In this process: the cheap checks again (another proposal may have been
-  # recorded meanwhile), and a learned runbook's state read again (retired
-  # or demoted while the task evaluated: gone, or held to its new state),
-  # then the proposal.
+  # recorded meanwhile), and a learned runbook's state read again from the
+  # database, not the runbook cache (retired or demoted while the task
+  # evaluated: gone, or held to its new state), then the proposal.
   @doc false
   def commit(incident, plan) do
     with {:ok, plan} <- current(plan),
@@ -786,10 +786,10 @@ defmodule Healer.Healing do
   end
 
   defp current(%{state: state, name: name} = plan) when is_binary(state) do
-    case Enum.find(Runbooks.all(), &(&1.name == name)) do
-      nil -> :gone
-      rb -> {:ok, %{plan | state: rb[:state]}}
-    end
+    # A config runbook of that name wins it (Runbooks.all/0).
+    config = Enum.find(Application.get_env(:healer, :runbooks, []), &(&1.name == name))
+    state = if config, do: config[:state], else: Learning.Library.state(name)
+    if state, do: {:ok, %{plan | state: state}}, else: :gone
   end
 
   defp current(plan), do: {:ok, plan}
