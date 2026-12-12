@@ -1,3 +1,27 @@
+defmodule HealProtocol.WireCheckTest.Signed do
+  @moduledoc false
+  use Protobuf, enum: true, syntax: :proto3
+
+  field(:SIGNED_ZERO, 0)
+  field(:SIGNED_MINUS_ONE, -1)
+end
+
+defmodule HealProtocol.WireCheckTest.Enums do
+  @moduledoc false
+  use Protobuf, syntax: :proto3
+
+  field(:one, 1, type: Heals.V1.Severity, enum: true)
+  field(:many, 2, repeated: true, type: Heals.V1.Severity, enum: true, packed: true)
+  field(:signed, 3, type: HealProtocol.WireCheckTest.Signed, enum: true)
+end
+
+defmodule HealProtocol.WireCheckTest.EnumBatch do
+  @moduledoc false
+  use Protobuf, syntax: :proto3
+
+  field(:records, 1, repeated: true, type: HealProtocol.WireCheckTest.Enums)
+end
+
 defmodule HealProtocol.WireCheckTest do
   use ExUnit.Case, async: true
 
@@ -281,6 +305,40 @@ defmodule HealProtocol.WireCheckTest do
         assert out == ld(1, ok) <> ld(1, ok)
         assert length(V1.SignalBatch.decode(out).signals) == 2
       end
+    end
+
+    test "a negative enum value leaves out its record only, single, unpacked or packed" do
+      alias HealProtocol.WireCheckTest.{EnumBatch, Enums}
+
+      ok = Enums.encode(%Enums{one: :SEVERITY_ERROR, many: [:SEVERITY_INFO, 7]})
+      opts = [skip: [Enums]]
+      minus_one = varint((1 <<< 64) - 1)
+
+      bad = [
+        # Single; a value negative only as an int32 (its low 32 bits).
+        <<1 <<< 3 ||| 0>> <> minus_one,
+        <<1 <<< 3 ||| 0>> <> varint(0x80000000),
+        # Repeated, unpacked and in a packed run.
+        <<2 <<< 3 ||| 0>> <> minus_one,
+        ld(2, <<1>> <> minus_one <> <<2>>)
+      ]
+
+      for field <- bad do
+        bin = ld(1, ok) <> ld(1, field) <> ld(1, ok)
+        assert_raise FunctionClauseError, fn -> EnumBatch.decode(bin) end
+        assert {:error, "message has a negative enum value"} = WireCheck.check(EnumBatch, bin)
+
+        assert {:ok, %{skipped: 1, bin: out}} = WireCheck.measure(EnumBatch, bin, opts),
+               inspect(field)
+
+        assert out == ld(1, ok) <> ld(1, ok)
+        assert length(EnumBatch.decode(out).records) == 2
+      end
+
+      # The enum's own negative numbers, and unknown positive ones, decode.
+      fine = ld(1, <<3 <<< 3 ||| 0>> <> minus_one <> <<1 <<< 3 ||| 0, 99>>)
+      assert {:ok, %{skipped: 0, bin: ^fine}} = WireCheck.measure(EnumBatch, fine, opts)
+      assert [%{signed: :SIGNED_MINUS_ONE, one: 99}] = EnumBatch.decode(fine).records
     end
 
     test "with shares, bytes that aren't protobuf are refused, and an empty field shares nothing" do

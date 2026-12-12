@@ -30,7 +30,8 @@ defmodule Healer.Ingest.Limits do
       scope or record (a log record, span, metric or data point) that nests
       deeper, or holds more than #{10_000} elements of its own, or a string
       that isn't UTF-8 or a field the decoder refuses (a known field with
-      the wrong wire type, a bad field number, a packed run cut short), is
+      the wrong wire type, a bad field number, a packed run cut short, an
+      enum value negative as an int32), is
       left out and counted, and the rest of the request is kept: one app's
       record in a collector's batch doesn't refuse the other apps' records
       with it.
