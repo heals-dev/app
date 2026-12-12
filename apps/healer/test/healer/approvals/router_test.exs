@@ -85,11 +85,40 @@ defmodule Healer.Approvals.RouterTest do
     # Locked out: further guesses at an active id are refused before any
     # derivation once its bucket is spent.
     for _ <- 1..10, do: Throttle.failed({:approvals, {127, 0, 0, 1}})
-    _ = Throttle.take({:approvals_token, cred}, 100, 0.001, 20)
+    _ = Throttle.take({:approvals_guess, cred, {127, 0, 0, 1}}, 100, 0.001, 20, :open)
     assert {ms, 429} = timed.(wrong)
     assert ms < 300, "locked-out guess took #{ms} ms"
     assert {ms, 429} = timed.(unknown)
     assert ms < 300, "locked-out unknown id took #{ms} ms"
+  end
+
+  test "wrong tokens from a locked-out address don't spend the approver's own bucket" do
+    Application.put_env(:healer, :approvals_api,
+      rate_limit: [
+        per_address_per_second: 0.001,
+        per_address_burst: 1_000,
+        per_token_per_second: 0.001,
+        per_token_burst: 3
+      ]
+    )
+
+    t = token("alice")
+    ["heals", cred, secret] = String.split(t, "_", parts: 3)
+    wrong = "heals_#{cred}_" <> String.duplicate("A", String.length(secret))
+
+    for _ <- 1..10, do: Throttle.failed({:approvals, {127, 0, 0, 1}})
+    for _ <- 1..5, do: assert(%{status: 429} = call(:get, "/v1/whoami", wrong))
+
+    # Alice, from elsewhere, still has her whole bucket.
+    for _ <- 1..3 do
+      conn =
+        conn(:get, "/v1/whoami")
+        |> Map.put(:remote_ip, {10, 0, 0, 7})
+        |> put_req_header("authorization", "Bearer " <> t)
+        |> Router.call(@opts)
+
+      assert conn.status == 200
+    end
   end
 
   test "a revoked token stops working at once" do

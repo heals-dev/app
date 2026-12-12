@@ -187,22 +187,25 @@ defmodule Healer.Approvals.Router do
   # The lockout is checked before any key derivation: from a locked-out
   # address, a personal token naming no active credential is refused
   # without deriving anything, and one naming an active credential spends
-  # that credential's bucket first, so guesses there cost at most the
-  # bucket's derivations (a valid token still gets through).
+  # a bucket of guesses at that credential from that address first, so
+  # guesses there cost at most the bucket's derivations (a valid token
+  # still gets through). The credential's own bucket is spent only once
+  # the token is proven: unproven guesses never use up its approver's
+  # allowance.
   defp authed(conn, fun) do
     peer = {:approvals, conn.remote_ip}
     bearer = bearer(conn)
 
-    if Throttle.blocked?(peer) and not may_try?(bearer),
+    if Throttle.blocked?(peer) and not may_try?(bearer, conn.remote_ip),
       do: send_resp(conn, 429, "too many failed attempts"),
       else: authed(conn, peer, bearer, fun)
   end
 
-  defp may_try?(bearer) do
+  defp may_try?(bearer, ip) do
     case Approvers.token_credential(bearer) do
       :not_token -> true
       :unknown -> false
-      {:ok, cred} -> take_token(cred) == 1
+      {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
     end
   end
 
