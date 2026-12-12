@@ -778,23 +778,17 @@ defmodule Healer.Healing do
   end
 
   # The gate's verdict for a treatment whose runbook trusts `senders` (and its
-  # executor): degraded if every sender's readings say so, or if the
-  # runbook's own senders' readings do, so a principal the runbook leaves
-  # out can't hide a breach by reporting healthy readings.
+  # executor): their readings only, as verification counts them
+  # (Executor), so a principal the runbook leaves out can neither hide a
+  # breach by reporting healthy readings nor make one up.
   defp gate_verdict(patient, senders, executor) do
-    case Health.verdict(patient) do
-      :degraded ->
-        :degraded
+    verifiers =
+      Runbooks.verifiers(
+        Enum.map(senders || [], &Runbooks.dump_executor/1),
+        executor && Runbooks.dump_executor(executor)
+      )
 
-      verdict ->
-        verifiers =
-          Runbooks.verifiers(
-            Enum.map(senders || [], &Runbooks.dump_executor/1),
-            executor && Runbooks.dump_executor(executor)
-          )
-
-        if Health.verdict(patient, senders: verifiers) == :degraded, do: :degraded, else: verdict
-    end
+    Health.verdict(patient, senders: verifiers)
   end
 
   defp busy?(incident) do

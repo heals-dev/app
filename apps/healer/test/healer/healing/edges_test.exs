@@ -150,7 +150,8 @@ defmodule Healer.Healing.EdgesTest do
       Session.handle(%V1.ProbeMessage{body: {:hello, hello}}, Session.new(nil, {:probe, "k8s"}))
 
     steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
-    degraded(p)
+    # The failure as the operator probe reports it.
+    {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}), "probe:k8s")
 
     waiting = fn ->
       treatment(p, steps, "awaiting_approval")
@@ -209,6 +210,23 @@ defmodule Healer.Healing.EdgesTest do
     assert {:error, {:policy, :budget}} = Healing.approve(t.id, by: "operator")
     assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
     refute "approved" in events(t.id)
+  end
+
+  test "the gate's verdict trusts the runbook's senders and executor only", %{patient: p} do
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    {id, _} = register_session(p, TestRemedies.Bump)
+
+    t =
+      treatment(p, steps, "awaiting_approval")
+      |> Ecto.Changeset.change(session_id: id, executor: "patient", senders: ["patient"])
+      |> Repo.update!()
+
+    # A crash from a sender the treatment leaves out (an ingest token).
+    {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash}), "ingest:token-1")
+    assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id, by: "operator")
+
+    degraded(p)
+    assert :ok = Healing.approve(t.id, by: "operator")
   end
 
   test "the flapping budget is the patient's own, whatever another patient's fingerprints", %{
