@@ -18,11 +18,13 @@ defmodule Healer.ProbeLink.Session do
       rejected in the `BatchAck` and never stored.
     * A sender has at most `max_sessions_per_sender` sessions open, for all
       its patients together (default 1000); a Hello past that is refused.
-    * A Hello is bounded before anything in it is kept: at most #{64}
-      remedies of at most #{16_384} bytes each, at most #{64} queries,
-      names (patient, probe kind and version, queries) of at most #{255}
-      bytes, and #{65_536} bytes of remedies and names in all. A larger one
-      is refused (`hello_too_large`).
+    * A Hello is bounded before anything in it is parsed or kept: at most
+      #{64} remedies of at most #{16_384} bytes each, at most #{64} queries
+      and #{64} vitals, names (patient, probe kind and version, queries) of
+      at most #{255} bytes, a protocol version of at most #{16} bytes, and
+      #{65_536} bytes in all (unknown fields included). A larger one is
+      refused (`hello_too_large`). What the session keeps is copied out of
+      the message, so it never holds the message itself.
     * What a sender's Hellos keep, across all its sessions, is bounded too:
       at most `max_hello_bytes_per_sender` bytes (default 16 MiB); a Hello
       past that is refused (`hello_budget_exceeded`). The descriptors are kept
@@ -226,8 +228,14 @@ defmodule Healer.ProbeLink.Session do
   def close(%{patient: nil}), do: :ok
   def close(%{patient: patient}), do: Registry.unregister(Healer.SessionRegistry, patient)
 
+  # The bounds come first, before anything in the Hello is parsed or split:
+  # a 2 MiB protocol_version must cost no more than a byte_size/1. What is
+  # kept is then copied out of the message (Healer.Copy), so the session
+  # holds its own few bytes, not the whole message they were sliced from.
   defp hello(h, s) do
-    with :ok <-
+    with {:ok, bytes} <- bounded(h),
+         h = kept(h),
+         :ok <-
            check(
              HealProtocol.serves?(h.protocol_version),
              "unsupported_protocol_version",
@@ -246,9 +254,9 @@ defmodule Healer.ProbeLink.Session do
              "not_authorized",
              "this probe's certificate does not allow patient #{inspect(h.patient)}"
            ),
-         {:ok, bytes} <- bounded(h),
          principal = principal(s.identity, h.patient),
          {:ok, remedies} <- remedies(h.remedies),
+         remedies = Healer.Copy.deep(remedies),
          id = session_id(h.probe_nonce),
          :ok <- register(h, s, principal, remedies, id, bytes) do
       cfg = Application.fetch_env!(:healer, :triage)
@@ -357,30 +365,64 @@ defmodule Healer.ProbeLink.Session do
   @max_remedy_bytes 16_384
   @max_queries 64
   @max_name 255
+  @max_version 16
   @max_hello_bytes 65_536
 
   # What a Hello may make the healer keep for the session's lifetime: within
-  # the bounds, its size (remedies and names), else a refusal.
+  # the bounds, its size (remedies and names), else a refusal. The whole
+  # Hello (protocol version, vitals, fields this healer doesn't know) is
+  # bounded too, so nothing in it is ever larger than the healer will look
+  # at; the counts are checked before any list is walked.
   defp bounded(h) do
     names = [h.patient, h.probe_kind, h.probe_version | h.queries]
-    counts_ok = length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries
+
+    counts_ok =
+      length(h.remedies) <= @max_remedies and length(h.queries) <= @max_queries and
+        length(h.vitals) <= @max_queries and length(h.__unknown_fields__) <= @max_queries
+
     sizes = if counts_ok, do: Enum.map(h.remedies, &byte_size(V1.RemedyDescriptor.encode(&1)))
     total = if counts_ok, do: Enum.sum(sizes) + Enum.sum(Enum.map(names, &byte_size/1))
+    rest = if counts_ok, do: rest_bytes(h)
 
     ok? =
-      counts_ok and Enum.all?(names, &(byte_size(&1) <= @max_name)) and
-        Enum.all?(sizes, &(&1 <= @max_remedy_bytes)) and total <= @max_hello_bytes
+      counts_ok and byte_size(h.protocol_version) <= @max_version and
+        Enum.all?(names, &(byte_size(&1) <= @max_name)) and
+        Enum.all?(sizes, &(&1 <= @max_remedy_bytes)) and total + rest <= @max_hello_bytes
 
     case check(
            ok?,
            "hello_too_large",
            "a Hello may carry #{@max_remedies} remedies of #{@max_remedy_bytes} bytes, " <>
-             "#{@max_queries} queries, names of #{@max_name} bytes, " <>
-             "and #{@max_hello_bytes} bytes in all"
+             "#{@max_queries} queries and vitals, names of #{@max_name} bytes, " <>
+             "a protocol version of #{@max_version}, and #{@max_hello_bytes} bytes in all"
          ) do
       :ok -> {:ok, total}
       refusal -> refusal
     end
+  end
+
+  # The bytes of a Hello the session doesn't keep: version, nonce, vitals
+  # and unknown fields.
+  defp rest_bytes(h) do
+    unknown =
+      Enum.reduce(h.__unknown_fields__, 0, fn
+        {_n, _type, v}, sum when is_binary(v) -> sum + byte_size(v)
+        _, sum -> sum + 8
+      end)
+
+    byte_size(h.protocol_version) + byte_size(h.probe_nonce) +
+      Enum.sum(Enum.map(h.vitals, &byte_size/1)) + unknown
+  end
+
+  # The strings a session keeps, copied out of the message.
+  defp kept(h) do
+    %{
+      h
+      | patient: :binary.copy(h.patient),
+        probe_kind: :binary.copy(h.probe_kind),
+        probe_version: :binary.copy(h.probe_version),
+        queries: Enum.map(h.queries, &:binary.copy/1)
+    }
   end
 
   @doc """

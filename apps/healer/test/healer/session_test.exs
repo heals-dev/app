@@ -314,6 +314,59 @@ defmodule Healer.ProbeLink.SessionTest do
     assert Application.fetch_env!(:grpc, :max_message_length) <= 2 * 1024 * 1024
   end
 
+  test "a Hello's version, vitals and unknown fields are bounded before the version is parsed",
+       %{patient: p} do
+    # 2 MiB of "." would split into 2 million parts: refused on its size.
+    huge = String.duplicate(".", 2 * 1024 * 1024)
+
+    for overrides <- [
+          %{protocol_version: huge},
+          %{protocol_version: HealProtocol.version() <> String.duplicate("0", 17)},
+          %{vitals: [String.duplicate("v", 70_000)]},
+          %{vitals: Enum.map(1..65, &"v#{&1}")},
+          %{__unknown_fields__: [{99, 2, String.duplicate("u", 70_000)}]}
+        ] do
+      assert {:halt, [%{body: {:refusal, %{reason: "hello_too_large"}}}], _} =
+               Session.handle(hello(p, overrides), Session.new())
+    end
+
+    assert Registry.lookup(Healer.SessionRegistry, p) == []
+  end
+
+  test "what a session keeps is copied out of the Hello's message", %{patient: p} do
+    # A message of ~50 KB, decoded as a probe's would be: every string in it
+    # longer than 64 bytes is a slice of the message.
+    padding = Enum.map(1..50, fn i -> "v#{i}" <> String.duplicate("x", 1_000) end)
+    long = fn c -> String.duplicate(c, 200) end
+
+    {:hello, h} =
+      hello(p, %{
+        vitals: padding,
+        probe_kind: long.("k"),
+        probe_version: long.("v"),
+        queries: [long.("q")]
+      }).body
+
+    raw = V1.ProbeMessage.encode(msg({:hello, h}))
+    %V1.ProbeMessage{} = decoded = V1.ProbeMessage.decode(raw)
+    {:hello, dh} = decoded.body
+    assert :binary.referenced_byte_size(dh.probe_kind) >= byte_size(raw)
+
+    {:cont, [%{body: {:welcome, _}}], s} = Session.handle(decoded, Session.new())
+
+    [{_, entry}] = Registry.lookup(Healer.SessionRegistry, p)
+
+    kept =
+      [s.patient, entry.probe_kind, entry.probe_version | entry.queries] ++
+        Enum.flat_map(entry.descriptors, fn d -> [d.name, d.description] end)
+
+    for b <- kept, is_binary(b), byte_size(b) > 0 do
+      assert :binary.referenced_byte_size(b) < 1_000, "#{String.slice(b, 0, 20)} pins the message"
+    end
+
+    Session.close(s)
+  end
+
   test "a multi-patient probe is one sender for triage's per-sender cap", %{patient: p} do
     link = Application.fetch_env!(:healer, :probe_link)
     triage = Application.fetch_env!(:healer, :triage)
