@@ -58,7 +58,7 @@ defmodule Healer.Approvals.Approvers do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approver, Credential}
+  alias Healer.Approvals.{Approver, Credential, OIDC}
   alias Healer.Approvals.OIDC.HTTP
   alias Healer.Healing.IntentLog
   alias Healer.LogText
@@ -179,7 +179,7 @@ defmodule Healer.Approvals.Approvers do
   def issued_after?(%DateTime{} = nb, iat) when is_integer(iat),
     do:
       DateTime.compare(
-        DateTime.add(nb, Healer.Approvals.OIDC.cfg(:skew_s), :second),
+        DateTime.add(nb, OIDC.cfg(:skew_s), :second),
         DateTime.from_unix!(iat)
       ) == :lt
 

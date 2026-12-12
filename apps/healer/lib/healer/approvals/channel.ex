@@ -103,7 +103,7 @@ defmodule Healer.Approvals.Channel.API do
   """
   @behaviour Healer.Approvals.Channel
 
-  alias Healer.Approvals.Approvers
+  alias Healer.Approvals.{Approvers, Channel}
 
   @impl true
   def describe,
@@ -124,7 +124,7 @@ defmodule Healer.Approvals.Channel.API do
   @impl true
   def verify(%{request_id: id, decision: decision} = input)
       when decision in [:approve, :deny] do
-    if Healer.Approvals.Channel.on?(__MODULE__),
+    if Channel.on?(__MODULE__),
       do: verify_on(id, decision, input),
       else: {:error, :channel_off}
   end
