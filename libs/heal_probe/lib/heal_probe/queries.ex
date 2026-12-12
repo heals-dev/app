@@ -8,7 +8,7 @@ defmodule HealProbe.Queries do
   | `vm` | none | OTP release, uptime, process/port/atom counts and limits, memory |
   | `top_processes` | `by`: `memory`, `message_queue_len` or `reductions`; `limit` 1-50 (10) | the top processes |
   | `process_info` | `name`: a registered name | facts about that process |
-  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested |
+  | `supervision_tree` | `supervisor`: a registered name; `depth` 1-4 (2) | its children, nested (at most 100 per supervisor and 1000 in all; `truncated` when cut short) |
 
   Never returned: process state, messages or the process dictionary, which
   can hold secrets. Names from the healer are looked up as **existing** atoms
@@ -17,6 +17,14 @@ defmodule HealProbe.Queries do
 
   @names ["vm", "top_processes", "process_info", "supervision_tree"]
   @max_children 100
+  # A supervision_tree answer holds at most @max_nodes children in all, each
+  # id inspected to at most @max_id_chars characters, so one query stays well
+  # under the link's message limit however wide and deep the tree is. An
+  # answer that leaves children out (past @max_children under one supervisor,
+  # or past @max_nodes in all) says so with "truncated" => true; a shortened
+  # id ends in "…".
+  @max_nodes 1_000
+  @max_id_chars 200
 
   @doc "The queries this probe answers (sent in Hello)."
   @spec names() :: [String.t()]
@@ -136,25 +144,55 @@ defmodule HealProbe.Queries do
     with {:ok, pid} <- registered(args["supervisor"]),
          {:ok, depth} <- bounded(Map.get(args, "depth", 2), 1, 4, "depth"),
          true <- supervisor?(pid) || {:error, "not a supervisor: " <> args["supervisor"]} do
-      {:ok, %{"supervisor" => args["supervisor"], "children" => children(pid, depth)}}
+      {children, {_left, cut?}} = children(pid, depth, {@max_nodes, false})
+      tree = %{"supervisor" => args["supervisor"], "children" => children}
+      {:ok, if(cut?, do: Map.put(tree, "truncated", true), else: tree)}
     end
   end
 
-  defp children(pid, depth) do
-    pid
-    |> Supervisor.which_children()
-    |> Enum.take(@max_children)
-    |> Enum.map(fn {id, child, type, _modules} ->
-      node = %{"id" => inspect(id), "type" => Atom.to_string(type), "running" => is_pid(child)}
+  # Walks the tree depth first with {nodes left, cut?}: every child described
+  # spends one of the @max_nodes, and cut? is set once a bound left any out.
+  defp children(pid, depth, {left, cut?}) do
+    {listed, rest} = pid |> which_children() |> Enum.split(@max_children)
 
-      # Only a real supervisor answers :which_children; a worker declared
-      # with type :supervisor would crash on it (as in RestartChild).
-      if type == :supervisor and is_pid(child) and depth > 1 and supervisor?(child),
-        do: Map.put(node, "children", children(child, depth - 1)),
-        else: node
-    end)
+    {nodes, budget} =
+      Enum.reduce_while(listed, {[], {left, cut? or rest != []}}, fn
+        _child, {acc, {0, _cut?}} ->
+          {:halt, {acc, {0, true}}}
+
+        child, {acc, {left, cut?}} ->
+          {node, budget} = child_node(child, depth, {left - 1, cut?})
+          {:cont, {[node | acc], budget}}
+      end)
+
+    {Enum.reverse(nodes), budget}
+  end
+
+  defp child_node({id, child, type, _modules}, depth, budget) do
+    node = %{"id" => short_id(id), "type" => Atom.to_string(type), "running" => is_pid(child)}
+
+    # Only a real supervisor answers :which_children; a worker declared
+    # with type :supervisor would crash on it (as in RestartChild).
+    if type == :supervisor and is_pid(child) and depth > 1 and supervisor?(child) do
+      {nested, budget} = children(child, depth - 1, budget)
+      {Map.put(node, "children", nested), budget}
+    else
+      {node, budget}
+    end
+  end
+
+  defp which_children(pid) do
+    Supervisor.which_children(pid)
   catch
     :exit, _ -> []
+  end
+
+  defp short_id(id) do
+    text = inspect(id, limit: 20, printable_limit: @max_id_chars)
+
+    if String.length(text) > @max_id_chars,
+      do: String.slice(text, 0, @max_id_chars) <> "…",
+      else: text
   end
 
   defp supervisor?(pid), do: match?({:supervisor, _, _}, :proc_lib.initial_call(pid))

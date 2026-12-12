@@ -158,6 +158,63 @@ defmodule HealProbe.QueriesTest do
     assert Process.alive?(before)
   end
 
+  test "supervision_tree is bounded in all, and says when it was cut short" do
+    agent = fn id -> %{id: id, start: {Agent, :start_link, [fn -> :ok end]}} end
+
+    inner = fn i ->
+      %{
+        id: {:inner, i},
+        start:
+          {Supervisor, :start_link,
+           [Enum.map(1..100, &agent.({i, &1})), [strategy: :one_for_one]]},
+        type: :supervisor
+      }
+    end
+
+    # 15 supervisors of 100: 1515 children in all, past the 1000 bound.
+    {:ok, sup} =
+      Supervisor.start_link(Enum.map(1..15, inner),
+        strategy: :one_for_one,
+        name: HealsQueriesWideSup
+      )
+
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesWideSup"})
+
+    count = fn nodes, count ->
+      Enum.reduce(nodes, length(nodes), &(&2 + count.(Map.get(&1, "children", []), count)))
+    end
+
+    assert count.(tree["children"], count) == 1000
+    assert tree["truncated"] == true
+
+    # Within the bounds the answer is whole, and not marked.
+    {:ok, whole} =
+      Queries.run("supervision_tree", %{
+        "supervisor" => "Elixir.HealsQueriesWideSup",
+        "depth" => 1
+      })
+
+    assert length(whole["children"]) == 15
+    refute Map.has_key?(whole, "truncated")
+  end
+
+  test "supervision_tree marks a supervisor's children cut at 100, and shortens long ids" do
+    long = String.duplicate("x", 10_000)
+    agents = for i <- 1..101, do: %{id: {long, i}, start: {Agent, :start_link, [fn -> :ok end]}}
+    {:ok, sup} = Supervisor.start_link(agents, strategy: :one_for_one, name: HealsQueriesLongSup)
+    on_exit(fn -> if Process.alive?(sup), do: Process.exit(sup, :shutdown) end)
+
+    {:ok, tree} =
+      Queries.run("supervision_tree", %{"supervisor" => "Elixir.HealsQueriesLongSup"})
+
+    assert length(tree["children"]) == 100
+    assert tree["truncated"] == true
+    assert Enum.all?(tree["children"], &(String.length(&1["id"]) <= 201))
+  end
+
   test "supervision_tree refuses a process that isn't a supervisor" do
     name = :"heals_not_sup_#{System.unique_integer([:positive])}"
     {:ok, _} = start_supervised({Holder, name})
