@@ -339,7 +339,7 @@ defmodule Healer.Approvals.Approvers do
 
     cond do
       match?({:error, _}, HTTP.allowed(issuer)) -> {:error, :invalid_issuer}
-      sub == "" or not String.printable?(sub) -> {:error, :invalid_subject}
+      not subject_text?(sub) -> {:error, :invalid_subject}
       byte_size(subject) > 255 -> {:error, :too_long}
       true -> {:ok, subject}
     end
@@ -348,13 +348,33 @@ defmodule Healer.Approvals.Approvers do
   defp oidc_subject(_issuer, _sub), do: {:error, :invalid_subject}
 
   @doc """
+  Whether `sub` may be an OIDC subject here: valid UTF-8 of 1 to 255 bytes
+  with no control character (no NUL, newline or DEL), which a text column
+  and a log line both take as it is.
+  """
+  @spec subject_text?(term()) :: boolean()
+  def subject_text?(sub) when is_binary(sub) and sub != "" and byte_size(sub) <= 255,
+    do: String.valid?(sub) and not Regex.match?(~r/[\x{0}-\x{1f}\x{7f}-\x{9f}]/u, sub)
+
+  def subject_text?(_sub), do: false
+
+  @doc """
   The enabled approver an OIDC identity is linked to:
-  `{:ok, approver, credential_id}` or `:error`.
+  `{:ok, approver, credential_id}` or `:error`. A subject `link_oidc/2`
+  would refuse (empty, not printable, too long) is never looked up, and a
+  lookup that fails is `:error`.
   """
   @spec oidc_approver(String.t(), term()) :: {:ok, Approver.t(), String.t()} | :error
   def oidc_approver(issuer, sub) when is_binary(issuer) and is_binary(sub) do
-    subject = issuer <> "|" <> sub
+    case oidc_subject(issuer, sub) do
+      {:ok, subject} -> linked_approver(subject)
+      {:error, _} -> :error
+    end
+  end
 
+  def oidc_approver(_issuer, _sub), do: :error
+
+  defp linked_approver(subject) do
     found =
       Repo.one(
         from c in Credential,
@@ -370,9 +390,9 @@ defmodule Healer.Approvals.Approvers do
       {c, a} -> {:ok, a, c.id}
       nil -> :error
     end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error, ArgumentError] -> :error
   end
-
-  def oidc_approver(_issuer, _sub), do: :error
 
   @doc """
   Revokes every credential of an approver (personal tokens and OIDC links)
@@ -496,6 +516,20 @@ defmodule Healer.Approvals.Approvers do
   end
 
   def token_credential(_bearer), do: :not_token
+
+  @doc """
+  The credential id a bearer names if it has a personal token's form, read
+  from the bearer alone (no lookup): `{:ok, id}` or `:not_token`.
+  """
+  @spec token_id(term()) :: {:ok, String.t()} | :not_token
+  def token_id(bearer) when is_binary(bearer) do
+    case Regex.run(@token_re, bearer) do
+      [_, cred, _secret] -> {:ok, cred}
+      _ -> :not_token
+    end
+  end
+
+  def token_id(_bearer), do: :not_token
 
   defp active_token?(cred),
     do:

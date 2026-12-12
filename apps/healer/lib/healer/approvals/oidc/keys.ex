@@ -65,6 +65,27 @@ defmodule Healer.Approvals.OIDC.Keys do
 
   def key(_provider, _kid, _alg), do: {:error, :bad_kid}
 
+  @doc """
+  Like `key/3`, from the keys already held only (while not older than
+  `jwks_max_stale_ms`): never fetches, never waits. `{:ok, jwk}` or
+  `:error`. For a check that must cost nothing beyond a signature (the
+  approvals API proving a token past its address's limit).
+  """
+  @spec cached_key(map(), String.t() | nil, String.t()) :: {:ok, map()} | :error
+  def cached_key(%{issuer: issuer}, kid, alg) when is_nil(kid) or is_binary(kid) do
+    with {keys, fetched} when is_list(keys) <- lookup(issuer),
+         true <- now() - fetched < cfg(:jwks_max_stale_ms),
+         {:ok, jwk} <- pick(keys, kid, alg) do
+      {:ok, jwk}
+    else
+      _ -> :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  def cached_key(_provider, _kid, _alg), do: :error
+
   defp refresh_pick(%{issuer: issuer} = provider, kid, alg) do
     timeout = deadline_ms() + 1_000
 

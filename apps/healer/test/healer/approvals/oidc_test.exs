@@ -907,29 +907,88 @@ defmodule Healer.Approvals.OIDCTest do
         ]
       )
 
-      for _ <- 1..2, do: call(:get, "/nope", nil)
+      # Within the address's bucket: the issuer's keys are fetched.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+      call(:get, "/nope", nil)
       assert %{status: 429} = call(:get, "/nope", nil)
-      # A JWT claiming no approver, or from no configured issuer: 429, unverified.
-      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "stranger"))
-
+      # A JWT claiming no approver is signed, so it spends its own identity's
+      # bucket and is refused by the mapping; one from no configured issuer
+      # proves nothing: 429.
+      assert %{status: 401} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "stranger"))
       other = %{idp | issuer: "https://elsewhere.example"}
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(other, "u"))
 
-      # The approver's own token still gets through, and a forged one naming
-      # it is still verified (and refused).
-      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
-
+      # Forged tokens naming alice prove nothing and spend nothing of hers.
       forged =
         FakeIdP.jws(
           %{"alg" => "RS256", "kid" => "k", "typ" => "JWT"},
-          %{"iss" => idp.issuer, "sub" => "u", "aud" => idp.client_id},
+          %{
+            "iss" => idp.issuer,
+            "sub" => "u",
+            "aud" => idp.client_id,
+            "iat" => System.os_time(:second),
+            "exp" => System.os_time(:second) + 600
+          },
           fn _ -> "sig" end
         )
 
-      assert %{status: 401} = call(:get, "/v1/whoami", forged)
-      # Its guesses from this address are bounded like a personal token's.
-      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+      for _ <- 1..20, do: assert(%{status: 429} = call(:get, "/v1/whoami", forged))
+
+      # Alice's own token still gets through, within her buckets (3 a
+      # token, one spent above).
+      for _ <- 1..2,
+          do: assert(%{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u")))
+
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+    end
+
+    test "past the address's limit, only keys already held prove a token" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      :ok = linked(idp, "alice", "u")
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
+      )
+
+      call(:get, "/nope", nil)
+      # No key held yet: nothing is fetched for it, and it is refused.
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+      assert FakeIdP.get(idp, :jwks_fetches) == 0
+
+      # Once the keys are held (another address signed in), it proves itself.
+      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+    end
+
+    test "a subject with a NUL or a control character is refused, never looked up" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      :ok = linked(idp, "alice", "u")
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [per_address_per_second: 0.001, per_address_burst: 1]
+      )
+
+      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+
+      for sub <- ["u\0", "a\nb", String.duplicate("x", 256)] do
+        assert {:error, :bad_subject} = OIDC.verify(FakeIdP.id_token(idp, sub)), inspect(sub)
+        assert :error = OIDC.proven_subject(FakeIdP.id_token(idp, sub))
+        assert :error = Approvers.oidc_approver(idp.issuer, sub)
+      end
+
+      call(:get, "/nope", nil)
+
+      unsigned =
+        FakeIdP.jws(
+          %{"alg" => "RS256", "kid" => "k", "typ" => "JWT"},
+          %{"iss" => idp.issuer, "sub" => "u\0", "aud" => idp.client_id},
+          fn _ -> "sig" end
+        )
+
+      assert %{status: 429} = call(:get, "/v1/whoami", unsigned)
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u\0"))
     end
 
     test "a refused OIDC token counts as a failed attempt; rate limits per identity" do
