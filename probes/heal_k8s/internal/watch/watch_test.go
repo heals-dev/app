@@ -54,7 +54,7 @@ func TestInformersTurnChangesIntoSymptoms(t *testing.T) {
 
 	s := &sink{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cs, cs, "shop", allowAll, s.emit) }()
+	go func() { done <- Run(ctx, cs, cs, "shop", 1, allowAll, s.emit) }()
 
 	labels := map[string]string{detect.PatientLabel: "checkout"}
 	pod := &corev1.Pod{
@@ -130,7 +130,7 @@ func TestTheSourceIsTheWorkloadTheAPIConfirms(t *testing.T) {
 		},
 	}
 	cs := fake.NewClientset(dep, rs)
-	owners := NewAPIOwners(ctx, cs)
+	owners := NewAPIOwners(ctx, cs, 1)
 
 	crashing := func(rsName, uid string) *corev1.Pod {
 		return &corev1.Pod{
@@ -194,7 +194,7 @@ func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
 
 	allow := func(patient, ns string) bool { return patient == "checkout" && ns == "shop" }
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, "", allow, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, "", 1, allow, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	var got []detect.Symptom
@@ -224,7 +224,7 @@ func TestPodsOfUnconfiguredPatientsCauseNoOwnerLookups(t *testing.T) {
 func TestOwnerLookupsAreCachedAndBounded(t *testing.T) {
 	cs := fake.NewClientset()
 	gets := countGets(cs, "replicasets")
-	owners := NewAPIOwners(context.Background(), cs)
+	owners := NewAPIOwners(context.Background(), cs, 2)
 	now := time.Unix(0, 0)
 	owners.now = func() time.Time { return now }
 
@@ -258,7 +258,7 @@ func TestOwnerLookupsHaveAGlobalBudget(t *testing.T) {
 	cs, lookups := fake.NewClientset(), fake.NewClientset()
 	informerGets := countGets(cs, "replicasets")
 	gets := countGets(lookups, "replicasets")
-	owners := NewAPIOwners(context.Background(), lookups)
+	owners := NewAPIOwners(context.Background(), lookups, 2)
 	now := time.Unix(0, 0)
 	owners.now = func() time.Time { return now }
 
@@ -295,7 +295,7 @@ func TestOwnerLookupsHaveAGlobalBudget(t *testing.T) {
 func TestOwnerLookupsHaveAPerPatientBudget(t *testing.T) {
 	lookups := fake.NewClientset()
 	gets := countGets(lookups, "replicasets")
-	owners := NewAPIOwners(context.Background(), lookups)
+	owners := NewAPIOwners(context.Background(), lookups, 2)
 	now := time.Unix(0, 0)
 	owners.now = func() time.Time { return now }
 
@@ -333,9 +333,52 @@ func TestOwnerLookupsHaveAPerPatientBudget(t *testing.T) {
 	}
 }
 
+// The global budget holds every configured patient's share at once: two
+// patients' pods using up their own shares leave a third patient its own.
+func TestPatientsFloodingLookupsLeaveTheOthersTheirShare(t *testing.T) {
+	lookups := fake.NewClientset()
+	gets := countGets(lookups, "replicasets")
+	owners := NewAPIOwners(context.Background(), lookups, 3)
+	now := time.Unix(0, 0)
+	owners.now = func() time.Time { return now }
+
+	flood := func(round int) {
+		for _, p := range []string{"evil-a", "evil-b"} {
+			for i := range 100 {
+				owners.For(p).ReplicaSet("evil", fmt.Sprintf("%s-%d-%d", p, round, i))
+			}
+		}
+	}
+	flood(0)
+	before := gets.Load()
+	for i := range PatientLookupBurst {
+		owners.For("checkout").ReplicaSet("shop", fmt.Sprintf("rs-%d", i))
+		if gets.Load() != before+int64(i)+1 {
+			t.Fatalf("lookup %d of the third patient was skipped (%d GETs)", i, gets.Load()-before)
+		}
+	}
+
+	// A second later the flooders have refilled their shares and use them
+	// again; the third patient still gets its own.
+	now = now.Add(time.Second)
+	flood(1)
+	before = gets.Load()
+	owners.For("checkout").ReplicaSet("shop", "later")
+	if gets.Load() != before+1 {
+		t.Fatal("the third patient's lookup was skipped a second later")
+	}
+
+	if perSec, burst := LookupBudget(3); perSec != 3 || burst != 30 {
+		t.Fatalf("budget for 3 patients: %v/s, burst %d", perSec, burst)
+	}
+	if perSec, burst := LookupBudget(1); perSec != OwnerLookupsPerSecond || burst != OwnerLookupBurst {
+		t.Fatalf("budget for 1 patient: %v/s, burst %d", perSec, burst)
+	}
+}
+
 // A full cache drops its oldest answer, never every answer still in use.
 func TestAFullOwnerCacheDropsTheOldest(t *testing.T) {
-	owners := NewAPIOwners(context.Background(), fake.NewClientset())
+	owners := NewAPIOwners(context.Background(), fake.NewClientset(), 1)
 	now := time.Unix(0, 0)
 	owners.now = func() time.Time { return now }
 	for i := range ownerCacheSize {
@@ -378,7 +421,7 @@ func TestRunNeedsAQuorumForADeployment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &sink{}
-	go func() { _ = Run(ctx, cs, cs, "shop", allowAll, s.emit) }()
+	go func() { _ = Run(ctx, cs, cs, "shop", 1, allowAll, s.emit) }()
 	time.Sleep(100 * time.Millisecond) // let informers start
 
 	crash := func(name string) {

@@ -81,7 +81,8 @@ func main() {
 	// Owner lookups get a client of their own, rate limited to their budget,
 	// so pods naming many owners never hold up remedies on cs's limiter.
 	lookupCfg := rest.CopyConfig(cfg)
-	lookupCfg.QPS, lookupCfg.Burst = watch.OwnerLookupsPerSecond, watch.OwnerLookupBurst
+	qps, burst := watch.LookupBudget(len(ps))
+	lookupCfg.QPS, lookupCfg.Burst = float32(qps), burst
 	lookups, err := kubernetes.NewForConfig(lookupCfg)
 	if err != nil {
 		log.Error("kubernetes client", "err", err)
@@ -117,7 +118,7 @@ func main() {
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
 	// links.Emit logs a symptom only once admitted, within its namespace's
 	// log limit: anyone who can create pods in a watched namespace makes them.
-	if err := watch.Run(ctx, cs, lookups, *namespace, ps.Allows, links.Emit); err != nil {
+	if err := watch.Run(ctx, cs, lookups, *namespace, len(ps), ps.Allows, links.Emit); err != nil {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
