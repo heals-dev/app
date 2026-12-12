@@ -33,9 +33,26 @@ defmodule HealProbe.Supervisor do
         []
 
       patient ->
-        [collector(opts), executor(opts, patient)] ++
-          link(opts, patient) ++ [hooks(opts, patient)] ++ vitals(opts, patient)
+        [collector(opts), treatments(opts, patient), hooks(opts, patient)] ++
+          vitals(opts, patient)
     end
+  end
+
+  # The executor and the link, rest_for_one: the executor's nonce store lives
+  # as long as the link's session. An executor that restarts (with an empty
+  # store) restarts the link too, so the link opens a new session and a step
+  # issued for the old one is refused as a replay, whatever the clocks say.
+  defp treatments(opts, patient) do
+    Supervisor.child_spec(
+      %{
+        id: :treatments,
+        type: :supervisor,
+        start:
+          {Supervisor, :start_link,
+           [[executor(opts, patient)] ++ link(opts, patient), [strategy: :rest_for_one]]}
+      },
+      []
+    )
   end
 
   defp collector(opts) do

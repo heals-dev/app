@@ -138,6 +138,24 @@ defmodule HealProbe.LinkTest do
     s
   end
 
+  test "an executor that restarts (emptying its nonce store) takes the session with it" do
+    start_healer()
+    start_probe()
+    wait_until(fn -> HealProbe.Link.status().status == :ready end)
+    session = HealProbe.Link.status().session_id
+    link = Process.whereis(HealProbe.Link)
+
+    Process.exit(Process.whereis(HealProbe.Executor), :kill)
+
+    # A step signed for the old session is a replay on the new one.
+    wait_until(fn ->
+      pid = Process.whereis(HealProbe.Link)
+      is_pid(pid) and pid != link and HealProbe.Link.status().status == :ready
+    end)
+
+    assert HealProbe.Link.status().session_id != session
+  end
+
   test "says hello with its remedies, gets welcomed, streams signals and heartbeats" do
     start_healer()
     start_probe()
