@@ -509,7 +509,14 @@ defmodule Healer.HealingTest do
 
     runbook(p, [%{remedy: "bump", params: %{}}], "e2e-2")
     crash(p, "e2e-2")
-    eventually(fn -> length(Healing.treatments(p)) == 2 end, 5_000)
+    # A treatment is stored void until the intent log takes its proposal.
+    eventually(
+      fn ->
+        match?([%{state: s}, _] when s != "void", Healing.treatments(p))
+      end,
+      5_000
+    )
+
     assert [%{state: "denied", reason: reason} | _] = Healing.treatments(p)
     assert reason =~ "frozen"
   end
