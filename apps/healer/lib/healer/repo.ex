@@ -19,35 +19,46 @@ defmodule Healer.Repo do
   def init(_context, config), do: config |> Keyword.put_new(:log, false) |> secure()
 
   @doc false
+  # Decides on the options Ecto will connect with: a URL's parts and its
+  # query parameters (`?ssl=false`, `?hostname=`) are merged over the rest
+  # first (as Ecto would after `init/2`), the URL is dropped, and `:ssl` is
+  # set last, so nothing in the URL can undo it.
   @spec secure(keyword()) :: {:ok, keyword()}
   def secure(config) do
-    # Ecto connects to the URL's host when there is a URL (it overrides
-    # :hostname), so that's the host to check.
-    host = hostname(config[:url]) || config[:hostname] || "localhost"
+    {url, config} = Keyword.pop(config, :url)
+    config = Keyword.merge(config, Ecto.Repo.Supervisor.parse_url(url || ""))
+    hosts = hosts(config)
 
     cond do
       ca = config[:ssl_cacertfile] ->
         ssl =
-          [cacertfile: ca, verify: :verify_peer, server_name_indication: String.to_charlist(host)] ++
+          [
+            cacertfile: ca,
+            verify: :verify_peer,
+            server_name_indication: String.to_charlist(hd(hosts))
+          ] ++
             HealProtocol.TLS.ssl_opts()
 
         {:ok, config |> Keyword.delete(:ssl_cacertfile) |> Keyword.put(:ssl, ssl)}
 
-      loopback?(host) ->
+      Enum.all?(hosts, &loopback?/1) ->
         {:ok, config}
 
       true ->
+        host = Enum.find(hosts, &(not loopback?(&1)))
+
         raise ArgumentError,
               "database host #{host} is not loopback: set HEALS_DB_CA so the connection uses verified TLS"
     end
   end
 
-  defp hostname(nil), do: nil
-
-  defp hostname(url) do
-    case URI.parse(url).host do
-      host when is_binary(host) and host != "" -> host
-      _ -> nil
+  # Every host Postgrex may connect to: its endpoints, else its hostname
+  # (each one given, when a URL's query names another).
+  defp hosts(config) do
+    case {config[:endpoints], Keyword.get_values(config, :hostname)} do
+      {[_ | _] = endpoints, _} -> Enum.map(endpoints, &to_string(elem(&1, 0)))
+      {_, []} -> ["localhost"]
+      {_, names} -> Enum.map(names, &to_string/1)
     end
   end
 

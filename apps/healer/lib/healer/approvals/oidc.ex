@@ -91,7 +91,8 @@ defmodule Healer.Approvals.OIDC do
   @doc """
   The approver behind an OIDC token: `{:ok, approver, auth}` or `:error`.
   `auth` names the credential (for rate limits), the method, the issuer and
-  the subject (for the intent log).
+  the subject (for the intent log), and when the token stops counting
+  (`expires_at`, unix seconds).
   """
   @spec authenticate(String.t()) :: {:ok, Approver.t(), map()} | :error
   def authenticate(bearer) do
@@ -128,10 +129,46 @@ defmodule Healer.Approvals.OIDC do
          issuer: p.issuer,
          subject: d.claims["sub"],
          via: via,
-         group_roles: extra
+         group_roles: extra,
+         expires_at: expires_at(d.claims)
        }}
     end
   end
+
+  # When the token stops counting (unix seconds): its exp or iat + max_age_s,
+  # whichever is first, plus the skew `validate/5` allows. Its group roles
+  # and the sign-in itself end there, also for a request whose body arrives
+  # later (`Approvers.current/3`).
+  defp expires_at(claims) do
+    {:ok, exp} = time(claims, "exp", :required)
+    {:ok, iat} = time(claims, "iat", :required)
+    min(exp, iat + cfg(:max_age_s)) + cfg(:skew_s)
+  end
+
+  @doc """
+  The credential a JWT bearer claims, before anything is verified: `{:ok,
+  key}` when OIDC is on, the token names a configured issuer, and its claims
+  map to an approver that can sign in (a linked subject, or a verified
+  address of an allowed domain); else `:error`. Only for rate limits: the
+  approvals API lets such a request try its own bucket of guesses from its
+  address when that address's bucket is empty, like a personal token
+  (`Approvers.token_credential/1`); `verify/1` then decides.
+  """
+  @spec claimed_credential(term()) :: {:ok, String.t()} | :error
+  def claimed_credential(bearer) when is_binary(bearer) do
+    with true <- __MODULE__ in identities(),
+         {:ok, d} <- decode(bearer),
+         {:ok, p} <- provider(d.claims["iss"]),
+         {:ok, _a, cred, _via} <- map(d.claims, p) do
+      {:ok, cred}
+    else
+      _ -> :error
+    end
+  end
+
+  def claimed_credential(_bearer), do: :error
+
+  defp identities, do: Application.get_env(:healer, :approvals, [])[:identities] || []
 
   # Personal tokens and other bearers are not JWTs: refused quietly.
   defp decode(bearer) do

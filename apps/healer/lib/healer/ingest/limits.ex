@@ -18,7 +18,11 @@ defmodule Healer.Ingest.Limits do
       decoded. A message field that isn't repeated (a resource, scope,
       status, attribute value, array or kvlist) may appear once per message:
       the decoder merges repeats into one another, which costs time quadratic
-      in their number, and no OTLP encoder sends one twice.
+      in their number, and no OTLP encoder sends one twice. A resource,
+      scope or record (a log record, span, metric or data point) that nests
+      deeper, or holds more than #{10_000} elements of its own, is left out
+      and counted, and the rest of the request is kept: one app's record in
+      a collector's batch doesn't refuse the other apps' records with it.
 
   The inflated size of a gzip body is bounded too (`Healer.Ingest.Body`).
   """
@@ -26,6 +30,7 @@ defmodule Healer.Ingest.Limits do
   @max_depth 32
   @max_values 100_000
   @max_otlp_items 10_000
+  @max_record_elements 10_000
   @max_number 64
 
   @doc "Decodes JSON within the bounds; raises like `Jason.decode!/1` otherwise."
@@ -123,17 +128,28 @@ defmodule Healer.Ingest.Limits do
   records (log records, spans, metrics and their data points) together
   (default #{@max_otlp_items}), at most `max_elements` message elements of
   any kind at any depth (default #{@max_values}), and at most `max_depth`
-  levels of nesting (default #{@max_depth}). `:error` when it isn't valid
-  protobuf.
+  levels of nesting (default #{@max_depth}). A resource, scope or record
+  nesting deeper, or holding more than `max_record_elements` elements of
+  its own (default #{@max_record_elements}), is left out: `{:ok, body,
+  skipped}` gives the request without them, to decode. `:error` when it
+  isn't valid protobuf.
   """
   @spec check_otlp(:logs | :traces | :metrics, binary(), keyword()) ::
-          :ok | {:error, String.t()} | :error
+          {:ok, binary(), non_neg_integer()} | {:error, String.t()} | :error
   def check_otlp(kind, body, opts \\ []) when kind in [:logs, :traces, :metrics] do
-    HealProtocol.WireCheck.check(@roots[kind], body,
-      items: {@items, Keyword.get(opts, :max_items, @max_otlp_items)},
-      max_elements: Keyword.get(opts, :max_elements, @max_values),
-      max_depth: Keyword.get(opts, :max_depth, @max_depth),
-      label: "OTLP request"
-    )
+    result =
+      HealProtocol.WireCheck.measure(@roots[kind], body,
+        items: {@items, Keyword.get(opts, :max_items, @max_otlp_items)},
+        max_elements: Keyword.get(opts, :max_elements, @max_values),
+        max_depth: Keyword.get(opts, :max_depth, @max_depth),
+        skip: @items,
+        max_item_elements: Keyword.get(opts, :max_record_elements, @max_record_elements),
+        label: "OTLP request"
+      )
+
+    case result do
+      {:ok, %{bin: bin, skipped: skipped}} -> {:ok, bin, skipped}
+      other -> other
+    end
   end
 end

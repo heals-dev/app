@@ -27,6 +27,7 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
+  alias Healer.HTTP.{Close, Deadline, Watchdog}
   alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
   @malformed "malformed export: a field of the wrong type"
@@ -38,6 +39,8 @@ defmodule Healer.Ingest.Router do
              length: 4_000_000
            )
 
+  plug Close
+  plug Deadline, :http_ingest
   plug :match
   plug :authorize
   plug :slot
@@ -46,7 +49,8 @@ defmodule Healer.Ingest.Router do
 
   @slot {__MODULE__, :slot}
 
-  # The decode slot taken in slot/2 is given back however the request ends.
+  # The decode slot taken in slot/2 is given back however the request ends,
+  # and the connection's next request has a deadline of its own.
   @impl Plug
   def call(conn, opts) do
     super(conn, opts)
@@ -55,6 +59,8 @@ defmodule Healer.Ingest.Router do
       nil -> :ok
       key -> Registry.unregister(Healer.DecodeRegistry, key)
     end
+
+    Watchdog.rearm()
   end
 
   get "/healthz" do
@@ -87,16 +93,18 @@ defmodule Healer.Ingest.Router do
     send_resp(conn, 404, "not found")
   end
 
-  # Malformed or oversized bodies: answer with the parser's status, no details.
+  # Malformed or oversized bodies: answer with the parser's status, no
+  # details, and close (the rest of an oversized body is not drained).
   @impl Plug.ErrorHandler
-  def handle_errors(conn, _error), do: send_resp(conn, conn.status, "bad request")
+  def handle_errors(conn, _error),
+    do: conn |> Close.close() |> send_resp(conn.status, "bad request")
 
   # Only the Alertmanager route has a JSON body to parse; OTLP reads its own
   # (protobuf or JSON, maybe gzip). Nothing else is read: /healthz skips the
   # token check and the rate limit, so its body must never be read or decoded.
   @doc false
   def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts),
-    do: Plug.Parsers.call(conn, @parsers)
+    do: conn |> Plug.Parsers.call(@parsers) |> Close.read()
 
   def parse(conn, _opts), do: conn
 
@@ -192,32 +200,76 @@ defmodule Healer.Ingest.Router do
   # Only the signals this sender may send, within its rate; the rest count as
   # rejected. Returns {accepted, rejected, limited}: limited is how many of the
   # rejected were over the sender's signal rate.
+  #
+  # A sender that may report for several patients (a collector or an
+  # Alertmanager several patients' apps share) has a bucket per patient
+  # below its own (`patient_signals_per_second`, `patient_signal_burst`),
+  # and what the shared bucket holds goes to the patients in turn: one
+  # patient's flood can't take the whole of it from the others.
   defp record(conn, signals) do
     cfg = Application.fetch_env!(:healer, :http_ingest)
-    principal = conn.assigns.ingest_grant.principal
-    {allowed, refused} = Access.admit(signals, conn.assigns.ingest_grant, cfg)
+    grant = conn.assigns.ingest_grant
+    principal = grant.principal
+    {allowed, refused} = Access.admit(signals, grant, cfg)
+    {shares, over_patient} = patient_shares(allowed, grant)
 
     got =
-      if allowed == [],
+      if shares == [],
         do: 0,
         else:
           Throttle.take(
             {:signals, principal},
-            length(allowed),
+            length(shares),
             rate(:signals_per_second),
             rate(:signal_burst)
           )
 
-    {within, over} = Enum.split(allowed, got)
+    {within, over} = Enum.split(shares, got)
     {accepted, rejected} = Healer.Ingest.record(within, principal)
-    {accepted, rejected + refused + length(over), length(over)}
+    limited = length(over) + over_patient
+    {accepted, rejected + refused + limited, limited}
+  end
+
+  defp patient_shares(allowed, %{patients: patients})
+       when is_list(patients) and length(patients) < 2,
+       do: {allowed, 0}
+
+  defp patient_shares(allowed, grant) do
+    shares =
+      allowed
+      |> Enum.group_by(& &1.patient)
+      |> Map.new(fn {patient, list} ->
+        got =
+          Throttle.take(
+            {:signals, grant.principal, patient},
+            length(list),
+            rate(:patient_signals_per_second),
+            rate(:patient_signal_burst)
+          )
+
+        {patient, got}
+      end)
+
+    {kept, _} =
+      Enum.flat_map_reduce(allowed, shares, fn s, left ->
+        case Map.fetch!(left, s.patient) do
+          0 -> {[], left}
+          n -> {[s], %{left | s.patient => n - 1}}
+        end
+      end)
+
+    # In turns, so what the shared bucket can't hold is spread too.
+    kept = Access.turns(kept)
+    {kept, length(allowed) - length(kept)}
   end
 
   @rate_defaults [
     requests_per_second: 50,
     request_burst: 200,
     signals_per_second: 200,
-    signal_burst: 2_000
+    signal_burst: 2_000,
+    patient_signals_per_second: 50,
+    patient_signal_burst: 500
   ]
 
   defp rate(key) do
@@ -247,9 +299,11 @@ defmodule Healer.Ingest.Router do
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
-         {:ok, export} <- otlp_decode(encoding, kind, body),
+         conn = Close.read(conn),
+         {:ok, export, left_out} <- otlp_decode(conn, encoding, kind, body),
          {:ok, {signals, skipped}} <- convert(fn -> apply(OTLP, kind, [export]) end) do
       {accepted, rejected, limited} = record(conn, signals)
+      rejected = rejected + left_out
 
       case encoding do
         _ when limited > 0 and accepted == 0 and rejected == limited ->
@@ -291,24 +345,38 @@ defmodule Healer.Ingest.Router do
   defp max_inflated,
     do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000
 
-  # Counted on the wire before anything is built (Healer.Ingest.Limits).
-  defp otlp_decode(:protobuf, kind, body) do
-    with :ok <- Limits.check_otlp(kind, body),
+  # Counted on the wire before anything is built (Healer.Ingest.Limits). A
+  # protobuf record past a limit is left out and counted as rejected; the
+  # rest is decoded. A refused export is logged within the sender's log
+  # budget, so whoever runs a shared collector can see whose it was.
+  defp otlp_decode(conn, :protobuf, kind, body) do
+    with {:ok, body, left_out} <- Limits.check_otlp(kind, body),
          {:ok, export} <- OTLPProto.decode(kind, body) do
-      {:ok, export}
+      if left_out > 0, do: warn(conn, kind, "#{left_out} records past a limit left out")
+      {:ok, export, left_out}
     else
-      {:error, why} -> {:error, 413, why}
-      :error -> {:error, 400, "not an OTLP export request"}
+      {:error, why} -> refused(conn, kind, 413, why)
+      :error -> refused(conn, kind, 400, "not an OTLP export request")
     end
   end
 
-  defp otlp_decode(:json, _kind, body) do
+  defp otlp_decode(conn, :json, kind, body) do
     case Limits.decode_json(body) do
-      {:ok, export} when is_map(export) -> {:ok, export}
-      {:error, "invalid JSON"} -> {:error, 400, "invalid JSON"}
-      {:error, why} -> {:error, 413, why}
-      _ -> {:error, 400, "invalid JSON"}
+      {:ok, export} when is_map(export) -> {:ok, export, 0}
+      {:error, "invalid JSON"} -> refused(conn, kind, 400, "invalid JSON")
+      {:error, why} -> refused(conn, kind, 413, why)
+      _ -> refused(conn, kind, 400, "invalid JSON")
     end
+  end
+
+  defp refused(conn, kind, status, why) do
+    warn(conn, kind, "export refused (#{status}): #{why}")
+    {:error, status, why, conn}
+  end
+
+  defp warn(conn, kind, text) do
+    principal = conn.assigns.ingest_grant.principal
+    Healer.Triage.warn(principal, fn -> "ingest: OTLP #{kind} from #{principal}: #{text}" end)
   end
 
   defp json(conn, map) do

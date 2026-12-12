@@ -140,6 +140,67 @@ defmodule HealProtocol.WireCheckTest do
              WireCheck.check(V1.ProbeMessage, bin, items: {[V1.Signal], 2})
   end
 
+  describe "skipping" do
+    defp deep(levels) do
+      value =
+        Enum.reduce(1..levels, %Value{kind: {:null_value, :NULL_VALUE}}, fn _, v ->
+          %Value{kind: {:list_value, %ListValue{values: [v]}}}
+        end)
+
+      %Struct{fields: %{"x" => value}}
+    end
+
+    defp wide(n),
+      do: %Struct{fields: Map.new(1..n, &{"k#{&1}", %Value{kind: {:bool_value, true}}})}
+
+    defp batch(signals), do: probe({:signals, %V1.SignalBatch{batch_id: 7, signals: signals}})
+
+    test "a record too deep or too large is left out and counted; the rest is kept" do
+      ok = %V1.Signal{id: "ok", patient: "a", data: wide(2)}
+      too_deep = %V1.Signal{id: "deep", patient: "b", data: deep(20)}
+      too_wide = %V1.Signal{id: "wide", patient: "c", data: wide(50)}
+      bin = batch([ok, too_deep, ok, too_wide])
+      opts = [skip: [V1.Signal], max_depth: 12, max_item_elements: 30, items: {[V1.Signal], 3}]
+
+      # Without skipping, one record refuses the whole.
+      assert {:error, "message nested deeper than 12"} =
+               WireCheck.check(V1.ProbeMessage, bin, Keyword.delete(opts, :skip))
+
+      assert {:ok, %{skipped: 2, items: 2, bin: kept}} =
+               WireCheck.measure(V1.ProbeMessage, bin, opts)
+
+      assert %V1.ProbeMessage{body: {:signals, %V1.SignalBatch{batch_id: 7, signals: signals}}} =
+               V1.ProbeMessage.decode(kept)
+
+      assert Enum.map(signals, & &1.id) == ["ok", "ok"]
+      assert kept == batch([ok, ok])
+
+      # What was left out counts toward no total.
+      {:ok, %{elements: kept_elements}} = WireCheck.measure(V1.ProbeMessage, kept)
+      assert {:ok, %{elements: ^kept_elements}} = WireCheck.measure(V1.ProbeMessage, bin, opts)
+
+      # Nothing left out: the same binary back; totals still refuse the whole.
+      fine = batch([ok])
+      assert {:ok, %{skipped: 0, bin: ^fine}} = WireCheck.measure(V1.ProbeMessage, fine, opts)
+
+      assert {:error, "message has more than 3 items"} =
+               WireCheck.check(V1.ProbeMessage, batch([ok, ok, ok, ok]), opts)
+
+      assert {:error, "message repeats a singular field" <> _} =
+               WireCheck.check(V1.ProbeMessage, ld(2, <<>>) <> ld(2, <<>>), opts)
+    end
+
+    test "a long rewritten message keeps a correct length" do
+      big = %V1.Signal{id: String.duplicate("x", 300), patient: "a"}
+      bin = batch([big, %V1.Signal{id: "deep", data: deep(20)}])
+
+      assert {:ok, %{skipped: 1, bin: kept}} =
+               WireCheck.measure(V1.ProbeMessage, bin, skip: [V1.Signal], max_depth: 12)
+
+      assert kept == batch([big])
+    end
+  end
+
   test "bytes that aren't protobuf" do
     # Truncated length, truncated fixed fields, a group, a varint too long.
     for bad <- [

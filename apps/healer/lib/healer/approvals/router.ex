@@ -20,8 +20,10 @@ defmodule Healer.Approvals.Router do
   answered `404`, as if it did not exist.
 
   Limits: a token bucket per remote address for every request (a personal
-  token naming an active credential still gets through when it is empty,
-  within that credential's bucket for the address), and one per
+  token naming an active credential, or an OIDC token claiming an approver
+  that can sign in, still gets through when it is empty, within that
+  credential's bucket for the address; a callback for a configured webhook
+  gets through only if its signature holds), and one per
   token; failed tokens are counted per address (`Healer.Ingest.Throttle`):
   past 10 in a minute, further wrong tokens get `429`, before any key
   derivation. A personal token naming no active credential costs no key
@@ -31,15 +33,26 @@ defmodule Healer.Approvals.Router do
   use Plug.Router
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Approvers, Channel, Webhook}
+  alias Healer.Approvals.{Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
+  alias Healer.HTTP.{Close, Deadline, Watchdog}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
 
+  plug Healer.HTTP.Close
+  plug Deadline, :approvals_api
   plug :match
   plug :limit_address
   plug :dispatch
+
+  # The connection's next request has a deadline of its own.
+  @impl Plug
+  def call(conn, opts) do
+    super(conn, opts)
+  after
+    Watchdog.rearm()
+  end
 
   get "/healthz" do
     send_resp(conn, 200, "ok")
@@ -106,6 +119,8 @@ defmodule Healer.Approvals.Router do
   # Before the signature is checked, a callback spends only its remote
   # address's bucket (`limit_address/2`), so unsigned requests can't drain
   # a webhook's; the webhook's own bucket is spent once the signature holds.
+  # Past the address's bucket, a callback for a configured webhook still
+  # has its signature checked, and gets through only if it holds.
   post "/v1/webhooks/:webhook/callback" do
     callback(conn, webhook)
   end
@@ -130,19 +145,27 @@ defmodule Healer.Approvals.Router do
     else
       0 -> too_many(conn)
       {:ok, _, conn} -> error(conn, :invalid)
-      {:error, why, conn} -> error(conn, why)
-      {:error, why} -> error(conn, why)
+      {:error, why, conn} -> refused(conn, why)
+      {:error, why} -> refused(conn, why)
     end
   end
+
+  # A callback let in past its address's bucket only to be verified.
+  defp refused(%{private: %{heals_verify_only: true}} = conn, _why), do: too_many(conn)
+  defp refused(conn, why), do: error(conn, why)
 
   # One request per remote address within its bucket, before anything else
   # is read. Several people can share an address (a proxy or tunnel in
   # front of the loopback listener), so an empty address bucket doesn't stop
   # a personal token naming an active credential: that request spends the
   # credential's own guess bucket from this address instead (no key
-  # derivation to find out), and `authed/2` then checks it as usual. Clients
-  # without a credential can't drain that bucket, so they can't lock real
-  # approvers out of the kill switch, approvals and denials.
+  # derivation to find out), and `authed/2` then checks it as usual. An OIDC
+  # token claiming an approver that can sign in does the same with its
+  # claimed credential (`OIDC.claimed_credential/1`, no signature checked to
+  # find out), and a callback for a configured webhook is let in to have its
+  # signature checked, answered 429 unless it holds. Clients without a
+  # credential can't drain those, so they can't lock real approvers or
+  # webhooks out of the kill switch, approvals and denials.
   @doc false
   def limit_address(%{request_path: "/healthz"} = conn, _opts), do: conn
 
@@ -156,6 +179,9 @@ defmodule Healer.Approvals.Router do
       credential_may_pass?(bearer(conn), conn.remote_ip) ->
         conn
 
+      callback_for_webhook?(conn) ->
+        put_private(conn, :heals_verify_only, true)
+
       true ->
         too_many(conn) |> halt()
     end
@@ -164,9 +190,22 @@ defmodule Healer.Approvals.Router do
   defp credential_may_pass?(bearer, ip) do
     case Approvers.token_credential(bearer) do
       {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
+      :not_token -> oidc_may_pass?(bearer, ip)
       _ -> false
     end
   end
+
+  defp oidc_may_pass?(bearer, ip) do
+    case OIDC.claimed_credential(bearer) do
+      {:ok, cred} -> take_rate({:approvals_guess, cred, ip}, :open) == 1
+      :error -> false
+    end
+  end
+
+  defp callback_for_webhook?(%{method: "POST", path_info: ["v1", "webhooks", id, "callback"]}),
+    do: Webhook.webhook(id) != nil
+
+  defp callback_for_webhook?(_conn), do: false
 
   defp answer(conn, id, decision) do
     authed(conn, fn conn, a, auth ->
@@ -264,15 +303,17 @@ defmodule Healer.Approvals.Router do
     end
   end
 
+  # The body, within the request's deadline (`Healer.HTTP.Deadline`): what
+  # it authorises was checked when the headers came in.
   defp body(conn) do
     case read_body(conn, length: @max_body, read_length: @max_body) do
-      {:ok, "", conn} ->
-        {:ok, %{}, conn}
-
       {:ok, raw, conn} ->
-        case Jason.decode(raw) do
-          {:ok, decoded} -> {:ok, decoded, conn}
-          {:error, _} -> {:error, :invalid, conn}
+        conn = Close.read(conn)
+
+        cond do
+          Deadline.passed?(conn) -> {:error, :request_timeout, conn}
+          raw == "" -> {:ok, %{}, conn}
+          true -> json_body(raw, conn)
         end
 
       {:more, _, conn} ->
@@ -280,6 +321,13 @@ defmodule Healer.Approvals.Router do
 
       {:error, _} ->
         {:error, :invalid, conn}
+    end
+  end
+
+  defp json_body(raw, conn) do
+    case Jason.decode(raw) do
+      {:ok, decoded} -> {:ok, decoded, conn}
+      {:error, _} -> {:error, :invalid, conn}
     end
   end
 
@@ -318,6 +366,7 @@ defmodule Healer.Approvals.Router do
     expired: 410,
     invalid: 400,
     too_large: 413,
+    request_timeout: 408,
     steps_hash_required: 422,
     reason_required: 422,
     busy: 503,

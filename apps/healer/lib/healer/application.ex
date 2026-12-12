@@ -9,6 +9,9 @@ defmodule Healer.Application do
       ├── Healer.DecodeRegistry       elements of the messages probe streams are decoding, by peer
       ├── Healer.ConnectionRegistry   open probe link TLS connections, by client certificate
       ├── Healer.HandshakeRegistry    unfinished probe link TLS handshakes, by remote address
+      ├── Healer.HTTP.ConnectionRegistry  open API and ingest connections, by remote address
+      ├── Healer.HTTP.DeadlineRegistry    their request deadlines (Healer.HTTP.Watchdog)
+      ├── Healer.HTTP.Watchdog        closes connections whose request is late
       ├── Healer.IncidentRegistry     open incident processes, by {patient, fingerprint}
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
@@ -56,6 +59,9 @@ defmodule Healer.Application do
         {Registry, keys: :duplicate, name: Healer.DecodeRegistry},
         {Registry, keys: :duplicate, name: Healer.ConnectionRegistry},
         {Registry, keys: :duplicate, name: Healer.HandshakeRegistry},
+        {Registry, keys: :duplicate, name: Healer.HTTP.ConnectionRegistry},
+        {Registry, keys: :unique, name: Healer.HTTP.DeadlineRegistry},
+        Healer.HTTP.Watchdog,
         {Registry, keys: :unique, name: Healer.IncidentRegistry},
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},

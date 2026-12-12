@@ -196,14 +196,40 @@ defmodule Healer.Ingest.Access do
   end
 
   @doc """
-  The signals this grant allows, at most `max_signals` of them, and how many
-  were refused.
+  The signals this grant allows, at most `max_signals` of them, shared
+  evenly between their patients (`share/2`), and how many were refused.
+  Signals the grant doesn't allow take no room: a sender's records for
+  another patient can't crowd out the ones it may send.
   """
   @spec admit([Signal.t()], grant(), keyword()) :: {[Signal.t()], non_neg_integer()}
   def admit(signals, grant, cfg) do
     max = cfg[:max_signals] || @default_max_signals
-    allowed = signals |> Enum.take(max) |> Enum.filter(&allowed?(&1, grant))
+    allowed = signals |> Enum.filter(&allowed?(&1, grant)) |> share(max)
     {allowed, length(signals) - length(allowed)}
+  end
+
+  @doc """
+  At most `max` of `signals`; when they don't all fit, taken in turn from
+  each patient's (`turns/1`), so one patient with many signals in a request
+  shared with others (a collector's batch) keeps at most an even share.
+  """
+  @spec share([Signal.t()], non_neg_integer()) :: [Signal.t()]
+  def share(signals, max) when length(signals) <= max, do: signals
+  def share(signals, max), do: signals |> turns() |> Enum.take(max)
+
+  @doc """
+  `signals` in turns: each patient's first, then each one's second, and so
+  on (patients in the order they first appear, each one's in its own order).
+  """
+  @spec turns([Signal.t()]) :: [Signal.t()]
+  def turns(signals) do
+    {ranked, _} =
+      Enum.map_reduce(signals, %{}, fn s, seen ->
+        {first, rank} = Map.get(seen, s.patient, {map_size(seen), 0})
+        {{{rank, first}, s}, Map.put(seen, s.patient, {first, rank + 1})}
+      end)
+
+    ranked |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
   end
 
   defp allowed?(%Signal{patient: patient, kind: kind}, grant) do

@@ -258,7 +258,10 @@ defmodule Healer.Ingest.OTLPMetricsTest do
     conn = post("/v1/metrics", ExportMetricsServiceRequest.encode(many), "application/x-protobuf")
     assert conn.status == 413
     assert conn.resp_body =~ "more than 10000 items"
-    assert :ok = Limits.check_otlp(:metrics, ExportMetricsServiceRequest.encode(metrics(p)))
+
+    assert {:ok, _, 0} =
+             Limits.check_otlp(:metrics, ExportMetricsServiceRequest.encode(metrics(p)))
+
     assert post("/v1/metrics", <<0xFF, 0xFF>>, "application/x-protobuf").status == 400
 
     assert %ExportMetricsServiceResponse{partial_success: %{rejected_data_points: 2}} =

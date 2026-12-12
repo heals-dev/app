@@ -95,7 +95,8 @@ defmodule Healer.Approvals.Approvers do
   nil once the approver is disabled, once the credential the request signed
   in with (`auth`'s `credential:`, for a personal token or a linked OIDC
   subject) is revoked, or, for sign-in with no credential row of its own
-  (OIDC by email, a webhook relay), once the approver is revoked. Its roles
+  (OIDC by email, a webhook relay), once the approver is revoked, and for
+  OIDC once the token has expired (`auth`'s `expires_at`). Its roles
   are read again; `extra_roles` (an OIDC token's group roles, which hold for
   that request only) are added to them.
   """
@@ -104,14 +105,28 @@ defmodule Healer.Approvals.Approvers do
 
   def current(id, %{method: "shell"}, extra), do: id |> get() |> with_roles(extra)
 
-  def current(id, %{method: method, credential: cred} = auth, extra)
-      when method in ["token", "oidc"] and is_binary(cred) do
+  # An OIDC sign-in ends with its token (`expires_at`), however long the
+  # body took: its group roles rest on the provider's word, which holds
+  # only that long.
+  def current(id, %{method: "oidc"} = auth, extra) do
+    at = auth[:expires_at]
+
+    if is_integer(at) and System.os_time(:second) < at,
+      do: current_with_credential(id, auth, extra)
+  end
+
+  def current(id, %{method: "token"} = auth, extra), do: current_with_credential(id, auth, extra)
+
+  def current(id, _auth, extra), do: id |> unrevoked() |> with_roles(extra)
+
+  defp current_with_credential(id, %{method: method, credential: cred} = auth, extra)
+       when is_binary(cred) do
     if method == "oidc" and auth[:via] == "email",
       do: id |> unrevoked() |> with_roles(extra),
       else: id |> with_credential(cred, method) |> with_roles(extra)
   end
 
-  def current(id, _auth, extra), do: id |> unrevoked() |> with_roles(extra)
+  defp current_with_credential(_id, _auth, _extra), do: nil
 
   defp with_credential(id, cred, method) when is_binary(id) do
     Repo.one(

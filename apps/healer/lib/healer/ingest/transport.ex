@@ -14,6 +14,7 @@ defmodule Healer.Ingest.Transport do
   (`HEALS_INGEST_INSECURE_LOOPBACK=1`).
   """
 
+  alias Healer.HTTP.Listener
   alias Healer.Ingest.Access
   alias Healer.ProbeLink.TLS
 
@@ -45,11 +46,12 @@ defmodule Healer.Ingest.Transport do
   end
 
   defp listen(cfg, ip) do
-    base = [plug: Healer.Ingest.Router, ip: ip, port: Keyword.fetch!(cfg, :port)]
+    base =
+      [plug: Healer.Ingest.Router, ip: ip, port: Keyword.fetch!(cfg, :port)] ++ http_options(cfg)
 
     case cfg[:tls] do
       nil ->
-        {:ok, base ++ [thousand_island_options: limits(cfg)]}
+        {:ok, base ++ [thousand_island_options: limits(cfg, :http_ingest)]}
 
       tls when is_list(tls) ->
         {:ok,
@@ -58,31 +60,51 @@ defmodule Healer.Ingest.Transport do
              scheme: :https,
              certfile: Keyword.fetch!(tls, :certfile),
              keyfile: Keyword.fetch!(tls, :keyfile),
-             thousand_island_options:
-               limits(cfg) ++ [transport_options: HealProtocol.TLS.ssl_opts()]
+             thousand_island_options: limits(cfg, :http_ingest, HealProtocol.TLS.ssl_opts())
            ]}
     end
   end
 
   @acceptors 10
+  @totals %{http_ingest: 1_024, approvals_api: 256}
 
   @doc """
-  Thousand Island options that bound a listener: at most `max_connections`
-  (default `default`) in all, and `read_timeout_ms` (default 15 s) of
-  silence on a connection. Thousand Island's own defaults (100 acceptors of
-  16,384 connections each) are no bound at all: they let unauthenticated
-  clients use up the sockets the whole healer shares. Its limit is per
-  acceptor, so the total is divided among them.
+  Thousand Island options that bound `listener` (`:http_ingest` or
+  `:approvals_api`): at most `max_connections` (default #{1_024} and
+  #{256}) in all, `read_timeout_ms` (default 15 s) of silence on a
+  connection, and, through its transport (`Healer.HTTP.Listener`, TLS with
+  `tls_opts`), `max_connections_per_address` connections from one address
+  and `request_timeout_ms` for a request to arrive. Thousand Island's own
+  defaults (100 acceptors of 16,384 connections each) are no bound at all:
+  they let unauthenticated clients use up the sockets the whole healer
+  shares. Its limit is per acceptor, so the total is divided among them.
   """
-  @spec limits(keyword(), pos_integer()) :: keyword()
-  def limits(cfg, default \\ 1_024) do
-    total = cfg[:max_connections] || default
+  @spec limits(keyword(), atom(), keyword() | nil) :: keyword()
+  def limits(cfg, listener, tls_opts \\ nil) do
+    total = cfg[:max_connections] || @totals[listener]
     acceptors = min(@acceptors, total)
 
     [
       num_acceptors: acceptors,
       num_connections: max(div(total, acceptors), 1),
-      read_timeout: cfg[:read_timeout_ms] || 15_000
+      read_timeout: cfg[:read_timeout_ms] || 15_000,
+      transport_module: if(tls_opts, do: Listener.SSL, else: Listener.TCP),
+      transport_options: Listener.options(listener) ++ (tls_opts || [])
+    ]
+  end
+
+  @doc """
+  Bandit's HTTP options for a listener: HTTP/1.1 only, with at most
+  `max_requests_per_connection` (default #{100}) requests on one
+  connection, so keep-alive can't hold a connection forever. HTTP/2 is off:
+  its streams run apart from the connection, outside the per-request
+  deadline (`Healer.HTTP.Watchdog`).
+  """
+  @spec http_options(keyword()) :: keyword()
+  def http_options(cfg) do
+    [
+      http_1_options: [max_requests: cfg[:max_requests_per_connection] || 100],
+      http_2_options: [enabled: false]
     ]
   end
 end

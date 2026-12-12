@@ -54,6 +54,45 @@ defmodule Healer.RepoTest do
     assert {:ok, _} = Repo.secure(hostname: "db.example", url: "ecto://u:p@127.0.0.1/heals")
   end
 
+  test "a URL's query can't undo TLS or hide a remote host" do
+    # ?hostname= with an empty host, and ?ssl=false.
+    assert_raise ArgumentError, ~r/db.internal is not loopback/, fn ->
+      Repo.secure(url: "ecto:///heals?hostname=db.internal")
+    end
+
+    assert_raise ArgumentError, ~r/db.internal is not loopback/, fn ->
+      Repo.secure(url: "ecto://u:p@localhost/heals?hostname=db.internal")
+    end
+
+    {:ok, config} =
+      Repo.secure(url: "ecto://u:p@db.example/heals?ssl=false", ssl_cacertfile: "/ca.pem")
+
+    refute Keyword.has_key?(config, :url)
+    assert config[:hostname] == "db.example"
+    assert config[:database] == "heals"
+    assert config[:ssl][:verify] == :verify_peer
+    assert config[:ssl][:server_name_indication] == ~c"db.example"
+
+    {:ok, config} =
+      Repo.secure(
+        url: "ecto:///heals?hostname=db.example&ssl=false",
+        ssl_cacertfile: "/ca.pem"
+      )
+
+    assert config[:ssl][:server_name_indication] == ~c"db.example"
+
+    # What Ecto merges after init/2 changes nothing: there is no URL left.
+    assert {:ok, final} = Ecto.Repo.Supervisor.init_config(:runtime, Repo, :healer, [])
+    refute Keyword.has_key?(final, :url)
+
+    # Every endpoint is checked.
+    assert_raise ArgumentError, ~r/10.0.0.9 is not loopback/, fn ->
+      Repo.secure(endpoints: [{"localhost", 5432}, {"10.0.0.9", 5432}])
+    end
+
+    assert {:ok, _} = Repo.secure(endpoints: [{"127.0.0.1", 5432}, {~c"localhost", 5433}])
+  end
+
   test "the host can come from a URL" do
     {:ok, config} =
       Repo.secure(url: "ecto://u:p@pg.example:5432/heals", ssl_cacertfile: "/ca.pem")

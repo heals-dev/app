@@ -249,6 +249,64 @@ defmodule Healer.Ingest.RouterTest do
     assert %{"accepted" => 2, "rejected" => 3} = Jason.decode!(conn.resp_body)
   end
 
+  test "max_signals counts only allowed signals, shared between the request's patients", %{
+    patient: p
+  } do
+    flood = p <> "-flood"
+    many = for i <- 1..10, do: %{alert(flood) | "fingerprint" => "x-#{i}"}
+    mine = for i <- 1..2, do: %{alert(p) | "fingerprint" => "m-#{i}"}
+    t = String.duplicate("s", 40)
+
+    # A token for p only: the other patient's records take no room.
+    with_ingest(max_signals: 4, tokens: [%{token: t, patients: [p]}])
+    conn = post_json("/ingest/alertmanager", %{"alerts" => many ++ mine}, bearer(t))
+    assert %{"accepted" => 2, "rejected" => 10} = Jason.decode!(conn.resp_body)
+
+    # A token for both: an even share each.
+    Throttle.reset()
+    with_ingest(max_signals: 4, tokens: [%{token: t, patients: :any}])
+    two = p <> "-two"
+    more = for i <- 1..2, do: %{alert(two) | "fingerprint" => "m-#{i}"}
+    conn = post_json("/ingest/alertmanager", %{"alerts" => many ++ more}, bearer(t))
+    assert %{"accepted" => 4, "rejected" => 8} = Jason.decode!(conn.resp_body)
+    assert [_ | _] = Incidents.for_patient(two)
+  end
+
+  test "a sender for several patients has a bucket per patient below its own", %{patient: p} do
+    flood = p <> "-flood"
+    t = String.duplicate("s", 40)
+    one = String.duplicate("o", 40)
+
+    with_ingest(
+      tokens: [%{token: t, patients: :any}, %{id: "one", token: one, patients: [flood]}],
+      rate_limit: [
+        signals_per_second: 0.001,
+        signal_burst: 100,
+        patient_signals_per_second: 0.001,
+        patient_signal_burst: 3
+      ]
+    )
+
+    batch = fn patient, n ->
+      %{"alerts" => for(i <- 1..n, do: %{alert(patient) | "fingerprint" => "#{patient}-#{i}"})}
+    end
+
+    # One patient's flood takes its own share only...
+    conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(t))
+    assert %{"accepted" => 3, "rejected" => 7} = Jason.decode!(conn.resp_body)
+    conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(t))
+    assert conn.status == 429
+
+    # ...and the others' signals in the same or the next batch still count.
+    mixed = %{"alerts" => batch.(flood, 5)["alerts"] ++ batch.(p, 2)["alerts"]}
+    conn = post_json("/ingest/alertmanager", mixed, bearer(t))
+    assert %{"accepted" => 2, "rejected" => 5} = Jason.decode!(conn.resp_body)
+
+    # A token for one patient has no bucket below its own.
+    conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(one))
+    assert %{"accepted" => 10} = Jason.decode!(conn.resp_body)
+  end
+
   test "malformed JSON is a 400 without details; unknown paths are 404" do
     conn =
       conn(:post, "/ingest/alertmanager", "{not json")
