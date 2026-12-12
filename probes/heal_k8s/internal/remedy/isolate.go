@@ -183,7 +183,7 @@ func (r *IsolateWorkload) Validate(ctx context.Context, patient string, params m
 		}
 		ns, plan.uid, pods = p.Namespace, p.UID, []labels.Set{isolatedPod(p.Labels, "pending")}
 	}
-	if existing, err := r.isolatedBy(ctx, ns, patient, workload); err != nil {
+	if existing, err := isolatedBy(ctx, r.cs, ns, patient, workload); err != nil {
 		return Target{}, err
 	} else if existing != "" {
 		return Target{}, fmt.Errorf("%s is already isolated by networkpolicy %s/%s", workload, ns, existing)
@@ -494,17 +494,19 @@ func allows(p *networkingv1.NetworkPolicy) bool {
 }
 
 // isolatedBy names the heal-k8s policy that already isolates workload in ns
-// for patient, if any. At most maxIsolations are listed; more is refused.
-func (r *IsolateWorkload) isolatedBy(ctx context.Context, ns, patient, workload string) (string, error) {
-	list, err := r.cs.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: ManagedByLabel + "=" + managedBy + "," + PatientLabel + "=" + patient,
-		Limit:         maxIsolations,
-	})
+// for patient, if any; patient "" means for any patient. At most
+// maxIsolations are listed; more is refused.
+func isolatedBy(ctx context.Context, cs kubernetes.Interface, ns, patient, workload string) (string, error) {
+	selector := ManagedByLabel + "=" + managedBy
+	if patient != "" {
+		selector += "," + PatientLabel + "=" + patient
+	}
+	list, err := cs.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{LabelSelector: selector, Limit: maxIsolations})
 	if err != nil {
 		return "", err
 	}
 	if list.Continue != "" || len(list.Items) > maxIsolations {
-		return "", fmt.Errorf("namespace %s: more than %d heal-k8s networkpolicies for patient %q", ns, maxIsolations, patient)
+		return "", fmt.Errorf("namespace %s: more than %d heal-k8s networkpolicies (%s)", ns, maxIsolations, selector)
 	}
 	for _, p := range list.Items {
 		if p.Annotations[IsolatesAnnotation] == workload {

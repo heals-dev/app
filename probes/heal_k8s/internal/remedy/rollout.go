@@ -40,7 +40,8 @@ const maxReplicaSets = 100
 // fault, and rolling it back would downgrade it for whoever can crash it.
 // Reversible: the undo puts the template it replaced back, unless the
 // template changed again since. Neither ever brings back a template that a
-// deployment isolation would not hold (staysIsolable).
+// deployment isolation would not hold (staysIsolable), nor changes the
+// template of a deployment isolated now (notIsolated).
 type RollbackRollout struct {
 	cs kubernetes.Interface
 	ps patients.Set
@@ -119,6 +120,9 @@ func (r *RollbackRollout) Rollback(ctx context.Context, u Undo) error {
 		return fmt.Errorf("deployment %s/%s was changed since the rollback; not undone", undo.t.Namespace, undo.t.Name)
 	}
 	// The deployment may have been isolated since the rollback.
+	if err := notIsolated(ctx, r.cs, d); err != nil {
+		return err
+	}
 	if err := staysIsolable(d, d.Spec.Template, undo.template); err != nil {
 		return err
 	}
@@ -164,6 +168,9 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	if d.Status.ObservedGeneration < d.Generation {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has a change not rolled out yet; not rolled back", d.Namespace, d.Name)
 	}
+	if err := notIsolated(ctx, cs, d); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	current := revision(d.Annotations)
 	type rev struct {
 		n   int
@@ -199,6 +206,22 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 		return corev1.PodTemplateSpec{}, err
 	}
 	return tmpl, nil
+}
+
+// notIsolated refuses to change the template of a deployment that an
+// isolate_workload policy (of any patient) isolates now. The template put
+// back may carry pod labels that another policy in the namespace opens, and
+// policies add up: the isolation would no longer hold while still recorded
+// as in place. Undo the isolation first.
+func notIsolated(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment) error {
+	policy, err := isolatedBy(ctx, cs, d.Namespace, "", "deployment/"+d.Name)
+	if err != nil {
+		return err
+	}
+	if policy != "" {
+		return fmt.Errorf("deployment %s/%s is isolated by networkpolicy %s/%s; not rolled back while it is", d.Namespace, d.Name, d.Namespace, policy)
+	}
+	return nil
 }
 
 // staysIsolable refuses to replace a deployment's template (from) with one

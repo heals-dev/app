@@ -6,15 +6,16 @@ package watch
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
@@ -22,9 +23,9 @@ import (
 // Run watches the given namespaces until ctx is done; there must be at
 // least one. Each gets informers of its own, so nothing outside them is
 // listed or cached. Pods are filtered server-side by the patient label;
-// deployments may carry it on their pod template only, so they are filtered
-// in detect. Both caches keep only the fields detect reads (slimPod,
-// slimDeployment).
+// deployments may carry it on their pod template only, so those with it on
+// neither are dropped before the cache (Cap). Both caches keep only the
+// fields detect reads (slimPod, slimDeployment).
 //
 // allow says whether a (patient, namespace) is configured. Anyone who can
 // create a pod in a watched namespace can set the patient label, so a pod
@@ -38,17 +39,22 @@ import (
 // patients is how many patients are configured: the global lookup budget is
 // sized from it (LookupBudget).
 //
-// podCap bounds how many pods are cached, per patient and namespace and in
-// all (PodCap); nil means DefaultPodsPerShare a share, as if every patient
-// lived in every namespace.
+// podCap and depCap bound how many pods and deployments are cached, per
+// patient and namespace and in all (Cap); nil means DefaultPodsPerShare or
+// DefaultDeploymentsPerShare a share, as if every patient lived in every
+// namespace. Lists are paged and each page capped and slimmed before the
+// next (ListPage).
 func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []string, patients int,
-	allow func(patient, namespace string) bool, podCap *PodCap, emit func(detect.Symptom)) error {
+	allow func(patient, namespace string) bool, podCap, depCap *Cap, emit func(detect.Symptom)) error {
 	if len(namespaces) == 0 {
 		return errors.New("no namespace to watch")
 	}
 	now := time.Now
 	if podCap == nil {
 		podCap = NewPodCap(DefaultPodsPerShare, len(namespaces)*(1+patients), allow, nil)
+	}
+	if depCap == nil {
+		depCap = NewDeploymentCap(DefaultDeploymentsPerShare, len(namespaces)*(1+patients), allow, nil)
 	}
 
 	api := NewAPIOwners(ctx, lookups, patients)
@@ -99,14 +105,14 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 
 	var synced []cache.InformerSynced
 	for _, ns := range namespaces {
-		pods := cache.NewSharedIndexInformer(podListWatch{cs, ns, podCap}, &corev1.Pod{}, 0, cache.Indexers{})
+		pods := cache.NewSharedIndexInformer(podListWatch(cs, ns, podCap, stubPod(allow)), &corev1.Pod{}, 0, cache.Indexers{})
 		if err := pods.SetTransform(stubPod(allow)); err != nil {
 			return err
 		}
-		deps := informers.NewSharedInformerFactoryWithOptions(cs, 0,
-			informers.WithNamespace(ns),
-			informers.WithTransform(slimDeployment),
-		).Apps().V1().Deployments().Informer()
+		deps := cache.NewSharedIndexInformer(deploymentListWatch(cs, ns, depCap), &appsv1.Deployment{}, 0, cache.Indexers{})
+		if err := deps.SetTransform(slimDeployment); err != nil {
+			return err
+		}
 		if _, err := pods.AddEventHandler(podEvents); err != nil {
 			return err
 		}
@@ -124,7 +130,10 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 
 // Bounds on what the caches keep of an object, whatever its size: past
 // them detect sees less and confirms less (a pod keeps its own name as its
-// source), never more.
+// source), never more. Every string kept is bounded: names, namespaces,
+// label keys and values and selector terms by the API's validation, UIDs
+// and resource versions by the API server, and the rest (status text that
+// whoever may write the status sets, and the revision annotation) here.
 const (
 	maxLabels        = 32  // more, and only the patient label is kept
 	maxContainers    = 64  // more, and none is kept (a template confirms nothing)
@@ -132,8 +141,24 @@ const (
 	maxRefKind       = 63  // an owner reference's fields past these are blanked,
 	maxRefName       = 253 // so it names nothing
 	maxRefUID        = 128
-	maxStatusesKept  = 64 // container statuses kept per pod
+	maxStatusesKept  = 64  // container statuses kept per pod
+	maxText          = 128 // a phase, condition type or status, or reason; cut past it
+	maxStatusName    = 253 // a container status's name; cut past it (it then matches no container)
+	maxImage         = 512 // a container status's image, for the symptom's data; cut past it
+	maxRevision      = 20  // digits of a revision; a longer or non-decimal one is dropped
 )
+
+// cut is s, or its first n bytes (back to a whole UTF-8 character), copied,
+// so the cache never holds on to the rest.
+func cut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.Clone(s[:n])
+}
 
 // slimPod keeps only the pod fields detect reads, so the cache holds no
 // managedFields, annotations, volumes, env or messages, whatever their size.
@@ -151,20 +176,21 @@ func slimPod(obj any) (any, error) {
 			Labels: boundLabels(p.Labels), OwnerReferences: controllerRef(p.OwnerReferences), DeletionTimestamp: p.DeletionTimestamp,
 		},
 		Spec:   corev1.PodSpec{Containers: slimContainers(p.Spec.Containers)},
-		Status: corev1.PodStatus{Phase: p.Status.Phase},
+		Status: corev1.PodStatus{Phase: corev1.PodPhase(cut(string(p.Status.Phase), maxText))},
 	}
 	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.PodReady {
-			out.Status.Conditions = append(out.Status.Conditions, corev1.PodCondition{Type: c.Type, Status: c.Status})
+		if c.Type == corev1.PodReady { // the first only, as detect reads it
+			out.Status.Conditions = []corev1.PodCondition{{Type: c.Type, Status: corev1.ConditionStatus(cut(string(c.Status), maxText))}}
+			break
 		}
 	}
 	for _, c := range p.Status.ContainerStatuses[:min(len(p.Status.ContainerStatuses), maxStatusesKept)] {
-		cs := corev1.ContainerStatus{Name: c.Name, Image: c.Image, Ready: c.Ready, RestartCount: c.RestartCount}
+		cs := corev1.ContainerStatus{Name: cut(c.Name, maxStatusName), Image: cut(c.Image, maxImage), Ready: c.Ready, RestartCount: c.RestartCount}
 		if w := c.State.Waiting; w != nil {
-			cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: w.Reason}
+			cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: cut(w.Reason, maxText)}
 		}
 		if t := c.LastTerminationState.Terminated; t != nil {
-			cs.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{Reason: t.Reason, ExitCode: t.ExitCode}
+			cs.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{Reason: cut(t.Reason, maxText), ExitCode: t.ExitCode}
 		}
 		out.Status.ContainerStatuses = append(out.Status.ContainerStatuses, cs)
 	}
@@ -257,18 +283,21 @@ func slimTemplate(t corev1.PodTemplateSpec) corev1.PodTemplateSpec {
 	}
 }
 
-// revision keeps only the revision annotation.
+// revision keeps only the revision annotation, and only a decimal number of
+// at most maxRevision digits, as the Deployment controller writes it.
 func revision(annotations map[string]string) map[string]string {
-	if r, ok := annotations[detect.RevisionAnnotation]; ok {
-		return map[string]string{detect.RevisionAnnotation: r}
+	r, ok := annotations[detect.RevisionAnnotation]
+	if !ok || r == "" || len(r) > maxRevision || strings.Trim(r, "0123456789") != "" {
+		return nil
 	}
-	return nil
+	return map[string]string{detect.RevisionAnnotation: r}
 }
 
 // slimDeployment keeps only the deployment fields detect reads, for the
 // informer and owner lookups alike: its labels, selector and replicas, its
 // template's labels and containers (bounded, as slimPod's), its revision and
-// its conditions' type and reason.
+// its first Progressing condition's status and reason (bounded), the one
+// detect reads.
 func slimDeployment(obj any) (any, error) {
 	d, ok := obj.(*appsv1.Deployment)
 	if !ok || d == nil {
@@ -282,7 +311,11 @@ func slimDeployment(obj any) (any, error) {
 		Spec: appsv1.DeploymentSpec{Selector: slimSelector(d.Spec.Selector), Replicas: d.Spec.Replicas, Template: slimTemplate(d.Spec.Template)},
 	}
 	for _, c := range d.Status.Conditions {
-		out.Status.Conditions = append(out.Status.Conditions, appsv1.DeploymentCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
+		if c.Type == appsv1.DeploymentProgressing {
+			out.Status.Conditions = []appsv1.DeploymentCondition{{Type: c.Type,
+				Status: corev1.ConditionStatus(cut(string(c.Status), maxText)), Reason: cut(c.Reason, maxText)}}
+			break
+		}
 	}
 	return out, nil
 }

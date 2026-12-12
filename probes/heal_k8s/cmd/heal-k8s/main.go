@@ -51,6 +51,8 @@ func main() {
 		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
 	maxPods := flag.Int("max-pods", watch.DefaultPodsPerShare,
 		"pods cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
+	maxDeployments := flag.Int("max-deployments", watch.DefaultDeploymentsPerShare,
+		"deployments cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
 	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
 		"patients and their namespaces, 'patient=ns[,ns...];...' (default $HEALS_PATIENTS); required")
 	flag.Parse()
@@ -73,8 +75,8 @@ func main() {
 		log.Error("--namespace is none of --patients' namespaces", "namespace", *namespace)
 		os.Exit(2)
 	}
-	if *maxPods < 1 {
-		log.Error("--max-pods must be at least 1", "max_pods", *maxPods)
+	if *maxPods < 1 || *maxDeployments < 1 {
+		log.Error("--max-pods and --max-deployments must be at least 1", "max_pods", *maxPods, "max_deployments", *maxDeployments)
 		os.Exit(2)
 	}
 	keep, err := remedy.ParseKeepEgress(*keepEgress)
@@ -128,15 +130,16 @@ func main() {
 		Addr: *healer, ProbeVersion: version, Log: log, TLS: tlsCfg,
 		Remedies: remedy.Descriptors(catalogue), Treat: exec.Handle,
 	}, ps)
-	// Each patient's pods in each namespace have a share of the pod cache,
-	// and so do each namespace's pods of unconfigured patients.
+	// Each patient's pods and deployments in each namespace have a share of
+	// their cache, and so do each namespace's of unconfigured patients.
 	podCap := watch.NewPodCap(*maxPods, watch.Shares(watched, ps), ps.Allows, log)
-	go report(ctx, links, podCap, log)
+	depCap := watch.NewDeploymentCap(*maxDeployments, watch.Shares(watched, ps), ps.Allows, log)
+	go report(ctx, links, podCap, depCap, log)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespaces", watched, "healer", *healer, "patients", ps)
 	// links.Emit logs a symptom only once admitted, within its namespace's
 	// log limit: anyone who can create pods in a watched namespace makes them.
-	if err := watch.Run(ctx, cs, lookups, watched, len(ps), ps.Allows, podCap, links.Emit); err != nil {
+	if err := watch.Run(ctx, cs, lookups, watched, len(ps), ps.Allows, podCap, depCap, links.Emit); err != nil {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
@@ -186,7 +189,7 @@ func restConfig(path string) (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
 }
 
-func report(ctx context.Context, links *link.Manager, podCap *watch.PodCap, log *slog.Logger) {
+func report(ctx context.Context, links *link.Manager, podCap, depCap *watch.Cap, log *slog.Logger) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -202,6 +205,9 @@ func report(ctx context.Context, links *link.Manager, podCap *watch.PodCap, log 
 			}
 			if n := podCap.Refused.Load(); n > 0 {
 				log.Info("pod events not watched (pod cache share full)", "total", n)
+			}
+			if n := depCap.Refused.Load(); n > 0 {
+				log.Info("deployment events not watched (deployment cache share full)", "total", n)
 			}
 		}
 	}
