@@ -5,10 +5,13 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   Config (`:approvals`, `webhook_delivery:`): `max_queue` (#{1_000}: events
   waiting, in flight or due for a retry; past it new events are dropped and
-  logged), `max_concurrency` (4), `max_attempts` (8), `base_ms` (1 s, doubled
-  each retry, with up to 25% jitter) up to `max_ms` (60 s), `timeout_ms`
-  (10 s per attempt). A dropped event never decides anything: requests can
-  always be read through the API.
+  logged), `max_queue_per_webhook` (#{250}: one webhook's share of it),
+  `max_concurrency` (4), `max_concurrency_per_webhook` (1: one slow
+  receiver never holds every slot), `max_attempts` (8), `base_ms` (1 s,
+  doubled each retry, with up to 25% jitter) up to `max_ms` (60 s),
+  `timeout_ms` (10 s per attempt). A retry goes to the back of the queue,
+  behind first deliveries. A dropped event never decides anything:
+  requests can always be read through the API.
   """
   use GenServer
 
@@ -19,7 +22,9 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   @defaults [
     max_queue: 1_000,
+    max_queue_per_webhook: 250,
     max_concurrency: 4,
+    max_concurrency_per_webhook: 1,
     max_attempts: 8,
     base_ms: 1_000,
     max_ms: 60_000,
@@ -40,16 +45,27 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   @impl true
   def init(:ok),
-    do: {:ok, %{queue: :queue.new(), queued: 0, in_flight: %{}, retrying: 0}}
+    do: {:ok, %{queue: :queue.new(), queued: 0, in_flight: %{}, retrying: 0, held: %{}}}
 
   @impl true
   def handle_cast({:enqueue, webhook, payload}, s) do
-    if total(s) >= cfg(:max_queue) do
+    if total(s) >= cfg(:max_queue) or held(s, webhook.id) >= cfg(:max_queue_per_webhook) do
       Logger.warning("approvals: webhook #{LogText.quoted(webhook.id)} queue full; event dropped")
       {:noreply, s}
     else
       d = %{id: Ecto.UUID.generate(), webhook: webhook, body: Jason.encode!(payload), attempt: 1}
+      s = %{s | held: Map.update(s.held, webhook.id, 1, &(&1 + 1))}
       {:noreply, pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1})}
+    end
+  end
+
+  # One webhook's events waiting, in flight or due for a retry.
+  defp held(s, id), do: Map.get(s.held, id, 0)
+
+  defp release(s, id) do
+    case held(s, id) do
+      n when n <= 1 -> %{s | held: Map.delete(s.held, id)}
+      n -> %{s | held: Map.put(s.held, id, n - 1)}
     end
   end
 
@@ -68,27 +84,44 @@ defmodule Healer.Approvals.Webhook.Sender do
     {:noreply, pump(done(d, {:error, reason}, %{s | in_flight: in_flight}))}
   end
 
+  # A retry waits behind the first deliveries already queued.
   def handle_info({:retry, d}, s) do
     {:noreply,
-     pump(%{s | queue: :queue.in_r(d, s.queue), queued: s.queued + 1, retrying: s.retrying - 1})}
+     pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1, retrying: s.retrying - 1})}
   end
 
   def handle_info(_msg, s), do: {:noreply, s}
 
   defp total(s), do: s.queued + map_size(s.in_flight) + s.retrying
 
+  # Starts the oldest queued deliveries whose webhook has a free slot, within
+  # max_concurrency in all.
   defp pump(s) do
-    with true <- map_size(s.in_flight) < cfg(:max_concurrency),
-         {{:value, d}, queue} <- :queue.out(s.queue) do
-      task = Task.Supervisor.async_nolink(Healer.Approvals.TaskSupervisor, fn -> post(d) end)
-      in_flight = Map.put(s.in_flight, task.ref, d)
-      pump(%{s | queue: queue, queued: s.queued - 1, in_flight: in_flight})
+    if map_size(s.in_flight) < cfg(:max_concurrency) do
+      per = cfg(:max_concurrency_per_webhook)
+      busy = s.in_flight |> Map.values() |> Enum.frequencies_by(& &1.webhook.id)
+      {ready, rest} = s.queue |> :queue.to_list() |> pick(busy, per)
+
+      if ready, do: pump(start(ready, rest, s)), else: s
     else
-      _ -> s
+      s
     end
   end
 
-  defp done(_d, :ok, s), do: s
+  defp start(d, rest, s) do
+    task = Task.Supervisor.async_nolink(Healer.Approvals.TaskSupervisor, fn -> post(d) end)
+    in_flight = Map.put(s.in_flight, task.ref, d)
+    %{s | queue: :queue.from_list(rest), queued: s.queued - 1, in_flight: in_flight}
+  end
+
+  defp pick(list, busy, per) do
+    case Enum.find_index(list, &(Map.get(busy, &1.webhook.id, 0) < per)) do
+      nil -> {nil, list}
+      i -> {Enum.at(list, i), List.delete_at(list, i)}
+    end
+  end
+
+  defp done(d, :ok, s), do: release(s, d.webhook.id)
 
   defp done(d, {:error, why}, s) do
     if d.attempt < cfg(:max_attempts) do
@@ -100,7 +133,7 @@ defmodule Healer.Approvals.Webhook.Sender do
           "after #{d.attempt} attempts: #{LogText.quoted(why)}"
       )
 
-      s
+      release(s, d.webhook.id)
     end
   end
 

@@ -209,6 +209,34 @@ defmodule Healer.Approvals.WebhookTest do
       refute_receive {:delivery, _, _, _}, 200
     end
 
+    test "one slow receiver holds neither every slot nor the whole queue" do
+      approvals = Application.get_env(:healer, :approvals)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :webhook_delivery,
+          max_queue: 3,
+          max_queue_per_webhook: 2,
+          max_concurrency: 2,
+          max_attempts: 1,
+          timeout_ms: 1_500
+        )
+      )
+
+      # A receiver that accepts and never answers.
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      slow = %{id: "slow", url: "http://127.0.0.1:#{port}/", secret: @secret}
+
+      for i <- 1..3, do: Sender.enqueue(slow, %{"n" => i})
+      Sender.enqueue(hd(Webhook.webhooks()), %{"x" => 1})
+
+      # The healthy webhook gets its event at once, not after the slow ones.
+      assert_receive {:delivery, _, ~s({"x":1}), 200}, 1_000
+    end
+
     test "an attempt that can't connect, or to https, is an error" do
       h = %{hd(Webhook.webhooks()) | url: "http://127.0.0.1:1/h"}
       assert {:error, _} = Sender.post(%{id: "d", webhook: h, body: "{}", attempt: 1})
