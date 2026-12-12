@@ -72,4 +72,18 @@ defmodule HealProtocol.KeysTest do
     assert {:error, _} = Keys.read_pinned(["/nonexistent.json"])
     assert {:error, _} = Keys.read_private("/nonexistent.json")
   end
+
+  test "a key file that isn't JSON is an error that never holds its contents", %{priv: priv} do
+    File.mkdir_p!(Path.dirname(priv))
+    secret = Base.encode64("the private key itself")
+    File.write!(priv, ~s({"key_id": "k", "private": "#{secret}" oops))
+
+    assert {:error, {:invalid_json, position}} = Keys.read_private(priv)
+    assert is_integer(position)
+    refute inspect(Keys.read_private(priv)) =~ secret
+    refute inspect(Keys.read_pinned([priv])) =~ secret
+
+    File.write!(priv, Jason.encode!([secret]))
+    assert {:error, :not_an_object} = Keys.read_private(priv)
+  end
 end

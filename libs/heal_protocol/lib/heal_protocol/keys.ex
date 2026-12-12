@@ -112,8 +112,16 @@ defmodule HealProtocol.Keys do
     File.write(path, Jason.encode!(json, pretty: true))
   end
 
+  # A file that doesn't parse is reported by position only: Jason's error
+  # holds the whole input, which in a private key file is the key itself.
   defp read(path) do
-    with {:ok, body} <- File.read(path), do: Jason.decode(body)
+    with {:ok, body} <- File.read(path) do
+      case Jason.decode(body) do
+        {:ok, json} when is_map(json) -> {:ok, json}
+        {:ok, _} -> {:error, :not_an_object}
+        {:error, %Jason.DecodeError{position: position}} -> {:error, {:invalid_json, position}}
+      end
+    end
   end
 
   defp algorithm(name) do
