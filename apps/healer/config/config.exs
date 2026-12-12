@@ -77,6 +77,10 @@ config :healer, :probe_link,
   connection_idle_timeout_ms: 120_000,
   max_connections: 16_384,
   max_connections_per_peer: 1_100,
+  # A connection counts toward max_connections_per_peer once it has lived
+  # this long (past Ranch's 5 s handshake timeout): only then has it proved
+  # it holds its certificate's key (Healer.ProbeLink.Connections).
+  handshake_proof_ms: 6_000,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a

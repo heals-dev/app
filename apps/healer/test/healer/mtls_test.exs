@@ -2,7 +2,7 @@ defmodule Healer.MTLSTest do
   @moduledoc "Probe identity from client certificates, end to end over TLS."
   use Healer.DataCase, async: false
 
-  alias Healer.ProbeLink.{Identity, TLS}
+  alias Healer.ProbeLink.{Connections, Identity, TLS}
   alias Healer.TestPKI
   alias X509.Certificate.Validity
 
@@ -352,11 +352,54 @@ defmodule Healer.MTLSTest do
       refute connected?(p)
     end
 
+    test "handshakes that never proved the key don't use up the certificate's share", %{
+      pki: pki,
+      patient: p
+    } do
+      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 60_000)
+      start_tls_healer(pki)
+      client = TestPKI.client(pki, "victim", "spiffe://heals.dev/patient/#{p}")
+
+      [{:Certificate, cert_der, _}] =
+        client[:certfile] |> File.read!() |> :public_key.pem_decode()
+
+      otp = :public_key.pkix_decode_cert(cert_der, :otp)
+
+      # Someone with a copy of the victim's certificate (not its key) stalls
+      # handshakes right after the Certificate message: verify_fun ran.
+      stalled =
+        for _ <- 1..5 do
+          spawn(fn ->
+            {:valid, _} = Connections.verify(otp, :valid_peer, nil)
+            Process.sleep(:infinity)
+          end)
+        end
+
+      eventually(fn -> Connections.count({:identity, {:patient, p}}) >= 5 end)
+
+      ssl =
+        [
+          certfile: client[:certfile],
+          keyfile: client[:keyfile],
+          cacertfile: client[:cacertfile],
+          verify: :verify_peer,
+          active: false
+        ] ++
+          HealProtocol.TLS.probe_ssl_opts() ++
+          HealProtocol.TLS.verify_healer(HealProtocol.TLS.healer_id())
+
+      # The real probe still connects.
+      assert {:ok, sock} = :ssl.connect(~c"localhost", @port, ssl, 5_000)
+      assert {:error, :timeout} = :ssl.recv(sock, 0, 500)
+      Enum.each(stalled, &Process.exit(&1, :kill))
+    end
+
     test "a certificate holds at most max_connections_per_peer connections", %{
       pki: pki,
       patient: p
     } do
-      with_probe_link(max_connections_per_peer: 2)
+      # Counted at once here (no wait for the handshake timeout).
+      with_probe_link(max_connections_per_peer: 2, handshake_proof_ms: 0)
       start_tls_healer(pki)
       client = TestPKI.client(pki, "many", "spiffe://heals.dev/patient/#{p}")
       other = TestPKI.client(pki, "other", "spiffe://heals.dev/patient/#{p}-other")
