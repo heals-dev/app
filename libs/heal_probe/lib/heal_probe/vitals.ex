@@ -160,15 +160,21 @@ defmodule HealProbe.Vitals do
          true <- abs(ms) <= @max_measurement do
       name = v.name
       bucket = Enum.find_index(v.bounds, &(ms <= &1)) || length(v.bounds)
+      # The app's error function runs first: if it raises, exits or throws,
+      # the event counts nothing (not a success).
+      error? = error?(v[:error], measurements, metadata)
       bump(table, {name, :count}, 1)
       bump(table, {name, :sum}, round(ms * @scale))
       bump(table, {name, bucket}, 1)
-      if error?(v[:error], measurements, metadata), do: bump(table, {name, :errors}, 1)
+      if error?, do: bump(table, {name, :errors}, 1)
     end
 
     :ok
   rescue
     _ -> :ok
+  catch
+    # :telemetry detaches a handler that exits or throws, for good.
+    _, _ -> :ok
   end
 
   defp error?(fun, m, md) when is_function(fun, 2), do: fun.(m, md) == true
