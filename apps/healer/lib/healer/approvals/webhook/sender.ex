@@ -6,12 +6,16 @@ defmodule Healer.Approvals.Webhook.Sender do
   Config (`:approvals`, `webhook_delivery:`): `max_queue` (#{1_000}: events
   waiting, in flight or due for a retry; past it new events are dropped and
   logged), `max_queue_per_webhook` (#{250}: one webhook's share of it),
+  `max_queue_per_patient` (#{25}: one patient's share of a webhook's, so
+  one sender's flood of requests for its patients can't crowd out the
+  others'),
   `max_concurrency` (4), `max_concurrency_per_webhook` (1: one slow
   receiver never holds every slot), `max_attempts` (8), `base_ms` (1 s,
   doubled each retry, with up to 25% jitter) up to `max_ms` (60 s),
   `timeout_ms` (10 s per attempt). A retry goes to the back of the queue,
-  behind first deliveries. A dropped event never decides anything:
-  requests can always be read through the API.
+  behind first deliveries. A newer event about a request whose earlier one
+  still waits in the queue replaces it, in its place. A dropped event never
+  decides anything: requests can always be read through the API.
   """
   use GenServer
 
@@ -23,6 +27,7 @@ defmodule Healer.Approvals.Webhook.Sender do
   @defaults [
     max_queue: 1_000,
     max_queue_per_webhook: 250,
+    max_queue_per_patient: 25,
     max_concurrency: 4,
     max_concurrency_per_webhook: 1,
     max_attempts: 8,
@@ -33,10 +38,14 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
 
-  @doc "Queues an event for a webhook. Never blocks."
-  @spec enqueue(map(), map()) :: :ok
-  def enqueue(webhook, payload) do
-    GenServer.cast(__MODULE__, {:enqueue, webhook, payload})
+  @doc """
+  Queues an event for a webhook. Never blocks. `about`: the request's
+  `patient` and `request` id, for the patient's share and to replace a
+  waiting event about the same request.
+  """
+  @spec enqueue(map(), map(), map()) :: :ok
+  def enqueue(webhook, payload, about \\ %{}) do
+    GenServer.cast(__MODULE__, {:enqueue, webhook, payload, about})
   end
 
   @doc false
@@ -48,24 +57,59 @@ defmodule Healer.Approvals.Webhook.Sender do
     do: {:ok, %{queue: :queue.new(), queued: 0, in_flight: %{}, retrying: 0, held: %{}}}
 
   @impl true
-  def handle_cast({:enqueue, webhook, payload}, s) do
-    if total(s) >= cfg(:max_queue) or held(s, webhook.id) >= cfg(:max_queue_per_webhook) do
-      Logger.warning("approvals: webhook #{LogText.quoted(webhook.id)} queue full; event dropped")
-      {:noreply, s}
-    else
-      d = %{id: Ecto.UUID.generate(), webhook: webhook, body: Jason.encode!(payload), attempt: 1}
-      s = %{s | held: Map.update(s.held, webhook.id, 1, &(&1 + 1))}
-      {:noreply, pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1})}
+  def handle_cast({:enqueue, webhook, payload, about}, s) do
+    d = %{
+      id: Ecto.UUID.generate(),
+      webhook: webhook,
+      body: Jason.encode!(payload),
+      attempt: 1,
+      patient: about[:patient],
+      request: about[:request]
+    }
+
+    cond do
+      (queue = replaced(s.queue, d)) != nil ->
+        {:noreply, %{s | queue: queue}}
+
+      total(s) >= cfg(:max_queue) or held(s, webhook.id) >= cfg(:max_queue_per_webhook) or
+          held(s, {webhook.id, d.patient}) >= cfg(:max_queue_per_patient) ->
+        Logger.warning(
+          "approvals: webhook #{LogText.quoted(webhook.id)} queue full; event dropped"
+        )
+
+        {:noreply, s}
+
+      true ->
+        s = s |> hold(webhook.id) |> hold({webhook.id, d.patient})
+        {:noreply, pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1})}
     end
   end
 
-  # One webhook's events waiting, in flight or due for a retry.
-  defp held(s, id), do: Map.get(s.held, id, 0)
+  # The queue with an event about the same request (still waiting, not yet
+  # sent) replaced by the newer one, or nil.
+  defp replaced(_queue, %{request: nil}), do: nil
 
-  defp release(s, id) do
-    case held(s, id) do
-      n when n <= 1 -> %{s | held: Map.delete(s.held, id)}
-      n -> %{s | held: Map.put(s.held, id, n - 1)}
+  defp replaced(queue, d) do
+    list = :queue.to_list(queue)
+
+    case Enum.find_index(list, &(&1.webhook.id == d.webhook.id and &1.request == d.request)) do
+      nil -> nil
+      i -> list |> List.replace_at(i, d) |> :queue.from_list()
+    end
+  end
+
+  # One webhook's (or one webhook's for one patient) events waiting, in
+  # flight or due for a retry.
+  defp held(s, key), do: Map.get(s.held, key, 0)
+
+  defp hold(s, key), do: %{s | held: Map.update(s.held, key, 1, &(&1 + 1))}
+
+  defp release(s, d), do: s |> unhold(d.webhook.id) |> unhold({d.webhook.id, d[:patient]})
+
+  defp unhold(s, key) do
+    case held(s, key) do
+      n when n <= 1 -> %{s | held: Map.delete(s.held, key)}
+      n -> %{s | held: Map.put(s.held, key, n - 1)}
     end
   end
 
@@ -121,7 +165,7 @@ defmodule Healer.Approvals.Webhook.Sender do
     end
   end
 
-  defp done(d, :ok, s), do: release(s, d.webhook.id)
+  defp done(d, :ok, s), do: release(s, d)
 
   defp done(d, {:error, why}, s) do
     if d.attempt < cfg(:max_attempts) do
@@ -133,7 +177,7 @@ defmodule Healer.Approvals.Webhook.Sender do
           "after #{d.attempt} attempts: #{LogText.quoted(why)}"
       )
 
-      release(s, d.webhook.id)
+      release(s, d)
     end
   end
 

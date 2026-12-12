@@ -191,7 +191,10 @@ defmodule Healer.Approvals.Webhook do
   @impl true
   def deliver(event, %{"patient" => patient} = request) do
     for h <- webhooks(), Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)) do
-      __MODULE__.Sender.enqueue(h, payload(h, event, request))
+      __MODULE__.Sender.enqueue(h, payload(h, event, request), %{
+        patient: patient,
+        request: request["id"]
+      })
     end
 
     :ok

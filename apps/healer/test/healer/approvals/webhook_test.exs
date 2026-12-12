@@ -237,6 +237,38 @@ defmodule Healer.Approvals.WebhookTest do
       assert_receive {:delivery, _, ~s({"x":1}), 200}, 1_000
     end
 
+    test "one patient's events can't fill a shared webhook's queue; newer ones replace" do
+      approvals = Application.get_env(:healer, :approvals)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :webhook_delivery,
+          max_queue: 100,
+          max_queue_per_webhook: 10,
+          max_queue_per_patient: 2,
+          max_concurrency: 1,
+          max_attempts: 1,
+          timeout_ms: 3_000
+        )
+      )
+
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      shared = %{id: "shared", url: "http://127.0.0.1:#{port}/", secret: @secret}
+
+      for i <- 1..5,
+          do: Sender.enqueue(shared, %{"n" => i}, %{patient: "noisy", request: "n#{i}"})
+
+      Sender.enqueue(shared, %{"x" => 1}, %{patient: "quiet", request: "q1"})
+      assert Sender.size() == 3
+
+      # A newer event about a request still waiting takes its place.
+      Sender.enqueue(shared, %{"x" => 2}, %{patient: "quiet", request: "q1"})
+      assert Sender.size() == 3
+    end
+
     test "an attempt that can't connect, or to https, is an error" do
       h = %{hd(Webhook.webhooks()) | url: "http://127.0.0.1:1/h"}
       assert {:error, _} = Sender.post(%{id: "d", webhook: h, body: "{}", attempt: 1})
