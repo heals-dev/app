@@ -437,6 +437,12 @@ defmodule Healer.ApprovalsTest do
       # No failure: healthy, nothing to heal.
       assert {:error, {:policy, :verdict_healthy}} = Healing.approve(t.id, by: "bob")
       assert Approvals.remaining(req(r)) == 1
+
+      # Sent again and again, the refusal is written once per approver and reason.
+      for _ <- 1..5,
+          do: assert({:error, {:policy, :verdict_healthy}} = Healing.approve(t.id, by: "bob"))
+
+      assert Enum.count(events(t.id), &(&1 == "approval_refused")) == 1
       degraded(p)
       assert :ok = Healing.approve(t.id, by: "bob")
     end

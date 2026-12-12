@@ -67,7 +67,18 @@ defmodule Healer.Healing do
 
   alias Healer.Approvals
   alias Healer.Approvals.{Channel, Request}
-  alias Healer.Healing.{Executor, Health, IntentLog, Policy, Runbooks, Signer, Treatment}
+
+  alias Healer.Healing.{
+    Executor,
+    Health,
+    IntentEntry,
+    IntentLog,
+    Policy,
+    Runbooks,
+    Signer,
+    Treatment
+  }
+
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Ingest.Throttle
   alias Healer.Learning
@@ -579,19 +590,32 @@ defmodule Healer.Healing do
           {:error, :probe_changed}
 
         {:deny, why} ->
-          {:ok, _} =
-            IntentLog.append(t.id, "approval_refused", %{
-              reason: to_string(why),
-              by: answer.approver.id
-            })
-
-          Logger.warning(
-            "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
-          )
-
+          refused(r, t, answer.approver.id, to_string(why))
           {:error, {:policy, why}}
       end
     end
+  end
+
+  # A refused final approval is written once per request, approver and
+  # reason: an approver who sends it again and again can't grow the
+  # append-only log (or push later entries out of the report's view).
+  defp refused(r, t, by, why) do
+    data = %{request: r.id, reason: why, by: by}
+
+    seen? =
+      Repo.exists?(
+        from e in IntentEntry,
+          where:
+            e.treatment_id == ^t.id and e.event == "approval_refused" and
+              fragment("?->>'request'", e.data) == ^r.id and
+              fragment("?->>'reason'", e.data) == ^why and fragment("?->>'by'", e.data) == ^by
+      )
+
+    if not seen?, do: {:ok, _} = IntentLog.append(t.id, "approval_refused", data)
+
+    Throttle.warn({:healing_log, t.patient}, fn ->
+      "healer: approval of #{LogText.quoted(t.id)} refused: #{LogText.quoted(why)}"
+    end)
   end
 
   @impl true
