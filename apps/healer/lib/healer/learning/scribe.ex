@@ -24,12 +24,18 @@ defmodule Healer.Learning.Scribe do
 
   An incident that had no treatment at all is cheap for a sender to make (a
   signal of a new problem, then five quiet minutes), and reports are never
-  deleted: its report is written only within a budget, each patient's own
-  (`untreated_reports_per_hour`, config `:learning`, default #{100}, in
-  bursts of as many), so one patient's senders can't use up another's, and
-  one for all patients together as a last resort
-  (`untreated_reports_per_hour_total`, default #{1_000}); past either the
-  incident has no report. A treated incident always gets one, and so does
+  deleted: its report is written only within a budget. First a share for
+  the sender (`untreated_reports_per_hour_per_sender`, config `:learning`,
+  default #{50}, in bursts of as many): the first of the incident's senders,
+  oldest first (at most #{5} of them), whose share isn't used up pays, so
+  one sender's flood, whatever the patients it may report for, uses up its
+  own share before the patients' or the total, and can't hold back the
+  report of an incident another sender reported too. Then each patient's own
+  (`untreated_reports_per_hour`, default #{100}), so one patient's senders
+  can't use up another's, and one for all patients together as a last
+  resort (`untreated_reports_per_hour_total`, default #{1_000}); past any of
+  them the incident has no report. A sender's share is kept under a digest
+  of its name, so names of any length take the same room. A treated incident always gets one, and so does
   one an operator asks for (`write(id, budget: false)`, as
   `Healer.Learning.report/1` does).
 
@@ -86,7 +92,7 @@ defmodule Healer.Learning.Scribe do
           in_flight?(incident.id) ->
             {:error, :in_flight}
 
-          budget? and not treated?(incident.id) and not untreated_budget?(incident.patient) ->
+          budget? and not treated?(incident.id) and not untreated_budget?(incident) ->
             {:error, :untreated_over_budget}
 
           true ->
@@ -97,13 +103,38 @@ defmodule Healer.Learning.Scribe do
 
   defp treated?(id), do: Repo.exists?(from t in Treatment, where: t.incident_id == ^id)
 
-  defp untreated_budget?(patient) do
+  defp untreated_budget?(incident) do
     learning = Application.get_env(:healer, :learning, [])
+    per_sender = learning[:untreated_reports_per_hour_per_sender] || 50
     per_hour = learning[:untreated_reports_per_hour] || 100
     total = learning[:untreated_reports_per_hour_total] || 1_000
 
-    Throttle.take({:scribe_untreated, patient}, 1, per_hour / 3600, per_hour) == 1 and
+    Enum.any?(
+      senders(incident.id),
+      &(Throttle.take({:scribe_untreated_sender, &1}, 1, per_sender / 3600, per_sender) == 1)
+    ) and
+      Throttle.take({:scribe_untreated, incident.patient}, 1, per_hour / 3600, per_hour) == 1 and
       Throttle.take(:scribe_untreated, 1, total / 3600, total) == 1
+  end
+
+  @max_paying 5
+
+  # The incident's first senders, oldest first, each as a digest of its
+  # name (a bounded key); one shared key when none of its signals is left.
+  defp senders(id) do
+    from(s in SignalEvent,
+      where: s.incident_id == ^id,
+      group_by: s.sender,
+      order_by: [asc: min(s.received_at), asc: s.sender],
+      limit: @max_paying,
+      select: s.sender
+    )
+    |> Repo.all()
+    |> Enum.map(&:crypto.hash(:sha256, to_string(&1)))
+    |> case do
+      [] -> [:none]
+      senders -> senders
+    end
   end
 
   defp in_flight?(id),

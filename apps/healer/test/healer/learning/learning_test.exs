@@ -626,6 +626,41 @@ defmodule Healer.Learning.LearningTest do
       assert is_binary(md)
     end
 
+    test "one sender's untreated incidents use up its own share first, not the others'",
+         %{patient: p} do
+      learning(
+        untreated_reports_per_hour_per_sender: 2,
+        untreated_reports_per_hour: 3,
+        untreated_reports_per_hour_total: 4
+      )
+
+      Throttle.reset()
+      on_exit(&Throttle.reset/0)
+
+      flood = fn patient, source ->
+        i = incident(patient, %{source: source})
+        signal_from(i, "ingest:flood")
+        Scribe.write(i.id)
+      end
+
+      # Its share used up, over any patients it may report for.
+      assert {:ok, _} = flood.(p, "f1")
+      assert {:ok, _} = flood.(p <> "-b", "f2")
+      assert {:error, :untreated_over_budget} = flood.(p <> "-c", "f3")
+      assert {:error, :untreated_over_budget} = flood.(p, "f4")
+
+      # The patient's own app still gets its reports, also of an incident
+      # the flooding sender reported first.
+      mine = incident(p, %{source: "m1"})
+      signal_from(mine, "patient:" <> p)
+      assert {:ok, _} = Scribe.write(mine.id)
+
+      both = incident(p, %{source: "m2"})
+      signal_from(both, "ingest:flood")
+      signal_from(both, "patient:" <> p)
+      assert {:ok, _} = Scribe.write(both.id)
+    end
+
     test "outcomes: untreated, frozen first, the latest that ran, denied", %{patient: p} do
       i = incident(p)
       assert {:ok, %{outcome: "untreated"}} = Scribe.write(i.id)
