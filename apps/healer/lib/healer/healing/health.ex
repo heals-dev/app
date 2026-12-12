@@ -204,7 +204,10 @@ defmodule Healer.Healing.Health do
   end
 
   # The fields of a vital's readings that the engine reads, newest
-  # `max_samples` in the window, oldest first.
+  # `max_samples` in the window, oldest first. Each field is fetched only in
+  # a shape and size the engine can use (a number, a short array, a short
+  # string), so a reading costs at most about 4 KiB however big its data:
+  # one sender's heavy readings can't make an evaluation slow.
   defp readings(q, vital, subject) do
     q
     |> events(["vital"], vital, subject, nil)
@@ -214,7 +217,29 @@ defmodule Healer.Healing.Health do
     |> select(
       [e],
       fragment(
-        "jsonb_build_object('value', ?->'value', 'count', ?->'count', 'errors', ?->'errors', 'bounds', ?->'bounds', 'buckets', ?->'buckets', 'cumulative', ?->'cumulative', 'series', ?->'series')",
+        """
+        jsonb_build_object(
+          'value', CASE WHEN jsonb_typeof(?->'value') = 'number' AND pg_column_size(?->'value') <= 32 THEN ?->'value' END,
+          'count', CASE WHEN jsonb_typeof(?->'count') = 'number' AND pg_column_size(?->'count') <= 32 THEN ?->'count' END,
+          'errors', CASE WHEN jsonb_typeof(?->'errors') = 'number' AND pg_column_size(?->'errors') <= 32 THEN ?->'errors' END,
+          'bounds', CASE WHEN jsonb_typeof(?->'bounds') = 'array' AND pg_column_size(?->'bounds') <= 2048 THEN ?->'bounds' END,
+          'buckets', CASE WHEN jsonb_typeof(?->'buckets') = 'array' AND pg_column_size(?->'buckets') <= 2048 THEN ?->'buckets' END,
+          'cumulative', CASE WHEN jsonb_typeof(?->'cumulative') = 'boolean' THEN ?->'cumulative' END,
+          'series', CASE WHEN jsonb_typeof(?->'series') = 'string' AND octet_length(?->>'series') <= 64 THEN ?->'series' END)
+        """,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
+        e.data,
         e.data,
         e.data,
         e.data,

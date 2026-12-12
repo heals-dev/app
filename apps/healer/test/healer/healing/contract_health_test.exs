@@ -201,6 +201,28 @@ defmodule Healer.Healing.ContractHealthTest do
       assert %{verdict: :unknown, error: "evaluation failed"} = e["exit"]
     end
 
+    test "a reading's fields are fetched only in a usable shape and size", %{patient: p} do
+      contract!(p, [%{name: "f", adapter: __MODULE__.Adapter, args: %{"answer" => "fetched"}}])
+      connected(p)
+
+      vital(p, "x", %{
+        "value" => 7,
+        "count" => String.duplicate("9", 100),
+        "bounds" => List.duplicate(String.duplicate("b", 100), 64),
+        "buckets" => [1, 2],
+        "series" => String.duplicate("s", 65),
+        "cumulative" => true
+      })
+
+      assert %{verdict: :healthy, evidence: e} = rules(Health.evaluate(p))["f"]
+      assert e =~ ~s("value" => 7)
+      assert e =~ ~s("count" => nil)
+      assert e =~ ~s("bounds" => nil)
+      assert e =~ ~s("buckets" => 2)
+      assert e =~ ~s("series" => nil)
+      assert e =~ ~s("cumulative" => true)
+    end
+
     test "an evaluation past its deadline is unknown", %{patient: p} do
       prev = Application.get_env(:healer, :contract_eval)
       Application.put_env(:healer, :contract_eval, timeout_ms: 100)
@@ -234,6 +256,12 @@ defmodule Healer.Healing.ContractHealthTest do
     @impl true
     def evaluate(%{"answer" => "degraded"}, ctx),
       do: {:ok, :degraded, %{readings: length(ctx.readings.("x"))}}
+
+    # What the engine fetched of a reading.
+    def evaluate(%{"answer" => "fetched"}, ctx) do
+      [r] = ctx.readings.("x")
+      {:ok, :healthy, Map.new(r, fn {k, v} -> {k, if(is_list(v), do: length(v), else: v)} end)}
+    end
 
     def evaluate(%{"answer" => "error"}, _ctx), do: {:error, :opa_down}
     def evaluate(%{"answer" => "raise"}, _ctx), do: raise("boom")
