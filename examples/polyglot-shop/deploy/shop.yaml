@@ -394,8 +394,11 @@ spec:
               value: http://checkout.shop-checkout.svc
             - name: RELEASE_TMP
               value: /tmp
-            - name: RELEASE_COOKIE
-              value: heals-playground-dev-only
+            # No distributed Erlang: nothing connects to this node, and a
+            # node on the pod network would run code for any pod that has
+            # its cookie.
+            - name: RELEASE_DISTRIBUTION
+              value: none
           readinessProbe:
             httpGet:
               path: /healthz
