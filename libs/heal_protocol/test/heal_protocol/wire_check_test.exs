@@ -199,6 +199,31 @@ defmodule HealProtocol.WireCheckTest do
 
       assert kept == batch([big])
     end
+
+    test "after a record is left out, the fields kept cost no heap of their own" do
+      # A dropped record, then 300,000 known scalars (which count toward no
+      # bound): kept as one slice, not one each.
+      n = 300_000
+      deep = ld(1, V1.Signal.encode(%V1.Signal{id: "deep", data: deep(20)}))
+      scalars = :binary.copy(<<2 <<< 3 ||| 0, 1>>, n)
+      bin = ld(2, deep <> scalars)
+      opts = [skip: [V1.Signal], max_depth: 12]
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.flag(:max_heap_size, %{
+            size: div(2 * 1024 * 1024, :erlang.system_info(:wordsize)),
+            kill: true,
+            error_logger: false
+          })
+
+          {:ok, %{skipped: 1, bin: kept}} = WireCheck.measure(V1.ProbeMessage, bin, opts)
+          exit({:kept, kept})
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:kept, kept}}, 30_000
+      assert kept == ld(2, scalars)
+    end
   end
 
   test "bytes that aren't protobuf" do

@@ -158,7 +158,8 @@ defmodule HealProtocol.WireCheck do
   defp walk(bin, type, depth, counts, lim),
     do: walk(bin, bin, shape(type), depth, counts, lim, [], :same)
 
-  defp walk(<<>>, _orig, _shape, _depth, counts, _lim, _seen, out), do: {:ok, counts, out}
+  defp walk(<<>>, orig, _shape, _depth, counts, _lim, _seen, out),
+    do: {:ok, counts, finish(out, orig)}
 
   defp walk(bin, orig, {fields, singular} = shape, depth, counts, lim, seen, out) do
     with {key, after_key} <- varint(bin),
@@ -171,20 +172,32 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
-  # The fields kept so far: unchanged ones as slices of the original.
-  defp keep(:same, :same, _orig, _bin, _rest, _key), do: :same
+  # The fields kept so far, once one was left out or changed: `{done, from}`,
+  # with `done` the iodata up to the run of unchanged fields that starts at
+  # offset `from` of the original. A run is one slice, taken when a field
+  # after it changes or the message ends, so what is kept grows with the
+  # fields left out or changed, never with the fields kept as they are.
+  defp keep(out, :same, _orig, _bin, _rest, _key), do: out
 
-  defp keep(:same, change, orig, bin, rest, key),
-    do:
-      keep([binary_part(orig, 0, byte_size(orig) - byte_size(bin))], change, orig, bin, rest, key)
+  defp keep(out, change, orig, bin, rest, key) do
+    {done, from} = if out == :same, do: {[], 0}, else: out
+    at = byte_size(orig) - byte_size(bin)
+    done = [done | binary_part(orig, from, at - from)]
 
-  defp keep(out, :same, _orig, bin, rest, _key),
-    do: [out | binary_part(bin, 0, byte_size(bin) - byte_size(rest))]
+    done =
+      case change do
+        :drop ->
+          done
 
-  defp keep(out, :drop, _orig, _bin, _rest, _key), do: out
+        {:new, inner} ->
+          [done, encode_varint(key), encode_varint(IO.iodata_length(inner)) | inner]
+      end
 
-  defp keep(out, {:new, inner}, _orig, _bin, _rest, key),
-    do: [out, encode_varint(key), encode_varint(IO.iodata_length(inner)) | inner]
+    {done, byte_size(orig) - byte_size(rest)}
+  end
+
+  defp finish(:same, _orig), do: :same
+  defp finish({done, from}, orig), do: [done | binary_part(orig, from, byte_size(orig) - from)]
 
   defp encode_varint(n) when n < 0x80, do: <<n>>
   defp encode_varint(n), do: [<<1::1, n &&& 0x7F::7>> | encode_varint(n >>> 7)]
