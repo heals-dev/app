@@ -20,11 +20,12 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). Its probe streams signals to a local healer in dev. |
 | `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals, only in the namespaces `--patients` gives each patient. |
 | `apps/heals_cli` | `heals`, the operator's CLI for approvals (an escript on OTP only: `mix escript.build`). It shows characters that print as nothing (format, bidi and zero-width characters, odd spaces) as `<U+XXXX>`, a run of spaces as `<N spaces>`, and prints a peer's free text quoted and cut short (64 characters, reasons and advice 160). `heals approve` refuses when anything the approval binds (patient, executor, steps) would be shown cut short, unless `--full` shows it uncut (with `--steps-hash`, `--full` says it was seen in full). |
-| `examples/polyglot-shop` | The polyglot playground: checkout (Go), payments (Python), notifications (Rust) and orders (patient zero) on kind, healed live (`tools/dev/playground.sh`). |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 
 `apps/healer` is the healer: it receives probe streams over gRPC and turns signals into incidents in Postgres. Dependencies only point
 one way: patients → `heal_probe` → `heal_core`; the healer never ships inside a patient.
+
+The polyglot playground (a shop in four languages on kind or k3s, healed live by this repository's healer) and the recipes built on it live in [heals-dev/cookbooks](https://github.com/heals-dev/cookbooks), checked out next to this repository.
 
 ## Getting started
 
@@ -62,7 +63,7 @@ On Kubernetes, with a Go service (uses its own `heals` kind cluster and
 kubeconfig, `~/.kube/heals-kind`; your current kubectl context is untouched):
 
 ```sh
-tools/dev/kind.sh                 # once: cluster + polyglot-shop checkout service
+tools/dev/kind.sh                 # once: cluster + the Go SDK's checkout example
 tools/dev/healer.sh --plaintext-act   # terminal 1: heal-k8s may act over loopback
 tools/dev/k8s-probe.sh            # terminal 2: heal-k8s
 tools/dev/k8s-break.sh crash      # terminal 3: or oom; "fix" restores it

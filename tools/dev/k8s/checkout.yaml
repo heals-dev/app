@@ -1,4 +1,5 @@
-# The polyglot-shop checkout service. The heals.dev/patient label opts it in:
+# The checkout demo service for tools/dev/kind.sh (heals-dev/sdk-go's
+# examples/checkout). The heals.dev/patient label opts it in:
 # heal-k8s watches only labelled workloads.
 apiVersion: v1
 kind: Namespace
