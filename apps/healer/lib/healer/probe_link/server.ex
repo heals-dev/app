@@ -34,13 +34,14 @@ defmodule Healer.ProbeLink.Server do
       for a single-patient certificate) applies instead.
     * A peer may open `stream_opens_per_second` streams a second, in bursts
       of up to `stream_opens_burst` (defaults 20 and 1000: a multi-patient
-      probe opens one per patient at once); a stream past it is refused at
-      once (`too_many_streams`), before anything is read. Every stream takes
-      its token, one that is refused for its certificate included (keyed by
-      the certificate when it has no identity), and so does a request
-      refused before it reaches `connect/2` (`Healer.ProbeLink.Gate`: only
-      plain gRPC over HTTP/2, protobuf, no compression gets that far; the
-      refusal writes no log line).
+      probe opens one per patient at once). Every request takes its token
+      before the adapter's handler runs (`Healer.ProbeLink.Gate`), one that
+      is refused for its certificate included (keyed by the certificate
+      when it has no identity); one past it is refused there
+      (`RESOURCE_EXHAUSTED`, `too_many_streams`), unlogged, and its
+      connection is closed. Only plain gRPC over HTTP/2, protobuf, no
+      compression gets to `connect/2`; the Gate's refusals write no log
+      line.
     * Only plain gRPC framing is served: a stream in any other access mode
       (grpc-web) is refused, and one whose framing the incomplete-message
       check can't follow is closed.
@@ -84,13 +85,6 @@ defmodule Healer.ProbeLink.Server do
     identity = Identity.of_cert(cert, tls?())
 
     cond do
-      not opened?(identity, cert, address(stream)) ->
-        refuse(
-          stream,
-          "too_many_streams",
-          "this probe may open #{cfg(:stream_opens_per_second, 20)} streams a second"
-        )
-
       # Only plain gRPC framing is tracked for the incomplete-message
       # deadline (`partial/1`); `Healer.ProbeLink.Gate` refuses the rest
       # before it gets here.
@@ -162,13 +156,17 @@ defmodule Healer.ProbeLink.Server do
   end
 
   @doc false
-  # For `Healer.ProbeLink.Gate`: a request refused before it reaches
-  # `connect/2` takes its stream-open token too. `address` is the peer's
+  # For `Healer.ProbeLink.Gate`, which takes every request's stream-open
+  # token before the adapter's handler runs. `address` is the peer's
   # `{ip, port}` (nil if unknown), `cert` its DER certificate (nil if none).
   @spec take_stream_open(binary() | nil, {:inet.ip_address(), integer()} | nil) :: boolean()
   def take_stream_open(cert, address) do
     opened?(Identity.of_cert(cert, tls?()), cert, address)
   end
+
+  @doc false
+  @spec stream_opens() :: number()
+  def stream_opens, do: cfg(:stream_opens_per_second, 20)
 
   @doc false
   # The adapter's exception_log_filter (Healer.Application.probe_link_server):

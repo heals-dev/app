@@ -177,9 +177,11 @@ defmodule Healer.Application do
   # included. The buffers are small, and a send waits at most send_timeout
   # before it raises and the stream ends.
   #
-  # Requests: Healer.ProbeLink.Gate runs first, so a request the adapter's
-  # handler would refuse on its own (and log) is refused there, unlogged,
-  # and still takes its stream-open token.
+  # Requests: Healer.ProbeLink.Gate runs first and takes every request's
+  # stream-open token (past it, the request is refused and its connection
+  # closed), so a request the adapter's handler would refuse on its own (and
+  # log) is refused there, unlogged. A connection has at most
+  # max_streams_per_connection streams at once.
   def probe_link_server(port, adapter_opts) do
     cfg = Application.fetch_env!(:healer, :probe_link)
     total = Keyword.get(cfg, :max_connections, 16_384)
@@ -189,6 +191,7 @@ defmodule Healer.Application do
       idle_timeout: Keyword.get(cfg, :connection_idle_timeout_ms, 120_000),
       num_acceptors: acceptors,
       max_connections: max(div(total, acceptors), 1),
+      max_concurrent_streams: Keyword.get(cfg, :max_streams_per_connection, 16),
       send_timeout: Keyword.get(cfg, :send_timeout_ms, 10_000),
       max_stream_buffer_size: Keyword.get(cfg, :max_stream_buffer_bytes, 262_144),
       max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576),

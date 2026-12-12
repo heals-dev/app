@@ -354,14 +354,19 @@ defmodule Healer.MTLSTest do
       channel = channel(TestPKI.client(pki, "stranger", "spiffe://elsewhere.dev/patient/#{p}"))
 
       reasons =
-        for _ <- 1..3 do
+        for _ <- 1..2 do
           stream = Heals.V1.ProbeLink.Stub.connect(channel)
           {:ok, replies} = GRPC.Stub.recv(stream, timeout: 2_000)
           [{:ok, %{body: {:refusal, %{reason: reason}}}}] = Enum.to_list(replies)
           reason
         end
 
-      assert reasons == ["not_authorized", "not_authorized", "too_many_streams"]
+      assert reasons == ["not_authorized", "not_authorized"]
+      stream = Heals.V1.ProbeLink.Stub.connect(channel)
+
+      assert {:error, %GRPC.RPCError{status: 8, message: "too_many_streams" <> _}} =
+               GRPC.Stub.recv(stream, timeout: 2_000)
+
       GRPC.Stub.disconnect(channel)
     end
 

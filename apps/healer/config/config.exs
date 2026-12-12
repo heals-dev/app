@@ -84,9 +84,10 @@ config :healer, :probe_link,
   message_timeout_ms: 5_000,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
-  # per patient at once). Past it a stream is refused before it is read.
-  stream_opens_per_second: 20,
-  stream_opens_burst: 1_000,
+  # per patient at once). Past it a stream is refused before it is read, and
+  # its connection is closed (Healer.ProbeLink.Gate). A connection may have
+  # at most max_streams_per_connection streams open at once (probes open one).
+  max_streams_per_connection: 16,
   # A connection that sends nothing (not even a heartbeat) this long is
   # closed, streams or not; the endpoint holds at most max_connections, and
   # one client certificate at most max_connections_per_peer (TLS only; a
