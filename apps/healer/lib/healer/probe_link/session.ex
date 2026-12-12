@@ -49,6 +49,14 @@ defmodule Healer.ProbeLink.Session do
       session that keeps sending past it (an overdraft of more than a burst,
       counted for the sender, across its sessions) is refused
       (`too_many_messages`) and closed.
+    * A treatment step's result goes to the treatment's executor, and a
+      query's answer to the caller waiting for it, only when they are for
+      this session's patient; at most one result for each step of a
+      treatment and only the first answer to a query go on, each rebuilt
+      from its known fields (strings copied, a result's detail and undo_ref
+      capped at #{1024} and #{256} bytes), so the receiver's mailbox never
+      holds a decoded message whose elements went back to the decode budget
+      (`Healer.ProbeLink.Codec`).
     * The warnings a sender's sessions write are rate limited together
       (`log_lines_per_second`, bursts of `log_lines_burst`); the rest are
       counted and dropped.
@@ -68,6 +76,16 @@ defmodule Healer.ProbeLink.Session do
   alias HealProtocol.Convert
   alias Heals.V1
 
+  # Bounds on what is handed on to another process (`result/1`, `answer/1`):
+  # string caps in bytes, distinct steps of one treatment handed on (a
+  # treatment has at most 8 steps and as many rollback steps), query ids
+  # remembered.
+  @detail_bytes 1024
+  @ref_bytes 256
+  @error_bytes 1024
+  @steps_kept 32
+  @answers_kept 16
+
   defstruct state: :awaiting_hello,
             stream: nil,
             identity: :none,
@@ -84,7 +102,11 @@ defmodule Healer.ProbeLink.Session do
             # sender's overdraft.
             held_drops: 0,
             messages_dropped: 0,
-            logs_dropped: 0
+            logs_dropped: 0,
+            # What was handed on (`hand_on/3`): the treatment results'
+            # {treatment_id, step indices}, the query answers' ids.
+            results: {nil, MapSet.new()},
+            answers: []
 
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
@@ -141,33 +163,45 @@ defmodule Healer.ProbeLink.Session do
     do:
       {:cont, [reply({:heartbeat, %V1.Heartbeat{at: Convert.timestamp(DateTime.utc_now())}})], s}
 
-  # The answer to a query the healer asked: handed to the waiting caller.
-  # Answers to unknown or finished queries are dropped.
+  # The answer to a query the healer asked: handed to the waiting caller,
+  # once (the first answer to each query), as a fresh struct
+  # (`answer/1`). Answers to unknown or finished queries are dropped.
   defp dispatch(%V1.ProbeMessage{body: {:query_result, r}}, s) do
     case Registry.lookup(Healer.QueryRegistry, r.query_id) do
       [{caller, patient}] when patient == s.patient ->
-        send(caller, {:query_result, r.query_id, r})
+        if r.query_id in s.answers do
+          {:cont, [], s}
+        else
+          id = :binary.copy(r.query_id)
+          send(caller, {:query_result, id, answer(r)})
+          {:cont, [], %{s | answers: Enum.take([id | s.answers], @answers_kept)}}
+        end
 
       _ ->
-        :ok
+        {:cont, [], s}
     end
-
-    {:cont, [], s}
   end
 
   # A treatment step's result: handed to the executor driving that treatment,
   # only if it is for this probe's patient, and with this session's id: the
-  # executor takes it only from the session the treatment is bound to.
+  # executor takes it only from the session the treatment is bound to. At
+  # most one result for each step of a treatment is handed on, as a fresh
+  # struct (`result/1`).
   defp dispatch(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
     case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
       [{executor, patient}] when patient == s.patient ->
-        send(executor, {:treatment_result, s.session_id, r})
+        case step(s.results, r) do
+          {:new, results} ->
+            send(executor, {:treatment_result, s.session_id, result(r)})
+            {:cont, [], %{s | results: results}}
+
+          :seen ->
+            {:cont, [], s}
+        end
 
       _ ->
-        :ok
+        {:cont, [], s}
     end
-
-    {:cont, [], s}
   end
 
   defp dispatch(%V1.ProbeMessage{}, s), do: {:cont, [], s}
@@ -261,6 +295,72 @@ defmodule Healer.ProbeLink.Session do
       %{s | logs_dropped: s.logs_dropped + 1}
     end
   end
+
+  # Results and answers are handed to another process, whose mailbox may
+  # hold them for a while (an executor blocked on a send to this probe): a
+  # message's elements go back to the sender's decode budget once it is
+  # handled (`Healer.ProbeLink.Codec`), so what is handed on must be small
+  # and its own, not the decoded message. Only the known fields, strings
+  # capped and copied, no unknown fields.
+
+  # Whether `r` is the first result for its step. Only the latest
+  # treatment's steps are remembered: a patient has one treatment at a time.
+  defp step({id, steps}, %V1.TreatmentResult{treatment_id: id, step_index: i}) do
+    cond do
+      MapSet.member?(steps, i) -> :seen
+      MapSet.size(steps) >= @steps_kept -> :seen
+      true -> {:new, {id, MapSet.put(steps, i)}}
+    end
+  end
+
+  defp step(_results, %V1.TreatmentResult{treatment_id: id, step_index: i}),
+    do: {:new, {:binary.copy(id), MapSet.new([i])}}
+
+  defp result(%V1.TreatmentResult{} = r) do
+    %V1.TreatmentResult{
+      treatment_id: :binary.copy(r.treatment_id),
+      step_index: r.step_index,
+      outcome: r.outcome,
+      reject_reason: r.reject_reason,
+      detail: capped(r.detail, @detail_bytes),
+      undo_ref: capped(r.undo_ref, @ref_bytes),
+      duration_ms: r.duration_ms
+    }
+  end
+
+  # The query's answer is what the caller asked for: kept whole, but rebuilt
+  # without unknown fields, its strings copied.
+  defp answer(%V1.QueryResult{} = r) do
+    %V1.QueryResult{
+      query_id: :binary.copy(r.query_id),
+      ok: r.ok,
+      result: plain(r.result),
+      error: capped(r.error, @error_bytes)
+    }
+  end
+
+  defp plain(%Google.Protobuf.Struct{fields: fields}),
+    do: %Google.Protobuf.Struct{
+      fields: Map.new(fields, fn {k, v} -> {:binary.copy(k), plain(v)} end)
+    }
+
+  defp plain(%Google.Protobuf.ListValue{values: values}),
+    do: %Google.Protobuf.ListValue{values: Enum.map(values, &plain/1)}
+
+  defp plain(%Google.Protobuf.Value{kind: {:struct_value, v}}),
+    do: %Google.Protobuf.Value{kind: {:struct_value, plain(v)}}
+
+  defp plain(%Google.Protobuf.Value{kind: {:list_value, v}}),
+    do: %Google.Protobuf.Value{kind: {:list_value, plain(v)}}
+
+  defp plain(%Google.Protobuf.Value{kind: {:string_value, v}}),
+    do: %Google.Protobuf.Value{kind: {:string_value, :binary.copy(v)}}
+
+  defp plain(%Google.Protobuf.Value{kind: kind}), do: %Google.Protobuf.Value{kind: kind}
+  defp plain(_other), do: nil
+
+  defp capped(bin, max) when is_binary(bin), do: bin |> LogText.cap(max) |> :binary.copy()
+  defp capped(_other, _max), do: ""
 
   @doc "Ends the session: unregisters the probe."
   @spec close(t()) :: :ok
