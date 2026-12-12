@@ -232,6 +232,28 @@ defmodule Heals.CLITest do
     refute text =~ long
   end
 
+  test "Text.clean shows invisible characters by code point, so an approver sees them" do
+    for {invisible, shown} <- [
+          {"\u00ad", "<U+00AD>"},
+          {"\u2061", "<U+2061>"},
+          {"\u2064", "<U+2064>"},
+          {"\u034f", "<U+034F>"},
+          {"\u3164", "<U+3164>"},
+          {"\ufe0f", "<U+FE0F>"},
+          {"\u{e0041}", "<U+E0041>"},
+          {"\u{e0100}", "<U+E0100>"},
+          {"\u{1d173}", "<U+1D173>"},
+          {"\u00a0", "<U+00A0>"},
+          {"\u2028", "<U+2028>"},
+          {"\u{f0000}", "<U+F0000>"}
+        ] do
+      assert Heals.Text.clean("adm" <> invisible <> "in") == "adm" <> shown <> "in"
+    end
+
+    assert Heals.Text.clean("a b\tc") == "a b?c"
+    assert Heals.Text.clean("Zoë 日本 ✓") == "Zoë 日本 ✓"
+  end
+
   test "Text.clean takes atoms and other terms too" do
     assert Heals.Text.clean(:ok) == "ok"
     assert Heals.Text.clean({:a, 1}) == "{:a, 1}"
@@ -240,7 +262,7 @@ defmodule Heals.CLITest do
   test "Text.clean keeps letters and drops controls, bidi and bad bytes" do
     assert Heals.Text.clean("café ok") == "café ok"
     assert Heals.Text.clean("a\e[31mb") == "a?[31mb"
-    assert Heals.Text.clean("x\u202ey\u2066z\u200b") == "x?y?z?"
+    assert Heals.Text.clean("x\u202ey\u2066z\u200b") == "x<U+202E>y<U+2066>z<U+200B>"
     assert Heals.Text.clean(<<"a", 0xFF, "b">>) == "a?b"
     assert Heals.Text.clean("\u0085\u009b") == "??"
     assert Heals.Text.clean("abcdef", 3) == "abc…"
