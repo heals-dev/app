@@ -247,12 +247,13 @@ config :healer, :healing,
   # workload crashing must not undo its own isolation); a person lifts it.
   containment_remedies: ["isolate_workload"],
   # Treatments that acted, per patient and per fingerprint, and proposals of
-  # any outcome per patient (denied ones too), within window_ms; counted
-  # from approval.
+  # any outcome per patient (denied ones too) and per sender charged (all
+  # its patients), within window_ms; counted from approval.
   limits: %{
     per_patient: 3,
     per_fingerprint: 2,
     proposals_per_patient: 20,
+    proposals_per_principal: 100,
     window_ms: 10 * 60 * 1000
   },
   # Incidents considered at once (one per patient), outside the healing

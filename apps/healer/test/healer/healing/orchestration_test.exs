@@ -152,6 +152,40 @@ defmodule Healer.Healing.OrchestrationTest do
     assert [%{principal: ^principal}, _, _] = Healing.treatments(p)
   end
 
+  test "a sender's proposals are bounded across patients, so made-up names share one room",
+       %{patient: p} do
+    put_healing(
+      limits: %{
+        per_patient: 3,
+        per_fingerprint: 2,
+        proposals_per_patient: 20,
+        proposals_per_principal: 2,
+        window_ms: 600_000
+      }
+    )
+
+    [rb] = Application.get_env(:healer, :runbooks)
+
+    Application.put_env(:healer, :runbooks, [
+      %{rb | patient: :any} |> Map.put(:senders, [:ingest])
+    ])
+
+    # A token allowed for any patient was charged proposals for four names
+    # in the window: twice its room.
+    for n <- 1..4, do: past("#{p}-made-up-#{n}", "denied", 1, nil, "ingest:any")
+
+    # A new name gets no room of its own.
+    q = p <> "-made-up-5"
+    {:ok, _} = Healer.Triage.ingest(signal(q, %{source: "orch"}), "ingest:any")
+    Healing.sync()
+    assert Healing.treatments(q) == []
+
+    # Another sender's room is its own.
+    {:ok, _} = Healer.Triage.ingest(signal(q, %{source: "orch"}), "ingest:other")
+    Healing.sync()
+    assert [%{principal: "ingest:other"}] = Healing.treatments(q)
+  end
+
   test "budgets count a treatment from its approval, not its proposal", %{patient: p} do
     # Proposed 30 minutes ago (outside the 10-minute window), approved a
     # minute ago: they count.

@@ -144,10 +144,10 @@ defmodule Healer.RetentionTest do
     assert Healer.Incidents.get(open)
   end
 
-  defp closed_incidents(p, sources) do
+  defp closed_incidents(p, sources, principal \\ nil, ago \\ 100) do
     for {src, n} <- Enum.with_index(sources) do
-      {:ok, id} = Triage.ingest(signal(p, %{source: src}))
-      at = DateTime.add(DateTime.utc_now(), n - 100, :second)
+      {:ok, id} = Triage.ingest(signal(p, %{source: src}), principal)
+      at = DateTime.add(DateTime.utc_now(), n - ago, :second)
 
       Repo.update_all(from(i in Healer.Incidents.Incident, where: i.id == ^id),
         set: [status: "closed", closed_at: at, first_seen_at: at]
@@ -194,8 +194,9 @@ defmodule Healer.RetentionTest do
        %{patient: p, cfg: cfg} do
     Repo.delete_all(from(i in Healer.Incidents.Incident, where: i.status == "closed"))
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 3))
-    closed_incidents(p <> "-1", ~w(a b))
-    closed_incidents(p <> "-2", ~w(c d))
+    # One sender (the patients' own probes are two): the oldest go first.
+    closed_incidents(p <> "-1", ~w(a b), "ingest:one")
+    closed_incidents(p <> "-2", ~w(c d), "ingest:one", 98)
 
     Retention.prune()
     assert sources(p <> "-1") == ~w(b)
@@ -204,6 +205,79 @@ defmodule Healer.RetentionTest do
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 0))
     Retention.prune()
     assert sources(p <> "-2") == []
+  end
+
+  test "a sender that floods a patient's closed incidents evicts its own, not another sender's",
+       %{patient: p, cfg: cfg} do
+    Application.put_env(
+      :healer,
+      :retention,
+      Keyword.merge(cfg, max_closed_incidents_per_patient: 4, batch: 1)
+    )
+
+    # The operator probe's evidence is older than the flood.
+    closed_incidents(p, ~w(op1 op2), "probe:operator", 200)
+    closed_incidents(p, ~w(f1 f2 f3 f4 f5 f6), "ingest:flood")
+
+    Retention.prune()
+    assert sources(p) == ~w(f5 f6 op1 op2)
+
+    signals =
+      Repo.all(from e in SignalEvent, where: e.patient == ^p, select: e.source) |> Enum.sort()
+
+    assert signals == ~w(f5 f6 op1 op2)
+  end
+
+  test "the bound on all patients evicts the flooding sender's incidents first",
+       %{patient: p, cfg: cfg} do
+    Repo.delete_all(from(i in Healer.Incidents.Incident, where: i.status == "closed"))
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 4))
+
+    closed_incidents(p, ~w(op1 op2), "probe:operator", 200)
+    for n <- 1..3, do: closed_incidents("#{p}-made-up-#{n}", ["f#{n}a", "f#{n}b"], "ingest:flood")
+
+    Retention.prune()
+    assert sources(p) == ~w(op1 op2)
+
+    left =
+      Repo.aggregate(
+        from(i in Healer.Incidents.Incident, where: like(i.patient, ^"#{p}-made-up-%")),
+        :count
+      )
+
+    assert left == 2
+  end
+
+  test "an incident that holds another sender's signals isn't evicted on its opener's account",
+       %{patient: p, cfg: cfg} do
+    Application.put_env(
+      :healer,
+      :retention,
+      Keyword.merge(cfg, max_closed_incidents_per_patient: 1)
+    )
+
+    # The flood opens an incident the operator probe then reports to.
+    {:ok, shared} = Triage.ingest(signal(p, %{source: "shared"}), "ingest:flood")
+    {:ok, ^shared} = Triage.ingest(signal(p, %{source: "shared"}), "probe:operator")
+    at = DateTime.add(DateTime.utc_now(), -300, :second)
+
+    Repo.update_all(from(i in Healer.Incidents.Incident, where: i.id == ^shared),
+      set: [status: "closed", closed_at: at, first_seen_at: at]
+    )
+
+    closed_incidents(p, ~w(f1 f2), "ingest:flood")
+
+    Retention.prune()
+    assert sources(p) == ~w(f2 shared)
+  end
+
+  test "the closed-incident bounds read indexes by opener" do
+    for cols <- ["(patient, opener, first_seen_at)", "(opener, first_seen_at)"] do
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 "SELECT 1 FROM pg_indexes WHERE tablename = 'incidents' AND indexdef LIKE '%#{cols}%'"
+               )
+    end
   end
 
   test "the per-patient incident bound reads an index" do
