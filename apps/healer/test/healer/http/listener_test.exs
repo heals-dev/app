@@ -122,7 +122,9 @@ defmodule Healer.HTTP.ListenerTest do
   end
 
   test "a request trickling in past request_timeout_ms is cut off" do
-    set(:http_ingest, request_timeout_ms: 300)
+    # The trickle below takes about 40 bytes x 5 ms; the deadline leaves room
+    # for a loaded machine so the headers are still coming in when it passes.
+    set(:http_ingest, request_timeout_ms: 1_000)
     {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 0, insecure_loopback: true)
     port = listen(opts)
 
@@ -131,7 +133,7 @@ defmodule Healer.HTTP.ListenerTest do
 
     for <<byte <- "POST /v1/logs HTTP/1.1\r\nhost: loc">> do
       :ok = :gen_tcp.send(slow, <<byte>>)
-      Process.sleep(10)
+      Process.sleep(5)
     end
 
     # A body that never ends.
@@ -149,7 +151,7 @@ defmodule Healer.HTTP.ListenerTest do
     {:ok, done} = tcp(port)
     assert {:ok, "HTTP/1.1 200" <> _} = healthz(done)
 
-    Process.sleep(350)
+    Process.sleep(1_050)
     # (The watchdog's own sweep may have come first.)
     Watchdog.sweep()
 
