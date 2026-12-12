@@ -9,7 +9,7 @@ defmodule Healer.ApprovalsTest do
   import Healer.ApprovalFixtures
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Approvers, Request, Webhook}
+  alias Healer.Approvals.{Approvers, Channel, Request, Webhook}
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
   alias Healer.ProbeLink.Session
@@ -170,6 +170,43 @@ defmodule Healer.ApprovalsTest do
         approved = Repo.get_by!(IntentEntry, treatment_id: t.id, event: "approved")
         assert approved.data["approvers"] == ["bob", "carol"]
       end
+    end
+
+    test "an approval from before a revocation, or with a token replaced since, no longer counts",
+         %{patient: p} do
+      for id <- ~w(alice bob carol), do: approver!(id)
+
+      # Revoked, then saved again: alice's earlier approval stays void.
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      :ok = Approvers.revoke("alice", by: "test")
+      approver!("alice")
+      assert %{"remaining" => 2} = Approvals.present(req(r))
+      assert {:waiting, 1} = Healing.approve(t.id, by: "bob")
+      assert state(t) == "awaiting_approval"
+
+      # An approval given with a personal token counts while that token is
+      # carol's; once a new one replaces it, it no longer does.
+      p2 = p <> "-2"
+      degraded(p2)
+      {t2, r2} = waiting(p2, TestRemedies.Purge)
+      {:ok, tok} = Approvers.issue_token("carol", by: "test")
+
+      {:ok, answer} =
+        Channel.API.verify(%{
+          bearer: tok,
+          request_id: r2.id,
+          decision: :approve,
+          steps_hash: r2.steps_hash
+        })
+
+      assert {:ok, %{state: "pending", remaining: 1}} = Healing.decide(answer)
+      assert %{"remaining" => 1} = Approvals.present(req(r2))
+      {:ok, _} = Approvers.issue_token("carol", by: "test")
+      assert %{"remaining" => 2} = Approvals.present(req(r2))
+      assert {:waiting, 1} = Healing.approve(t2.id, by: "bob")
+      assert state(t2) == "awaiting_approval"
     end
 
     test "a denial's reason of up to 500 bytes is kept", %{patient: p} do

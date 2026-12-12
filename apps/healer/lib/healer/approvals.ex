@@ -36,7 +36,10 @@ defmodule Healer.Approvals do
     * **Approvers who still may.** An approval counts only while its
       approver is enabled, not revoked, and still holds the `approve` role
       for the patient: one revoked, disabled or stripped of the role after
-      answering no longer counts toward the request.
+      answering no longer counts toward the request. Nor does one given
+      before the approver's last revocation (`save` doesn't bring it back),
+      or with a credential revoked since (a personal token replaced by a
+      new one): `Approvers.approval_holds?/3`.
 
   How many approvals, and the expiry, are set per patient and by level and
   reversibility:
@@ -498,8 +501,12 @@ defmodule Healer.Approvals do
   defp counted(r, approvals) do
     Enum.filter(approvals, fn d ->
       case Approvers.unrevoked(d.approver_id) do
-        nil -> false
-        a -> Approvers.may?(a, :approve, r.patient)
+        nil ->
+          false
+
+        a ->
+          Approvers.may?(a, :approve, r.patient) and
+            Approvers.approval_holds?(a, d.credential, d.at)
       end
     end)
   end
@@ -566,9 +573,19 @@ defmodule Healer.Approvals do
       reason: reason,
       channel: LogText.cap(answer.channel, 64),
       relayed: answer.relayed,
+      credential: credential(answer),
       at: DateTime.utc_now()
     })
   end
+
+  # The credential row the answer was given with: a personal token, or a
+  # linked OIDC subject (not OIDC by email, which has none).
+  defp credential(%{auth: %{method: "token", credential: c}}) when is_binary(c), do: c
+
+  defp credential(%{auth: %{method: "oidc", via: "subject", credential: c}}) when is_binary(c),
+    do: c
+
+  defp credential(_answer), do: nil
 
   # How the approver signed in (Healer.Approvals.Channel.answer/0), capped.
   defp auth(%{auth: %{} = auth}),

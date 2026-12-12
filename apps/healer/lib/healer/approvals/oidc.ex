@@ -19,7 +19,10 @@ defmodule Healer.Approvals.OIDC do
       each within `skew_s` (60 s); `iat` at most `max_age_s` (1 hour) ago;
     * `sub` is UTF-8 text of 1 to 255 bytes with no control character
       (no NUL, newline or DEL);
-    * the identity maps to an approver who exists and is enabled.
+    * the identity maps to an approver who exists and is enabled, and
+      `iat` is later than the last revocation of the approver and of its
+      link (`Healer.Approvals.Approvers`, `not_before`), so a token from
+      before `revoke` doesn't work again once the approver is restored.
 
   ## Mapping to approvers
 
@@ -131,6 +134,7 @@ defmodule Healer.Approvals.OIDC do
          subject: d.claims["sub"],
          via: via,
          group_roles: extra,
+         issued_at: iat(d.claims),
          expires_at: expires_at(d.claims)
        }}
     end
@@ -284,19 +288,27 @@ defmodule Healer.Approvals.OIDC do
   defp map(claims, p) do
     Enum.find_value(p.map_by, {:error, :unknown_subject}, fn
       :subject ->
-        case Approvers.oidc_approver(p.issuer, claims["sub"]) do
+        case Approvers.oidc_approver(p.issuer, claims["sub"], iat(claims)) do
           {:ok, a, cred} -> {:ok, a, cred, "subject"}
           :error -> nil
         end
 
       :email ->
         with {:ok, email} <- verified_email(claims, p),
-             %Approver{} = a <- Approvers.unrevoked(email) do
+             %Approver{} = a <- Approvers.unrevoked(email),
+             true <- Approvers.issued_after?(a.not_before, iat(claims)) do
           {:ok, a, "email:" <> email, "email"}
         else
           _ -> nil
         end
     end)
+  end
+
+  defp iat(claims) do
+    case time(claims, "iat", :required) do
+      {:ok, iat} -> iat
+      _ -> nil
+    end
   end
 
   # Only an address the IdP says it verified (`email_verified` exactly

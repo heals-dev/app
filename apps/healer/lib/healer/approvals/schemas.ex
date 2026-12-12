@@ -53,6 +53,9 @@ defmodule Healer.Approvals.Decision do
     # Relayed by an integration (a webhook callback), not signed in to the
     # healer itself.
     field :relayed, :boolean, default: false
+    # The credential it was given with (a personal token, a linked OIDC
+    # subject), or nil: an approval counts only while it is not revoked.
+    field :credential, :string
     field :at, :utc_datetime_usec
   end
 end
@@ -86,6 +89,9 @@ defmodule Healer.Approvals.Approver do
     # Set by `revoke`: no sign-in without a credential row of its own (OIDC
     # by email, webhook relays) until the approver is saved again.
     field :revoked_at, :utc_datetime_usec
+    # The last `revoke` or `disable`, which `save` keeps: an OIDC token
+    # issued, or an approval given, at or before it no longer counts.
+    field :not_before, :utc_datetime_usec
     timestamps()
   end
 end
@@ -112,6 +118,9 @@ defmodule Healer.Approvals.Credential do
     field :salt, :binary, redact: true
     field :iterations, :integer
     field :revoked_at, :utc_datetime_usec
+    # When it was last revoked, kept when an OIDC link is given back: a
+    # token issued, or an approval given, at or before it no longer counts.
+    field :not_before, :utc_datetime_usec
     timestamps()
   end
 end

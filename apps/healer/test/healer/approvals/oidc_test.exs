@@ -424,14 +424,37 @@ defmodule Healer.Approvals.OIDCTest do
       {:ok, _} = Approvers.issue_token("alice", by: "test")
       assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
 
+      before = FakeIdP.id_token(idp, "u")
       :ok = Approvers.revoke("alice", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u"))
 
-      # Linked again (the same row), then disabled.
+      # Linked again (the same row): a token issued before the revocation
+      # stays refused, a later one works. Then disabled.
       {:ok, _} = Approvers.link_oidc("alice", by: "test", issuer: idp.issuer, subject: "u")
-      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+      assert {:error, :unknown_subject} = OIDC.verify(before)
+      later = %{"iat" => System.os_time(:second) + 1}
+      assert {:ok, _, _} = OIDC.verify(FakeIdP.id_token(idp, "u", later))
       :ok = Approvers.disable("alice", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+    end
+
+    test "a sign-in from before a revocation ends there, also for an answer checked later" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      :ok = linked(idp, "alice", "u")
+      {:ok, _, auth} = OIDC.verify(FakeIdP.id_token(idp, "u"))
+      assert %{id: "alice"} = Approvers.current("alice", auth)
+
+      :ok = Approvers.revoke("alice", by: "test")
+      {:ok, _} = Approvers.link_oidc("alice", by: "test", issuer: idp.issuer, subject: "u")
+      approver!("alice")
+      assert nil == Approvers.current("alice", auth)
+      assert nil == Approvers.current("alice", Map.delete(auth, :issued_at))
+
+      {:ok, _, later} =
+        OIDC.verify(FakeIdP.id_token(idp, "u", %{"iat" => System.os_time(:second) + 1}))
+
+      assert %{id: "alice"} = Approvers.current("alice", later)
     end
 
     test "email: off by default; only a verified address in an allowed domain" do
@@ -465,15 +488,19 @@ defmodule Healer.Approvals.OIDCTest do
       end
 
       # revoke stops sign-in by email too (there is no link to revoke), until
-      # the approver is saved again; disable stops it as well.
+      # the approver is saved again; disable stops it as well. A token from
+      # before the revocation never works again.
+      before = FakeIdP.id_token(idp, "u", verified)
       :ok = Approvers.revoke("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
       {:ok, _} = Approvers.issue_token("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))
       approver!("alice@example.com")
+      assert {:error, :unknown_subject} = OIDC.verify(before)
+      later = Map.put(verified, "iat", System.os_time(:second) + 1)
 
       assert {:ok, %{id: "alice@example.com"}, _} =
-               OIDC.verify(FakeIdP.id_token(idp, "u", verified))
+               OIDC.verify(FakeIdP.id_token(idp, "u", later))
 
       :ok = Approvers.disable("alice@example.com", by: "test")
       assert {:error, :unknown_subject} = OIDC.verify(FakeIdP.id_token(idp, "u", verified))

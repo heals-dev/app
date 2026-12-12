@@ -154,9 +154,10 @@ defmodule Healer.Approvals.Channel.API do
 
   # What the intent log records about how the approver signed in: the
   # method, and the token's credential id or the OIDC issuer and subject;
-  # for OIDC also when the token ends (`Approvers.current/3` checks it).
+  # for OIDC also when the token was issued and when it ends
+  # (`Approvers.current/3` checks both).
   defp auth_entry(%{method: _} = auth),
-    do: Map.take(auth, [:method, :credential, :issuer, :subject, :via, :expires_at])
+    do: Map.take(auth, [:method, :credential, :issuer, :subject, :via, :issued_at, :expires_at])
 
   defp auth_entry(_auth), do: %{method: "unknown"}
 end
