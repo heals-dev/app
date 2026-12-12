@@ -369,9 +369,34 @@ defmodule HealProtocol.WireCheckTest do
       assert [%{id: "v"}] = V1.SignalBatch.decode(out).signals
     end
 
-    test "with shares, millions of empty top-level fields are refused within a small heap" do
+    test "with shares, one group far past the totals is levelled, not a refusal of the others" do
+      small = fn id, patient -> ld(1, V1.Signal.encode(%V1.Signal{id: id, patient: patient})) end
+      victim = small.("v", "victim")
+      group = fn signal -> V1.Signal.decode(signal).patient end
+      opts = [skip: [V1.Signal], items: {[V1.Signal], 20}, share: true, group: group]
+
+      # The flood holds ten times the item total, before and after the victim.
+      flood = Enum.map_join(1..100, &small.("f#{&1}", "flood"))
+      bin = flood <> victim <> flood
+
+      assert {:ok, %{items: 1, skipped: 200, bin: out}} =
+               WireCheck.measure(V1.SignalBatch, bin, opts)
+
+      assert [%{id: "v"}] = V1.SignalBatch.decode(out).signals
+
+      # And ten times the element total.
+      wide = ld(1, V1.Signal.encode(%V1.Signal{id: "w", patient: "flood", data: wide(30)}))
+      bin = :binary.copy(wide, 20) <> victim
+      opts = [skip: [V1.Signal], max_elements: 60, share: true, group: group]
+
+      assert {:ok, %{skipped: 20, bin: out}} = WireCheck.measure(V1.SignalBatch, bin, opts)
+      assert [%{id: "v"}] = V1.SignalBatch.decode(out).signals
+    end
+
+    test "with shares, millions of empty top-level fields are levelled within a small heap" do
       # About 2M empty signals in 4 MB (a few KB gzipped): past the totals
-      # many times over, so refused whole rather than measured field by field.
+      # many times over, measured in one walk without keeping a count for
+      # each, then each given its share (none: they are more than the totals).
       bin = :binary.copy(ld(1, ""), 2_000_000)
       otlp_like = [items: {[V1.Signal], 10_000}, group: fn _ -> nil end]
 
@@ -391,8 +416,30 @@ defmodule HealProtocol.WireCheckTest do
           end)
 
         assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 60_000
-        assert {:done, {:error, "message has more than " <> _}} = reason, inspect(opts)
+        assert {:done, {:ok, %{skipped: 2_000_000, bin: ""}}} = reason, inspect(opts)
       end
+    end
+
+    test "with shares, groups past a total are noted as one, within a small heap" do
+      # 300,000 signals, each a group of its own, in a total of 1,000 items:
+      # the first 1,000 groups are noted on their own, the rest as one, and
+      # none gets a share (each holds an item).
+      bin = Enum.map_join(1..300_000, &ld(1, ld(2, Integer.to_string(&1, 36))))
+      opts = [skip: [V1.Signal], share: true, items: {[V1.Signal], 1_000}, group: & &1]
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.flag(:max_heap_size, %{
+            size: div(16 * 1024 * 1024, :erlang.system_info(:wordsize)),
+            kill: true,
+            error_logger: false
+          })
+
+          exit({:done, WireCheck.measure(V1.SignalBatch, bin, opts)})
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 60_000
+      assert {:done, {:ok, %{items: 0, skipped: 300_000, bin: ""}}} = reason
     end
 
     test "delimited/3 folds over length-delimited fields only" do

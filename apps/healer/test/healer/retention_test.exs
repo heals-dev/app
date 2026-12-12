@@ -73,18 +73,35 @@ defmodule Healer.RetentionTest do
   } do
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_rows_per_sender: 3))
 
+    # Spread over more made-up patients than the bound: none gets a row.
     for i <- 1..5,
         do: {:ok, _} = Triage.ingest(signal("#{p}-#{i}", %{id: "s#{i}"}), "ingest:spread")
 
     {:ok, _} = Triage.ingest(signal(p, %{id: "other"}), "probe:k8s")
 
-    assert Retention.prune() == 2
+    assert Retention.prune() == 5
+    assert Repo.all(from e in SignalEvent, where: e.sender == "ingest:spread") == []
+    assert count(p) == 1
+  end
+
+  test "past a sender's bound, its patient with the most rows gives them up first", %{
+    patient: p,
+    cfg: cfg
+  } do
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_rows_per_sender: 4))
+
+    # Behind one collector's token: the other patient's signals first, then
+    # one patient's flood.
+    other = p <> "-other"
+    for i <- 1..2, do: {:ok, _} = Triage.ingest(signal(other, %{id: "o#{i}"}), "ingest:shared")
+    for i <- 1..6, do: {:ok, _} = Triage.ingest(signal(p, %{id: "f#{i}"}), "ingest:shared")
+
+    assert Retention.prune() == 4
 
     kept =
-      Repo.all(from e in SignalEvent, where: e.sender == "ingest:spread", select: e.signal_id)
+      Repo.all(from e in SignalEvent, where: e.sender == "ingest:shared", select: e.signal_id)
 
-    assert Enum.sort(kept) == ["s3", "s4", "s5"]
-    assert count(p) == 1
+    assert Enum.sort(kept) == ["f5", "f6", "o1", "o2"]
   end
 
   test "one bound that fails doesn't skip the others", %{patient: p, cfg: cfg} do
@@ -99,7 +116,7 @@ defmodule Healer.RetentionTest do
     )
 
     for i <- 1..5,
-        do: {:ok, _} = Triage.ingest(signal("#{p}-#{i}", %{id: "s#{i}"}), "ingest:spread")
+        do: {:ok, _} = Triage.ingest(signal("#{p}-1", %{id: "s#{i}"}), "ingest:spread")
 
     log = capture_log(fn -> assert Retention.prune() == 2 end)
     assert log =~ "pruning (by_count) failed"
@@ -194,13 +211,13 @@ defmodule Healer.RetentionTest do
        %{patient: p, cfg: cfg} do
     Repo.delete_all(from(i in Healer.Incidents.Incident, where: i.status == "closed"))
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 3))
-    # One sender (the patients' own probes are two): the oldest go first.
-    closed_incidents(p <> "-1", ~w(a b), "ingest:one")
-    closed_incidents(p <> "-2", ~w(c d), "ingest:one", 98)
+    # One sender: levelled between its patients, the oldest of each first.
+    closed_incidents(p <> "-1", ~w(a b c), "ingest:one")
+    closed_incidents(p <> "-2", ~w(d), "ingest:one", 98)
 
     Retention.prune()
-    assert sources(p <> "-1") == ~w(b)
-    assert sources(p <> "-2") == ~w(c d)
+    assert sources(p <> "-1") == ~w(b c)
+    assert sources(p <> "-2") == ~w(d)
 
     Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 0))
     Retention.prune()
@@ -245,7 +262,23 @@ defmodule Healer.RetentionTest do
         :count
       )
 
-    assert left == 2
+    # The flood's level (2) is levelled again between its three made-up
+    # patients: less than one each.
+    assert left == 0
+  end
+
+  test "the bound on all patients levels a shared sender's incidents between its patients",
+       %{patient: p, cfg: cfg} do
+    Repo.delete_all(from(i in Healer.Incidents.Incident, where: i.status == "closed"))
+    Application.put_env(:healer, :retention, Keyword.merge(cfg, max_closed_incidents: 4))
+
+    # One collector's token opens both; the other patient's are older.
+    closed_incidents(p <> "-other", ~w(o1 o2), "ingest:shared", 200)
+    closed_incidents(p, ~w(f1 f2 f3 f4 f5 f6), "ingest:shared")
+
+    Retention.prune()
+    assert sources(p <> "-other") == ~w(o1 o2)
+    assert sources(p) == ~w(f5 f6)
   end
 
   test "an incident that holds another sender's signals isn't evicted on its opener's account",
