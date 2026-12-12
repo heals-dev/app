@@ -1,12 +1,9 @@
 # RBAC for heal-k8s: what it reads to see, and the least it needs to act.
 #
-# Seeing (heal-k8s-watch) is bound cluster-wide here, for an operator started
-# without --namespace. With --namespace, bind it with a RoleBinding in that
-# namespace instead.
-#
-# Acting (heal-k8s-remedies) is a ClusterRole only so it can be reused: bind it
-# with one RoleBinding per patient namespace (the namespaces in --patients),
-# never with a ClusterRoleBinding. The example binds it in "shop".
+# heal-k8s watches only the namespaces in --patients (or, with --namespace,
+# that one of them), so both roles are ClusterRoles only so they can be
+# reused: bind each with one RoleBinding per patient namespace, never with a
+# ClusterRoleBinding. The example binds them in "shop".
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -30,9 +27,10 @@ rules:
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: heal-k8s-watch
+  namespace: shop
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole

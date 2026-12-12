@@ -75,6 +75,22 @@ func (s Set) Namespaces(patient string) []string {
 	return s[patient]
 }
 
+// Watched is the namespaces heal-k8s watches: every patient's, sorted and
+// once each; when only is not "", just only if it is one of them. Nil means
+// none.
+func (s Set) Watched(only string) []string {
+	var out []string
+	for _, nss := range s {
+		for _, ns := range nss {
+			if !slices.Contains(out, ns) && (only == "" || ns == only) {
+				out = append(out, ns)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Resolve picks the namespace a remedy acts in: the requested one, which must
 // be one of the patient's, or the patient's only namespace when none is
 // requested. A patient in several namespaces needs one named.

@@ -2,6 +2,7 @@ package patients
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +53,21 @@ func TestAllowsAndResolve(t *testing.T) {
 	}
 	if _, err := s.Resolve("intruder", ""); err == nil {
 		t.Error("an unknown patient must be refused")
+	}
+}
+
+func TestWatched(t *testing.T) {
+	s, err := Parse("checkout=shop;payments=pay,billing;ledger=pay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(s.Watched(""), ","); got != "billing,pay,shop" {
+		t.Errorf("all: %s", got)
+	}
+	if got := strings.Join(s.Watched("pay"), ","); got != "pay" {
+		t.Errorf("one: %s", got)
+	}
+	if got := s.Watched("kube-system"); got != nil {
+		t.Errorf("not a patient's: %v", got)
 	}
 }

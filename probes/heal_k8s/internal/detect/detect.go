@@ -163,14 +163,14 @@ func workload(pod *corev1.Pod, owners Owners) owner {
 	return o
 }
 
-// revision is the annotation the Deployment controller keeps on a Deployment
-// and on each of its ReplicaSets.
-const revision = "deployment.kubernetes.io/revision"
+// RevisionAnnotation is the annotation the Deployment controller keeps on a
+// Deployment and on each of its ReplicaSets.
+const RevisionAnnotation = "deployment.kubernetes.io/revision"
 
 // current reports whether rs is d's current ReplicaSet.
 func current(rs *appsv1.ReplicaSet, d *appsv1.Deployment) bool {
-	r := rs.Annotations[revision]
-	return r != "" && r == d.Annotations[revision]
+	r := rs.Annotations[RevisionAnnotation]
+	return r != "" && r == d.Annotations[RevisionAnnotation]
 }
 
 // needed is how many distinct pods must report a symptom for it to count for
@@ -527,7 +527,7 @@ func DeploymentSymptoms(old, d *appsv1.Deployment, now time.Time) []Symptom {
 		Subject:   "rollout",
 		Severity:  "error",
 		Reason:    "ProgressDeadlineExceeded",
-		Data:      map[string]any{"revision": d.Annotations["deployment.kubernetes.io/revision"]},
+		Data:      map[string]any{"revision": d.Annotations[RevisionAnnotation]},
 		At:        now,
 	}}
 }

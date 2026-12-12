@@ -1,7 +1,7 @@
 # heal-k8s for the shop, inside the cluster. It watches pods and deployments
-# in every namespace (cluster-wide read) and acts only in the shop's
-# namespaces (a RoleBinding in each). --patients maps each patient to its
-# one namespace; a pod anywhere else that claims a patient is dropped.
+# only in the shop's namespaces and acts only there (a RoleBinding of each
+# role in each). --patients maps each patient to its one namespace, and
+# names the namespaces watched.
 # Its certificate (Secret heals-probe in namespace heals) is
 # spiffe://heals.dev/probe/k8s, the principal the shop's rollback runbook
 # names as executor and sender ("probe:k8s").
@@ -27,9 +27,52 @@ rules:
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: heal-k8s-watch
+  namespace: shop-checkout
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: heal-k8s-watch
+subjects:
+  - kind: ServiceAccount
+    name: heal-k8s
+    namespace: heals
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: heal-k8s-watch
+  namespace: shop-payments
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: heal-k8s-watch
+subjects:
+  - kind: ServiceAccount
+    name: heal-k8s
+    namespace: heals
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: heal-k8s-watch
+  namespace: shop-notifications
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: heal-k8s-watch
+subjects:
+  - kind: ServiceAccount
+    name: heal-k8s
+    namespace: heals
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: heal-k8s-watch
+  namespace: shop-orders
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole

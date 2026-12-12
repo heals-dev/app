@@ -5,6 +5,7 @@ package watch
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,9 +19,12 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// Run watches until ctx is done. namespace "" means all namespaces. Pods are
-// filtered server-side by the patient label; deployments may carry it on
-// their pod template only, so they are filtered in detect.
+// Run watches the given namespaces until ctx is done; there must be at
+// least one. Each gets informers of its own, so nothing outside them is
+// listed or cached. Pods are filtered server-side by the patient label;
+// deployments may carry it on their pod template only, so they are filtered
+// in detect. Both caches keep only the fields detect reads (slimPod,
+// slimDeployment).
 //
 // allow says whether a (patient, namespace) is configured. Anyone who can
 // create a pod in a watched namespace can set the patient label, so a pod
@@ -33,17 +37,12 @@ import (
 //
 // patients is how many patients are configured: the global lookup budget is
 // sized from it (LookupBudget).
-func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string, patients int,
+func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []string, patients int,
 	allow func(patient, namespace string) bool, emit func(detect.Symptom)) error {
+	if len(namespaces) == 0 {
+		return errors.New("no namespace to watch")
+	}
 	now := time.Now
-
-	pods := informers.NewSharedInformerFactoryWithOptions(cs, 0,
-		informers.WithNamespace(namespace),
-		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = detect.PatientLabel }),
-	).Core().V1().Pods().Informer()
-
-	deps := informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithNamespace(namespace)).
-		Apps().V1().Deployments().Informer()
 
 	api := NewAPIOwners(ctx, lookups, patients)
 	owners := func(p *corev1.Pod) detect.Owners {
@@ -62,7 +61,7 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 		}
 	}
 
-	if _, err := pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	podEvents := cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if p, ok := obj.(*corev1.Pod); ok {
 				send(detect.PodSymptoms(nil, p, owners(p), now()))
@@ -75,11 +74,8 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 				send(detect.PodSymptoms(o, n, owners(n), now()))
 			}
 		},
-	}); err != nil {
-		return err
 	}
-
-	if _, err := deps.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	depEvents := cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if d, ok := obj.(*appsv1.Deployment); ok {
 				send(detect.DeploymentSymptoms(nil, d, now()))
@@ -92,15 +88,88 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespace string
 				send(detect.DeploymentSymptoms(o, n, now()))
 			}
 		},
-	}); err != nil {
-		return err
 	}
 
-	go pods.Run(ctx.Done())
-	go deps.Run(ctx.Done())
-	cache.WaitForCacheSync(ctx.Done(), pods.HasSynced, deps.HasSynced)
+	var synced []cache.InformerSynced
+	for _, ns := range namespaces {
+		pods := informers.NewSharedInformerFactoryWithOptions(cs, 0,
+			informers.WithNamespace(ns),
+			informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = detect.PatientLabel }),
+			informers.WithTransform(slimPod),
+		).Core().V1().Pods().Informer()
+		deps := informers.NewSharedInformerFactoryWithOptions(cs, 0,
+			informers.WithNamespace(ns),
+			informers.WithTransform(slimDeployment),
+		).Apps().V1().Deployments().Informer()
+		if _, err := pods.AddEventHandler(podEvents); err != nil {
+			return err
+		}
+		if _, err := deps.AddEventHandler(depEvents); err != nil {
+			return err
+		}
+		go pods.Run(ctx.Done())
+		go deps.Run(ctx.Done())
+		synced = append(synced, pods.HasSynced, deps.HasSynced)
+	}
+	cache.WaitForCacheSync(ctx.Done(), synced...)
 	<-ctx.Done()
 	return nil
+}
+
+// slimPod keeps only the pod fields detect reads, so the cache holds no
+// managedFields, annotations, volumes, env or messages, whatever their size.
+// Other objects (a tombstone) pass unchanged.
+func slimPod(obj any) (any, error) {
+	p, ok := obj.(*corev1.Pod)
+	if !ok {
+		return obj, nil
+	}
+	out := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: p.Name, Namespace: p.Namespace, UID: p.UID, ResourceVersion: p.ResourceVersion,
+			Labels: p.Labels, OwnerReferences: p.OwnerReferences, DeletionTimestamp: p.DeletionTimestamp,
+		},
+		Status: corev1.PodStatus{Phase: p.Status.Phase},
+	}
+	for _, c := range p.Spec.Containers {
+		out.Spec.Containers = append(out.Spec.Containers, corev1.Container{Name: c.Name, Image: c.Image, Command: c.Command, Args: c.Args})
+	}
+	for _, c := range p.Status.Conditions {
+		out.Status.Conditions = append(out.Status.Conditions, corev1.PodCondition{Type: c.Type, Status: c.Status})
+	}
+	for _, c := range p.Status.ContainerStatuses {
+		cs := corev1.ContainerStatus{Name: c.Name, Image: c.Image, Ready: c.Ready, RestartCount: c.RestartCount}
+		if w := c.State.Waiting; w != nil {
+			cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: w.Reason}
+		}
+		if t := c.LastTerminationState.Terminated; t != nil {
+			cs.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{Reason: t.Reason, ExitCode: t.ExitCode}
+		}
+		out.Status.ContainerStatuses = append(out.Status.ContainerStatuses, cs)
+	}
+	return out, nil
+}
+
+// slimDeployment keeps only the deployment fields detect reads: its labels,
+// its template's labels, its revision and its conditions' type and reason.
+func slimDeployment(obj any) (any, error) {
+	d, ok := obj.(*appsv1.Deployment)
+	if !ok {
+		return obj, nil
+	}
+	out := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: d.Name, Namespace: d.Namespace, UID: d.UID, ResourceVersion: d.ResourceVersion, Labels: d.Labels,
+		},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: d.Spec.Template.Labels}}},
+	}
+	if r, ok := d.Annotations[detect.RevisionAnnotation]; ok {
+		out.Annotations = map[string]string{detect.RevisionAnnotation: r}
+	}
+	for _, c := range d.Status.Conditions {
+		out.Status.Conditions = append(out.Status.Conditions, appsv1.DeploymentCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
+	}
+	return out, nil
 }
 
 // APIOwners reads a pod's controller chain from the API server (detect.Owners).

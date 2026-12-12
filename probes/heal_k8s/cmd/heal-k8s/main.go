@@ -34,7 +34,7 @@ var version = "dev"
 func main() {
 	healer := flag.String("healer", "127.0.0.1:7443", "healer address (host:port)")
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig file; empty means in-cluster, then $KUBECONFIG")
-	namespace := flag.String("namespace", "", "namespace to watch; empty means all")
+	namespace := flag.String("namespace", "", "watch only this one of --patients' namespaces; empty means all of them")
 	verbose := flag.Bool("v", false, "debug logging")
 	tlsCert := flag.String("tls-cert", "", "client certificate for mutual TLS (spiffe://heals.dev/probe/<id>)")
 	tlsKey := flag.String("tls-key", "", "client certificate key")
@@ -60,6 +60,13 @@ func main() {
 	ps, err := patients.Parse(*patientSpec)
 	if err != nil {
 		log.Error("--patients", "err", err)
+		os.Exit(2)
+	}
+	// Only the patients' namespaces are watched: nothing elsewhere is listed
+	// or cached, whoever can create objects there.
+	watched := ps.Watched(*namespace)
+	if len(watched) == 0 {
+		log.Error("--namespace is none of --patients' namespaces", "namespace", *namespace)
 		os.Exit(2)
 	}
 	keep, err := remedy.ParseKeepEgress(*keepEgress)
@@ -115,10 +122,10 @@ func main() {
 	}, ps)
 	go report(ctx, links, log)
 
-	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespace", *namespace, "healer", *healer, "patients", ps)
+	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespaces", watched, "healer", *healer, "patients", ps)
 	// links.Emit logs a symptom only once admitted, within its namespace's
 	// log limit: anyone who can create pods in a watched namespace makes them.
-	if err := watch.Run(ctx, cs, lookups, *namespace, len(ps), ps.Allows, links.Emit); err != nil {
+	if err := watch.Run(ctx, cs, lookups, watched, len(ps), ps.Allows, links.Emit); err != nil {
 		log.Error("watch", "err", err)
 		os.Exit(1)
 	}
