@@ -533,6 +533,48 @@ defmodule Healer.ProbeLinkTest do
              Enum.to_list(replies)
   end
 
+  test "a grpc-timeout the adapter can't read is refused at the gate, unlogged, with its token",
+       %{channel: channel} do
+    with_probe_link(stream_opens_per_second: 0.001, stream_opens_burst: 4)
+    on_exit(&Throttle.reset/0)
+    Throttle.reset()
+    grpc = [{"content-type", "application/grpc"}, {"te", "trailers"}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        for bad <- ["evil", "", "1x", "123456789S", "99999999H"] do
+          assert %{status: 200, headers: headers} =
+                   raw_request("POST", [{"grpc-timeout", bad} | grpc])
+
+          assert {"grpc-status", "3"} in headers
+        end
+      end)
+
+    refute log =~ "evil"
+    refute log =~ "ArgumentError"
+    refute log =~ "FunctionClauseError"
+
+    # Each one took its token: the burst is gone.
+    over = V1.ProbeLink.Stub.connect(channel)
+    {:ok, replies} = GRPC.Stub.recv(over, timeout: 3_000)
+
+    assert [{:ok, %V1.HealerMessage{body: {:refusal, %V1.Refusal{reason: "too_many_streams"}}}}] =
+             Enum.to_list(replies)
+  end
+
+  test "a well-formed grpc-timeout passes the gate" do
+    for ok <- ["5S", "1193H", "99999999n"] do
+      assert %{status: 200, headers: headers} =
+               raw_request("POST", [
+                 {"grpc-timeout", ok},
+                 {"content-type", "application/grpc"},
+                 {"te", "trailers"}
+               ])
+
+      refute {"grpc-status", "3"} in headers
+    end
+  end
+
   test "a grpc-web stream is refused: its framing escapes the incomplete-message deadline", %{
     patient: p
   } do
