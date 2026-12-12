@@ -474,9 +474,15 @@ func rejected(env *healsv1.SignedEnvelope, step *healsv1.TreatmentStep, reason a
 	}
 }
 
+// NonceMargin is how long a nonce is kept after the last instant its step
+// is still fresh. A step's freshness is judged against a now read earlier
+// than its nonce check, and another patient's step can prune meanwhile with
+// a later now; the margin also covers a small backward step of the clock.
+const NonceMargin = time.Minute
+
 func (e *Executor) prune(now time.Time) {
 	for n, until := range e.nonces {
-		if now.After(until) {
+		if now.After(until.Add(NonceMargin)) {
 			delete(e.nonces, n)
 		}
 	}
