@@ -111,6 +111,32 @@ defmodule Healer.Healing.LateResultTest do
              ~w(apply_intent step_unknown rollback_intent late_result applied_late undone rolled_back)
   end
 
+  test "an applied step keeps the probe's detail, capped", %{patient: p} do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+
+    detail =
+      "new connections cut; restart the pods to end older ones " <> String.duplicate("x", 2_000)
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_APPLIED,
+         undo_ref: "ref",
+         detail: detail
+       }}
+    )
+
+    eventually(fn -> "applied" in events(t.id) end, 2_000)
+    assert [%{"outcome" => "applied", "detail" => kept}] = Repo.get!(Treatment, t.id).steps
+    assert byte_size(kept) == 1_024 and String.starts_with?(detail, kept)
+    applied = Enum.find(IntentLog.for_treatment(t.id), &(&1.event == "applied"))
+    assert applied.data["detail"] == kept
+  end
+
   test "a containment step applied after its timeout is kept, not undone", %{patient: p} do
     healing = Application.fetch_env!(:healer, :healing)
     Application.put_env(:healer, :healing, Keyword.put(healing, :containment_remedies, ["bump"]))

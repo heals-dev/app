@@ -244,10 +244,24 @@ defmodule Healer.Healing.Executor do
   end
 
   defp applied(s, i, r) do
-    log(s, "applied", %{step: i, undo_ref: r.undo_ref, duration_ms: r.duration_ms})
-    t = Healing.update_step!(s.t, i, %{"outcome" => "applied", "undo_ref" => r.undo_ref})
+    log(s, "applied", %{
+      step: i,
+      undo_ref: r.undo_ref,
+      duration_ms: r.duration_ms,
+      detail: r.detail
+    })
+
+    t = Healing.update_step!(s.t, i, applied_step("applied", r))
     send(self(), :next)
     %{s | t: t, index: i + 1, applied: [i | s.applied]}
+  end
+
+  # An applied step's record: the probe's detail (capped, `bounded/1`) is
+  # kept, as it may say what the change didn't do (heal-k8s: connections
+  # opened before an isolation policy may survive it).
+  defp applied_step(outcome, r) do
+    step = %{"outcome" => outcome, "undo_ref" => r.undo_ref}
+    if r.detail in [nil, ""], do: step, else: Map.put(step, "detail", r.detail)
   end
 
   defp failed(s, i, why) do
@@ -321,10 +335,8 @@ defmodule Healer.Healing.Executor do
     s =
       Enum.reduce(answered, %{s | unknown: Map.new(pending)}, fn {i, r}, s ->
         if r.outcome == :OUTCOME_APPLIED do
-          log(s, "applied_late", %{step: i, undo_ref: r.undo_ref})
-
-          t =
-            Healing.update_step!(s.t, i, %{"outcome" => "applied_late", "undo_ref" => r.undo_ref})
+          log(s, "applied_late", %{step: i, undo_ref: r.undo_ref, detail: r.detail})
+          t = Healing.update_step!(s.t, i, applied_step("applied_late", r))
 
           %{s | t: t, applied: [i | s.applied]}
         else

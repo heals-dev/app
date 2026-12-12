@@ -317,7 +317,8 @@ defmodule Healer.Learning.Scribe do
       "remedy" => cap(to_string(st["remedy"])),
       "params" => bounded(st["params"] || %{}),
       "reversibility" => st["reversibility"],
-      "outcome" => st["outcome"] && cap(st["outcome"], @detail)
+      "outcome" => st["outcome"] && cap(st["outcome"], @detail),
+      "detail" => st["detail"] && cap(st["detail"], @detail)
     }
 
   # The verification verdict: the last kept, not_healthy or contained entry.
@@ -465,7 +466,7 @@ defmodule Healer.Learning.Scribe do
         t["steps"]
         |> Enum.with_index()
         |> Enum.map(fn {st, k} ->
-          "| #{k} | #{code(st["remedy"])} | #{code(Jason.encode!(st["params"]))} | #{st["reversibility"] || "-"} | #{code(st["outcome"] || "-")} |"
+          "| #{k} | #{code(st["remedy"])} | #{code(Jason.encode!(st["params"]))} | #{st["reversibility"] || "-"} | #{code(st["outcome"] || "-")}#{if st["detail"], do: " " <> code(st["detail"])} |"
         end),
         "",
         "Intent log: " <>

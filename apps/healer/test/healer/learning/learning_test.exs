@@ -554,6 +554,27 @@ defmodule Healer.Learning.LearningTest do
       assert md =~ "of #{tr["intent_total"]} entries"
     end
 
+    test "an applied step's detail from the probe is in the report", %{patient: p} do
+      i = incident(p)
+
+      treatment(i, %{
+        steps: [
+          %{
+            "remedy" => "isolate_workload",
+            "params" => %{},
+            "outcome" => "applied",
+            "detail" => "connections established before the policy may survive"
+          }
+        ]
+      })
+
+      {:ok, r} = Scribe.write(i.id)
+      assert [%{"detail" => "connections established" <> _}] = hd(r.report["treatments"])["steps"]
+
+      assert Scribe.render(r) =~
+               "`applied` `connections established before the policy may survive`"
+    end
+
     test "a report can't be removed", %{patient: p} do
       {:ok, r} = Scribe.write(incident(p).id)
       assert_raise Postgrex.Error, ~r/immutable/, fn -> Repo.delete!(r) end
