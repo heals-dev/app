@@ -8,8 +8,8 @@ defmodule Healer.Ingest.Limits do
       (objects, arrays, and the items in them), and number literals of at
       most #{64} characters (so `Jason` never builds a huge integer, which
       costs time quadratic in its digits), counted by one pass over the
-      bytes before `Jason` builds anything. Also used for Alertmanager bodies
-      (`decode!/1` is the `Plug.Parsers` JSON decoder).
+      bytes before `Jason` builds anything. Alertmanager notifications are
+      checked alert by alert instead (`Healer.Ingest.Alertmanager.split/2`).
     * **OTLP protobuf:** at most #{10_000} resources, scopes and records
       (log records, spans, metrics and data points) together, at most #{100_000} message elements of any kind (attributes,
       events, links, nested array and kvlist values included, and every field
@@ -70,7 +70,14 @@ defmodule Healer.Ingest.Limits do
   most #{@max_number} characters) of a JSON text without decoding it.
   """
   @spec check_json(binary(), pos_integer(), pos_integer()) :: :ok | {:error, String.t()}
-  def check_json(body, max_depth \\ @max_depth, max_values \\ @max_values),
+  def check_json(body, max_depth \\ @max_depth, max_values \\ @max_values) do
+    with {:ok, _values} <- json_values(body, max_depth, max_values), do: :ok
+  end
+
+  @doc "`check_json/3`, with how many values the text holds."
+  @spec json_values(binary(), pos_integer(), pos_integer()) ::
+          {:ok, non_neg_integer()} | {:error, String.t()}
+  def json_values(body, max_depth \\ @max_depth, max_values \\ @max_values),
     do: scan(body, 0, 0, max_depth, max_values)
 
   defp scan(_rest, depth, _v, md, _mv) when depth > md,
@@ -79,7 +86,7 @@ defmodule Healer.Ingest.Limits do
   defp scan(_rest, _d, values, _md, mv) when values > mv,
     do: {:error, "JSON has more than #{mv} values"}
 
-  defp scan(<<>>, _depth, _values, _md, _mv), do: :ok
+  defp scan(<<>>, _depth, values, _md, _mv), do: {:ok, values}
   defp scan(<<?", rest::binary>>, d, v, md, mv), do: string(rest, d, v + 1, md, mv)
 
   defp scan(<<c, rest::binary>>, d, v, md, mv) when c in [?{, ?[],
@@ -107,7 +114,7 @@ defmodule Healer.Ingest.Limits do
   defp string(<<?\\, _, rest::binary>>, d, v, md, mv), do: string(rest, d, v, md, mv)
   defp string(<<?", rest::binary>>, d, v, md, mv), do: scan(rest, d, v, md, mv)
   defp string(<<_, rest::binary>>, d, v, md, mv), do: string(rest, d, v, md, mv)
-  defp string(<<>>, _d, _v, _md, _mv), do: :ok
+  defp string(<<>>, _d, v, _md, _mv), do: {:ok, v}
 
   # Resources, scopes and records: the request's top-level items. The walk
   # itself (singular message fields once, elements, depth) is

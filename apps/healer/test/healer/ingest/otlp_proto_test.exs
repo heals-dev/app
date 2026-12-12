@@ -486,20 +486,15 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert :ok = Limits.check_json(~s({"a": "[[[[\\"]]]]"}), 2, 10)
     assert {:error, _} = Limits.check_json("[[[", 2, 10)
 
-    # Alertmanager (Plug.Parsers) uses the same bounds: a deep body is a 400.
+    # Alertmanager uses the same bounds alert by alert: a deep alert is
+    # left out on its own, never decoded.
     alert =
       conn(:post, "/ingest/alertmanager", ~s({"alerts": #{deep}}))
       |> Map.put(:host, "localhost")
       |> put_req_header("content-type", "application/json")
 
-    assert catch_status(alert) == 400
-  end
-
-  # Plug.ErrorHandler answers, then re-raises for the server to log.
-  defp catch_status(conn) do
-    Router.call(conn, []).status
-  rescue
-    e -> Plug.Exception.status(e)
+    assert %{status: 200, resp_body: body} = Router.call(alert, [])
+    assert %{"accepted" => 0, "rejected" => 1} = Jason.decode!(body)
   end
 
   test "bad bodies and encodings are refused" do

@@ -352,84 +352,124 @@ defmodule Healer.Ingest.RouterTest do
   defp logs_response(conn),
     do: ExportLogsServiceResponse.decode(conn.resp_body)
 
-  test "an Alertmanager notification from a token for several patients holds one patient's alerts",
+  test "an Alertmanager notification from a token for several patients is split by patient",
        %{patient: p} do
-    flood = p <> "-flood"
+    other = p <> "-other"
+    stranger = p <> "-stranger"
     t = String.duplicate("g", 40)
-    one = String.duplicate("h", 40)
+    two = String.duplicate("h", 40)
 
     with_ingest(
-      tokens: [%{id: "shared", token: t, patients: :any}, %{id: "one", token: one, patients: [p]}]
+      tokens: [
+        %{id: "shared", token: t, patients: :any},
+        %{id: "two", token: two, patients: [p, other]}
+      ]
     )
 
-    mixed = %{"alerts" => [alert(flood), alert(p)]}
+    # Not grouped by heals_patient: each patient's alert counts.
+    conn = post_json("/ingest/alertmanager", %{"alerts" => [alert(other), alert(p)]}, bearer(t))
+    assert %{"accepted" => 2, "rejected" => 0} = Jason.decode!(conn.resp_body)
+    assert [_] = Incidents.for_patient(p)
+    assert [_] = Incidents.for_patient(other)
 
+    # A patient the token may not report for: its alert refused and logged,
+    # the others kept.
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        conn = post_json("/ingest/alertmanager", mixed, bearer(t))
-        assert conn.status == 400
-        assert conn.resp_body =~ "group the route by heals_patient"
+        mixed = %{"alerts" => [alert(stranger), %{alert(p) | "fingerprint" => "f2"}]}
+        conn = post_json("/ingest/alertmanager", mixed, bearer(two))
+        assert %{"accepted" => 1, "rejected" => 1} = Jason.decode!(conn.resp_body)
       end)
 
-    assert log =~ "ingest: Alertmanager from ingest:shared: notification refused (400): an"
-    assert log =~ "notification refused (400): an Alertmanager notification"
-    assert Incidents.for_patient(p) == []
+    assert log =~
+             "ingest: Alertmanager from ingest:two: 1 alerts for patients this token may not report for refused"
 
-    # Grouped by heals_patient: each notification on its own.
-    for patient <- [flood, p] do
-      conn = post_json("/ingest/alertmanager", %{"alerts" => [alert(patient)]}, bearer(t))
-      assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
-    end
-
-    # A token for one patient may send a mixed notification: the other
-    # patient's alerts are rejected, its own kept.
-    conn = post_json("/ingest/alertmanager", mixed, bearer(one))
-    assert %{"rejected" => 1} = Jason.decode!(conn.resp_body)
+    assert Incidents.for_patient(stranger) == []
   end
 
-  test "an Alertmanager notification past a limit is refused with a log line naming its sender",
+  test "one patient's alerts past a bound or of the wrong type leave the others' alerts in the notification",
        %{patient: p} do
+    flood = p <> "-flood"
     t = String.duplicate("l", 40)
-    with_ingest(tokens: [%{id: "lone", token: t, patients: [p]}])
-    deep = %{"alerts" => [Map.put(alert(p), "annotations", nest(40))]}
+    with_ingest(tokens: [%{id: "lone", token: t, patients: :any}])
+    deep = Map.put(alert(flood), "annotations", nest(40))
+    wrong = Map.put(alert(flood), "startsAt", %{"not" => "a time"})
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         conn =
-          conn(:post, "/ingest/alertmanager", Jason.encode!(deep))
-          |> put_req_header("content-type", "application/json")
-          |> put_req_header("authorization", "Bearer " <> t)
+          post_json("/ingest/alertmanager", %{"alerts" => [deep, wrong, alert(p)]}, bearer(t))
 
-        assert {400, _, "bad request"} = sent_resp(catch_error_conn(conn))
+        assert %{"accepted" => 1, "rejected" => 2} = Jason.decode!(conn.resp_body)
       end)
 
     assert log =~
-             "ingest: Alertmanager from ingest:lone: notification refused (400): JSON nested deeper than 32"
+             "ingest: Alertmanager from ingest:lone: 2 alerts malformed or past a limit left out"
+
+    assert [_] = Incidents.for_patient(p)
   end
 
-  test "an Alertmanager notification that isn't JSON, or whose alerts name no patient besides one, is refused and logged",
+  test "a patient's alerts past its fair share of a notification's values are left out, the others' kept",
+       %{patient: p} do
+    flood = p <> "-flood"
+    t = String.duplicate("f", 40)
+    with_ingest(tokens: [%{id: "shared", token: t, patients: :any}])
+    # About 5000 values an alert: 30 of them hold three times the 50,000 a
+    # notification's alerts share.
+    big = Map.new(1..2_500, &{"k#{&1}", "v"})
+
+    floods =
+      for i <- 1..30,
+          do: %{alert(flood) | "fingerprint" => "flood-#{i}"} |> Map.put("annotations", big)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        conn = post_json("/ingest/alertmanager", %{"alerts" => floods ++ [alert(p)]}, bearer(t))
+        assert conn.status == 200
+        assert %{"accepted" => accepted, "rejected" => rejected} = Jason.decode!(conn.resp_body)
+        assert accepted + rejected == 31 and rejected >= 15
+      end)
+
+    assert log =~
+             ~r/ingest: Alertmanager from ingest:shared: \d+ alerts of patient "#{flood}" past its share/
+
+    assert [_] = Incidents.for_patient(p)
+  end
+
+  test "an Alertmanager notification that isn't a JSON object is refused and logged; alerts without a patient are skipped",
        %{patient: p} do
     t = String.duplicate("m", 40)
     with_ingest(tokens: [%{id: "many", token: t, patients: :any}])
-
-    # An alert without heals_patient is another patient's than p's.
     unlabelled = Map.update!(alert(p), "labels", &Map.delete(&1, "heals_patient"))
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         conn = post_json("/ingest/alertmanager", %{"alerts" => [unlabelled, alert(p)]}, bearer(t))
-        assert conn.status == 400
+        assert %{"accepted" => 1, "skipped" => 1} = Jason.decode!(conn.resp_body)
 
-        conn =
-          conn(:post, "/ingest/alertmanager", "{not json")
-          |> put_req_header("content-type", "application/json")
-          |> put_req_header("authorization", "Bearer " <> t)
+        for body <- ["{not json", "[]", ~s({"alerts": [{}, }), ~s({"alerts": [1 2]})] do
+          conn =
+            conn(:post, "/ingest/alertmanager", body)
+            |> put_req_header("content-type", "application/json")
+            |> put_req_header("authorization", "Bearer " <> t)
+            |> Router.call([])
 
-        assert {400, _, _} = sent_resp(catch_error_conn(conn))
+          assert conn.status == 400, body
+        end
       end)
 
-    assert log =~ "ingest: Alertmanager from ingest:many: notification refused (400): an"
-    assert log =~ ~r/ingest: Alertmanager from ingest:many: notification refused \(400\): (?!an )/
+    assert log =~ "ingest: Alertmanager from ingest:many: notification refused (400): malformed"
+  end
+
+  test "an Alertmanager body that isn't JSON is refused unread, and its connection closed" do
+    conn =
+      conn(:post, "/ingest/alertmanager", String.duplicate("x", 1_000))
+      |> put_req_header("content-type", "text/plain")
+      |> put_req_header("content-length", "1000")
+      |> Router.call([])
+
+    assert conn.status == 415
+    assert get_resp_header(conn, "connection") == ["close"]
   end
 
   defp nest(0), do: "x"
@@ -460,8 +500,7 @@ defmodule Healer.Ingest.RouterTest do
     conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(t))
     assert conn.status == 429
 
-    # ...and the others' signals in the next notification still count
-    # (Alertmanager groups a shared sender's notifications by patient).
+    # ...and the others' signals in the next notification still count.
     conn = post_json("/ingest/alertmanager", batch.(p, 2), bearer(t))
     assert %{"accepted" => 2, "rejected" => 0} = Jason.decode!(conn.resp_body)
 
@@ -488,7 +527,8 @@ defmodule Healer.Ingest.RouterTest do
       conn(:post, "/ingest/alertmanager", "{not json")
       |> put_req_header("content-type", "application/json")
 
-    assert {400, _, "bad request"} = sent_resp(catch_error_conn(conn))
+    assert {400, _, "malformed export: a field of the wrong type"} =
+             sent_resp(Router.call(conn, []))
 
     assert (conn(:get, "/nope") |> Router.call([])).status == 404
 
@@ -496,13 +536,6 @@ defmodule Healer.Ingest.RouterTest do
       conn(:post, "/ingest/alertmanager", "x") |> put_req_header("content-type", "text/plain")
 
     assert Router.call(conn, []).status == 415
-  end
-
-  # Plug.ErrorHandler sends the response, then re-raises for the server to log.
-  defp catch_error_conn(conn) do
-    Router.call(conn, [])
-  rescue
-    _ -> conn
   end
 
   test "fields of the wrong type are a 400, not a crash", %{patient: p} do
@@ -533,8 +566,11 @@ defmodule Healer.Ingest.RouterTest do
     body = %{"resourceSpans" => [res.("spans", "scopeSpans", span)]}
     assert %{status: 400} = post_json("/v1/traces", body)
 
+    # An alert of the wrong type is left out on its own.
     alert = Map.put(alert(p), "startsAt", %{"x" => 1})
-    assert %{status: 400} = post_json("/ingest/alertmanager", %{"alerts" => [alert]})
+    conn = post_json("/ingest/alertmanager", %{"alerts" => [alert]})
+    assert %{status: 200} = conn
+    assert %{"accepted" => 0, "rejected" => 1} = Jason.decode!(conn.resp_body)
     assert Incidents.for_patient(p) == []
   end
 
