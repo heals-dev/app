@@ -64,7 +64,7 @@ defmodule Healer.Ingest.LimitsTest do
       other = <<3 <<< 3 ||| 0, 150, 1, 4 <<< 3 ||| 1, 0::64, 5 <<< 3 ||| 5, 0::32>>
       body = ld(1, resource) <> other
 
-      assert :ok = Limits.check_otlp(:logs, body, max_items: 4)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_items: 4)
 
       assert {:error, "OTLP request has more than 3 items"} =
                Limits.check_otlp(:logs, body, max_items: 3)
@@ -81,7 +81,7 @@ defmodule Healer.Ingest.LimitsTest do
                )
 
       assert :error = Limits.check_otlp(:logs, <<4 <<< 3 ||| 1, 0::16>>)
-      assert :ok = Limits.check_otlp(:logs, <<>>)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, <<>>)
     end
 
     # One log record holding the given fields.
@@ -100,7 +100,7 @@ defmodule Healer.Ingest.LimitsTest do
 
       small = ld(1, ld(2, ld(2, ld(10, ld(1, ld(8, ld(2, <<1, 2, 3>>)))))))
       # Six messages and three numbers.
-      assert :ok = Limits.check_otlp(:metrics, small, max_elements: 9)
+      assert {:ok, _, 0} = Limits.check_otlp(:metrics, small, max_elements: 9)
       assert {:error, _} = Limits.check_otlp(:metrics, small, max_elements: 8)
     end
 
@@ -110,7 +110,7 @@ defmodule Healer.Ingest.LimitsTest do
       body = record(String.duplicate(ld(6, attr), 50))
 
       # 3 items + 50 attributes + 50 values = 103 elements.
-      assert :ok = Limits.check_otlp(:logs, body, max_elements: 103)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_elements: 103)
 
       assert {:error, "OTLP request has more than 102 elements"} =
                Limits.check_otlp(:logs, body, max_elements: 102)
@@ -125,12 +125,30 @@ defmodule Healer.Ingest.LimitsTest do
 
       # request > resource_logs > scope_logs > log_record > body (AnyValue): depth 4.
       shallow = record(ld(5, nest.(2)))
-      assert :ok = Limits.check_otlp(:logs, shallow)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, shallow)
 
+      # Too deep: that record is left out, the rest kept.
       deep = record(ld(5, nest.(10)))
+      assert {:ok, kept, 1} = Limits.check_otlp(:logs, deep)
+      assert kept == ld(1, ld(2, ""))
 
-      assert {:error, "OTLP request nested deeper than 32"} =
-               Limits.check_otlp(:logs, deep)
+      two = ld(1, ld(2, ld(2, ld(5, nest.(10))) <> ld(2, ld(5, nest.(2)))))
+      assert {:ok, ^shallow, 1} = Limits.check_otlp(:logs, two)
+
+      # In a resource's attributes: that resource goes, with its records.
+      attr = ld(1, "k") <> ld(2, nest.(10))
+      other = ld(1, ld(1, ld(1, attr)) <> ld(2, ld(2, ld(5, nest.(2)))))
+      assert {:ok, ^shallow, 1} = Limits.check_otlp(:logs, other <> shallow)
+
+      # The innermost resource, scope or record around the fault goes.
+      assert {:ok, kept, 1} = Limits.check_otlp(:logs, shallow, max_depth: 1)
+      assert kept == ld(1, "")
+
+      # A record with too many elements of its own is left out too.
+      wide = record(String.duplicate(ld(6, ld(1, "k")), 30))
+
+      assert {:ok, _, 1} =
+               Limits.check_otlp(:logs, wide <> shallow, max_record_elements: 20)
 
       assert {:error, "OTLP request has more than 20 elements"} =
                Limits.check_otlp(:logs, record(ld(5, nest.(5))), max_elements: 20, max_depth: 100)
@@ -146,7 +164,7 @@ defmodule Healer.Ingest.LimitsTest do
       body = top <> record(String.duplicate(unknown, 10) <> known)
 
       # 40 + 3 items + 40 in the record = 83 elements.
-      assert :ok = Limits.check_otlp(:logs, body, max_elements: 83)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, body, max_elements: 83)
 
       assert {:error, "OTLP request has more than 82 elements"} =
                Limits.check_otlp(:logs, body, max_elements: 82)
@@ -160,7 +178,7 @@ defmodule Healer.Ingest.LimitsTest do
       # In an attribute's value (field 9 of AnyValue), and a message field (the
       # value) sent as a varint: 3 items, the attribute, its value, and those 2.
       kv = ld(1, "k") <> ld(2, <<9 <<< 3 ||| 0, 1>>) <> <<2 <<< 3 ||| 0, 1>>
-      assert :ok = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 7)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 7)
       assert {:error, _} = Limits.check_otlp(:logs, record(ld(6, kv)), max_elements: 6)
     end
 
@@ -172,7 +190,7 @@ defmodule Healer.Ingest.LimitsTest do
       body = ld(1, ld(2, ld(2, span)))
 
       # 3 items; span: attribute (2), event (1 + 2), link (1 + 2), status (1).
-      assert :ok = Limits.check_otlp(:traces, body, max_elements: 12)
+      assert {:ok, _, 0} = Limits.check_otlp(:traces, body, max_elements: 12)
 
       assert {:error, "OTLP request has more than 11 elements"} =
                Limits.check_otlp(:traces, body, max_elements: 11)
@@ -191,7 +209,7 @@ defmodule Healer.Ingest.LimitsTest do
 
       # Once per message is fine, in sibling messages too.
       one = ld(1, ld(1, ld(1, ld(1, "k"))) <> ld(2, ""))
-      assert :ok = Limits.check_otlp(:logs, one <> one)
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, one <> one)
 
       # Deeper: a span's status, an attribute's value, a record's body.
       span = ld(15, ld(2, "a")) <> ld(15, ld(2, "b"))
@@ -205,7 +223,7 @@ defmodule Healer.Ingest.LimitsTest do
 
       # Repeated fields (attributes) and scalars may repeat.
       attrs = String.duplicate(ld(6, ld(1, "k")), 10) <> ld(3, "a") <> ld(3, "b")
-      assert :ok = Limits.check_otlp(:logs, record(attrs))
+      assert {:ok, _, 0} = Limits.check_otlp(:logs, record(attrs))
     end
   end
 

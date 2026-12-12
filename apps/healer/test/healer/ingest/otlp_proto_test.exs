@@ -182,8 +182,49 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert conn.resp_body =~ "more than 10000 items"
     assert Incidents.for_patient(p) == []
 
-    assert :ok = Limits.check_otlp(:logs, ExportLogsServiceRequest.encode(logs(p)))
+    assert {:ok, _, 0} = Limits.check_otlp(:logs, ExportLogsServiceRequest.encode(logs(p)))
     assert :error = Limits.check_otlp(:logs, <<0xFF, 0xFF, 0xFF>>)
+  end
+
+  test "a record nested too deep is left out; the export's other records count", %{patient: p} do
+    import ExUnit.CaptureLog
+
+    deep =
+      Enum.reduce(1..12, %AnyValue{value: {:string_value, "x"}}, fn _, v ->
+        %AnyValue{
+          value:
+            {:kvlist_value,
+             %Opentelemetry.Proto.Common.V1.KeyValueList{values: [%KeyValue{key: "k", value: v}]}}
+        }
+      end)
+
+    bad = %LogRecord{severity_number: :SEVERITY_NUMBER_ERROR, body: deep}
+
+    shared = %ExportLogsServiceRequest{
+      resource_logs: [
+        %ResourceLogs{
+          resource: resource(p <> "-bad"),
+          scope_logs: [%ScopeLogs{log_records: [bad]}]
+        }
+        | logs(p).resource_logs
+      ]
+    }
+
+    log =
+      capture_log(fn ->
+        conn = proto("/v1/logs", ExportLogsServiceRequest.encode(shared))
+        assert conn.status == 200
+
+        assert %ExportLogsServiceResponse{partial_success: %{rejected_log_records: 1}} =
+                 ExportLogsServiceResponse.decode(conn.resp_body)
+      end)
+
+    assert log =~ "ingest: OTLP logs from ingest:loopback: 1 records past a limit left out"
+    assert [%{subject: "TimeoutError"}] = Incidents.for_patient(p)
+
+    # A refused export is logged, naming its sender.
+    log = capture_log(fn -> assert proto("/v1/logs", <<0xFF, 0xFF>>).status == 400 end)
+    assert log =~ "ingest: OTLP logs from ingest:loopback: export refused (400)"
   end
 
   test "deeply nested or huge JSON is refused before it is decoded" do

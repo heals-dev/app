@@ -300,9 +300,10 @@ defmodule Healer.Ingest.Router do
     with {:ok, encoding} <- otlp_encoding(conn),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
          conn = Close.read(conn),
-         {:ok, export} <- otlp_decode(encoding, kind, body),
+         {:ok, export, left_out} <- otlp_decode(conn, encoding, kind, body),
          {:ok, {signals, skipped}} <- convert(fn -> apply(OTLP, kind, [export]) end) do
       {accepted, rejected, limited} = record(conn, signals)
+      rejected = rejected + left_out
 
       case encoding do
         _ when limited > 0 and accepted == 0 and rejected == limited ->
@@ -344,24 +345,38 @@ defmodule Healer.Ingest.Router do
   defp max_inflated,
     do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000
 
-  # Counted on the wire before anything is built (Healer.Ingest.Limits).
-  defp otlp_decode(:protobuf, kind, body) do
-    with :ok <- Limits.check_otlp(kind, body),
+  # Counted on the wire before anything is built (Healer.Ingest.Limits). A
+  # protobuf record past a limit is left out and counted as rejected; the
+  # rest is decoded. A refused export is logged within the sender's log
+  # budget, so whoever runs a shared collector can see whose it was.
+  defp otlp_decode(conn, :protobuf, kind, body) do
+    with {:ok, body, left_out} <- Limits.check_otlp(kind, body),
          {:ok, export} <- OTLPProto.decode(kind, body) do
-      {:ok, export}
+      if left_out > 0, do: warn(conn, kind, "#{left_out} records past a limit left out")
+      {:ok, export, left_out}
     else
-      {:error, why} -> {:error, 413, why}
-      :error -> {:error, 400, "not an OTLP export request"}
+      {:error, why} -> refused(conn, kind, 413, why)
+      :error -> refused(conn, kind, 400, "not an OTLP export request")
     end
   end
 
-  defp otlp_decode(:json, _kind, body) do
+  defp otlp_decode(conn, :json, kind, body) do
     case Limits.decode_json(body) do
-      {:ok, export} when is_map(export) -> {:ok, export}
-      {:error, "invalid JSON"} -> {:error, 400, "invalid JSON"}
-      {:error, why} -> {:error, 413, why}
-      _ -> {:error, 400, "invalid JSON"}
+      {:ok, export} when is_map(export) -> {:ok, export, 0}
+      {:error, "invalid JSON"} -> refused(conn, kind, 400, "invalid JSON")
+      {:error, why} -> refused(conn, kind, 413, why)
+      _ -> refused(conn, kind, 400, "invalid JSON")
     end
+  end
+
+  defp refused(conn, kind, status, why) do
+    warn(conn, kind, "export refused (#{status}): #{why}")
+    {:error, status, why, conn}
+  end
+
+  defp warn(conn, kind, text) do
+    principal = conn.assigns.ingest_grant.principal
+    Healer.Triage.warn(principal, fn -> "ingest: OTLP #{kind} from #{principal}: #{text}" end)
   end
 
   defp json(conn, map) do
