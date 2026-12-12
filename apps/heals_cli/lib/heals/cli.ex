@@ -303,16 +303,17 @@ defmodule Heals.CLI do
   end
 
   # A yes/no question on the terminal; :no_terminal when stdin isn't one.
-  defp confirm(prompt) do
-    if :io.getopts(:standard_io)[:terminal] == true do
-      IO.write(:stderr, prompt)
+  defp confirm(prompt), do: ask(prompt, :io.getopts(:standard_io)[:terminal] == true, &IO.gets/1)
 
-      case IO.gets("") do
-        answer when is_binary(answer) -> String.downcase(String.trim(answer)) in ["y", "yes"]
-        _ -> false
-      end
-    else
-      :no_terminal
+  @doc false
+  def ask(_prompt, false, _gets), do: :no_terminal
+
+  def ask(prompt, true, gets) do
+    IO.write(:stderr, prompt)
+
+    case gets.("") do
+      answer when is_binary(answer) -> String.downcase(String.trim(answer)) in ["y", "yes"]
+      _ -> false
     end
   end
 

@@ -224,6 +224,11 @@ defmodule Heals.CLITest do
     refute text =~ long
   end
 
+  test "Text.clean takes atoms and other terms too" do
+    assert Heals.Text.clean(:ok) == "ok"
+    assert Heals.Text.clean({:a, 1}) == "{:a, 1}"
+  end
+
   test "Text.clean keeps letters and drops controls, bidi and bad bytes" do
     assert Heals.Text.clean("café ok") == "café ok"
     assert Heals.Text.clean("a\e[31mb") == "a?[31mb"
@@ -300,6 +305,27 @@ defmodule Heals.CLITest do
              CLI.run(["approve", id, "--steps-hash", @hash], @env, http(answers), no_tty)
 
     assert_received {:sent, :post, _, _, %{"steps_hash" => @hash}, _}
+  end
+
+  test "the terminal question: yes only for y or yes; no terminal, no question" do
+    import ExUnit.CaptureIO
+
+    assert CLI.ask("?", false, fn _ -> flunk("asked") end) == :no_terminal
+
+    capture_io(:stderr, fn ->
+      assert CLI.ask("?", true, fn _ -> "Yes\n" end)
+      assert CLI.ask("?", true, fn _ -> "y\n" end)
+      refute CLI.ask("?", true, fn _ -> "\n" end)
+      refute CLI.ask("?", true, fn _ -> :eof end)
+    end)
+
+    # The real one, in a test (no terminal): nothing approved unseen.
+    id = @request["id"]
+    answers = %{{:get, "/v1/approvals/#{id}"} => {200, @request}}
+
+    capture_io(:stderr, fn ->
+      assert {:error, "no terminal" <> _} = CLI.run(["approve", id], @env, http(answers))
+    end)
   end
 
   test "deny needs a reason" do
@@ -445,6 +471,43 @@ defmodule Heals.CLITest do
         result = :ssl.connect(~c"127.0.0.1", port, [active: false] ++ opts, 5_000)
         assert match?({:ok, _}, result) == ok?, inspect({names, result})
       end
+    end
+
+    test "the IP check keeps OTP's own verdicts" do
+      assert {:fail, {:bad_cert, :unknown_ca}} =
+               HTTP.verify_ip(:cert, {:bad_cert, :unknown_ca}, {127, 0, 0, 1})
+
+      assert {:valid, {127, 0, 0, 1}} = HTTP.verify_ip(:cert, :valid, {127, 0, 0, 1})
+      assert {:unknown, _} = HTTP.verify_ip(:cert, {:extension, :x}, {127, 0, 0, 1})
+    end
+
+    test "an answer that isn't 200 comes whole, and is refused past 4 MB too" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listen)
+
+      for {body, expect} <- [
+            {"nope", {:ok, 404, "nope"}},
+            {:binary.copy("x", 4_100_000), {:error, "the answer is too large"}}
+          ] do
+        spawn_link(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          {:ok, _req} = :gen_tcp.recv(sock, 0, 5_000)
+
+          :gen_tcp.send(
+            sock,
+            "HTTP/1.1 404 Not Found\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+              body
+          )
+
+          :gen_tcp.close(sock)
+        end)
+
+        assert HTTP.request(:get, "http://127.0.0.1:#{port}/x", [], nil, []) == expect
+      end
+
+      :gen_tcp.close(listen)
     end
 
     test "an answer is cut off as it streams past 4 MB" do
