@@ -17,14 +17,15 @@ defmodule Orders.HTTP do
   # gets "backed up".
   @queue_wait_ms 1_500
 
-  def start_link(opts), do: Task.start_link(__MODULE__, :listen, [Keyword.fetch!(opts, :port)])
+  def start_link(opts),
+    do: Task.start_link(__MODULE__, :listen, [Keyword.fetch!(opts, :listen)])
 
-  def listen(port) do
+  def listen({ip, port}) do
     {:ok, sock} =
-      :gen_tcp.listen(port, [:binary, packet: :raw, active: false, reuseaddr: true])
+      :gen_tcp.listen(port, [:binary, packet: :raw, active: false, reuseaddr: true, ip: ip])
 
     :persistent_term.put({__MODULE__, :counts}, :counters.new(3, []))
-    Logger.info("orders on :#{port}")
+    Logger.info("orders on #{if ip == :any, do: "*", else: :inet.ntoa(ip)}:#{port}")
     accept(sock)
   end
 

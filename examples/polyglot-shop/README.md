@@ -62,12 +62,14 @@ switches still work alone:
   first answers; readiness waits up to 10 s for that first answer. Once in
   flow, a failing downstream is a dependency failure, never simulated away.
 
-`GET /status` on each service says which mode each hop is in. Run one
-standalone, for example (against a dev healer, or with `HEALS_HEALER` unset
+`GET /status` on each service says which mode each hop is in. Each listens
+on `LISTEN_ADDR` (host:port), by default `127.0.0.1:8080`, so its
+unauthenticated fault switches are for this machine only; the manifests set
+`:8080`. Run one standalone, for example (against a dev healer, or with `HEALS_HEALER` unset
 for no probe):
 
 ```sh
-cd examples/polyglot-shop/payments && PORT=18091 python main.py       # with the SDK installed
+cd examples/polyglot-shop/payments && LISTEN_ADDR=127.0.0.1:18091 python main.py   # with the SDK installed
 curl -XPOST localhost:18091/fault/poison; curl localhost:18091/status
 ```
 

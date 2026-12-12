@@ -9,5 +9,5 @@ publish = false
 # heals-dev/sdk-rs (app/../sdk-rs). tools/dev/playground.sh copies both into
 # the image build context with the same layout.
 heals = { path = "../../../../sdk-rs" }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 serde_json = "1.0.157"

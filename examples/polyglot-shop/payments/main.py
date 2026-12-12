@@ -24,8 +24,13 @@ Fault switches:
     POST /fault/clear    poison and dead letters removed
 
 Also GET /healthz and GET /status. The probe needs HEALS_HEALER; with
-HEALS_TLS_CERT, HEALS_TLS_KEY and HEALS_TLS_CA it uses mutual TLS, and
-HEALS_HEALER_KEY pins the healer's signing key (without it nothing runs).
+HEALS_TLS_CERT, HEALS_TLS_KEY and HEALS_TLS_CA it uses mutual TLS (all
+three, or none), and HEALS_HEALER_KEY pins the healer's signing key (without
+it nothing runs).
+
+It listens on LISTEN_ADDR (host:port), by default 127.0.0.1:8080: run outside
+a cluster, the fault switches are for this machine only. The cluster's
+manifests set LISTEN_ADDR=:8080.
 """
 
 from __future__ import annotations
@@ -175,12 +180,12 @@ def start_probe(q: Queue) -> heals.Probe | None:
     addr = os.environ.get("HEALS_HEALER")
     if not addr:
         return None
-    cert = os.environ.get("HEALS_TLS_CERT")
-    credentials = (
-        heals.client_tls(cert, os.environ["HEALS_TLS_KEY"], os.environ["HEALS_TLS_CA"])
-        if cert
-        else None
-    )
+    tls = [os.environ.get(k) for k in ("HEALS_TLS_CERT", "HEALS_TLS_KEY", "HEALS_TLS_CA")]
+    if any(tls) and not all(tls):
+        # Part of a TLS setting is a mistake, never a reason for plaintext.
+        raise SystemExit("payments: set HEALS_TLS_CERT, HEALS_TLS_KEY and HEALS_TLS_CA together")
+    cert, key_file, ca = tls
+    credentials = heals.client_tls(cert, key_file, ca) if cert and key_file and ca else None
     key = os.environ.get("HEALS_HEALER_KEY")
     probe = heals.Probe(
         heals.Config(
@@ -215,7 +220,9 @@ def main() -> None:
 
     def status() -> dict[str, Any]:
         link = probe.status().state if probe is not None else "off"
-        tls = probe is not None and bool(os.environ.get("HEALS_TLS_CERT"))
+        tls = probe is not None and all(
+            os.environ.get(k) for k in ("HEALS_TLS_CERT", "HEALS_TLS_KEY", "HEALS_TLS_CA")
+        )
         mode = "standalone" if standalone else "flow"
         return {"service": "payments", "mode": mode, **q.status(), "heals_link": link, "tls": tls}
 
@@ -238,7 +245,10 @@ def main() -> None:
 
         def do_POST(self) -> None:
             if self.path == "/charge":
-                length = min(int(self.headers.get("Content-Length") or 0), 4096)
+                length = body_length(self.headers.get("Content-Length"))
+                if length is None:
+                    self.reply({"error": "need a Content-Length from 0 to 4096"}, 400)
+                    return
                 try:
                     body = json.loads(self.rfile.read(length) or b"{}")
                     pid = str(body["id"])
@@ -264,9 +274,33 @@ def main() -> None:
         def log_message(self, *_args: object) -> None:
             return
 
-    port = int(os.environ.get("PORT", "8080"))
-    log.info("payments on :%d", port)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()  # noqa: S104
+    host, port = listen_addr(os.environ.get("LISTEN_ADDR", ""))
+    log.info("payments on %s:%d", host or "*", port)
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
+
+
+MAX_BODY = 4096
+
+
+def body_length(header: str | None) -> int | None:
+    """A request's Content-Length when it is a whole number from 0 to MAX_BODY."""
+    if header is None or header == "":
+        return 0
+    if not header.isdigit():
+        return None
+    n = int(header)
+    return n if n <= MAX_BODY else None
+
+
+def listen_addr(value: str) -> tuple[str, int]:
+    """LISTEN_ADDR as (host, port); loopback when unset. An empty host is
+    every interface (":8080")."""
+    if not value:
+        return "127.0.0.1", 8080
+    host, sep, port = value.rpartition(":")
+    if not sep or not port.isdigit():
+        raise SystemExit(f'payments: LISTEN_ADDR {value!r} is not host:port (":8080" for every interface)')
+    return host.strip("[]"), int(port)
 
 
 if __name__ == "__main__":
