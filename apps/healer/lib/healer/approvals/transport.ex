@@ -11,12 +11,17 @@ defmodule Healer.Approvals.Transport do
   `/healthz` and the signed webhook callback needs a personal token.
   """
 
+  alias Healer.HTTP.Forwarded
   alias Healer.Ingest.Transport, as: Listener
   alias Healer.ProbeLink.TLS
 
   @doc "Bandit options for this config, or why the healer refuses to start."
   @spec bandit_opts(keyword()) :: {:ok, keyword()} | {:error, String.t()}
   def bandit_opts(cfg) do
+    with :ok <- Forwarded.validate(cfg), do: listen(cfg)
+  end
+
+  defp listen(cfg) do
     ip = Keyword.fetch!(cfg, :ip)
 
     base =

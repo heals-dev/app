@@ -192,6 +192,17 @@ config :healer, :http_ingest,
   max_connections_per_ipv6_prefix: [{56, 256}, {48, 512}],
   request_timeout_ms: 60_000,
   max_requests_per_connection: 100,
+  # Proxies in front of this listener whose forwarding header names the
+  # client (Healer.HTTP.Forwarded): CIDRs, none by default
+  # (HEALS_INGEST_TRUSTED_PROXIES). A request from one counts under the client's
+  # address (the rightmost address in forwarded_header that is no trusted
+  # proxy), with the client's own share of connections while it is handled;
+  # the proxy's connections are held only to max_connections_per_proxy (nil:
+  # only to max_connections). List only addresses the proxy alone connects
+  # from: any other client there could name whatever address it likes.
+  trusted_proxies: [],
+  forwarded_header: "x-forwarded-for",
+  max_connections_per_proxy: nil,
   start: config_env() != :test
 
 config :healer, :triage,
@@ -431,6 +442,17 @@ config :healer, :approvals_api,
   max_connections_per_ipv6_prefix: [{56, 64}, {48, 128}],
   request_timeout_ms: 30_000,
   max_requests_per_connection: 100,
+  # Proxies in front of this listener whose forwarding header names the
+  # client (Healer.HTTP.Forwarded): CIDRs, none by default
+  # (HEALS_APPROVALS_TRUSTED_PROXIES). A request from one counts under the client's
+  # address (the rightmost address in forwarded_header that is no trusted
+  # proxy), with the client's own share of connections while it is handled;
+  # the proxy's connections are held only to max_connections_per_proxy (nil:
+  # only to max_connections). List only addresses the proxy alone connects
+  # from: any other client there could name whatever address it likes.
+  trusted_proxies: [],
+  forwarded_header: "x-forwarded-for",
+  max_connections_per_proxy: nil,
   start: config_env() != :test
 
 # The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates

@@ -24,19 +24,25 @@ defmodule Healer.HTTP.Listener do
   headers are in.
 
   The share is counted per remote address, before any credential is read.
-  Behind a proxy or tunnel every client has the proxy's address, so they
-  share one address's connections: one client holding that share with
-  slow requests refuses the others' (approvers' included: approve, deny,
-  the kill switch) until `request_timeout_ms` closes them. A larger
-  `max_connections_per_address` only raises what that client must open.
-  So a proxy that less-trusted clients can reach must itself limit
-  connections per client and buffer each request before passing it on.
+  A connection from a trusted proxy (`trusted_proxies`,
+  `Healer.HTTP.Forwarded`) is not held to it: its clients would all share
+  the proxy's address, and one client holding that share with slow
+  requests would refuse the others' (approvers' included: approve, deny,
+  the kill switch). Such a connection counts only toward
+  `max_connections_per_proxy` (if set) and the listener's
+  `max_connections`; each request on it then holds a share of its client's
+  connections, counted under the client's address from the forwarding
+  header (`Healer.HTTP.Forwarded`), until it is answered. Without
+  `trusted_proxies`, or behind a tunnel that writes no forwarding header,
+  every client behind it still shares one address's connections, and the
+  proxy must itself limit connections per client and buffer each request
+  before passing it on.
 
   The listener's name rides in the transport options (`heals_listener:`),
   taken out before the socket is opened.
   """
 
-  alias Healer.HTTP.Watchdog
+  alias Healer.HTTP.{Forwarded, Watchdog}
 
   @registry Healer.HTTP.ConnectionRegistry
   @defaults %{approvals_api: 32, http_ingest: 128}
@@ -65,7 +71,7 @@ defmodule Healer.HTTP.Listener do
     with {:ok, {_ip, port}} <- inner.sockname(socket),
          {:ok, {ip, _port}} <- inner.peername(socket),
          listener = :persistent_term.get({__MODULE__, port}, nil),
-         :ok <- admit(listener, ip) do
+         :ok <- admit_peer(listener, ip) do
       Watchdog.arm(listener)
       inner.handshake(socket, timeout)
     end
@@ -79,12 +85,46 @@ defmodule Healer.HTTP.Listener do
   """
   @spec admit(atom() | nil, :inet.ip_address()) :: :ok | {:error, :too_many_connections}
   def admit(nil, _ip), do: :ok
+  def admit(listener, ip), do: take(limits(listener, ip))
 
-  def admit(listener, ip) do
-    limits =
-      [{{listener, address(ip)}, max(listener)}] ++
-        for {bits, max} <- prefix_limits(listener, ip), do: {{listener, prefix(ip, bits)}, max}
+  @doc """
+  Gives back the share of `ip` the calling process holds on `listener`
+  (one `admit/2`).
+  """
+  @spec release(atom(), :inet.ip_address()) :: :ok
+  def release(listener, ip) do
+    Enum.each(limits(listener, ip), fn {key, _} -> Registry.unregister(@registry, key) end)
+  end
 
+  # A connection at accept: a trusted proxy's counts toward
+  # `max_connections_per_proxy` only (if set); its requests count under
+  # their clients' addresses (`Healer.HTTP.Forwarded`).
+  defp admit_peer(listener, ip) do
+    cond do
+      not Forwarded.proxy?(listener, ip) ->
+        admit(listener, ip)
+
+      max = config(listener)[:max_connections_per_proxy] ->
+        take([{{listener, {:proxy, address(ip)}}, max}])
+
+      true ->
+        :ok
+    end
+  end
+
+  @doc "The connections trusted proxy `ip` holds on `listener` now."
+  @spec count_proxy(atom(), :inet.ip_address()) :: non_neg_integer()
+  def count_proxy(listener, ip),
+    do: length(Registry.lookup(@registry, {listener, {:proxy, address(ip)}}))
+
+  defp limits(listener, ip) do
+    [{{listener, address(ip)}, max(listener)}] ++
+      for {bits, max} <- prefix_limits(listener, ip), do: {{listener, prefix(ip, bits)}, max}
+  end
+
+  defp config(listener), do: Application.get_env(:healer, listener, [])
+
+  defp take(limits) do
     Enum.each(limits, fn {key, _} -> {:ok, _} = Registry.register(@registry, key, nil) end)
 
     if Enum.any?(limits, fn {key, max} -> length(Registry.lookup(@registry, key)) > max end) do

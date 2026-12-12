@@ -3,7 +3,9 @@ defmodule Healer.RuntimeConfigTest do
   use ExUnit.Case, async: false
 
   @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR
-            HEALS_INTENT_LOG_KEY HEALS_INSECURE_LOOPBACK HEALS_INGEST_INSECURE_LOOPBACK)
+            HEALS_INTENT_LOG_KEY HEALS_INSECURE_LOOPBACK HEALS_INGEST_INSECURE_LOOPBACK
+            HEALS_APPROVALS_TRUSTED_PROXIES HEALS_INGEST_TRUSTED_PROXIES
+            HEALS_APPROVALS_FORWARDED_HEADER HEALS_INGEST_FORWARDED_HEADER)
 
   setup do
     saved = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -54,6 +56,31 @@ defmodule Healer.RuntimeConfigTest do
 
     assert healer[:probe_link][:insecure_loopback]
     assert healer[:http_ingest][:insecure_loopback]
+  end
+
+  test "trusted proxies: none by default; CIDRs from the environment, a bad one refused" do
+    for env <- [:dev, :prod], listener <- [:approvals_api, :http_ingest] do
+      cfg = Config.Reader.read!("config/config.exs", env: env)[:healer][listener]
+      assert cfg[:trusted_proxies] == []
+      assert cfg[:max_connections_per_proxy] == nil
+    end
+
+    healer =
+      healer(%{
+        "HEALS_APPROVALS_TRUSTED_PROXIES" => "127.0.0.2/32, ::1",
+        "HEALS_INGEST_TRUSTED_PROXIES" => "10.0.0.0/8",
+        "HEALS_APPROVALS_FORWARDED_HEADER" => " Forwarded",
+        "HEALS_INGEST_FORWARDED_HEADER" => "X-Forwarded-For"
+      })
+
+    assert healer[:approvals_api][:trusted_proxies] == ["127.0.0.2/32", "::1"]
+    assert healer[:approvals_api][:forwarded_header] == "forwarded"
+    assert healer[:http_ingest][:trusted_proxies] == ["10.0.0.0/8"]
+    assert healer[:http_ingest][:forwarded_header] == "x-forwarded-for"
+
+    assert_raise ArgumentError, ~r/HEALS_INGEST_TRUSTED_PROXIES/, fn ->
+      healer(%{"HEALS_INGEST_TRUSTED_PROXIES" => "10.0.0.0/8,proxy.local"})
+    end
   end
 
   test "HEALS_KILL_SWITCH: 1 or true is on, 0, false or empty off, anything else refused" do

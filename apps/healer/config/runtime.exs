@@ -96,6 +96,17 @@ if port = System.get_env("HEALS_INGEST_PORT") do
   config :healer, :http_ingest, port: String.to_integer(port)
 end
 
+# Proxies whose forwarding header names the client (Healer.HTTP.Forwarded):
+# "127.0.0.2/32,10.0.0.0/8". A bad entry stops the healer.
+if proxies = System.get_env("HEALS_INGEST_TRUSTED_PROXIES") do
+  config :healer, :http_ingest,
+    trusted_proxies: Healer.RuntimeConfig.trusted_proxies(proxies, "HEALS_INGEST_TRUSTED_PROXIES")
+end
+
+if header = System.get_env("HEALS_INGEST_FORWARDED_HEADER") do
+  config :healer, :http_ingest, forwarded_header: String.downcase(String.trim(header))
+end
+
 # Revoked probe certificates: SPIFFE URIs and serial numbers (hex). A bad
 # entry stops the healer from starting (Healer.ProbeLink.Identity).
 if ids = System.get_env("HEALS_DENY_IDS") do
@@ -129,6 +140,16 @@ end
 
 if port = System.get_env("HEALS_APPROVALS_PORT") do
   config :healer, :approvals_api, port: String.to_integer(port)
+end
+
+if proxies = System.get_env("HEALS_APPROVALS_TRUSTED_PROXIES") do
+  config :healer, :approvals_api,
+    trusted_proxies:
+      Healer.RuntimeConfig.trusted_proxies(proxies, "HEALS_APPROVALS_TRUSTED_PROXIES")
+end
+
+if header = System.get_env("HEALS_APPROVALS_FORWARDED_HEADER") do
+  config :healer, :approvals_api, forwarded_header: String.downcase(String.trim(header))
 end
 
 if file = System.get_env("HEALS_APPROVAL_WEBHOOKS_FILE") do

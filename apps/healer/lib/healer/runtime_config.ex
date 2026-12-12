@@ -5,6 +5,23 @@ defmodule Healer.RuntimeConfig do
   never print a secret.
   """
 
+  alias Healer.HTTP.Forwarded
+
+  @doc """
+  `HEALS_APPROVALS_TRUSTED_PROXIES`, `HEALS_INGEST_TRUSTED_PROXIES`: CIDRs
+  separated by commas (`Healer.HTTP.Forwarded`). An entry that is no CIDR
+  stops the healer: a typo must not trust the wrong address, or silently
+  none.
+  """
+  @spec trusted_proxies(String.t(), String.t()) :: [String.t()]
+  def trusted_proxies(value, name) do
+    list = value |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+
+    if Enum.all?(list, &(Forwarded.cidr(&1) != :error)),
+      do: list,
+      else: raise(ArgumentError, "#{name} must be CIDRs separated by commas")
+  end
+
   @doc """
   `HEALS_KILL_SWITCH`: `1` or `true` is on; `0`, `false` or empty is off.
   Anything else stops the healer (a typo must not leave the switch off).

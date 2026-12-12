@@ -14,19 +14,20 @@ defmodule Healer.Ingest.Transport do
   (`HEALS_INGEST_INSECURE_LOOPBACK=1`).
   """
 
-  alias Healer.HTTP.Listener
+  alias Healer.HTTP.{Forwarded, Listener}
   alias Healer.Ingest.Access
   alias Healer.ProbeLink.TLS
 
   @doc "Bandit options for this config, or why the healer refuses to start."
   @spec bandit_opts(keyword()) :: {:ok, keyword()} | {:error, String.t()}
   def bandit_opts(cfg) do
-    ip = Keyword.fetch!(cfg, :ip)
+    with :ok <- Access.validate(cfg),
+         :ok <- Forwarded.validate(cfg),
+         do: check(cfg, Keyword.fetch!(cfg, :ip))
+  end
 
+  defp check(cfg, ip) do
     cond do
-      (error = Access.validate(cfg)) != :ok ->
-        error
-
       not TLS.loopback?(ip) and is_nil(cfg[:tls]) ->
         {:error,
          "HTTP ingest without TLS may only bind to loopback, not #{:inet.ntoa(ip)}: configure tls"}

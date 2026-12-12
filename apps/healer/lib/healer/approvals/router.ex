@@ -22,7 +22,9 @@ defmodule Healer.Approvals.Router do
   answered `404`, as if it did not exist.
 
   Limits: a token bucket per remote address (IPv4, or an IPv6 /64, as
-  `Healer.HTTP.Listener` counts connections) for every request. When it is
+  `Healer.HTTP.Listener` counts connections; behind a trusted proxy, the
+  client's address from its forwarding header, `Healer.HTTP.Forwarded`)
+  for every request. When it is
   empty, a personal token naming an active credential still gets through
   within that credential's bucket for the address (whether the id is
   active is read from memory, `Healer.Approvals.ActiveTokens`, so made-up
@@ -44,22 +46,25 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{ActiveTokens, Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
-  alias Healer.HTTP.{Close, Deadline, Listener, Watchdog}
+  alias Healer.HTTP.{Close, Deadline, Forwarded, Listener, Watchdog}
   alias Healer.Ingest.Throttle
 
   @max_body 16_384
 
   plug Healer.HTTP.Close
+  plug Forwarded, :approvals_api
   plug Deadline, :approvals_api
   plug :match
   plug :limit_address
   plug :dispatch
 
-  # The connection's next request has a deadline of its own.
+  # The connection's next request has a deadline of its own, and a request
+  # through a trusted proxy gives back its client's share.
   @impl Plug
   def call(conn, opts) do
     super(conn, opts)
   after
+    Forwarded.release()
     Watchdog.rearm()
   end
 

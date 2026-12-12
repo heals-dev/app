@@ -13,7 +13,9 @@ defmodule Healer.Ingest.Router do
     * `GET /healthz`
 
   Bound to localhost by default; anywhere else it needs TLS and a token
-  (`Healer.Ingest.Transport`). When tokens are configured, every ingest
+  (`Healer.Ingest.Transport`). Behind a trusted proxy (`trusted_proxies`),
+  a request counts under its client's address from the forwarding header
+  (`Healer.HTTP.Forwarded`). When tokens are configured, every ingest
   request needs `Authorization: Bearer <token>`, and the token decides which
   patients and kinds it may report (`Healer.Ingest.Access`); other signals are
   counted as rejected. Bodies are capped at 4 MB. A refused notification
@@ -32,7 +34,7 @@ defmodule Healer.Ingest.Router do
   use Plug.Router
   use Plug.ErrorHandler
 
-  alias Healer.HTTP.{Close, Deadline, Watchdog}
+  alias Healer.HTTP.{Close, Deadline, Forwarded, Watchdog}
   alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
   @malformed "malformed export: a field of the wrong type"
@@ -41,6 +43,7 @@ defmodule Healer.Ingest.Router do
                "a sender for several patients exports protobuf (http/protobuf)"
 
   plug Close
+  plug Forwarded, :http_ingest
   plug Deadline, :http_ingest
   plug :match
   plug :authorize
@@ -49,8 +52,10 @@ defmodule Healer.Ingest.Router do
 
   @slot {__MODULE__, :slot}
 
-  # The decode slot taken in slot/2 is given back however the request ends,
-  # and the connection's next request has a deadline of its own.
+  # The decode slot taken in slot/2, and the client's share a request
+  # through a trusted proxy holds (`Healer.HTTP.Forwarded`), are given back
+  # however the request ends, and the connection's next request has a
+  # deadline of its own.
   @impl Plug
   def call(conn, opts) do
     super(conn, opts)
@@ -60,6 +65,7 @@ defmodule Healer.Ingest.Router do
       key -> Registry.unregister(Healer.DecodeRegistry, key)
     end
 
+    Forwarded.release()
     Watchdog.rearm()
   end
 

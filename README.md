@@ -329,11 +329,31 @@ the API), and the listener's total (`max_connections`, 4,096 for ingest and
 previous answer, a connection serves at most `max_requests_per_connection`
 (100), and HTTP/2 isn't served. An answer sent before the body was read
 (401, 403, 404, 413, 415, 429) closes the connection, so a refused body is
-never read. Behind a local proxy or tunnel every client shares one
-address's connections, so one client can hold them all and lock the others
-out (the approvals API's approve, deny and kill switch included); raising
-`max_connections_per_address` doesn't help. A proxy that less-trusted
-clients can reach must limit connections per client and buffer each
+never read.
+
+Behind a proxy, set `trusted_proxies` (CIDRs, empty by default;
+`HEALS_APPROVALS_TRUSTED_PROXIES` and `HEALS_INGEST_TRUSTED_PROXIES`, such
+as `127.0.0.2/32`) and the healer separates the clients itself. A request
+from a trusted proxy counts under its client's address: the rightmost
+address in `forwarded_header` (`x-forwarded-for`, or `forwarded`;
+`HEALS_APPROVALS_FORWARDED_HEADER`, `HEALS_INGEST_FORWARDED_HEADER`) that
+is not itself a trusted proxy. That address keys the rate buckets and the
+failed-token and failed-proof buckets, and while the request is handled it
+holds one of the client's `max_connections_per_address` (past them, `429`
+before the body is read). The proxy's own connections are not held to one
+address's share, only to `max_connections_per_proxy` (unset by default) and
+`max_connections`, and `request_timeout_ms` still bounds each request. So
+one client behind the proxy can't hold the others' connections, and
+approvers keep approve, deny and the kill switch. List only addresses that
+the proxy alone connects from (on loopback, give the proxy its own source
+address, such as nginx's `proxy_bind 127.0.0.2`): any other client there
+could name whatever address it likes. The proxy must overwrite or append to
+the header it writes, and send each request's headers in one piece.
+Without `trusted_proxies`, or behind a tunnel that writes no forwarding
+header, every client behind it shares one address's connections, so one
+client can hold them all and lock the others out; raising
+`max_connections_per_address` doesn't help. Such a proxy, if less-trusted
+clients can reach it, must limit connections per client and buffer each
 request itself.
 
 Revoke a probe certificate before it expires with `HEALS_DENY_IDS` (SPIFFE
