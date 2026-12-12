@@ -150,7 +150,8 @@ defmodule Healer.HTTP.ListenerTest do
     assert {:ok, "HTTP/1.1 200" <> _} = healthz(done)
 
     Process.sleep(350)
-    assert Watchdog.sweep() >= 3
+    # (The watchdog's own sweep may have come first.)
+    Watchdog.sweep()
 
     for s <- [slow, body, done], do: assert(:gen_tcp.recv(s, 0, 1_000) == {:error, :closed})
 
@@ -181,7 +182,7 @@ defmodule Healer.HTTP.ListenerTest do
     assert_receive {:disarmed, nil}
     assert_receive {:swept, 0}
     Process.sleep(10)
-    assert Watchdog.sweep() == 1
+    Watchdog.sweep()
     refute Process.alive?(pid)
 
     # Outside a listener's connection: nothing to arm.

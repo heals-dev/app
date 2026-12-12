@@ -8,12 +8,14 @@ defmodule Healer.HTTP.Watchdog do
   connection's process, so the deadline is kept from outside it.
 
   Each connection's process holds an entry in `Healer.HTTP.DeadlineRegistry`
-  (its own pid as the key, the deadline in monotonic ms as the value, or
-  `:none` while its request is being handled), gone with the process. Every
+  (its own pid as the key; its listener and deadline in monotonic ms as the
+  value, `:none` while its request is being handled), gone with the process. Every
   `interval_ms` (config `:http_watchdog`, default #{1_000}) this process kills
   the connections whose deadline has passed: the socket closes with them.
   """
   use GenServer
+
+  alias Healer.HTTP.Deadline
 
   @registry Healer.HTTP.DeadlineRegistry
 
@@ -29,7 +31,7 @@ defmodule Healer.HTTP.Watchdog do
   def arm(nil), do: :ok
 
   def arm(listener) do
-    at = now() + Healer.HTTP.Deadline.timeout_ms(listener)
+    at = now() + Deadline.timeout_ms(listener)
 
     case Registry.register(@registry, self(), {listener, at}) do
       {:ok, _} -> :ok

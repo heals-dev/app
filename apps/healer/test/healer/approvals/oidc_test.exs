@@ -552,7 +552,7 @@ defmodule Healer.Approvals.OIDCTest do
 
       # The earlier of exp and iat + max_age_s, plus the skew.
       token = FakeIdP.id_token(idp, "u", %{"groups" => ["admins"], "iat" => now - 3_500})
-      assert {:ok, a, auth} = OIDC.verify(token)
+      assert {:ok, _a, auth} = OIDC.verify(token)
       assert auth.expires_at == now + 100 + 60
       token = FakeIdP.id_token(idp, "u", %{"groups" => ["admins"], "exp" => now + 30})
       assert {:ok, a, auth} = OIDC.verify(token)

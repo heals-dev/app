@@ -16,6 +16,8 @@ defmodule Healer.HTTP.Close do
 
   import Plug.Conn
 
+  alias Healer.HTTP.Watchdog
+
   @impl Plug
   def init(opts), do: opts
 
@@ -29,7 +31,7 @@ defmodule Healer.HTTP.Close do
   """
   @spec read(Plug.Conn.t()) :: Plug.Conn.t()
   def read(conn) do
-    Healer.HTTP.Watchdog.disarm()
+    Watchdog.disarm()
     put_private(conn, :heals_body_read, true)
   end
 

@@ -14,6 +14,7 @@ defmodule Healer.Ingest.Transport do
   (`HEALS_INGEST_INSECURE_LOOPBACK=1`).
   """
 
+  alias Healer.HTTP.Listener
   alias Healer.Ingest.Access
   alias Healer.ProbeLink.TLS
 
@@ -87,9 +88,8 @@ defmodule Healer.Ingest.Transport do
       num_acceptors: acceptors,
       num_connections: max(div(total, acceptors), 1),
       read_timeout: cfg[:read_timeout_ms] || 15_000,
-      transport_module:
-        if(tls_opts, do: Healer.HTTP.Listener.SSL, else: Healer.HTTP.Listener.TCP),
-      transport_options: Healer.HTTP.Listener.options(listener) ++ (tls_opts || [])
+      transport_module: if(tls_opts, do: Listener.SSL, else: Listener.TCP),
+      transport_options: Listener.options(listener) ++ (tls_opts || [])
     ]
   end
 

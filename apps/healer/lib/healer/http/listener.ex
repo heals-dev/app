@@ -95,18 +95,18 @@ defmodule Healer.HTTP.Listener do
         @defaults[listener]
 
   defmacro __using__(inner) do
-    quote bind_quoted: [inner: inner] do
+    quote bind_quoted: [inner: inner, listener: __MODULE__] do
       @behaviour ThousandIsland.Transport
 
       @impl true
-      def listen(port, opts), do: Healer.HTTP.Listener.listen(unquote(inner), port, opts)
+      def listen(port, opts), do: unquote(listener).listen(unquote(inner), port, opts)
 
       @impl true
       def handshake(socket), do: handshake(socket, :infinity)
 
       @impl true
       def handshake(socket, timeout),
-        do: Healer.HTTP.Listener.handshake(unquote(inner), socket, timeout)
+        do: unquote(listener).handshake(unquote(inner), socket, timeout)
 
       @impl true
       defdelegate accept(socket), to: inner
