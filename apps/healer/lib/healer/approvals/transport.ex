@@ -11,6 +11,7 @@ defmodule Healer.Approvals.Transport do
   `/healthz` and the signed webhook callback needs a personal token.
   """
 
+  alias Healer.Ingest.Transport, as: Listener
   alias Healer.ProbeLink.TLS
 
   @doc "Bandit options for this config, or why the healer refuses to start."
@@ -18,7 +19,7 @@ defmodule Healer.Approvals.Transport do
   def bandit_opts(cfg) do
     ip = Keyword.fetch!(cfg, :ip)
     base = [plug: Healer.Approvals.Router, ip: ip, port: Keyword.fetch!(cfg, :port)]
-    limits = Healer.Ingest.Transport.limits(cfg, 256)
+    limits = Listener.limits(cfg, 256)
 
     case cfg[:tls] do
       nil ->

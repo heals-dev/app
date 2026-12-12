@@ -103,12 +103,7 @@ defmodule Healer.Ingest.Access do
     with :ok <- ids(cfg[:tokens] || []),
          tokens = tokens(cfg),
          :ok <- unique(tokens) do
-      Enum.reduce_while(tokens, :ok, fn e, :ok ->
-        case check(e) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-      end)
+      tokens |> Enum.map(&check/1) |> Enum.find(:ok, &(&1 != :ok))
     end
   rescue
     e in ArgumentError -> {:error, Exception.message(e)}

@@ -42,10 +42,10 @@ defmodule Healer.Healing.Contract.Watch do
   require Logger
 
   alias HealCore.Signal
-  alias Healer.{LogText, Repo, Triage}
   alias Healer.Healing.Contract.Rule
   alias Healer.Healing.{Contracts, Health, Runbooks}
   alias Healer.Incidents.SignalEvent
+  alias Healer.{LogText, Repo, Triage}
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 

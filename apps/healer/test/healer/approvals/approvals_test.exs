@@ -12,7 +12,10 @@ defmodule Healer.ApprovalsTest do
   alias Healer.Approvals.{Approvers, Request, Webhook}
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Treatment}
+  alias Healer.ProbeLink.Session
   alias Healer.TestRemedies
+  alias HealProtocol.Convert
+  alias Heals.V1
 
   @moduletag :capture_log
 
@@ -373,18 +376,18 @@ defmodule Healer.ApprovalsTest do
       {:ok, d} = HealCore.Remedy.descriptor(TestRemedies.Risky)
 
       open = fn patient ->
-        hello = %Heals.V1.Hello{
+        hello = %V1.Hello{
           probe_nonce: :crypto.strong_rand_bytes(16),
           patient: patient,
           probe_kind: "k8s",
           protocol_version: HealProtocol.version(),
-          remedies: [HealProtocol.Convert.descriptor_to_wire(d)]
+          remedies: [Convert.descriptor_to_wire(d)]
         }
 
         {:cont, [%{body: {:welcome, w}}], _} =
-          Healer.ProbeLink.Session.handle(
-            %Heals.V1.ProbeMessage{body: {:hello, hello}},
-            Healer.ProbeLink.Session.new(nil, {:probe, "k8s"})
+          Session.handle(
+            %V1.ProbeMessage{body: {:hello, hello}},
+            Session.new(nil, {:probe, "k8s"})
           )
 
         {:ok, id} = Healer.Triage.ingest(signal(patient), Health.contract_sender())

@@ -3,7 +3,8 @@ defmodule Healer.ProbeLink.SessionTest do
 
   alias HealCore.Remedy
   alias Healer.Incidents
-  alias Healer.ProbeLink.Session
+  alias Healer.Ingest.Throttle
+  alias Healer.ProbeLink.{Codec, Session}
   alias HealProbe.Remedy.RestartChild
   alias HealProtocol.Convert
   alias Heals.V1
@@ -604,27 +605,27 @@ defmodule Healer.ProbeLink.SessionTest do
 
     bin =
       %V1.ProbeMessage{body: {:heartbeat, %V1.Heartbeat{}}}
-      |> Healer.ProbeLink.Codec.encode()
+      |> Codec.encode()
       |> IO.iodata_to_binary()
 
     task =
       Task.async(fn ->
-        Healer.ProbeLink.Codec.pace(principal)
-        decode = fn -> Healer.ProbeLink.Codec.decode(bin, V1.ProbeMessage) end
+        Codec.pace(principal)
+        decode = fn -> Codec.decode(bin, V1.ProbeMessage) end
 
         %V1.ProbeMessage{body: {:heartbeat, _}} = decode.()
-        first = Healer.ProbeLink.Codec.paced()
+        first = Codec.paced()
         %V1.ProbeMessage{body: nil} = decode.()
-        over = Healer.ProbeLink.Codec.paced()
+        over = Codec.paced()
         :erlang.trace(self(), true, [:call])
-        :erlang.trace_pattern({Healer.Ingest.Throttle, :take, :_}, true, [:local])
+        :erlang.trace_pattern({Throttle, :take, :_}, true, [:local])
         %V1.ProbeMessage{body: nil} = decode.()
-        held = Healer.ProbeLink.Codec.paced()
+        held = Codec.paced()
         :erlang.trace(self(), false, [:call])
 
         asked? =
           receive do
-            {:trace, _, :call, {Healer.Ingest.Throttle, :take, _}} -> true
+            {:trace, _, :call, {Throttle, :take, _}} -> true
           after
             100 -> false
           end
