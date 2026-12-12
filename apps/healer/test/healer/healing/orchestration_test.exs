@@ -149,11 +149,11 @@ defmodule Healer.Healing.OrchestrationTest do
       assert Application.fetch_env!(:healer, :healing)[:kill_switch] == false
     end
 
+    # A restart that the supervisor doesn't count against its restart
+    # intensity (three of those in a few seconds would stop the app).
     defp restart_healing do
-      ref = Process.monitor(Process.whereis(Healing))
-      GenServer.stop(Healing)
-      assert_receive {:DOWN, ^ref, _, _, _}
-      eventually(fn -> is_pid(Process.whereis(Healing)) end)
+      :ok = Supervisor.terminate_child(Healer.Supervisor, Healing)
+      {:ok, _} = Supervisor.restart_child(Healer.Supervisor, Healing)
       Healing.sync()
       Application.fetch_env!(:healer, :healing)[:kill_switch]
     end
