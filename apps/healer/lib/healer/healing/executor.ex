@@ -20,7 +20,13 @@ defmodule Healer.Healing.Executor do
      over failures after the grace, counting only those from the runbook's
      senders and its executor (`Healer.Healing.Runbooks.verifiers/2`): a
      principal the runbook leaves out can't have the treatment undone.
-     `:healthy` keeps the treatment; anything else rolls it back.
+     `:healthy` keeps the treatment; anything else rolls it back, except a
+     treatment with a containment step (config `:healing`,
+     `containment_remedies`, default `isolate_workload`): it cuts off a
+     workload that may be compromised rather than repairing it, so the
+     contained workload, or its siblings, looking unhealthy is no reason to
+     let it out. Such a treatment is kept (`contained`, with the verdict),
+     and only a person lifts it.
 
   Rolling back undoes the applied steps that can be undone, newest first.
   Forward-only steps (a restart) can't be undone and are noted. If an undo
@@ -106,9 +112,30 @@ defmodule Healer.Healing.Executor do
         {:stop, :normal, %{s | t: Healing.set_state!(s.t, "kept")}}
 
       %{verdict: verdict} = e ->
-        log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
-        {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
+        if contains?(s) do
+          log(s, "contained", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
+
+          {:stop, :normal,
+           %{
+             s
+             | t:
+                 Healing.set_state!(
+                   s.t,
+                   "kept",
+                   "containment kept (verdict #{verdict}); only a person lifts it"
+                 )
+           }}
+        else
+          log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
+          {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
+        end
     end
+  end
+
+  # Whether an applied step is a containment remedy.
+  defp contains?(s) do
+    containment = cfg(:containment_remedies) || ["isolate_workload"]
+    Enum.any?(s.applied, &(Enum.at(s.t.steps, &1)["remedy"] in containment))
   end
 
   def handle_info(

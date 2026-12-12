@@ -289,6 +289,30 @@ defmodule Healer.HealingTest do
     assert Enum.count(events(t), &(&1 == "undone")) == 2
   end
 
+  test "a containment step is not undone when the patient fails during the settle window",
+       %{patient: p} do
+    settle(2_000)
+
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.put(Application.fetch_env!(:healer, :healing), :containment_remedies, ["bump"])
+    )
+
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
+    connect(p)
+    crash(p)
+
+    treatment(p, ["verifying"])
+    crash(p)
+
+    t = treatment(p, ["kept"])
+    assert TestRemedies.count() == 1
+    assert "contained" in events(t)
+    refute "rollback_intent" in events(t)
+    assert t.reason =~ "containment kept"
+  end
+
   test "a failure from a principal the runbook's senders leave out doesn't undo the treatment",
        %{patient: p} do
     settle(2_000)

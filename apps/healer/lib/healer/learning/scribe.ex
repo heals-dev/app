@@ -234,7 +234,8 @@ defmodule Healer.Learning.Scribe do
     # answers, say) fills the first #{@max_entries}.
     decisive =
       from(e in IntentEntry,
-        where: e.treatment_id == ^t.id and e.event in ["approved", "kept", "not_healthy"],
+        where:
+          e.treatment_id == ^t.id and e.event in ["approved", "kept", "not_healthy", "contained"],
         order_by: [asc: e.seq],
         limit: @max_entries
       )
@@ -283,10 +284,10 @@ defmodule Healer.Learning.Scribe do
       "outcome" => st["outcome"] && cap(st["outcome"], @detail)
     }
 
-  # The verification verdict: the last kept or not_healthy entry.
+  # The verification verdict: the last kept, not_healthy or contained entry.
   defp verdict(entries) do
     entries
-    |> Enum.filter(&(&1.event in ["kept", "not_healthy"]))
+    |> Enum.filter(&(&1.event in ["kept", "not_healthy", "contained"]))
     |> List.last()
     |> case do
       nil -> nil

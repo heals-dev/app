@@ -195,6 +195,10 @@ config :healer, :healing,
   late_result_ms: 60_000,
   # The same incident is not re-proposed within this time.
   cooldown_ms: 60_000,
+  # Remedies that contain rather than repair: a treatment that applied one
+  # is kept whatever the verdict after the settle window (a compromised
+  # workload crashing must not undo its own isolation); a person lifts it.
+  containment_remedies: ["isolate_workload"],
   # Treatments that acted, per patient and per fingerprint, and proposals of
   # any outcome per patient (denied ones too), within window_ms; counted
   # from approval.
