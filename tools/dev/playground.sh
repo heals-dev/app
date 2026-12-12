@@ -154,14 +154,19 @@ start_healer() {
   export MIX_ENV=dev
   export DATABASE_URL="ecto://heals:heals-dev-only@localhost:5433/$db"
   (cd "$root/apps/healer" && mix deps.get >/dev/null 2>&1 && mix ecto.create --quiet && mix ecto.migrate --quiet)
-  # Mutual TLS only: no HEALS_INSECURE_LOOPBACK. The pods' connections reach
-  # this machine's loopback through Docker Desktop, so a plaintext loopback
-  # listener would be open to them; with TLS configured the healer serves
-  # no plaintext at all.
+  # The pods' connections reach this machine's loopback through Docker
+  # Desktop, so whatever the healer serves on loopback is open to them. The
+  # probe link: mutual TLS only, no HEALS_INSECURE_LOOPBACK. HTTP ingest is
+  # plaintext on loopback, so it gets a random token for this run (mode
+  # 0600 in $state/ingest.token): without one the dev healer would take any
+  # patient's signals from any pod.
+  local token_file="$state/ingest.token"
+  (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$token_file.tmp" && mv "$token_file.tmp" "$token_file")
   (
     cd "$root/apps/healer"
     HEALS_TLS_CERT="$certs/healer-playground.crt" HEALS_TLS_KEY="$certs/healer-playground.key" \
       HEALS_TLS_CA="$certs/ca.crt" HEALS_PROBE_LINK_PORT="$port" HEALS_INGEST_PORT="$ingest_port" \
+      HEALS_INGEST_TOKEN="$(cat "$token_file")" \
       HEALS_MULTI_PATIENT_PROBES="k8s:$(IFS=,; echo "${services[*]}")" \
       nohup mix run --no-start "$shop/healer/playground.exs" >"$state/healer.log" 2>&1 &
     echo $! >"$state/healer.pid"
