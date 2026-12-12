@@ -305,6 +305,19 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {:ok, %{name: "k8s"}} = Runbooks.match(i, ["healer:contract"])
     end
 
+    test "another sender's silence on a vital is no breach while its heartbeats come in",
+         %{patient: p} do
+      contract!(p, [%{name: "hb", absent: "heartbeat", window_ms: 60_000}])
+      connected(p)
+
+      # The heartbeat comes through an ingest token; the app itself only logs.
+      vital(p, "heartbeat", %{"value" => 1}, sender: "ingest:collector")
+      {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :log, severity: :info}), "patient:" <> p)
+      vital(p, "other", %{"value" => 1}, sender: "ingest:noisy")
+
+      refute {p, "hb"} in Watch.check()
+    end
+
     test "one sender's healthy readings can't hide another's breach, runbook or not",
          %{patient: p} do
       contract!(p, [%{name: "pods", vital: "pods", above: 5}])

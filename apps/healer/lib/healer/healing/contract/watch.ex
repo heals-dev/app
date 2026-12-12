@@ -212,20 +212,28 @@ defmodule Healer.Healing.Contract.Watch do
 
   # The rules degraded over some sender set (everyone's readings, the
   # patient's own, each runbook's senders, each recent reporter's alone),
-  # one evidence each: the first set that saw the breach.
+  # one evidence each: the first set that saw the breach. Over the patient's
+  # own and a reporter's alone, a rule degraded by an empty window (no
+  # readings: `absent`, a count that 0 breaches, `missing: degraded`)
+  # doesn't count: that sender may never report the vital, and another's
+  # readings may be there. Everyone's and a runbook's senders' do.
   defp breached(patient, names, by_rule, reporters) do
     names
     |> Enum.flat_map(fn name ->
-      sets = [nil, [:patient] | Map.get(by_rule, name, [])] ++ Enum.map(reporters, &[&1])
-      Enum.map(sets, &{&1, name})
+      trusted = [nil | Map.get(by_rule, name, [])]
+      single = [[:patient] | Enum.map(reporters, &[&1])] -- trusted
+      Enum.map(trusted, &{&1, {name, :any}}) ++ Enum.map(single, &{&1, {name, :seen}})
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Enum.sort_by(fn {senders, _} -> senders != nil end)
     |> Enum.flat_map(fn {senders, only} ->
+      seen_only = for {name, :seen} <- only, into: MapSet.new(), do: name
+
       patient
-      |> Health.evaluate(only: Enum.uniq(only), senders: senders)
+      |> Health.evaluate(only: only |> Enum.map(&elem(&1, 0)) |> Enum.uniq(), senders: senders)
       |> Map.get(:rules, [])
       |> Enum.filter(&(&1.verdict == :degraded))
+      |> Enum.reject(&(MapSet.member?(seen_only, &1.rule) and Map.get(&1, :samples) == 0))
     end)
     |> Enum.uniq_by(& &1.rule)
   end
