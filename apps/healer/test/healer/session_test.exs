@@ -144,8 +144,15 @@ defmodule Healer.ProbeLink.SessionTest do
     on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
 
     k8s = Session.new(nil, {:probe, "k8s"})
-    {:cont, _, flood} = Session.handle(hello("#{p}-flood"), k8s)
+    {:cont, [%{body: {:welcome, w}}], flood} = Session.handle(hello("#{p}-flood"), k8s)
     {:cont, _, quiet} = Session.handle(hello("#{p}-quiet"), k8s)
+
+    # The Welcome asks for batches within the patient's burst: a probe
+    # resends a batch whole, so its tail past the burst would never count.
+    assert w.max_batch_size == 4
+    {:cont, [%{body: {:welcome, w}}], single} = Session.handle(hello(p), Session.new())
+    assert w.max_batch_size == 10
+    Session.close(single)
     many = for i <- 1..10, do: signal("#{p}-flood", %{subject: "f#{i}"})
     {:cont, [%{body: {:batch_ack, ack}}], _} = Session.handle(batch(many, 0, 1), flood)
     assert %V1.BatchAck{accepted: 4, rejected: 6, retry: true} = ack

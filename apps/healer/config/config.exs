@@ -204,6 +204,9 @@ config :healer, :triage,
   data_max_entries: 64,
   data_max_elements: 512,
   data_max_bytes: 16_384,
+  # The probe link's Welcome announces at most the sender's signal burst
+  # (probe_link signals_burst, and patient_signals_burst for a multi-patient
+  # probe): a probe resends a batch whole, so a larger one never fits.
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,
