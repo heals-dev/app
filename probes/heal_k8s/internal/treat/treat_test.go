@@ -623,3 +623,34 @@ func TestErrorDetailIsValidUTF8AndBounded(t *testing.T) {
 		t.Errorf("cut: %q", got)
 	}
 }
+
+// After MaxBadSignatures in a minute a patient's steps are refused
+// (rate_limited) without being verified, until the minute has passed; other
+// patients are not affected.
+func TestAFloodOfBadSignaturesIsRefusedUnverified(t *testing.T) {
+	f := setup(t)
+	clock := time.Now()
+	f.e.cfg.Now = func() time.Time { return clock }
+	bad := func() *healsv1.SignedEnvelope {
+		env := f.step(t, nil)
+		env.Signature[0] ^= 0xff
+		return env
+	}
+	for i := 0; i < MaxBadSignatures; i++ {
+		if r := f.e.Handle(context.Background(), "checkout", "s1", bad()); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE {
+			t.Fatalf("bad signature %d: %v", i, r)
+		}
+	}
+	if r := f.send(t, nil); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("a good step during the flood: %v", r)
+	}
+	if r := f.e.Handle(context.Background(), "payments", "s1", f.step(t, func(s *healsv1.TreatmentStep) { s.Patient = "payments" })); r.GetRejectReason() == healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("another patient was refused: %v", r)
+	}
+	clock = clock.Add(time.Minute + time.Second)
+	if r := f.send(t, func(s *healsv1.TreatmentStep) {
+		s.IssuedAt, s.ExpiresAt = timestamppb.New(clock), timestamppb.New(clock.Add(time.Minute))
+	}); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("after the minute: %v", r)
+	}
+}
