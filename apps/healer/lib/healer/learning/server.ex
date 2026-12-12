@@ -13,9 +13,11 @@ defmodule Healer.Learning.Server do
       (then the treatment's end writes it).
 
   On start it writes the reports of incidents closed in the last 7 days that
-  have none (at most #{100}; incidents closed while the healer was down, or
-  by `Healer.Incidents.close_stale/1`). It owns the cache table of
-  `Healer.Learning.Library`.
+  have none (incidents closed while the healer was down, or by
+  `Healer.Incidents.close_stale/1`): every treated one first, in batches of
+  #{100}, then at most #{100} untreated ones (within their budget), so a
+  flood of untreated incidents can't hide a treated one. It owns the cache
+  table of `Healer.Learning.Library`.
 
   Off with `config :healer, :learning, enabled: false` (tests turn it on).
   """
@@ -92,20 +94,48 @@ defmodule Healer.Learning.Server do
   def handle_info(:sweep, s) do
     safely("sweep", fn ->
       since = DateTime.add(DateTime.utc_now(), -7 * 86_400, :second)
+      sweep_treated(since, nil)
 
-      from(i in Incident,
-        left_join: r in Report,
-        on: r.incident_id == i.id,
-        where: i.status == "closed" and i.closed_at > ^since and is_nil(r.id),
-        order_by: [desc: i.closed_at],
-        limit: @sweep,
-        select: i.id
-      )
+      unreported(since)
+      |> where([i], not exists(from t in Treatment, where: t.incident_id == parent_as(:i).id))
+      |> limit(@sweep)
+      |> select([i], i.id)
       |> Repo.all()
       |> Enum.each(&report/1)
     end)
 
     {:noreply, s}
+  end
+
+  defp unreported(since) do
+    from(i in Incident,
+      as: :i,
+      left_join: r in Report,
+      on: r.incident_id == i.id,
+      where: i.status == "closed" and i.closed_at > ^since and is_nil(r.id),
+      order_by: [desc: i.closed_at, desc: i.id]
+    )
+  end
+
+  # Every treated incident without a report, newest first, a batch at a
+  # time; past each batch by its last (closed_at, id), so one whose
+  # treatment is still in flight (no report yet) is not read again.
+  defp sweep_treated(since, after_key) do
+    batch =
+      unreported(since)
+      |> where([i], exists(from t in Treatment, where: t.incident_id == parent_as(:i).id))
+      |> then(fn q ->
+        case after_key do
+          nil -> q
+          {at, id} -> where(q, [i], i.closed_at < ^at or (i.closed_at == ^at and i.id < ^id))
+        end
+      end)
+      |> limit(@sweep)
+      |> select([i], {i.closed_at, i.id})
+      |> Repo.all()
+
+    Enum.each(batch, fn {_at, id} -> report(id) end)
+    if length(batch) == @sweep, do: sweep_treated(since, List.last(batch))
   end
 
   defp report(id) do

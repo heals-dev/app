@@ -758,6 +758,28 @@ defmodule Healer.Learning.LearningTest do
       assert Process.alive?(Process.whereis(Learning.Server))
     end
 
+    test "the start-up sweep writes every treated incident's report first, past any flood",
+         %{patient: p} do
+      learning(enabled: true, untreated_reports_per_hour: 2)
+      Throttle.reset()
+      on_exit(&Throttle.reset/0)
+
+      earlier = DateTime.add(DateTime.utc_now(), -3_600, :second)
+
+      treated =
+        for k <- 1..105 do
+          i = incident(p, %{source: "t#{k}"})
+          treatment(i, %{state: "kept"})
+          Repo.update!(Ecto.Changeset.change(i, closed_at: earlier))
+        end
+
+      for k <- 1..120, do: incident(p, %{source: "u#{k}"})
+      send(Learning.Server, :sweep)
+      Learning.Server.sync()
+
+      for i <- treated, do: assert(%Report{} = Repo.get_by(Report, incident_id: i.id))
+    end
+
     test "does nothing while disabled", %{patient: p} do
       learning(enabled: false)
       i = incident(p)
