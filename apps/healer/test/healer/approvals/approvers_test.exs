@@ -144,6 +144,8 @@ defmodule Healer.Approvals.ApproversTest do
       assert :ok = Approvers.revoke("alice", by: "root")
       assert :error = Approvers.authenticate(token2)
       assert {:error, :invalid_id} = Approvers.revoke("Bad Id", by: "root")
+      # A mistyped id revokes nothing, and says so (nothing logged either).
+      assert {:error, :not_found} = Approvers.revoke("alicee", by: "root")
 
       {:ok, token3} = Approvers.issue_token("alice", by: "root")
       assert :ok = Approvers.disable("alice", by: "root")
@@ -210,6 +212,7 @@ defmodule Healer.Approvals.ApproversTest do
                CLI.run(~w(revoke alice --by root))
 
       assert {:error, "Not revoked: invalid_by."} = CLI.run(~w(revoke alice))
+      assert {:error, "Not revoked: not_found."} = CLI.run(~w(revoke bob --by root))
       assert {:ok, "Disabled: alice."} = CLI.run(~w(disable alice --by root))
       assert {:error, "Not disabled: not_found."} = CLI.run(~w(disable bob --by root))
       {:ok, list} = CLI.run(["list"])

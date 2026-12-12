@@ -514,7 +514,8 @@ defmodule Healer.Approvals.Approvers do
   @spec revoke(String.t(), keyword()) :: :ok | {:error, atom()}
   def revoke(id, opts) do
     with :ok <- check_id(id),
-         {:ok, by} <- by(opts[:by]) do
+         {:ok, by} <- by(opts[:by]),
+         %Approver{} <- Repo.get(Approver, id) || {:error, :not_found} do
       {:ok, _} = IntentLog.append(nil, "approver_tokens_revoked", %{approver: id, by: by})
       now = DateTime.utc_now()
 
