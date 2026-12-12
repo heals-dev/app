@@ -43,9 +43,10 @@ defmodule Healer.Learning.Scribe do
   kept empty for a later agent-written summary, which may be set once.
   `render/1` turns a report into Markdown. Every string that came from a peer
   is capped in bytes (`Healer.LogText.cap/2`) and, in Markdown, set in a code
-  span with backticks and control characters replaced, so it can't add
-  headings, links or lines; format characters (bidirectional overrides,
-  zero-width ones) become `?`, so a name can't show as another.
+  span with backticks, pipes, backslashes and control characters replaced, so
+  it can't add headings, links, table cells or lines; format characters
+  (bidirectional overrides, zero-width ones) become `?`, so a name can't show
+  as another.
   """
 
   import Ecto.Query
@@ -505,7 +506,9 @@ defmodule Healer.Learning.Scribe do
 
   @doc false
   # A value set as Markdown code: no backticks, no control characters, so it
-  # stays one span on one line whatever a peer put in it.
+  # stays one span on one line whatever a peer put in it. Pipes and
+  # backslashes become look-alikes that need no escape (`¦`, `⧵`), so no
+  # renderer's escape rules can end a table cell or the span early.
   @spec code(term()) :: String.t()
   def code(v) do
     text =
@@ -515,7 +518,8 @@ defmodule Healer.Learning.Scribe do
       |> String.replace(~r/[\p{Cc}\p{Zl}\p{Zp}]/u, " ")
       |> String.replace(~r/\p{Cf}/u, "?")
       |> String.replace("`", "'")
-      |> String.replace("|", "\\|")
+      |> String.replace("\\", "⧵")
+      |> String.replace("|", "¦")
 
     "`" <> text <> "`"
   end
