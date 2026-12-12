@@ -22,7 +22,9 @@ defmodule HealProbe.Executor do
   step is not answered (`handle/3` returns `:unknown`): what it changed
   before it was stopped is unknown. So is a remedy that fails after it
   changed something and returns `{:error, {:partial, reason}}` (a restart
-  that stopped a child but couldn't start it again). A failure would tell the healer that
+  that stopped a child but couldn't start it again), and one that raises,
+  exits (a call of its own that timed out) or dies once it is being applied:
+  only an `{:error, reason}` it returns itself is answered as failed. A failure would tell the healer that
   nothing changed, and it would record the treatment as rolled back while
   the change may be in place. Without an answer the healer times the step
   out and ends the treatment interrupted, freezing the patient until a
@@ -298,16 +300,21 @@ defmodule HealProbe.Executor do
     # are read again after that, right before the remedy is applied. The tag
     # tells this refusal from any error the remedy itself returns.
     tag = make_ref()
+    # Set once the guard lets the remedy's apply/1 start: from then on a crash
+    # may come after the change was made.
+    passed = :atomics.new(1, [])
 
     guard = fn ->
       cond do
         killed?(s) -> {:error, {tag, :kill_switch}}
         not live?.() -> {:error, {tag, :replay}}
-        true -> :ok
+        true -> :atomics.put(passed, 1, 1)
       end
     end
 
-    case timed(fn -> HealProbe.Remedies.run(name, params(step), guard) end, s.run_timeout) do
+    outcome = timed(fn -> HealProbe.Remedies.run(name, params(step), guard) end, s.run_timeout)
+
+    case settle(outcome, :atomics.get(passed, 1) == 1) do
       {:deadline, _ms} ->
         {:unknown, s}
 
@@ -333,7 +340,7 @@ defmodule HealProbe.Executor do
     {{token, _at, _seq}, undo} = Map.pop!(s.undo, ref)
     s = %{s | undo: undo}
 
-    case timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout) do
+    case settle(timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout), false) do
       {:deadline, _ms} ->
         {:unknown, s}
 
@@ -364,7 +371,7 @@ defmodule HealProbe.Executor do
   # The remedy runs in its own process with a deadline, so a stuck remedy
   # can't hold the executor forever. One stopped at the deadline is
   # `:deadline`, not an error: its outcome is unknown. That process is monitored, not linked:
-  # a remedy that links a helper which crashes fails its step, and never
+  # a remedy that links a helper which crashes ends its own step, and never
   # takes the executor (with its nonces, undo tokens and rate limit) down.
   defp timed(fun, timeout) do
     started = System.monotonic_time(:millisecond)
@@ -385,7 +392,7 @@ defmodule HealProbe.Executor do
           value
 
         {:DOWN, ^mon, :process, ^pid, reason} ->
-          {:error, {:down, reason}}
+          {:crashed, {:down, reason}}
       after
         timeout ->
           Process.exit(pid, :kill)
@@ -402,13 +409,22 @@ defmodule HealProbe.Executor do
     {outcome, System.monotonic_time(:millisecond) - started}
   end
 
+  # A remedy that raised, exited (a call of its own that timed out) or died
+  # once it was being applied may have made its change: its outcome is
+  # unknown, as at the deadline. Before that (or in a rollback) a crash is a
+  # failure. Only an error the remedy returned is a failure once applying.
+  defp settle({{:crashed, _reason}, ms}, true = _applying?), do: {:deadline, ms}
+  defp settle({{:crashed, reason}, ms}, false), do: {{:error, reason}, ms}
+  defp settle(outcome, _applying?), do: outcome
+
   # An exception is kept whole here; only its type ever leaves (short/1).
+  # `:crashed`, not `:error`: what a remedy returns is told from a crash.
   defp safe(fun) do
     fun.()
   rescue
-    e -> {:error, e}
+    e -> {:crashed, e}
   catch
-    kind, reason -> {:error, {kind, reason}}
+    kind, reason -> {:crashed, {kind, reason}}
   end
 
   defp module(remedy) do
@@ -508,7 +524,7 @@ defmodule HealProbe.Executor do
   defp audit(step, :unknown) do
     Logger.warning(
       "heal_probe: treatment #{HealProbe.Clean.quoted(step.treatment_id)} step #{step.step_index} " <>
-        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline or failed part way, " <>
+        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline, crashed or failed part way, " <>
         "outcome unknown; not answered, so the healer ends it interrupted"
     )
   end

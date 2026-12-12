@@ -96,6 +96,17 @@ defmodule HealProbe.VitalsTest do
     assert Enum.any?(:telemetry.list_handlers([:vt, :raw]), &(&1.id == {Vitals, "raw"}))
   end
 
+  test "an oversized measurement is dropped; the interval's other readings go out" do
+    start([%{name: "raw", event: [:vt, :raw], measurement: :t}])
+
+    :telemetry.execute([:vt, :raw], %{t: 7}, %{})
+    :telemetry.execute([:vt, :raw], %{t: 10 ** 400}, %{})
+    :telemetry.execute([:vt, :raw], %{t: -(10 ** 400)}, %{})
+    :ok = Vitals.report()
+
+    assert [%{source: "raw", data: %{"count" => 1, "value" => 7.0}}] = readings()
+  end
+
   test "polled numbers and mailbox lengths; anything else is skipped" do
     {:ok, agent} = Agent.start_link(fn -> 0 end)
     :sys.suspend(agent)
