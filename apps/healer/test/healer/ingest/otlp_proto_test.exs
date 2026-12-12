@@ -308,6 +308,58 @@ defmodule Healer.Ingest.OTLPProtoTest do
     assert Limits.patient(<<0x0A, 5, 1>>, :any) == :invalid
   end
 
+  test "a resource naming its patient or service twice is skipped, JSON or protobuf",
+       %{patient: p} do
+    victim = p <> "-victim"
+
+    for attrs <- [
+          [kv("heals.patient", p), kv("heals.patient", victim)],
+          [kv("service.name", p), kv("service.name", victim)],
+          [kv("heals.patient", victim), kv("service.name", p), kv("service.name", p)]
+        ] do
+      req = %{
+        logs(p)
+        | resource_logs: [%{hd(logs(p).resource_logs) | resource: %Resource{attributes: attrs}}]
+      }
+
+      conn = proto("/v1/logs", ExportLogsServiceRequest.encode(req))
+      assert conn.status == 200
+
+      json =
+        attrs
+        |> Enum.map(&%{"key" => &1.key, "value" => %{"stringValue" => elem(&1.value.value, 1)}})
+        |> then(fn list ->
+          %{
+            "resourceLogs" => [
+              %{
+                "resource" => %{"attributes" => list},
+                "scopeLogs" => [%{"logRecords" => [%{"severityNumber" => 17}]}]
+              }
+            ]
+          }
+        end)
+
+      conn = post("/v1/logs", Jason.encode!(json), [{"content-type", "application/json"}])
+      assert %{"accepted" => 0, "skipped" => 1} = Jason.decode!(conn.resp_body)
+
+      metric = %{
+        "resourceMetrics" => [
+          %{
+            "resource" => json["resourceLogs"] |> hd() |> Map.get("resource"),
+            "scopeMetrics" => [
+              %{"metrics" => [%{"name" => "m", "gauge" => %{"dataPoints" => [%{"asInt" => 1}]}}]}
+            ]
+          }
+        ]
+      }
+
+      assert {[], 1} = OTLP.metrics(metric)
+    end
+
+    assert Incidents.for_patient(victim) == []
+    assert Incidents.for_patient(p) == []
+  end
+
   test "a string that isn't UTF-8 leaves out its record, not the export", %{patient: p} do
     bad = %LogRecord{
       severity_number: :SEVERITY_NUMBER_ERROR,
