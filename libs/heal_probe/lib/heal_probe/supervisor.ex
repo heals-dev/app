@@ -56,7 +56,7 @@ defmodule HealProbe.Supervisor do
   end
 
   defp collector(opts) do
-    tuning = Keyword.take(opts, [:max_buffer, :batch_size, :flush_ms])
+    tuning = Keyword.take(opts, [:max_buffer, :max_buffer_bytes, :batch_size, :flush_ms])
     {HealProbe.Collector, Keyword.put(tuning, :sink, sink(opts))}
   end
 
@@ -77,7 +77,7 @@ defmodule HealProbe.Supervisor do
         [
           {HealProbe.Link,
            [healer: healer, patient: patient, tls: Keyword.get(opts, :tls)] ++
-             Keyword.take(opts, [:max_pending, :insecure_loopback])}
+             Keyword.take(opts, [:max_pending, :max_pending_bytes, :insecure_loopback])}
         ]
     end
   end

@@ -408,6 +408,27 @@ defmodule HealProbe.LinkBoundsTest do
       assert s.lost == 1
     end
 
+    test "pending batches are bounded by their encoded bytes too; the oldest is given up" do
+      sent = %{__interface__: %{send_request: fn stream, _req, _opts -> stream end}}
+      signals = for i <- 1..5, do: raw("s#{i}", %{"blob" => String.duplicate("x", 1_000)})
+      {:ok, size} = Clean.wire_size(hd(signals))
+
+      s =
+        sendable(%{acks?: true, stream: sent, max_pending: 64, max_pending_bytes: 3 * size})
+
+      s =
+        Enum.reduce(signals, s, fn signal, s ->
+          {:reply, :ok, s} = Link.handle_call({:send, [signal], 0}, self(), s)
+          s
+        end)
+
+      assert s.pending |> Map.keys() |> Enum.sort() == [3, 4, 5]
+      # Batch 1's signal went out as dropped in batch 5; batch 2's goes next.
+      assert s.pending[5].dropped == 1
+      assert s.lost == 1
+      assert map_size(s.pending_bytes) == 3
+    end
+
     test "a link that doesn't answer send_batch in time is an error, not an exit" do
       {:ok, stuck} = Agent.start_link(fn -> :ok end)
       Process.register(stuck, Link)

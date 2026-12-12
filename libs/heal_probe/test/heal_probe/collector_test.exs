@@ -53,6 +53,30 @@ defmodule HealProbe.CollectorTest do
     assert %{buffered: 0, dropped: 0, sent: 5} = Collector.stats()
   end
 
+  test "the buffer is bounded by the signals' encoded bytes too; the oldest is dropped" do
+    test = self()
+    {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+    {:ok, size} = signal(1) |> HealProbe.Clean.signal() |> HealProbe.Clean.wire_size()
+
+    start(
+      fn s, d ->
+        Agent.get(agent, & &1)
+        |> tap(fn r -> if r == :ok, do: send(test, {:batch, Enum.map(s, & &1.subject), d}) end)
+      end,
+      max_buffer: 100,
+      max_buffer_bytes: 3 * size
+    )
+
+    for i <- 1..8, do: Collector.push(signal(i))
+    buffered_bytes = 3 * size
+    assert %{buffered: 3, buffered_bytes: ^buffered_bytes, dropped: 5} = Collector.stats()
+
+    Agent.update(agent, fn _ -> :ok end)
+    :ok = Collector.flush()
+    assert_receive {:batch, ["s6", "s7", "s8"], 5}
+    assert %{buffered: 0, buffered_bytes: 0} = Collector.stats()
+  end
+
   test "a signal over 64 KiB encoded is dropped and counted as it arrives, never buffered" do
     test = self()
     {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)

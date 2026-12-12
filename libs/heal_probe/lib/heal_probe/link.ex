@@ -15,8 +15,9 @@ defmodule HealProbe.Link do
   `BatchAck`. After a reconnect the pending batches are sent again, in order;
   an ack with `retry` sends the batch again at the next heartbeat. The healer
   ignores signals it already has, so a resend never counts twice. Pending
-  batches are bounded (`:max_pending`, default #{64}): past it the oldest is
-  dropped and reported in the next batch's `dropped`. A batch is sent at most
+  batches are bounded (`:max_pending`, default #{64}, and
+  `:max_pending_bytes` encoded, default #{8} MiB, as in the Go link): past
+  either the oldest is dropped and reported in the next batch's `dropped`. A batch is sent at most
   #{5} times (the first send and the resends), then given up the same way. They live in memory, so
   a restart of the patient loses them.
 
@@ -76,6 +77,7 @@ defmodule HealProbe.Link do
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
+  @max_pending_bytes 8 * 1024 * 1024
   @max_batch_attempts 5
   @max_queries_per_minute 60
   @max_refusal_logs_per_minute 10
@@ -200,7 +202,10 @@ defmodule HealProbe.Link do
        resend: MapSet.new(),
        attempts: %{},
        lost: 0,
-       max_pending: Keyword.get(opts, :max_pending, @max_pending)
+       max_pending: Keyword.get(opts, :max_pending, @max_pending),
+       max_pending_bytes: Keyword.get(opts, :max_pending_bytes, @max_pending_bytes),
+       # The encoded bytes of each pending batch's signals, by batch id.
+       pending_bytes: %{}
      }}
   end
 
@@ -211,15 +216,18 @@ defmodule HealProbe.Link do
     if unsendable > 0,
       do: Logger.warning("heal_probe: #{unsendable} signals too large or unencodable; dropped")
 
-    [first | rest] = wire |> chunk() |> Enum.map(&%V1.SignalBatch{signals: &1, dropped: 0})
+    chunks = chunk_sized(wire)
+    [first | rest] = Enum.map(chunks, &%V1.SignalBatch{signals: elem(&1, 0), dropped: 0})
     batches = [%{first | dropped: dropped + s.lost + unsendable} | rest]
 
     if s.acks? do
       # From here the link owns the batches: each is sent again until acknowledged.
       {s, kept} =
-        Enum.reduce(batches, {%{s | lost: 0}, []}, fn b, {acc, kept} ->
+        batches
+        |> Enum.zip(Enum.map(chunks, &elem(&1, 1)))
+        |> Enum.reduce({%{s | lost: 0}, []}, fn {b, bytes}, {acc, kept} ->
           b = %{b | batch_id: acc.next_batch}
-          {%{acc | next_batch: acc.next_batch + 1} |> keep(b), [b | kept]}
+          {%{acc | next_batch: acc.next_batch + 1} |> keep(b, bytes), [b | kept]}
         end)
 
       {:reply, :ok, send_all(s, Enum.reverse(kept))}
@@ -773,16 +781,34 @@ defmodule HealProbe.Link do
 
   defp answer(s, _id, _result), do: s
 
-  # Bounded: past max_pending the oldest batch is given up and its signals are
-  # reported as dropped in the next batch.
-  defp keep(s, batch) do
+  # Bounded: past max_pending batches, or max_pending_bytes of their
+  # signals, the oldest batch is given up and its signals are reported as
+  # dropped in the next batch. The sizes of batches no longer pending are
+  # forgotten here, so they stay bounded by the pending ones.
+  defp keep(s, batch, bytes) do
+    sizes =
+      s
+      |> Map.get(:pending_bytes, %{})
+      |> Map.take(Map.keys(s.pending))
+      |> Map.put(batch.batch_id, bytes)
+
     s = %{s | pending: Map.put(s.pending, batch.batch_id, batch)}
     s = Map.put(s, :attempts, Map.put(Map.get(s, :attempts, %{}), batch.batch_id, 1))
+    trim_pending(Map.put(s, :pending_bytes, sizes))
+  end
 
-    if map_size(s.pending) > s.max_pending do
-      give_up(s, s.pending |> Map.keys() |> Enum.min(), "no ack")
-    else
+  defp trim_pending(s) do
+    sizes = Map.take(s.pending_bytes, Map.keys(s.pending))
+    max_bytes = Map.get(s, :max_pending_bytes, @max_pending_bytes)
+
+    if map_size(s.pending) > s.max_pending or
+         (map_size(s.pending) > 0 and Enum.sum(Map.values(sizes)) > max_bytes) do
       s
+      |> Map.put(:pending_bytes, sizes)
+      |> give_up(s.pending |> Map.keys() |> Enum.min(), "no ack")
+      |> trim_pending()
+    else
+      Map.put(s, :pending_bytes, sizes)
     end
   end
 
@@ -885,17 +911,20 @@ defmodule HealProbe.Link do
   @doc false
   # Batches of at most @max_batch_bytes; always at least one, maybe empty, so
   # a count of dropped signals still goes out.
-  def chunk([]), do: [[]]
+  def chunk(wire), do: wire |> chunk_sized() |> Enum.map(&elem(&1, 0))
 
-  def chunk(wire) do
-    {chunks, last, _size} =
+  # The same, each batch with the sum of its signals' encoded sizes.
+  defp chunk_sized([]), do: [{[], 0}]
+
+  defp chunk_sized(wire) do
+    {chunks, last, size} =
       Enum.reduce(wire, {[], [], 0}, fn {w, size}, {chunks, cur, total} ->
         if cur != [] and total + size > @max_batch_bytes,
-          do: {[Enum.reverse(cur) | chunks], [w], size},
+          do: {[{Enum.reverse(cur), total} | chunks], [w], size},
           else: {chunks, [w | cur], total + size}
       end)
 
-    Enum.reverse([Enum.reverse(last) | chunks])
+    Enum.reverse([{Enum.reverse(last), size} | chunks])
   end
 
   # Without acks: sent in order; at the first failure the unsent batches are
