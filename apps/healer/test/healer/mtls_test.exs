@@ -271,6 +271,37 @@ defmodule Healer.MTLSTest do
       assert ssl[:verify] == :verify_peer
       assert ssl[:fail_if_no_peer_cert] == true
     end
+
+    test "a deny list entry no probe certificate could match stops the healer", %{pki: pki} do
+      tls = Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
+      good = ["spiffe://heals.dev/patient/a", "spiffe://heals.dev/probe/k8s"]
+      assert {:ok, _} = TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls, deny_ids: good)
+
+      # Another trust domain, a typo in the path, a path too deep: each is a
+      # spiffe:// URI (deny_ids/1 takes it) that no accepted identity has.
+      for bad <- [
+            "spiffe://heals.example/patient/a",
+            "spiffe://heals.dev/patients/a",
+            "spiffe://heals.dev/patient/a/b",
+            "spiffe://heals.dev/patient/"
+          ] do
+        assert Identity.deny_ids(bad) == [bad]
+
+        assert {:error, "HEALS_DENY_IDS: " <> why} =
+                 TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls, deny_ids: good ++ [bad])
+
+        assert why =~ inspect(bad)
+      end
+
+      # Its own trust domain is the one that counts.
+      assert {:ok, _} =
+               TLS.adapter_opts(
+                 ip: {127, 0, 0, 1},
+                 tls: tls,
+                 trust_domain: "heals.example",
+                 deny_ids: ["spiffe://heals.example/patient/a"]
+               )
+    end
   end
 
   describe "over TLS" do

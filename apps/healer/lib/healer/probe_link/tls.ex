@@ -16,6 +16,7 @@ defmodule Healer.ProbeLink.TLS do
   """
 
   alias Healer.ProbeLink.Connections
+  alias Healer.ProbeLink.Identity
 
   @doc "Adapter options for `GRPC.Server.Supervisor`, or an error explaining the refusal."
   @spec adapter_opts(keyword()) :: {:ok, keyword()} | {:error, String.t()}
@@ -39,23 +40,37 @@ defmodule Healer.ProbeLink.TLS do
         end
 
       tls when is_list(tls) ->
-        ssl =
-          [
-            certfile: Keyword.fetch!(tls, :certfile),
-            keyfile: Keyword.fetch!(tls, :keyfile),
-            cacertfile: Keyword.fetch!(tls, :cacertfile),
-            verify: :verify_peer,
-            fail_if_no_peer_cert: true,
-            # OTP's own checks, and at most max_connections_per_peer
-            # connections per certificate (Healer.ProbeLink.Connections).
-            verify_fun: Connections.verify_fun(),
-            # OTP logs each failed handshake (notice), before any
-            # authentication: anyone could fill the log at the rate they fail.
-            log_level: :error
-          ] ++ HealProtocol.TLS.ssl_opts()
-
-        {:ok, [ip: ip, cred: GRPC.Credential.new(ssl: ssl)]}
+        domain = cfg[:trust_domain] || "heals.dev"
+        unmatchable = Identity.unmatchable_deny_ids(cfg[:deny_ids] || [], domain)
+        tls_opts(ip, tls, unmatchable, domain)
     end
+  end
+
+  # Every deny list entry names an identity a probe could have: a typo
+  # that would revoke nothing stops the healer instead.
+  defp tls_opts(_ip, _tls, [_ | _] = unmatchable, domain) do
+    {:error,
+     "HEALS_DENY_IDS: #{Enum.map_join(unmatchable, ", ", &inspect/1)} can't match a probe " <>
+       "certificate: a probe is spiffe://#{domain}/patient/<name> or /probe/<id>"}
+  end
+
+  defp tls_opts(ip, tls, [], _domain) do
+    ssl =
+      [
+        certfile: Keyword.fetch!(tls, :certfile),
+        keyfile: Keyword.fetch!(tls, :keyfile),
+        cacertfile: Keyword.fetch!(tls, :cacertfile),
+        verify: :verify_peer,
+        fail_if_no_peer_cert: true,
+        # OTP's own checks, and at most max_connections_per_peer
+        # connections per certificate (Healer.ProbeLink.Connections).
+        verify_fun: Connections.verify_fun(),
+        # OTP logs each failed handshake (notice), before any
+        # authentication: anyone could fill the log at the rate they fail.
+        log_level: :error
+      ] ++ HealProtocol.TLS.ssl_opts()
+
+    {:ok, [ip: ip, cred: GRPC.Credential.new(ssl: ssl)]}
   end
 
   @doc """
