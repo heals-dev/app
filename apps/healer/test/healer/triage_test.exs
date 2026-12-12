@@ -584,7 +584,7 @@ defmodule Healer.TriageTest do
       Application.put_env(
         :healer,
         :http_ingest,
-        Keyword.put(ingest, :tokens, [%{token: tok, patients: :any}])
+        Keyword.put(ingest, :tokens, [%{token: tok, patients: :any, id: "token-1"}])
       )
 
       on_exit(fn -> Application.put_env(:healer, :http_ingest, ingest) end)
