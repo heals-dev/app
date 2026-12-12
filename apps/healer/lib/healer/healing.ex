@@ -239,7 +239,7 @@ defmodule Healer.Healing do
   def sync, do: GenServer.call(__MODULE__, :sync, 60_000)
 
   @max_steps 8
-  @max_params_bytes 4_096
+  @max_params_bytes Healer.Healing.Runbooks.max_params_bytes()
   @who_bytes 64
 
   @doc """

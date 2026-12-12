@@ -17,7 +17,12 @@ defmodule Healer.Healing.Runbooks do
       }
 
   Params may use `{{patient}}`, `{{kind}}`, `{{source}}` and `{{subject}}`
-  from the incident. The first runbook that matches wins.
+  from the incident. The first runbook that matches wins. Placeholders are
+  filled in one pass over the runbook's own text, so a value that holds a
+  placeholder is inserted as it is, never filled again; a step whose filled
+  params come to more than #{4_096} bytes of JSON (the bound on a step a
+  person proposes) is refused, and the runbook proposes nothing for that
+  incident.
 
   ## Namespaces
 
@@ -118,8 +123,17 @@ defmodule Healer.Healing.Runbooks do
 
   alias Healer.Healing.Health
   alias Healer.Incidents.{Incident, SignalEvent}
+  alias Healer.Ingest.Throttle
   alias Healer.Learning.Library
+  alias Healer.LogText
   alias Healer.Repo
+
+  @max_params_bytes 4_096
+  @max_namespace_bytes 253
+
+  @doc "The most bytes of JSON one step's params may take, from a runbook or a person."
+  @spec max_params_bytes() :: pos_integer()
+  def max_params_bytes, do: @max_params_bytes
 
   @type step :: %{remedy: String.t(), params: map()}
   @type principals :: :patient | :probe | :ingest | String.t()
@@ -147,17 +161,37 @@ defmodule Healer.Healing.Runbooks do
       {rb, ns} ->
         {executor, steps} = plan(rb, incident, ns)
 
-        {:ok,
-         %{
-           name: rb.name,
-           reason: rb[:reason] || rb.name,
-           executor: executor,
-           senders: senders(rb),
-           origin: "runbook",
-           state: rb[:state],
-           namespace: if(rb[:exact], do: "", else: ns || ""),
-           steps: steps
-         }}
+        if Enum.all?(steps, &params_fit?/1),
+          do: {:ok, plan_map(rb, ns, executor, steps)},
+          else: too_big(rb, incident)
+    end
+  end
+
+  defp plan_map(rb, ns, executor, steps),
+    do: %{
+      name: rb.name,
+      reason: rb[:reason] || rb.name,
+      executor: executor,
+      senders: senders(rb),
+      origin: "runbook",
+      state: rb[:state],
+      namespace: if(rb[:exact], do: "", else: ns || ""),
+      steps: steps
+    }
+
+  defp too_big(rb, incident) do
+    Throttle.warn({:runbook_params, rb.name}, fn ->
+      "healing: runbook #{LogText.quoted(rb.name)} filled for incident #{incident.id} " <>
+        "has a step over #{@max_params_bytes} bytes of params; it proposes nothing"
+    end)
+
+    :none
+  end
+
+  defp params_fit?(%{params: params}) do
+    case Jason.encode(params) do
+      {:ok, json} -> byte_size(json) <= @max_params_bytes
+      {:error, _} -> false
     end
   end
 
@@ -242,7 +276,15 @@ defmodule Healer.Healing.Runbooks do
         limit: 1,
         select: fragment("?->>'namespace'", e.data)
     )
-    |> then(fn ns -> if allowed == [], do: :none, else: {:ok, ns} end)
+    |> then(fn ns ->
+      cond do
+        allowed == [] -> :none
+        # No namespace is this long (Kubernetes: 63 bytes); one that is
+        # names nothing a runbook may act in.
+        is_binary(ns) and byte_size(ns) > @max_namespace_bytes -> :none
+        true -> {:ok, ns}
+      end
+    end)
   end
 
   defp namespace_of(_rb, _incident), do: {:ok, nil}
@@ -377,18 +419,21 @@ defmodule Healer.Healing.Runbooks do
   defp fill(%{} = params, i, ns),
     do: Map.new(params, fn {k, v} -> {to_string(k), fill(v, i, ns)} end)
 
+  # One pass over the runbook's own text: an inserted value is never scanned
+  # for placeholders again, so a source or subject that holds "{{subject}}"
+  # can't multiply the params.
   defp fill(v, i, ns) when is_binary(v) do
-    Enum.reduce(
-      [
-        patient: i.patient,
-        kind: i.kind,
-        source: i.source,
-        subject: i.subject || "",
-        namespace: ns || ""
-      ],
-      v,
-      fn {k, val}, acc -> String.replace(acc, "{{#{k}}}", val) end
-    )
+    values = %{
+      "patient" => i.patient,
+      "kind" => i.kind,
+      "source" => i.source,
+      "subject" => i.subject || "",
+      "namespace" => ns || ""
+    }
+
+    Regex.replace(~r/\{\{(patient|kind|source|subject|namespace)\}\}/, v, fn _, k ->
+      values[k]
+    end)
   end
 
   defp fill(v, _i, _ns), do: v

@@ -144,6 +144,60 @@ defmodule Healer.Healing.UnitsTest do
              }
     end
 
+    test "params are filled in one pass, and a plan over the params bound is refused", %{
+      patient: p
+    } do
+      # A sender's source and subject that hold placeholders themselves.
+      source = String.duplicate("{{subject}}", 23)
+      subject = String.duplicate("{{namespace}}", 19)
+      ns = String.duplicate("n", 200)
+      s = signal(p, %{source: source, subject: subject, data: %{"namespace" => ns}})
+      {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+      i = Healer.Incidents.get(id)
+
+      rb = fn params ->
+        %{
+          name: "rollback",
+          patient: p,
+          kind: "crash",
+          executor: "probe:k8s",
+          steps: [%{remedy: "rollback_rollout", params: params}]
+        }
+      end
+
+      # Inserted values are never filled again.
+      assert {:ok, %{steps: [%{params: %{"w" => ^source, "s" => ^subject}}]}} =
+               Runbooks.match(i, ["probe:k8s"], [
+                 rb.(%{"w" => "{{source}}", "s" => "{{subject}}"})
+               ])
+
+      assert {_, [%{params: %{"w" => ^source}}]} =
+               Runbooks.plan_of(rb.(%{"w" => "{{source}}"}), i)
+
+      # Filled params past 4096 bytes of JSON: the runbook proposes nothing.
+      many = Map.new(1..20, &{"n#{&1}", "{{namespace}}"})
+      assert :none = Runbooks.match(i, ["probe:k8s"], [rb.(many)])
+      assert Runbooks.max_params_bytes() == 4_096
+    end
+
+    test "a namespace longer than any real one names nothing to act in", %{patient: p} do
+      s =
+        signal(p, %{source: "deployment/api", data: %{"namespace" => String.duplicate("n", 254)}})
+
+      {:ok, id} = Healer.Triage.ingest(s, "probe:k8s")
+      i = Healer.Incidents.get(id)
+
+      rb = %{
+        name: "rollback",
+        patient: p,
+        kind: "crash",
+        executor: "probe:k8s",
+        steps: [%{remedy: "rollback_rollout", params: %{"namespace" => "{{namespace}}"}}]
+      }
+
+      assert :none = Runbooks.match(i, ["probe:k8s"], [rb])
+    end
+
     test "a symptom's namespace: matched, filled in, and never crossed", %{patient: p} do
       crash = fn ns ->
         s = signal(p, %{source: "deployment/api", data: %{"namespace" => ns}})
