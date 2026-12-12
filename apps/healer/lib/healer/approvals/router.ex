@@ -251,9 +251,7 @@ defmodule Healer.Approvals.Router do
   # checked yet) doesn't refuse a valid token: it waits its turn, and only
   # a token whose signature holds gets through.
   defp oidc_key(bearer, addr) do
-    proved = {:approvals_proved, :crypto.hash(:sha256, bearer)}
-
-    if Throttle.known?(proved, :approvals),
+    if Throttle.known?(proved_key(bearer), :approvals),
       do: oidc_proven(OIDC.proven_subject(bearer, signed: true)),
       else: oidc_check(bearer, proof_buckets(OIDC.claimed_subject(bearer), addr))
   end
@@ -319,9 +317,12 @@ defmodule Healer.Approvals.Router do
   # identity are kept (in the approvals API's own bucket table, which only
   # proven approvers and webhooks fill) for `oidc_key/2`.
   defp signed_in(bearer, %{method: "oidc", issuer: issuer, subject: subject}) do
-    Throttle.take({:approvals_proved, :crypto.hash(:sha256, bearer)}, 0, 1, 1, :approvals)
+    Throttle.take(proved_key(bearer), 0, 1, 1, :approvals)
     Throttle.take({:approvals_signed_in, issuer <> "|" <> subject}, 0, 1, 1, :approvals)
   end
+
+  defp signed_in(bearer, %{method: "token"}),
+    do: Throttle.take(proved_key(bearer), 0, 1, 1, :approvals)
 
   defp signed_in(_bearer, _auth), do: :ok
 
@@ -404,13 +405,16 @@ defmodule Healer.Approvals.Router do
     do: Throttle.take(key, 1, rate(:per_token_per_second), rate(:per_token_burst), class)
 
   defp authed(conn, peer, bearer, fun) do
-    case Approvers.authenticate(bearer) do
-      {:ok, a, auth} ->
+    case authenticate(bearer) do
+      {:ok, a, auth, charged?} ->
         signed_in(bearer, auth)
 
-        if take_token(auth.credential) == 1,
+        if charged? or take_token(auth.credential) == 1,
           do: fun.(conn, a, auth),
           else: too_many(conn)
+
+      :too_many ->
+        too_many(conn)
 
       :error ->
         if Throttle.blocked?(peer) do
@@ -421,6 +425,45 @@ defmodule Healer.Approvals.Router do
         end
     end
   end
+
+  # A personal token costs a key derivation (PBKDF2), which no limit per
+  # address bounds across addresses. A token this API already proved (its
+  # hash kept on sign-in) spends its credential's bucket before the
+  # derivation, so whoever holds it gets no more derivations than that
+  # bucket from any number of addresses. And every derivation runs in one
+  # of a few slots for all addresses (`token_checks_at_once`, waiting up to
+  # `token_checks_wait_ms` for a turn, else 429), so tokens not proven yet
+  # (a first use, or a wrong secret for an active id) can't keep more than
+  # those slots' cores busy either. `charged?`: the bucket was spent here.
+  defp authenticate(bearer) do
+    case Approvers.token_id(bearer) do
+      :not_token ->
+        with {:ok, a, auth} <- Approvers.authenticate(bearer), do: {:ok, a, auth, false}
+
+      {:ok, cred} ->
+        proved? = Throttle.known?(proved_key(bearer), :approvals)
+
+        if proved? and take_token(cred) == 0,
+          do: :too_many,
+          else: derive(bearer, proved?)
+    end
+  end
+
+  defp derive(bearer, charged?) do
+    Throttle.slot(
+      :approvals_token_checks,
+      rate(:token_checks_at_once),
+      rate(:token_checks_wait_ms),
+      fn -> Approvers.authenticate(bearer) end
+    )
+    |> case do
+      {:ok, a, auth} -> {:ok, a, auth, charged?}
+      :busy -> :too_many
+      :error -> :error
+    end
+  end
+
+  defp proved_key(bearer), do: {:approvals_proved, :crypto.hash(:sha256, bearer)}
 
   # The address every limit here counts under: IPv4, or an IPv6 /64, as
   # the listener counts connections (`Healer.HTTP.Listener.address/1`), so
@@ -472,7 +515,9 @@ defmodule Healer.Approvals.Router do
     failed_proofs_total_per_second: 20,
     failed_proofs_total_burst: 50,
     unproven_checks_at_once: 1,
-    unproven_checks_wait_ms: 1_000
+    unproven_checks_wait_ms: 1_000,
+    token_checks_at_once: 2,
+    token_checks_wait_ms: 2_000
   ]
 
   defp rate(key) do
