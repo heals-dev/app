@@ -160,7 +160,11 @@ func New(cfg Config) *Link {
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
 // signal over MaxSignalBytes once encoded could never be sent: it is dropped
 // and counted here, so it never sits in the buffer while the healer is away.
+// A signal with a string that isn't valid UTF-8 is buffered as a copy with
+// those bytes made U+FFFD: proto3 can't encode it as it is, and the batch it
+// went into would fail on every reconnect.
 func (l *Link) Enqueue(s *healsv1.Signal) {
+	s = validUTF8(s)
 	sz := proto.Size(s)
 	l.mu.Lock()
 	defer l.mu.Unlock()
