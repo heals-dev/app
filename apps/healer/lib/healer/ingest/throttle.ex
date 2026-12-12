@@ -122,13 +122,13 @@ defmodule Healer.Ingest.Throttle do
     do: :ets.member(table(class), key(key))
 
   @doc """
-  A log line's token from the bucket `key` (`take/5`, class `:principal`):
+  A log line's token from the bucket `key` (`take/5`, of `class`):
   `{:ok, dropped}` when the line may be written, with how many lines of
   this key were dropped since the last one written, or `:drop` (counted).
   """
-  @spec log_line(term(), number(), pos_integer()) :: {:ok, non_neg_integer()} | :drop
-  def log_line(key, rate, burst),
-    do: GenServer.call(__MODULE__, {:log, key(key), rate, burst})
+  @spec log_line(term(), number(), pos_integer(), class()) :: {:ok, non_neg_integer()} | :drop
+  def log_line(key, rate, burst, class \\ :principal) when class in @classes,
+    do: GenServer.call(__MODULE__, {:log, table(class), key(key), rate, burst})
 
   @doc """
   Writes the warning `text.()` within the log budget `key` (`log_line/3`),
@@ -219,8 +219,8 @@ defmodule Healer.Ingest.Throttle do
     {:reply, true, state}
   end
 
-  def handle_call({:log, key, rate, burst}, from, state) do
-    case handle_call({:take, @buckets, key, 1, rate, burst}, from, state) do
+  def handle_call({:log, table, key, rate, burst}, from, state) do
+    case handle_call({:take, table, key, 1, rate, burst}, from, state) do
       {:reply, 1, state} ->
         dropped =
           case :ets.take(@dropped, key) do

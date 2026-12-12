@@ -17,11 +17,17 @@ defmodule Healer.Retention do
       `max_age_days` after it closed (with any signals it still has);
     * of those closed untreated incidents, a patient keeps at most
       `max_closed_incidents_per_patient` (default 10_000) and all patients
-      together at most `max_closed_incidents` (default 1_000_000), the
-      oldest (by first seen) going first: a sender that opens incident
-      after incident with ever new sources can't fill the table for 30
-      days. The per-patient bound reads an index on (patient,
-      first_seen_at).
+      together at most `max_closed_incidents` (default 1_000_000): a
+      sender that opens incident after incident with ever new sources
+      can't fill the table for 30 days. Past either bound the senders
+      whose signals opened the most (the incident's `opener`) give them up
+      first, their oldest (by first seen) first, down to a level that
+      fits, as for signals: a flood evicts its own sender's incidents (and
+      their signals), not another sender's. An incident that also holds
+      another sender's signals is not evicted on its opener's account;
+      `max_age_days` still applies to it. Incidents opened before the
+      opener was kept count as one opener. These bounds read indexes on
+      (patient, opener, first_seen_at) and (opener, first_seen_at).
 
   Every `interval_ms` (default 10 minutes; nil: never, tests prune by hand)
   the pruner deletes what is past either bound, in batches of `batch`
@@ -222,7 +228,7 @@ defmodule Healer.Retention do
   end
 
   # A patient's closed untreated incidents past max_closed_incidents_per_patient,
-  # oldest first.
+  # levelled between their openers.
   defp closed_by_count do
     max = cfg(:max_closed_incidents_per_patient, 10_000)
 
@@ -235,21 +241,47 @@ defmodule Healer.Retention do
       opts()
     )
     |> Enum.reduce(0, fn patient, n ->
-      n + keep_newest_untreated(dynamic([i], i.patient == ^patient), max)
+      n + level_openers(dynamic([i], i.patient == ^patient), max)
     end)
   end
 
-  # All closed untreated incidents past max_closed_incidents, oldest first.
+  # All closed untreated incidents past max_closed_incidents, levelled
+  # between their openers.
   defp closed_total do
     max = cfg(:max_closed_incidents, 1_000_000)
 
     if Repo.aggregate(untreated(dynamic(true)), :count, opts()) > max,
-      do: keep_newest_untreated(dynamic(true), max),
+      do: level_openers(dynamic(true), max),
       else: 0
   end
 
-  # Of the closed untreated incidents `where` selects, the newest `keep` (by
-  # first seen) stay; the older ones go.
+  # Of the closed untreated incidents `where` selects, at most `max` stay:
+  # the openers that hold more than the level that fits (level/2) keep
+  # their newest `level`, as by_count/0 does for signals.
+  defp level_openers(where, max) do
+    openers =
+      Repo.all(
+        from(i in untreated(where), group_by: i.opener, select: {i.opener, count(i.id)}),
+        opts()
+      )
+
+    level = level(Enum.map(openers, &elem(&1, 1)), max)
+
+    Enum.reduce(openers, 0, fn
+      {opener, held}, n when held > level ->
+        n + keep_newest_untreated(dynamic([i], ^where and ^opened_by(opener)), level)
+
+      _, n ->
+        n
+    end)
+  end
+
+  defp opened_by(nil), do: dynamic([i], is_nil(i.opener))
+  defp opened_by(opener), do: dynamic([i], i.opener == ^opener)
+
+  # Of the closed untreated incidents `where` selects (one opener's), the
+  # newest `keep` (by first seen) stay; the older ones go, except one that
+  # holds another sender's signals too.
   defp keep_newest_untreated(where, keep) do
     keep_from =
       if keep > 0,
@@ -264,18 +296,32 @@ defmodule Healer.Retention do
             opts()
           )
 
+    own = dynamic([i], ^where and ^opener_only())
+
     case keep_from do
       nil ->
-        if keep > 0, do: 0, else: delete_untreated(where)
+        if keep > 0, do: 0, else: delete_untreated(own)
 
       {at, id} ->
         delete_untreated(
           dynamic(
             [i],
-            ^where and (i.first_seen_at < ^at or (i.first_seen_at == ^at and i.id < ^id))
+            ^own and (i.first_seen_at < ^at or (i.first_seen_at == ^at and i.id < ^id))
           )
         )
     end
+  end
+
+  # No signal of the incident is from a sender other than its opener.
+  defp opener_only do
+    dynamic(
+      [i],
+      not exists(
+        from(e in SignalEvent,
+          where: e.incident_id == parent_as(:i).id and e.sender != parent_as(:i).opener
+        )
+      )
+    )
   end
 
   defp untreated(where),

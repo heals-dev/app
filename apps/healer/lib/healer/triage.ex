@@ -14,8 +14,9 @@ defmodule Healer.Triage do
   invalid UTF-8 in any string become U+FFFD; data strings are capped.
 
   A signal's data is bounded too, whoever sent it: at most `data_max_entries`
-  entries in any one map or list (default 64), `data_max_elements` values in
-  all (default 512) and `data_max_bytes` of JSON (default 16 KiB), with
+  entries in any one map or list (default 65, so a histogram with the most
+  bounds a vital or OTLP metric may have, 64, keeps all its 65 buckets),
+  `data_max_elements` values in all (default 512) and `data_max_bytes` of JSON (default 16 KiB), with
   strings cut to 4096 bytes and nesting past 8 levels replaced by nil. The
   walk goes through a map's keys in sorted order and a list's items in order,
   so the same data always keeps the same part. Anything dropped is counted
@@ -234,7 +235,7 @@ defmodule Healer.Triage do
   @column 255
   @data_string 4_096
   @data_depth 8
-  @data_entries 64
+  @data_entries 65
   @data_elements 512
   @data_bytes 16_384
 

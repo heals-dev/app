@@ -140,6 +140,10 @@ config :healer, :probe_link,
   # and counted.
   log_lines_per_second: 1,
   log_lines_burst: 10,
+  # Lines about streams the healer refuses or closes: each peer's within the
+  # budget above, then all peers' together within this one.
+  stream_log_lines_per_second: 10,
+  stream_log_lines_burst: 100,
   start: config_env() != :test
 
 config :healer, :http_ingest,
@@ -205,8 +209,9 @@ config :healer, :triage,
   max_open_per_principal: 500,
   # A signal's stored data (Healer.Triage.normalize): at most this many entries
   # in any one map or list, values in all, and bytes of JSON. The excess is
-  # dropped (map keys in sorted order) and counted under "_truncated".
-  data_max_entries: 64,
+  # dropped (map keys in sorted order) and counted under "_truncated". 65
+  # entries keep every bucket of a histogram with the most bounds (64).
+  data_max_entries: 65,
   data_max_elements: 512,
   data_max_bytes: 16_384,
   # The probe link's Welcome announces at most the sender's signal burst
@@ -242,12 +247,13 @@ config :healer, :healing,
   # workload crashing must not undo its own isolation); a person lifts it.
   containment_remedies: ["isolate_workload"],
   # Treatments that acted, per patient and per fingerprint, and proposals of
-  # any outcome per patient (denied ones too), within window_ms; counted
-  # from approval.
+  # any outcome per patient (denied ones too) and per sender charged (all
+  # its patients), within window_ms; counted from approval.
   limits: %{
     per_patient: 3,
     per_fingerprint: 2,
     proposals_per_patient: 20,
+    proposals_per_principal: 100,
     window_ms: 10 * 60 * 1000
   },
   # Incidents considered at once (one per patient), outside the healing

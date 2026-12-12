@@ -772,24 +772,33 @@ defmodule Healer.TriageTest do
       assert s.data == data
     end
 
-    test "a map keeps its first 64 keys in sorted order, and says what it dropped", %{patient: p} do
+    test "a map keeps its first 65 keys in sorted order, and says what it dropped", %{patient: p} do
       {:ok, s} = Triage.normalize(signal(p, %{data: wide(1_000)}))
       kept = Map.delete(s.data, "_truncated")
-      assert map_size(kept) == 64
+      assert map_size(kept) == 65
 
       assert Enum.sort(Map.keys(kept)) ==
-               wide(1_000) |> Map.keys() |> Enum.sort() |> Enum.take(64)
+               wide(1_000) |> Map.keys() |> Enum.sort() |> Enum.take(65)
 
-      assert %{"entries" => 936, "limits" => %{"entries" => 64}} = s.data["_truncated"]
+      assert %{"entries" => 935, "limits" => %{"entries" => 65}} = s.data["_truncated"]
       bounded!(s.data)
     end
 
-    test "lists keep their first 64 items, and all of data at most 512 values", %{patient: p} do
+    test "lists keep their first 65 items, and all of data at most 512 values", %{patient: p} do
       data = Map.new(1..64, &{"l#{&1}", Enum.to_list(1..1_000)})
       {:ok, s} = Triage.normalize(signal(p, %{data: data}))
-      assert s.data["l1"] == Enum.to_list(1..64)
+      assert s.data["l1"] == Enum.to_list(1..65)
       assert s.data["_truncated"]["elements"] > 0 and s.data["_truncated"]["entries"] > 0
       bounded!(s.data)
+    end
+
+    test "a histogram with the most bounds (64) keeps all 65 buckets", %{patient: p} do
+      bounds = Enum.map(1..64, &(&1 * 10.0))
+      buckets = Enum.to_list(1..65)
+      data = %{"bounds" => bounds, "buckets" => buckets, "count" => 2_145, "sum" => 1.0}
+      {:ok, s} = Triage.normalize(signal(p, %{data: data}))
+      assert s.data == data
+      refute Map.has_key?(s.data, "_truncated")
     end
 
     test "the encoded data stays under 16 KiB, whatever the strings", %{patient: p} do

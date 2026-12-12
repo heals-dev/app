@@ -45,7 +45,12 @@ defmodule Healer.Healing do
   log without bound either. That room is shared fairly between the senders
   the proposals are charged to (`Healer.FairShare`): past it, a sender
   holding less than the room divided by the number of senders holding
-  proposals still gets one, up to twice the room.
+  proposals still gets one, up to twice the room. A sender is charged at
+  most `limits.proposals_per_principal` proposals (default 100) for all
+  its patients and executors together in the same window, shared fairly
+  between its patients the same way: a sender allowed for any patient
+  can't make up patient names to get a room for each. The healer's own
+  contract breaches are not one sender's and count per patient only.
 
   A proposal is recorded `void` first and takes its real state only once
   its `proposed` entry is in the intent log: an append that fails or times
@@ -807,7 +812,7 @@ defmodule Healer.Healing do
         senders: Enum.map(plan.senders, &Runbooks.dump_executor/1)
       },
       incident,
-      &Healer.FairShare.admit?(counts, max, &1)
+      &(Healer.FairShare.admit?(counts, max, &1) and principal_room?(incident.patient, &1))
     )
   end
 
@@ -829,7 +834,46 @@ defmodule Healer.Healing do
           "healer: #{LogText.quoted(patient)} had #{max} proposals in the budget window; incident skipped"
         end)
 
+    over? or over_principal?(patient, principal)
+  end
+
+  # Proposals charged to the sender in the budget window, for all its
+  # patients and executors: past limits.proposals_per_principal, shared
+  # fairly between its patients (Healer.FairShare), so patient names it
+  # made up share one room. Logged within the sender's log budget, not a
+  # patient's (made-up names would each have one).
+  defp over_principal?(patient, principal) do
+    over? = not principal_room?(patient, principal)
+
+    if over?,
+      do:
+        Throttle.warn({:healing_log, {:principal, principal}}, fn ->
+          "healer: #{LogText.quoted(principal)} was charged #{principal_max()} proposals in the budget window; incident of #{LogText.quoted(patient)} skipped"
+        end)
+
     over?
+  end
+
+  defp principal_room?(_patient, nil), do: true
+
+  defp principal_room?(patient, principal) do
+    principal == Health.contract_sender() or
+      Healer.FairShare.admit?(principal_proposal_counts(principal), principal_max(), patient)
+  end
+
+  defp principal_max, do: Map.get(cfg(:limits), :proposals_per_principal, 100)
+
+  # Proposals charged to the principal in the budget window, per patient.
+  defp principal_proposal_counts(principal) do
+    since = DateTime.add(DateTime.utc_now(), -cfg(:limits).window_ms, :millisecond)
+
+    Repo.all(
+      from t in Treatment,
+        where: t.principal == ^principal and t.inserted_at > ^since,
+        group_by: t.patient,
+        select: {t.patient, count()}
+    )
+    |> Map.new()
   end
 
   # Proposals for the patient by the executor in the budget window, per

@@ -1,4 +1,8 @@
 defmodule HealProtocol.WireCheck do
+  # With `:share`, the first walk counts up to this many times each total
+  # before it refuses the whole message.
+  @share_ceiling 4
+
   @moduledoc """
   Checks a protobuf message on the wire, before it is decoded, against bounds
   on what decoding it would cost:
@@ -40,7 +44,9 @@ defmodule HealProtocol.WireCheck do
       without it each field is a group of its own. One patient's resources
       in a collector's batch thus can't use up the totals the others need,
       however many resources it sends. It costs a second walk, only when
-      the totals are passed.
+      the totals are passed. A message past #{@share_ceiling} times a total
+      is refused whole, as without `:share`: the first walk notes what each
+      top-level field needs, so it must stop somewhere.
     * **UTF-8** (optional). With `utf8: true`, a `string` field that isn't
       valid UTF-8 (which the decoder refuses, with the whole message) is a
       fault like a message nested too deep: with `:skip`, the innermost
@@ -147,11 +153,17 @@ defmodule HealProtocol.WireCheck do
       else: result(walk(bin, module, 0, @counts, lim), bin)
   end
 
-  # First walked without the totals, noting what each top-level field holds
-  # (`needs`: each group's fields, as {items, elements}); when that passes a
-  # total, walked again with each field's share of it (`shares/2`).
+  # First walked within #{@share_ceiling} times the totals, noting what each
+  # top-level field holds (`needs`: for each group, how many of its fields
+  # hold each {items, elements}); when that passes a total, walked again
+  # with each field's share of it (`shares/2`).
   defp shared(bin, module, lim) do
-    first = %{lim | items: :infinity, elements: :infinity, share: :measure}
+    first = %{
+      lim
+      | items: ceiling(lim.items),
+        elements: ceiling(lim.elements),
+        share: :measure
+    }
 
     case walk(bin, module, 0, put_elem(@counts, 5, %{}), first) do
       {:ok, {items, elements, _, _, _, needs}, _out} = ok ->
@@ -166,13 +178,28 @@ defmodule HealProtocol.WireCheck do
     end
   end
 
+  defp ceiling(:infinity), do: :infinity
+  defp ceiling(max), do: @share_ceiling * max
+
   # Each group's level of items and elements for one of its fields: the
   # totals are levelled between the groups, then each group's part between
-  # its own fields, so a group's many fields share its part only.
+  # its own fields, so a group's many fields share its part only. Without
+  # `:group` each field is a group of its own, so all of them (noted under
+  # `:field`) get the same level: a field's part of it is all it holds.
+  defp shares(needs, %{group: nil} = lim) do
+    fields = Map.get(needs, :field, %{})
+
+    %{
+      field:
+        {level(frequencies(fields, 0), lim.items), level(frequencies(fields, 1), lim.elements)}
+    }
+  end
+
   defp shares(needs, lim) do
     totals = Map.new(needs, fn {g, fields} -> {g, sum(fields)} end)
-    group_items = level(frequencies(Map.values(totals), 0), lim.items)
-    group_elements = level(frequencies(Map.values(totals), 1), lim.elements)
+    groups = totals |> Map.values() |> Enum.frequencies()
+    group_items = level(frequencies(groups, 0), lim.items)
+    group_elements = level(frequencies(groups, 1), lim.elements)
 
     Map.new(needs, fn {g, fields} ->
       {items, elements} = Map.fetch!(totals, g)
@@ -183,10 +210,15 @@ defmodule HealProtocol.WireCheck do
     end)
   end
 
+  # `fields` maps an {items, elements} to how many fields hold it.
   defp sum(fields),
-    do: Enum.reduce(fields, {0, 0}, fn {i, e}, {si, se} -> {si + i, se + e} end)
+    do: Enum.reduce(fields, {0, 0}, fn {{i, e}, n}, {si, se} -> {si + i * n, se + e * n} end)
 
-  defp frequencies(pairs, at), do: pairs |> Enum.map(&elem(&1, at)) |> Enum.frequencies()
+  defp frequencies(fields, at),
+    do:
+      Enum.reduce(fields, %{}, fn {need, n}, acc ->
+        Map.update(acc, elem(need, at), n, &(&1 + n))
+      end)
 
   defp part(total, :infinity), do: total
   defp part(total, level), do: min(total, level)
@@ -310,7 +342,7 @@ defmodule HealProtocol.WireCheck do
          :ok <- tag(key, byte_size(bin) - byte_size(after_key), lim),
          {:ok, seen} <- once(singular, key, seen, lim),
          {:ok, counts, change} <-
-           top(depth, counts, lim, {byte_size(orig) - byte_size(bin), inner}, fn counts, lim ->
+           top(depth, counts, lim, inner, fn counts, lim ->
              field(Map.get(fields, key >>> 3, :unknown), key &&& 7, inner, depth, counts, lim)
            end) do
       out = keep(out, change, orig, bin, rest, key)
@@ -344,13 +376,17 @@ defmodule HealProtocol.WireCheck do
 
   defp top(_depth, counts, lim, _field, fun), do: fun.(counts, lim)
 
-  # The group of a top-level field: `:group` of its bytes, else its offset.
-  defp group(%{group: nil}, {at, _inner}), do: at
-  defp group(%{group: fun}, {_at, inner}), do: fun.(inner)
+  # The group of a top-level field: `:group` of its bytes, else `:field`
+  # for all (see `shares/2`).
+  defp group(%{group: nil}, _inner), do: :field
+  defp group(%{group: fun}, inner), do: fun.(inner)
 
   defp need(nil, _key, _group), do: nil
   defp need(needs, _key, {0, 0}), do: needs
-  defp need(needs, key, group), do: Map.update(needs, key, [group], &[group | &1])
+
+  defp need(needs, key, group) do
+    Map.update(needs, key, %{group => 1}, fn fields -> Map.update(fields, group, 1, &(&1 + 1)) end)
+  end
 
   # The fields kept so far, once one was left out or changed: `{done, from}`,
   # with `done` the iodata up to the run of unchanged fields that starts at
@@ -362,7 +398,8 @@ defmodule HealProtocol.WireCheck do
   defp keep(out, change, orig, bin, rest, key) do
     {done, from} = if out == :same, do: {[], 0}, else: out
     at = byte_size(orig) - byte_size(bin)
-    done = [done | binary_part(orig, from, at - from)]
+    # No empty slice between two fields left out in a row.
+    done = if at > from, do: [done | binary_part(orig, from, at - from)], else: done
 
     done =
       case change do
@@ -539,15 +576,17 @@ defmodule HealProtocol.WireCheck do
     local = local && local + n
     group = group && {elem(group, 0) + item, elem(group, 1) + n}
 
+    # A record past its own bound goes first: what it counted is taken back,
+    # so it can't make the totals refuse the whole.
     cond do
+      local && local > lim.item_elements ->
+        {:local, "#{lim.label} has a record of more than #{lim.item_elements} elements"}
+
       items > lim.items ->
         total(lim, "#{lim.label} has more than #{lim.items} items")
 
       elements > lim.elements ->
         total(lim, "#{lim.label} has more than #{lim.elements} elements")
-
-      local && local > lim.item_elements ->
-        {:local, "#{lim.label} has a record of more than #{lim.item_elements} elements"}
 
       true ->
         share(group, lim, {:ok, {items, elements, local, skipped, group, needs}})

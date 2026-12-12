@@ -19,6 +19,8 @@ defmodule Healer.Incidents.Incident do
     field :first_seen_at, :utc_datetime_usec
     field :last_seen_at, :utc_datetime_usec
     field :closed_at, :utc_datetime_usec
+    # The principal whose signal opened it (nil: opened before it was kept).
+    field :opener, :string
     timestamps()
   end
 end

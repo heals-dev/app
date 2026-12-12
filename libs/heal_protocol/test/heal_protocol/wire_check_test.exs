@@ -342,7 +342,7 @@ defmodule HealProtocol.WireCheckTest do
     end
 
     test "with shares, bytes that aren't protobuf are refused, and an empty field shares nothing" do
-      opts = [skip: [V1.Signal], share: true, max_elements: 1]
+      opts = [skip: [V1.Signal], share: true, max_elements: 10]
       assert :error = WireCheck.measure(V1.SignalBatch, <<0xFF>>, opts)
 
       signal = ld(1, V1.Signal.encode(%V1.Signal{id: "a", data: wide(4)}))
@@ -367,6 +367,32 @@ defmodule HealProtocol.WireCheckTest do
                WireCheck.measure(V1.SignalBatch, bin, [group: group] ++ opts)
 
       assert [%{id: "v"}] = V1.SignalBatch.decode(out).signals
+    end
+
+    test "with shares, millions of empty top-level fields are refused within a small heap" do
+      # About 2M empty signals in 4 MB (a few KB gzipped): past the totals
+      # many times over, so refused whole rather than measured field by field.
+      bin = :binary.copy(ld(1, ""), 2_000_000)
+      otlp_like = [items: {[V1.Signal], 10_000}, group: fn _ -> nil end]
+
+      for opts <- [otlp_like, [group: fn _ -> nil end], []] do
+        {pid, ref} =
+          spawn_monitor(fn ->
+            Process.flag(:max_heap_size, %{
+              size: div(8 * 1024 * 1024, :erlang.system_info(:wordsize)),
+              kill: true,
+              error_logger: false
+            })
+
+            exit(
+              {:done,
+               WireCheck.measure(V1.SignalBatch, bin, [skip: [V1.Signal], share: true] ++ opts)}
+            )
+          end)
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 60_000
+        assert {:done, {:error, "message has more than " <> _}} = reason, inspect(opts)
+      end
     end
 
     test "delimited/3 folds over length-delimited fields only" do

@@ -61,8 +61,16 @@ defmodule Healer.ProbeLink.Server do
 
   After the Hello, each message takes its token from the sender's message
   bucket before it is decoded (`Healer.ProbeLink.Codec`); one past the rate
-  is never decoded. The adapter's error lines for streams the healer ends
-  share the log budget of streams (`log_exception?/1`).
+  is never decoded.
+
+  The healer's lines about streams it refuses or closes, and the adapter's
+  error lines for them (`log_exception?/1`), are charged to the log budget
+  of the stream's peer (its client certificate, else its address;
+  `log_lines_per_second`, `log_lines_burst`), then to one budget of all
+  peers' streams (`stream_log_lines_per_second`, default 10, and
+  `stream_log_lines_burst`, default 100). So one peer can't use up the
+  lines about every other peer's streams. Lines past either are dropped
+  and counted, and the next line written says how many were.
 
   Each message is checked on the wire before it is decoded
   (`HealProtocol.ProtoCodec`): a message that repeats a singular message
@@ -94,19 +102,26 @@ defmodule Healer.ProbeLink.Server do
       # deadline (`partial/1`); `Healer.ProbeLink.Gate` refuses the rest
       # before it gets here.
       Map.get(stream, :access_mode) != :grpc ->
-        refuse(stream, "unsupported_protocol", "this endpoint speaks gRPC only")
+        refuse(stream, cert, "unsupported_protocol", "this endpoint speaks gRPC only")
 
       identity == :expired ->
-        refuse(stream, "certificate_expired", "this probe's certificate has expired")
+        refuse(stream, cert, "certificate_expired", "this probe's certificate has expired")
         retire(cert)
 
       identity in [:denied, :unknown] ->
-        refuse(stream, "not_authorized", "this probe's certificate may report for no patient")
+        refuse(
+          stream,
+          cert,
+          "not_authorized",
+          "this probe's certificate may report for no patient"
+        )
+
         if identity == :denied, do: retire(cert)
 
       not pending(identity, stream) ->
         refuse(
           stream,
+          cert,
           "too_many_pending",
           "this probe already has #{cfg(:max_pending_per_peer, 64)} streams waiting for Hello"
         )
@@ -181,13 +196,31 @@ defmodule Healer.ProbeLink.Server do
   # The adapter's exception_log_filter (Healer.Application.probe_link_server):
   # the error line it writes when a stream ends with an RPCError (the codec
   # refusing a message, the watchdog closing a stream) is charged to the log
-  # budget of streams, like the healer's own line for it; anything else is
-  # always logged.
+  # budget of the stream's peer, like the healer's own line for it (`log/2`);
+  # anything else is always logged.
   @spec log_exception?(Exception.t()) :: boolean()
-  def log_exception?(%{reason: %GRPC.RPCError{}}),
-    do: take_log({cfg(:log_lines_per_second, 1), cfg(:log_lines_burst, 10)}) == 1
+  def log_exception?(%{reason: %GRPC.RPCError{}} = exception) do
+    case exception |> exception_peer() |> take_log() do
+      {:ok, ""} ->
+        true
+
+      {:ok, dropped} ->
+        Logger.warning("probe stream errors:" <> dropped)
+        true
+
+      :drop ->
+        false
+    end
+  end
 
   def log_exception?(_exception), do: true
+
+  # The peer of the request whose stream ended (the Cowboy adapter's report
+  # carries it).
+  defp exception_peer(%{adapter_extra: [req: %{} = req]}),
+    do: log_peer(Map.get(req, :cert), Map.get(req, :peer))
+
+  defp exception_peer(_exception), do: log_peer(nil, nil)
 
   # Counts this stream among its peer's streams waiting for a Hello, within
   # the cap. Register first, then count, and take it back if over: concurrent
@@ -233,8 +266,8 @@ defmodule Healer.ProbeLink.Server do
     :ok
   end
 
-  defp refuse(stream, reason, detail) do
-    log("probe stream refused: #{reason}")
+  defp refuse(stream, cert, reason, detail) do
+    log(log_peer(cert, address(stream)), "probe stream refused: #{reason}")
 
     GRPC.Server.send_reply(stream, %V1.HealerMessage{
       body: {:refusal, %V1.Refusal{reason: reason, detail: detail}}
@@ -269,6 +302,7 @@ defmodule Healer.ProbeLink.Server do
         cert: cert,
         handler: handler(stream),
         peer: peer,
+        log: log_peer(cert, address(stream)),
         reading?: true,
         partial?: false
       })
@@ -293,8 +327,8 @@ defmodule Healer.ProbeLink.Server do
     after
       left ->
         if w.ready?,
-          do: close(w.rpc, "no message within #{w.idle_ms} ms"),
-          else: close(w.rpc, "no Hello within the deadline")
+          do: close(w, "no message within #{w.idle_ms} ms"),
+          else: close(w, "no Hello within the deadline")
     end
   end
 
@@ -312,14 +346,14 @@ defmodule Healer.ProbeLink.Server do
 
     cond do
       incomplete == :untrackable ->
-        close(w.rpc, "the stream's framing can't be tracked")
+        close(w, "the stream's framing can't be tracked")
 
       incomplete and w.partial? ->
-        close(w.rpc, "a message stayed incomplete for #{message_timeout_ms()} ms")
+        close(w, "a message stayed incomplete for #{message_timeout_ms()} ms")
 
       incomplete and not arriving?(w.peer) ->
         close(
-          w.rpc,
+          w,
           "the peer has more than #{cfg(:max_incomplete_per_peer, 16)} messages arriving at once",
           :resource_exhausted
         )
@@ -387,13 +421,13 @@ defmodule Healer.ProbeLink.Server do
   defp recheck(w) do
     case Identity.from_der(w.cert) do
       id when id in [:denied, :expired, :unknown] ->
-        close(w.rpc, "the client certificate may no longer report (#{id})", :unauthenticated)
+        close(w, "the client certificate may no longer report (#{id})", :unauthenticated)
         if id != :unknown, do: retire(w.cert)
 
       id ->
         if w.patient && not Identity.allows?(id, w.patient) do
           close(
-            w.rpc,
+            w,
             "the client certificate may no longer report for the session's patient",
             :unauthenticated
           )
@@ -405,7 +439,7 @@ defmodule Healer.ProbeLink.Server do
   end
 
   defp expired(w) do
-    close(w.rpc, "the client certificate expired", :unauthenticated)
+    close(w, "the client certificate expired", :unauthenticated)
     retire(w.cert)
   end
 
@@ -421,20 +455,46 @@ defmodule Healer.ProbeLink.Server do
     end
   end
 
-  defp close(rpc, why, status \\ :deadline_exceeded) do
-    log("probe stream closed: #{why}")
+  defp close(w, why, status \\ :deadline_exceeded) do
+    log(w.log, "probe stream closed: #{why}")
     error = GRPC.RPCError.exception(status: status, message: why)
-    Process.exit(rpc, {:shutdown, {error, []}})
+    Process.exit(w.rpc, {:shutdown, {error, []}})
   end
 
-  # Streams that never become a session share one log budget (the same
-  # settings as a sender's warnings, Healer.ProbeLink.Session).
-  defp log(line) do
-    budget = {cfg(:log_lines_per_second, 1), cfg(:log_lines_burst, 10)}
-    if take_log(budget) == 1, do: Logger.warning(line)
+  # A line about a stream, within its peer's log budget (the same settings
+  # as a sender's warnings, Healer.ProbeLink.Session) and then the budget
+  # of all peers' streams; past either it is dropped and counted.
+  defp log(peer, line) do
+    case take_log(peer) do
+      {:ok, dropped} -> Logger.warning(line <> dropped)
+      :drop -> :ok
+    end
   end
 
-  defp take_log({rate, burst}), do: Throttle.take({:probe_log, :streams}, 1, rate, burst)
+  # The peer first, so lines past its own budget never use up the budget
+  # of all peers. `{:ok, note}`, the note saying how many lines were
+  # dropped since the last one written, or `:drop`.
+  defp take_log({key, class}) do
+    peer_budget = {cfg(:log_lines_per_second, 1), cfg(:log_lines_burst, 10)}
+    all_budget = {cfg(:stream_log_lines_per_second, 10), cfg(:stream_log_lines_burst, 100)}
+
+    with {:ok, mine} <- log_line({:probe_log, {:streams, key}}, peer_budget, class),
+         {:ok, all} <- log_line({:probe_log, :streams}, all_budget, :principal) do
+      {:ok, dropped(mine, "this peer's") <> dropped(all, "all peers'")}
+    end
+  end
+
+  defp log_line(key, {rate, burst}, class), do: Throttle.log_line(key, rate, burst, class)
+
+  defp dropped(0, _whose), do: ""
+  defp dropped(n, whose), do: " (#{n} earlier lines about #{whose} streams dropped)"
+
+  # The key of a stream's log budget: its client certificate, which only a
+  # peer the TLS handshake accepted has, else its address, in the class of
+  # keys anyone can make.
+  defp log_peer(cert, _address) when is_binary(cert), do: {{:cert, hash(cert)}, :principal}
+  defp log_peer(_cert, {ip, _port}), do: {{:address, ip}, :open}
+  defp log_peer(_cert, _address), do: {:unknown_address, :open}
 
   defp idle_timeout_ms do
     case cfg(:idle_timeout_ms, nil) do

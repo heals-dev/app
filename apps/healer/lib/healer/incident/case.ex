@@ -34,9 +34,10 @@ defmodule Healer.Incident.Case do
 
   @doc false
   # Registered under its key, with the principal that opened it as the value
-  # (Healer.Triage counts a principal's open incidents by it).
+  # (Healer.Triage counts a principal's open incidents by it); an incident it
+  # opens keeps that principal as its opener (Healer.Retention).
   def start_link({key, signal, principal}) do
-    GenServer.start_link(__MODULE__, {key, signal},
+    GenServer.start_link(__MODULE__, {key, signal, principal},
       name: {:via, Registry, {Healer.IncidentRegistry, key, principal}}
     )
   end
@@ -55,10 +56,10 @@ defmodule Healer.Incident.Case do
   end
 
   @impl true
-  def init({{patient, fingerprint}, first_signal}) do
+  def init({{patient, fingerprint}, first_signal, principal}) do
     quiet = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
 
-    case safe_resume_or_open(patient, fingerprint, first_signal) do
+    case safe_resume_or_open(patient, fingerprint, first_signal, principal) do
       {:ok, incident, opened?} ->
         if opened?, do: emit(:opened, incident)
         {:ok, rearm(%{incident: incident, quiet_after: quiet, timer: nil, close_failures: 0})}
@@ -70,8 +71,8 @@ defmodule Healer.Incident.Case do
 
   # A database error while starting is a failed start (Healer.Triage gets
   # the error), not a crash.
-  defp safe_resume_or_open(patient, fingerprint, first_signal) do
-    resume_or_open(patient, fingerprint, first_signal)
+  defp safe_resume_or_open(patient, fingerprint, first_signal, principal) do
+    resume_or_open(patient, fingerprint, first_signal, principal)
   rescue
     e -> {:error, {:store_failed, e.__struct__}}
   end
@@ -156,7 +157,7 @@ defmodule Healer.Incident.Case do
     %{state | timer: ref, close_failures: if(reset?, do: 0, else: state.close_failures)}
   end
 
-  defp resume_or_open(patient, fingerprint, s) do
+  defp resume_or_open(patient, fingerprint, s, principal) do
     open =
       from(i in Incident,
         where: i.patient == ^patient and i.fingerprint == ^fingerprint and i.status == "open"
@@ -179,7 +180,8 @@ defmodule Healer.Incident.Case do
           status: "open",
           signal_count: 0,
           first_seen_at: seen,
-          last_seen_at: seen
+          last_seen_at: seen,
+          opener: principal
         }
         |> Repo.insert()
         |> case do

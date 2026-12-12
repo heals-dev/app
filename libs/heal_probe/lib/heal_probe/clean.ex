@@ -18,7 +18,9 @@ defmodule HealProbe.Clean do
   @max_signal_bytes 64 * 1024
   @value_chars 1_000
   @max_depth 8
-  @max_entries 64
+  # 65: a histogram vital with the most bounds Vitals allows (64) sends 65
+  # buckets, and the healer's own cut (Triage data_max_entries) is 65 too.
+  @max_entries 65
 
   @doc "The signal with every string valid UTF-8 and bounded."
   @spec signal(Signal.t()) :: Signal.t()
