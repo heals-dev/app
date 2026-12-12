@@ -13,6 +13,9 @@
 #   tools/dev/certs.sh [patient ...]     default patients: patient_zero
 #   HEALS_CERT_ALG=mldsa87 tools/dev/certs.sh   (remove certs/ to switch algorithms)
 set -euo pipefail
+# Keys (the CA key too) are created readable by their owner only, from the
+# first byte: no other local user can read one and issue certificates.
+umask 077
 cd "$(dirname "$0")"
 mkdir -p certs && cd certs
 patients=("${@:-patient_zero}")
