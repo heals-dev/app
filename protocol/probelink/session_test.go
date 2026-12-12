@@ -3,9 +3,11 @@ package probelink
 import (
 	"context"
 	"encoding/hex"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,3 +239,29 @@ func TestAMessageOverTheReceiveLimitEndsTheSession(t *testing.T) {
 		t.Fatal("an oversized message didn't end the session")
 	}
 }
+
+// A healer that refuses every Hello is logged on the first refusal and every
+// 100th, not on each retry.
+func TestRefusalsAreLoggedSparingly(t *testing.T) {
+	var logged atomic.Int32
+	l := New(testConfig("127.0.0.1:1"))
+	l.cfg.Log = slog.New(countHandler{&logged})
+	for i := 0; i < 250; i++ {
+		_ = l.refused(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Refusal{Refusal: &healsv1.Refusal{Reason: "nope"}}})
+	}
+	if n := logged.Load(); n != 3 {
+		t.Errorf("logged %d refusals, want 3 (1st, 100th, 200th)", n)
+	}
+}
+
+type countHandler struct{ n *atomic.Int32 }
+
+func (h countHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h countHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "healer refused this probe" {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h countHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h countHandler) WithGroup(string) slog.Handler      { return h }

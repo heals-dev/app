@@ -81,3 +81,38 @@ func TestASignalWithInvalidUTF8NeverWedgesTheLink(t *testing.T) {
 		t.Errorf("delivered: %v", ids)
 	}
 }
+
+// NUL becomes U+FFFD, and data nested deeper than MaxDataDepth is cut.
+func TestNULAndDeepDataAreCleaned(t *testing.T) {
+	var deep any = "bottom"
+	for i := 0; i < MaxDataDepth+4; i++ {
+		deep = map[string]any{"d": deep}
+	}
+	data, err := structpb.NewStruct(map[string]any{"n": "a\x00b", "deep": deep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := &healsv1.Signal{Id: "x", Source: "s\x00", Data: data}
+	out := validUTF8(in)
+	if out == in {
+		t.Fatal("not cleaned")
+	}
+	if out.GetSource() != "s�" || out.GetData().GetFields()["n"].GetStringValue() != "a�b" {
+		t.Errorf("NUL: %q %v", out.GetSource(), out.GetData().GetFields()["n"])
+	}
+	depth := 1 // the data Struct itself
+	v := out.GetData().GetFields()["deep"]
+	for v.GetStructValue() != nil && len(v.GetStructValue().GetFields()) > 0 {
+		depth++
+		v = v.GetStructValue().GetFields()["d"]
+	}
+	if depth != MaxDataDepth {
+		t.Errorf("data kept %d levels, want %d", depth, MaxDataDepth)
+	}
+	// Within the bound nothing is cut.
+	ok, _ := structpb.NewStruct(map[string]any{"a": map[string]any{"b": "c"}})
+	sig := &healsv1.Signal{Id: "ok", Data: ok}
+	if validUTF8(sig) != sig {
+		t.Error("a clean signal was copied")
+	}
+}
