@@ -11,8 +11,8 @@
 #   3. the same failure again: the learned runbook proposes, alice approves; kept
 #   4. the report and similar incidents
 #
-# DEV ONLY: distributed Erlang (loopback only, a random cookie per run; see
-# env.sh), plaintext loopback probe link.
+# DEV ONLY: distributed Erlang (loopback only, the owner-only
+# ~/.erlang.cookie; see env.sh), plaintext loopback probe link.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"

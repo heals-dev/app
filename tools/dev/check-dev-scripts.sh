@@ -2,13 +2,15 @@
 # Checks the dev scripts' safety properties (tools/dev/check-dev-scripts.sh):
 #
 #   1. every script parses (bash -n)
-#   2. no distributed Erlang node with a fixed cookie or on all interfaces:
-#      no --cookie, no --sname, and each --name node gets $HEALS_DEV_DIST
+#   2. no distributed Erlang node with a cookie flag or on all interfaces:
+#      no --cookie, no -setcookie, no --sname, and each --name node gets
+#      $HEALS_DEV_DIST
 #   3. healer.sh turns on neither an acting plaintext link nor tokenless
 #      ingest unless asked, and makes an ingest token instead
 #   4. playground.sh builds no SQL from shell values
-#   5. a node started with $HEALS_DEV_DIST listens on 127.0.0.1 only
-#      (needs elixir and lsof; skipped without)
+#   5. a node started with $HEALS_DEV_DIST listens on 127.0.0.1 only, and
+#      its cookie is not in its process arguments (needs elixir and lsof;
+#      skipped without)
 #   6. playground.sh's psql_q keeps hostile values data (needs the dev
 #      Postgres, tools/dev/compose.yml; skipped without)
 set -euo pipefail
@@ -20,13 +22,14 @@ ok() { echo "ok:   $*"; }
 for f in "$dev"/*.sh; do bash -n "$f" || bad "$f does not parse"; done
 ok "scripts parse"
 
-if grep -nE -- '--cookie|--sname|-setcookie heals|COOKIE:-heals' "$dev"/*.sh | grep -v "^$dev/check-dev-scripts.sh:" | grep -v '^.*env.sh:.*HEALS_DEV_COOKIE:-\$(dev_random_hex'; then
-  bad "a node with a fixed cookie or a short name"
+# A cookie given as a flag (or in ERL_AFLAGS) shows in `ps`.
+if grep -nE -- '--cookie|--sname|setcookie|HEALS_DEV_COOKIE' "$dev"/*.sh | grep -v "^$dev/check-dev-scripts.sh:"; then
+  bad "a node with a cookie flag or a short name"
 fi
 while IFS= read -r line; do
   case "$line" in *'ERL_AFLAGS="$HEALS_DEV_DIST"'*) ;; *) bad "node without HEALS_DEV_DIST: $line" ;; esac
 done < <(grep -nE '(elixir|iex) .*--name ' "$dev"/*.sh | grep -v "^$dev/check-dev-scripts.sh:")
-ok "distributed Erlang: loopback and a per-run cookie"
+ok "distributed Erlang: loopback, and no cookie flag"
 
 # healer.sh with stand-ins for docker and mix that print the environment.
 stub="$(mktemp -d)"
@@ -56,11 +59,15 @@ if command -v lsof >/dev/null && (cd "$dev/../.." && mise exec -- elixir --versi
   # shellcheck source=/dev/null
   source "$dev/env.sh"
   listen="$(cd "$dev/../.." && ERL_AFLAGS="$HEALS_DEV_DIST" mise exec -- elixir --name "check_$$@127.0.0.1" -e \
-    'System.cmd("lsof", ["-nP", "-a", "-p", System.pid(), "-iTCP", "-sTCP:LISTEN"]) |> elem(0) |> IO.write')"
-  addrs="$(echo "$listen" | awk 'NR > 1 {print $9}')"
+    'System.cmd("lsof", ["-nP", "-a", "-p", System.pid(), "-iTCP", "-sTCP:LISTEN"]) |> elem(0) |> IO.write
+     {args, 0} = System.cmd("ps", ["-o", "args=", "-p", System.pid()])
+     cookie = Atom.to_string(Node.get_cookie())
+     if String.contains?(args, cookie), do: IO.puts("COOKIE-IN-ARGS")')"
+  case "$listen" in *COOKIE-IN-ARGS*) bad "a dev node's cookie is in its process arguments" ;; esac
+  addrs="$(echo "$listen" | awk 'NR > 1 && $9 ~ /:/ {print $9}')"
   [ -n "$addrs" ] || bad "no distribution listener seen"
   for a in $addrs; do case "$a" in 127.0.0.1:*) ;; *) bad "node listens on $a" ;; esac; done
-  ok "a dev node listens on loopback only ($addrs)"
+  ok "a dev node listens on loopback only ($addrs), its cookie not in its arguments"
 else
   echo "skip: elixir or lsof missing"
 fi
