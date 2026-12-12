@@ -18,7 +18,9 @@ defmodule Healer.Healing.IntentLog do
   anchor the head outside Postgres: every append logs it
   (`intent log head seq=... hash=...`), and `head/0` returns it. Keep those
   somewhere else (log shipping, a ticket, a signed note) and check with
-  `verify(anchor: %{seq: seq, hash: hash})`.
+  `verify(anchor: %{seq: seq, hash: hash})`. A head set as `:intent_log,
+  anchor:` (`HEALS_INTENT_LOG_ANCHOR`, `<seq>:<hex hash>`) is checked at
+  boot (`last/1`): the chain must still reach it.
 
   Entries written before the key existed carry `alg: "sha384"` (unkeyed) and
   verify with the old rule, but only as a prefix, and only up to the seq set
@@ -66,20 +68,23 @@ defmodule Healer.Healing.IntentLog do
   entries off the end shows (`{:error, {:anchor, s}}`).
   """
   @spec verify(keyword()) :: :ok | {:error, {:broken_at, integer()} | {:anchor, integer()}}
-  def verify(opts \\ []) do
+  def verify(opts \\ []), do: chain({@genesis, 0, false}, opts[:anchor])
+
+  # The chain from `{prev_hash, seq}` (the entry at seq holds over prev_hash)
+  # to the head.
+  defp chain({prev, seq, keyed?}, anchor) do
     key = key!()
     legacy = legacy_unkeyed_until()
-    anchor = opts[:anchor]
 
     # Read in pages by seq, so a long chain is never loaded at once.
-    Stream.unfold(0, fn after_seq ->
+    Stream.unfold(seq, fn after_seq ->
       case page(after_seq) do
         [] -> nil
         entries -> {entries, List.last(entries).seq}
       end
     end)
     |> Stream.flat_map(& &1)
-    |> Enum.reduce_while({@genesis, 0, false, anchor == nil}, &step(&1, &2, key, legacy, anchor))
+    |> Enum.reduce_while({prev, seq, keyed?, anchor == nil}, &step(&1, &2, key, legacy, anchor))
     |> case do
       {:broken, seq} -> {:error, {:broken_at, seq}}
       {_hash, _seq, _keyed?, true} -> :ok
@@ -175,9 +180,17 @@ defmodule Healer.Healing.IntentLog do
 
   @doc """
   The newest entry of `event` that belongs to no treatment (the healer's
-  own records, such as the kill switch), if its hash holds (over its own
-  previous hash, with the key): `{:ok, entry | nil}`, or `{:error, why}`
-  when it can't be read or doesn't hold.
+  own records, such as the kill switch), if it can be trusted to be the
+  newest: `{:ok, entry | nil}`, or `{:error, why}` when it can't be read or
+  doesn't hold.
+
+  The entry's hash must hold, and so must the chain from it to the head:
+  every later entry there, none missing, none changed, so a newer entry of
+  `event` can't have been removed or renamed. With no entry of `event`, the
+  whole chain must hold. With an anchor configured (`:intent_log, anchor:`)
+  the whole chain is checked and must reach it, so entries cut off the end
+  show too. The cost is one pass over the entries checked; the healer runs
+  it once, at boot.
   """
   @spec last(String.t()) :: {:ok, IntentEntry.t() | nil} | {:error, term()}
   def last(event) do
@@ -189,15 +202,27 @@ defmodule Healer.Healing.IntentLog do
           limit: 1
       )
 
+    anchor = configured_anchor()
+
     cond do
-      entry == nil -> {:ok, nil}
-      entry.alg == @keyed and hash_ok?(key!(), entry.prev_hash, entry) -> {:ok, entry}
-      true -> {:error, {:broken_at, entry.seq}}
+      entry == nil -> with :ok <- verify(anchor: anchor), do: {:ok, nil}
+      entry.alg != @keyed -> {:error, {:broken_at, entry.seq}}
+      anchor != nil -> with :ok <- verify(anchor: anchor), do: {:ok, entry}
+      true -> with :ok <- chain({entry.prev_hash, entry.seq - 1, true}, nil), do: {:ok, entry}
     end
   rescue
     e -> {:error, Exception.message(e)}
   catch
     :exit, reason -> {:error, reason}
+  end
+
+  # The head an operator keeps outside the database, if one is configured.
+  defp configured_anchor do
+    case Application.get_env(:healer, :intent_log, [])[:anchor] do
+      %{seq: seq, hash: hash} = anchor when is_integer(seq) and is_binary(hash) -> anchor
+      nil -> nil
+      _ -> raise ArgumentError, "the intent log anchor must be %{seq: integer, hash: binary}"
+    end
   end
 
   @doc "The head of the chain, to keep outside the database: `%{seq: n, hash: bytes}`."

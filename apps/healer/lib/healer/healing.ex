@@ -206,7 +206,8 @@ defmodule Healer.Healing do
   end
 
   # At boot: the configured switch, or the last one set at run time (its log
-  # entry must hold and say on or off); on if that can't be read.
+  # entry must hold, with the chain after it, and say on or off); on if that
+  # can't be read or trusted (IntentLog.last/1).
   defp restore_kill_switch do
     stored =
       case IntentLog.last("kill_switch") do

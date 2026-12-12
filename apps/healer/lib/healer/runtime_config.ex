@@ -18,6 +18,22 @@ defmodule Healer.RuntimeConfig do
     end
   end
 
+  @doc """
+  `HEALS_INTENT_LOG_ANCHOR`: a head of the intent log kept outside the
+  database, `<seq>:<hash>` as the healer logs it (`intent log head seq=...
+  hash=...`, the hash in hex). Anything else stops the healer.
+  """
+  @spec intent_log_anchor(String.t()) :: %{seq: pos_integer(), hash: binary()}
+  def intent_log_anchor(value) do
+    with [seq, hex] <- value |> String.trim() |> String.split(":"),
+         {seq, ""} when seq > 0 <- Integer.parse(seq),
+         {:ok, hash} when byte_size(hash) == 48 <- Base.decode16(hex, case: :mixed) do
+      %{seq: seq, hash: hash}
+    else
+      _ -> raise ArgumentError, "HEALS_INTENT_LOG_ANCHOR must be <seq>:<96 hex digits>"
+    end
+  end
+
   @modes ~w(observe assist autopilot)
 
   @doc """
