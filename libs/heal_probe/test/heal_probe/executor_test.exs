@@ -308,6 +308,26 @@ defmodule HealProbe.ExecutorTest do
     assert tally() == 0
   end
 
+  test "after 10 bad signatures in a minute, steps are refused unverified until it passes",
+       %{pair: pair} do
+    other = Envelope.generate_keypair(:ml_dsa_87)
+
+    for _ <- 1..10 do
+      assert %{reject_reason: :REJECT_REASON_BAD_SIGNATURE} =
+               Executor.handle(Envelope.sign(step([]), "healer-1", other), "sess")
+    end
+
+    assert %{reject_reason: :REJECT_REASON_RATE_LIMITED} = send_step(pair)
+    assert tally() == 0
+
+    # A minute later they count no more.
+    :sys.replace_state(Executor, fn st ->
+      %{st | bad_signatures: Enum.map(st.bad_signatures, &DateTime.add(&1, -61))}
+    end)
+
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
   test "each admission check refuses, in order, and nothing runs", %{pair: pair} do
     other = Envelope.generate_keypair(:ml_dsa_87)
     past = Convert.timestamp(DateTime.add(DateTime.utc_now(), -120))

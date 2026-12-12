@@ -5,7 +5,7 @@ defmodule HealProbe.Clean do
   Protobuf strings must be valid UTF-8: one signal with bad bytes would make
   every batch it sits in fail to encode, and the link would reconnect forever.
   So every string a signal carries (source, subject, data keys and values) is
-  made valid UTF-8, bad bytes becoming U+FFFD, and cut to a bounded number
+  made valid UTF-8, bad bytes (and NUL) becoming U+FFFD, and cut to a bounded number
   of bytes.
   Data is cut to a bounded depth and size; what doesn't fit is left out.
   """
@@ -32,8 +32,8 @@ defmodule HealProbe.Clean do
   end
 
   @doc """
-  A string made valid UTF-8 (bad bytes become U+FFFD) and cut to at most
-  `max` bytes, never splitting a character.
+  A string made valid UTF-8 (bad bytes, and NUL, become U+FFFD, as in the
+  SDKs) and cut to at most `max` bytes, never splitting a character.
 
   Bytes, not characters or graphemes: one grapheme can be a base character
   followed by any number of combining marks, so a cap in graphemes doesn't
@@ -46,6 +46,7 @@ defmodule HealProbe.Clean do
     bin
     |> prefix(4 * max)
     |> String.replace_invalid("�")
+    |> String.replace(<<0>>, "�")
     |> cut(max)
   end
 
@@ -111,7 +112,10 @@ defmodule HealProbe.Clean do
   # text needs cleaning.
   defp name(a) when is_atom(a) do
     t = Atom.to_string(a)
-    if String.valid?(t) and byte_size(t) <= @name_chars, do: a, else: text(t, @name_chars)
+
+    if String.valid?(t) and byte_size(t) <= @name_chars and not String.contains?(t, <<0>>),
+      do: a,
+      else: text(t, @name_chars)
   end
 
   defp name(b) when is_binary(b), do: text(b, @name_chars)

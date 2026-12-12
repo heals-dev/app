@@ -39,6 +39,10 @@ defmodule HealProbe.Executor do
 
   @default_rate 6
   @window_ms 60_000
+  # Bad signatures a minute: past it, steps are refused (rate_limited)
+  # without a signature check until the minute has passed, so a flood of
+  # forged envelopes costs no verifying. The same bound as the SDKs.
+  @max_bad_signatures 10
   @run_timeout 10_000
   @skew_seconds 30
   @max_undo 1_000
@@ -124,6 +128,7 @@ defmodule HealProbe.Executor do
            max_undo: Keyword.get(opts, :max_undo, @max_undo),
            undo_ttl_ms: Keyword.get(opts, :undo_ttl_ms, @undo_ttl_ms),
            recent: [],
+           bad_signatures: [],
            refusal_logs: [],
            refusals_unlogged: 0
          }}
@@ -148,6 +153,12 @@ defmodule HealProbe.Executor do
     now = DateTime.utc_now()
     s = prune(s, now)
 
+    if length(s.bad_signatures) >= @max_bad_signatures,
+      do: {:reply, rejected(envelope, :rate_limited), log_refusal(s, :rate_limited)},
+      else: admit_and_run(envelope, session_id, live?, s, now)
+  end
+
+  defp admit_and_run(envelope, session_id, live?, s, now) do
     case Admission.check(envelope, Map.put(context(s, now), :session_id, session_id)) do
       {:ok, step} ->
         s = %{spend(s, step) | recent: [now | s.recent]}
@@ -172,6 +183,12 @@ defmodule HealProbe.Executor do
         # A step refused past the session check uses up its nonce too: sent
         # again later in the session, it is a replay, not a second chance.
         s = if step && Admission.spends_nonce?(reason), do: spend(s, step), else: s
+
+        s =
+          if reason == :bad_signature,
+            do: %{s | bad_signatures: [now | s.bad_signatures]},
+            else: s
+
         result = rejected(envelope, reason)
         {:reply, result, log_refusal(s, reason)}
     end
@@ -401,6 +418,7 @@ defmodule HealProbe.Executor do
       s
       | nonces: Map.reject(s.nonces, fn {_, until} -> DateTime.compare(until, now) == :lt end),
         recent: Enum.filter(s.recent, &(DateTime.compare(&1, cutoff) == :gt)),
+        bad_signatures: Enum.filter(s.bad_signatures, &(DateTime.compare(&1, cutoff) == :gt)),
         undo: Map.filter(s.undo, fn {_, {_, at, _}} -> at > kept_since end)
     }
   end

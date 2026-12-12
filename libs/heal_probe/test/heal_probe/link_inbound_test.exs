@@ -98,7 +98,7 @@ defmodule HealProbe.LinkInboundTest do
                       {:shutdown, {:misbehaving_peer, :inbound_backlog}}}
     end
 
-    test "at most 8 MiB wait to be taken" do
+    test "a message over 64 KiB stops it undecoded" do
       {pid, ref} = response_process()
 
       big = fn n ->
@@ -107,11 +107,29 @@ defmodule HealProbe.LinkInboundTest do
         })
       end
 
-      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
-      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(4_000_000)))
+      assert byte_size(big.(65_000)) <= 64 * 1024
+      assert :ok = StreamResponseProcess.consume(pid, :data, frame(big.(65_000)))
+
+      assert {:error, {:shutdown, {:misbehaving_peer, :message_too_large}}} =
+               StreamResponseProcess.consume(pid, :data, frame(big.(64 * 1024)))
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    end
+
+    test "at most 1 MiB waits to be taken" do
+      {pid, ref} = response_process()
+
+      big = fn n ->
+        V1.HealerMessage.encode(%V1.HealerMessage{
+          body: {:refusal, %V1.Refusal{detail: String.duplicate("x", n)}}
+        })
+      end
+
+      for _ <- 1..16,
+          do: assert(:ok = StreamResponseProcess.consume(pid, :data, frame(big.(65_000))))
 
       assert {:error, {:shutdown, {:misbehaving_peer, :inbound_backlog}}} =
-               StreamResponseProcess.consume(pid, :data, frame(big.(400_000)))
+               StreamResponseProcess.consume(pid, :data, frame(big.(65_000)))
 
       assert_receive {:DOWN, ^ref, :process, ^pid, _}
     end
