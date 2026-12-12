@@ -76,6 +76,9 @@ defmodule Healer.Introspect do
       after
         timeout -> {:error, :timeout}
       end
+    rescue
+      # The probe doesn't read its replies: the send gave up (send_timeout).
+      GRPC.RPCError -> {:error, :timeout}
     catch
       :exit, _ -> {:error, :stream_closed}
     after

@@ -351,8 +351,68 @@ defmodule Healer.ProbeLinkTest do
     :ok = :gen_tcp.send(sock, ["PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", <<0::24, 4, 0, 0::32>>])
     assert closed?(sock, 3_000)
 
+    # Ranch checks max_connections per connection supervisor, one per
+    # acceptor: the configured total is divided among them.
     {GRPC.Server.Supervisor, opts} = App.probe_link_server(port, [])
-    assert opts[:adapter_opts][:max_connections] == 16_384
+    a = opts[:adapter_opts]
+    assert a[:num_acceptors] * a[:max_connections] <= 16_384
+    assert a[:num_acceptors] * a[:max_connections] > 16_000
+  end
+
+  test "a probe that doesn't read its replies has its stream ended, not served forever", %{
+    patient: p
+  } do
+    with_probe_link(
+      send_timeout_ms: 200,
+      max_stream_buffer_bytes: 1,
+      max_connection_buffer_bytes: 1
+    )
+
+    stop_supervised!(GRPC.Server.Supervisor)
+    start_supervised!(App.probe_link_server(@port, ip: {127, 0, 0, 1}))
+
+    # A raw HTTP/2 client that grants a 1-byte window and never opens it more.
+    {:ok, conn} =
+      Mint.HTTP2.connect(:http, "127.0.0.1", @port, client_settings: [initial_window_size: 1])
+
+    {:ok, conn, ref} =
+      Mint.HTTP2.request(
+        conn,
+        "POST",
+        "/heals.v1.ProbeLink/Connect",
+        [{"content-type", "application/grpc+proto"}, {"te", "trailers"}],
+        :stream
+      )
+
+    frame = fn body ->
+      bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: body})
+      [<<0, byte_size(bin)::32>>, bin]
+    end
+
+    hello =
+      {:hello,
+       %V1.Hello{
+         probe_nonce: :crypto.strong_rand_bytes(16),
+         patient: p,
+         probe_kind: "beam",
+         protocol_version: HealProtocol.version()
+       }}
+
+    {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, frame.(hello))
+    eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) != [] end)
+
+    conn =
+      Enum.reduce(1..3, conn, fn _, conn ->
+        {:ok, conn} =
+          Mint.HTTP2.stream_request_body(conn, ref, frame.({:heartbeat, %V1.Heartbeat{}}))
+
+        conn
+      end)
+
+    # The replies can't go out: a send gives up, the stream ends, and the
+    # session with it.
+    assert eventually(fn -> Registry.lookup(Healer.SessionRegistry, p) == [] end, 3_000)
+    Mint.HTTP.close(conn)
   end
 
   defp closed?(sock, timeout) do

@@ -152,17 +152,33 @@ defmodule Healer.Application do
   # (Healer.ProbeLink.Session).
   @probe_link_body_bytes 1 <<< 62
 
+  @probe_link_acceptors 20
+
   @doc false
   # The ProbeLink endpoint's child spec (tests start it the same way).
   # Connections: Cowboy's idle_timeout (default here: infinity) closes one
   # that sends nothing, streams or not, and max_connections bounds them all
-  # (Healer.ProbeLink.Server).
+  # (Healer.ProbeLink.Server). Ranch checks max_connections in each of its
+  # connection supervisors, one per acceptor, so the total is divided among
+  # them.
+  #
+  # Replies: a probe that stops reading (its HTTP/2 window closed) would
+  # have every reply queued (Cowboy's default buffers: 8 MB a stream, 16 MB
+  # a connection) and every send_reply wait for it forever, a treatment step
+  # included. The buffers are small, and a send waits at most send_timeout
+  # before it raises and the stream ends.
   def probe_link_server(port, adapter_opts) do
     cfg = Application.fetch_env!(:healer, :probe_link)
+    total = Keyword.get(cfg, :max_connections, 16_384)
+    acceptors = min(@probe_link_acceptors, total)
 
     connection = [
       idle_timeout: Keyword.get(cfg, :connection_idle_timeout_ms, 120_000),
-      max_connections: Keyword.get(cfg, :max_connections, 16_384)
+      num_acceptors: acceptors,
+      max_connections: max(div(total, acceptors), 1),
+      send_timeout: Keyword.get(cfg, :send_timeout_ms, 10_000),
+      max_stream_buffer_size: Keyword.get(cfg, :max_stream_buffer_bytes, 262_144),
+      max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576)
     ]
 
     {GRPC.Server.Supervisor,

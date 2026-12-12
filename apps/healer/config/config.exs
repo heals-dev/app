@@ -68,6 +68,13 @@ config :healer, :probe_link,
   connection_idle_timeout_ms: 120_000,
   max_connections: 16_384,
   max_connections_per_peer: 1_100,
+  # Replies queued for a probe that doesn't read them: at most these many
+  # bytes a stream and a connection, and a send waits at most send_timeout_ms
+  # for room; then its stream ends (a treatment step on it times out as a
+  # step whose outcome is unknown).
+  max_stream_buffer_bytes: 262_144,
+  max_connection_buffer_bytes: 1_048_576,
+  send_timeout_ms: 10_000,
   # How often an open stream's client certificate is checked again (expired,
   # or on a deny list changed since it opened); it is closed if it fails.
   recheck_ms: 60_000,

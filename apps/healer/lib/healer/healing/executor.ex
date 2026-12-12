@@ -337,6 +337,10 @@ defmodule Healer.Healing.Executor do
           })
 
           true
+        rescue
+          # The probe doesn't read: the send gave up after send_timeout (the
+          # step is queued and may still go out). Its timeout decides.
+          GRPC.RPCError -> true
         catch
           # The stream ended under us: the step may or may not have gone out.
           :exit, _ -> true
