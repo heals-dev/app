@@ -225,7 +225,7 @@ defmodule HealProbe.Link do
     nonce = :crypto.strong_rand_bytes(16)
 
     with {:ok, channel} <- GRPC.Stub.connect(s.addr, connect_opts(s.tls)),
-         {:ok, stream} <- open_stream(channel, s, nonce) do
+         {:ok, stream} <- open_stream(channel, s, nonce) |> closing_on_error(channel) do
       link = self()
       {reader, _ref} = spawn_monitor(fn -> read(stream, link) end)
       tag = make_ref()
@@ -775,10 +775,53 @@ defmodule HealProbe.Link do
   defp disconnect(s) do
     s = s |> end_session() |> cancel_heartbeat()
     if s.reader && Process.alive?(s.reader), do: Process.exit(s.reader, :kill)
-    if s.channel, do: GRPC.Stub.disconnect(s.channel)
+    close(s.channel)
     %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
   catch
-    _, _ -> %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+    _, _ ->
+      close(Map.get(s, :channel))
+      %{s | status: :disconnected, channel: nil, stream: nil, reader: nil, session_id: nil}
+  end
+
+  # A stream that couldn't be opened: its channel is closed before the retry,
+  # or grpc's supervisor would keep (and redial) it for good.
+  defp closing_on_error({:ok, _} = ok, _channel), do: ok
+
+  defp closing_on_error(error, channel) do
+    close(channel)
+    error
+  end
+
+  @doc false
+  # Ends everything a connection left behind: grpc's stream response
+  # processes (linked to the link, holding whatever the healer sent but
+  # nobody read; grpc stops them only when they are read to the end) and the
+  # channel's connection process. The link has one stream at a time, so on
+  # a disconnect every such process linked to it is stale.
+  @spec close(GRPC.Channel.t() | nil) :: :ok
+  def close(channel) do
+    {:links, links} = Process.info(self(), :links)
+
+    for pid <- links, is_pid(pid), stream_response?(pid) do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    if channel, do: GRPC.Stub.disconnect(channel)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp stream_response?(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} ->
+        Keyword.get(dict, :"$initial_call") ==
+          {GRPC.Client.Adapters.Mint.StreamResponseProcess, :init, 1}
+
+      nil ->
+        false
+    end
   end
 
   defp retry(s, floor \\ 0) do
