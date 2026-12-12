@@ -2,7 +2,9 @@ defmodule Healer.Ingest.Router do
   @moduledoc """
   HTTP ingest for tools apps already run:
 
-    * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`)
+    * `POST /ingest/alertmanager`: Alertmanager webhook (`Healer.Ingest.Alertmanager`).
+      From a token for several patients, a notification holds one patient's
+      alerts (the route groups by `heals_patient`): `400` otherwise
     * `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`: OTLP/HTTP, protobuf (`application/x-protobuf`,
       the OTLP default; `Healer.Ingest.OTLPProto`) or JSON (`Healer.Ingest.OTLP`),
       optionally gzip-compressed (`Healer.Ingest.Body`). JSON only from a
@@ -13,7 +15,8 @@ defmodule Healer.Ingest.Router do
   (`Healer.Ingest.Transport`). When tokens are configured, every ingest
   request needs `Authorization: Bearer <token>`, and the token decides which
   patients and kinds it may report (`Healer.Ingest.Access`); other signals are
-  counted as rejected. Bodies are capped at 4 MB.
+  counted as rejected. Bodies are capped at 4 MB. A refused notification
+  or export is logged with its sender, within the sender's log budget.
 
   A sender (its token, or tokenless loopback ingest) may have at most
   `max_decodes_per_sender` requests (config `:http_ingest`, default 4) being
@@ -35,6 +38,8 @@ defmodule Healer.Ingest.Router do
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
   @json_hint "OTLP JSON is accepted only from a token for one patient: " <>
                "a sender for several patients exports protobuf (http/protobuf)"
+  @group_hint "an Alertmanager notification from a token for several patients holds " <>
+                "one patient's alerts: group the route by heals_patient"
   @parsers Plug.Parsers.init(
              parsers: [:json],
              pass: ["*/*"],
@@ -72,10 +77,11 @@ defmodule Healer.Ingest.Router do
 
   post "/ingest/alertmanager" do
     with :ok <- json_only(conn, "Alertmanager webhooks are JSON"),
+         :ok <- one_patient(conn),
          {:ok, converted} <- convert(fn -> Alertmanager.to_signals(conn.body_params) end) do
       respond(conn, converted)
     else
-      :malformed -> send_resp(conn, 400, @malformed)
+      :malformed -> conn |> alertmanager_refused(400, @malformed) |> send_resp(400, @malformed)
       conn -> conn
     end
   end
@@ -102,12 +108,59 @@ defmodule Healer.Ingest.Router do
   def handle_errors(conn, _error),
     do: conn |> Close.close() |> send_resp(conn.status, "bad request")
 
+  # An Alertmanager notification is parsed and checked whole, so for a
+  # token for several patients (an Alertmanager they share) it holds one
+  # patient's alerts: the route groups by heals_patient. One patient's alerts
+  # past a bound (or of the wrong type) then refuse its own notification,
+  # not the others' alerts with it. Like OTLP JSON (json_sender/3).
+  defp one_patient(conn) do
+    patients =
+      case conn.body_params do
+        %{"alerts" => alerts} when is_list(alerts) ->
+          alerts |> Enum.map(&alert_patient/1) |> Enum.uniq() |> length()
+
+        _ ->
+          0
+      end
+
+    if patients < 2 or Access.otlp_json?(conn.assigns.ingest_grant) do
+      :ok
+    else
+      conn |> alertmanager_refused(400, @group_hint) |> send_resp(400, @group_hint)
+    end
+  end
+
+  defp alert_patient(%{"labels" => %{"heals_patient" => patient}}), do: patient
+  defp alert_patient(_alert), do: nil
+
+  defp parse_error(%Plug.Parsers.RequestTooLargeError{}), do: "body over 4000000 bytes"
+  defp parse_error(%Plug.Parsers.ParseError{exception: %{message: why}}), do: why
+  defp parse_error(_error), do: "malformed body"
+
+  # Logged within the sender's log budget, like a refused OTLP export.
+  defp alertmanager_refused(conn, status, why) do
+    principal = conn.assigns.ingest_grant.principal
+
+    Healer.Triage.warn(principal, fn ->
+      "ingest: Alertmanager from #{principal}: notification refused (#{status}): #{why}"
+    end)
+
+    conn
+  end
+
   # Only the Alertmanager route has a JSON body to parse; OTLP reads its own
   # (protobuf or JSON, maybe gzip). Nothing else is read: /healthz skips the
   # token check and the rate limit, so its body must never be read or decoded.
   @doc false
-  def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts),
-    do: conn |> Plug.Parsers.call(@parsers) |> Close.read()
+  # A notification refused here is logged with its sender, then answered
+  # by handle_errors/2.
+  def parse(%{method: "POST", path_info: ["ingest", "alertmanager"]} = conn, _opts) do
+    conn |> Plug.Parsers.call(@parsers) |> Close.read()
+  rescue
+    e ->
+      alertmanager_refused(conn, Plug.Exception.status(e), parse_error(e))
+      reraise e, __STACKTRACE__
+  end
 
   def parse(conn, _opts), do: conn
 
@@ -307,7 +360,7 @@ defmodule Healer.Ingest.Router do
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
          :ok <- json_sender(conn, kind, encoding),
-         {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
+         {:ok, body, conn} <- read(conn, kind),
          conn = Close.read(conn),
          {:ok, export, left_out} <- otlp_decode(conn, encoding, kind, body),
          {:ok, {signals, skipped}} <- convert(fn -> apply(OTLP, kind, [export]) end) do
@@ -362,6 +415,15 @@ defmodule Healer.Ingest.Router do
   end
 
   defp json_sender(_conn, _kind, :protobuf), do: :ok
+
+  # The body, within the byte limits: past one the whole export is refused,
+  # logged within the sender's log budget like any refused export.
+  defp read(conn, kind) do
+    case Body.read(conn, max_inflated: max_inflated()) do
+      {:error, status, why, conn} -> refused(conn, kind, status, why)
+      ok -> ok
+    end
+  end
 
   defp max_inflated,
     do: Application.fetch_env!(:healer, :http_ingest)[:max_inflated_bytes] || 4_000_000

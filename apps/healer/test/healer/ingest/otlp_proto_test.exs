@@ -2,6 +2,7 @@ defmodule Healer.Ingest.OTLPProtoTest do
   @moduledoc "OTLP/HTTP with protobuf encoding, gzip, and the limits on both."
   use Healer.DataCase, async: false
 
+  import ExUnit.CaptureLog
   import Plug.Conn
   import Plug.Test
 
@@ -164,9 +165,17 @@ defmodule Healer.Ingest.OTLPProtoTest do
   test "the inflate limit is 4 MB: a gzip body just over it is refused" do
     bomb = :zlib.gzip(:binary.copy(<<0>>, 4_100_000))
     assert byte_size(bomb) < 50_000
-    conn = proto("/v1/logs", bomb, [{"content-encoding", "gzip"}])
-    assert conn.status == 413
-    assert conn.resp_body =~ "4000000 bytes once inflated"
+    # Logged with the sender, within its log budget, like any refused export.
+    log =
+      capture_log(fn ->
+        conn = proto("/v1/logs", bomb, [{"content-encoding", "gzip"}])
+        assert conn.status == 413
+        assert conn.resp_body =~ "4000000 bytes once inflated"
+      end)
+
+    assert log =~
+             "ingest: OTLP logs from ingest:loopback: export refused (413): " <>
+               "body over 4000000 bytes once inflated"
   end
 
   test "an OTLP protobuf with too many records is cut before it is decoded", %{patient: p} do
@@ -201,8 +210,6 @@ defmodule Healer.Ingest.OTLPProtoTest do
   end
 
   test "a record nested too deep is left out; the export's other records count", %{patient: p} do
-    import ExUnit.CaptureLog
-
     deep =
       Enum.reduce(1..12, %AnyValue{value: {:string_value, "x"}}, fn _, v ->
         %AnyValue{
