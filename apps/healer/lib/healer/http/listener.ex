@@ -23,6 +23,15 @@ defmodule Healer.HTTP.Listener do
   between two reads, and the routers' own limits run once a request's
   headers are in.
 
+  The share is counted per remote address, before any credential is read.
+  Behind a proxy or tunnel every client has the proxy's address, so they
+  share one address's connections: one client holding that share with
+  slow requests refuses the others' (approvers' included: approve, deny,
+  the kill switch) until `request_timeout_ms` closes them. A larger
+  `max_connections_per_address` only raises what that client must open.
+  So a proxy that less-trusted clients can reach must itself limit
+  connections per client and buffer each request before passing it on.
+
   The listener's name rides in the transport options (`heals_listener:`),
   taken out before the socket is opened.
   """

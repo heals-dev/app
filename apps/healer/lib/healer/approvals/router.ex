@@ -28,7 +28,9 @@ defmodule Healer.Approvals.Router do
   active is read from memory, `Healer.Approvals.ActiveTokens`, so made-up
   ids use up nothing a real credential needs), an OIDC token whose signature
   holds under a key already held within its identity's bucket for the
-  address (an unproven one is refused, whatever it claims), and a
+  address (an unproven one is refused, whatever it claims; the signature
+  checks are bounded per address and in all, and past those bounds a few
+  at a time still run, so forged tokens can't lock out a valid one), and a
   callback for a configured webhook only if its signature holds; and one per
   token; failed tokens are counted per address (the same IPv4 or /64,
   `Healer.Ingest.Throttle`):
@@ -174,8 +176,8 @@ defmodule Healer.Approvals.Router do
   # credential's own guess bucket from this address instead (no key
   # derivation to find out), and `authed/2` then checks it as usual. An OIDC
   # token does the same with its own identity's bucket, once its signature
-  # holds under a key already held (`fallback_key/2`); one that proves
-  # nothing is refused. A callback for a configured webhook is let in to
+  # holds under a key already held (`fallback_key/2`, which bounds those
+  # checks); one that proves nothing is refused. A callback for a configured webhook is let in to
   # have its signature checked, answered 429 unless it holds. Clients
   # without a credential can't drain those, so they can't lock real
   # approvers or webhooks out of the kill switch, approvals and denials.
@@ -229,15 +231,20 @@ defmodule Healer.Approvals.Router do
     end
   end
 
-  # An OIDC token past its address's limit costs a signature check, so
-  # those that fail are charged, and none is checked while its buckets are
-  # empty: a token this API already proved (its hash kept on sign-in) is
-  # not checked again (its claims are); one claiming an approver's identity
-  # that signed in since the start is charged to that identity's bucket;
-  # any other to its address's and to one bucket for all addresses
-  # (`failed_proofs_*`). So forged tokens can't make the healer verify
-  # signatures without bound, and those naming nobody who signed in can't
-  # use up what approvers need.
+  # An OIDC token past its address's limit costs a signature check. A token
+  # this API already proved (its hash kept on sign-in) is not checked again
+  # (its claims are). Any other's failed check is charged to a bucket of
+  # its address (of the identity it claims at that address, when that
+  # identity signed in since the start, so forged tokens naming others
+  # don't use up the approver's) and to one bucket for all addresses
+  # (`failed_proofs_*`). While those have room, the token is checked
+  # outright; once they are empty, it is still checked, but only a few such
+  # checks run at once in all (`unproven_checks_at_once`, waiting up to
+  # `unproven_checks_wait_ms` for a turn). So forged tokens can't make the
+  # healer verify signatures without bound, and draining the buckets
+  # (chosen from claims no one has checked yet) doesn't refuse a valid
+  # token: it waits its turn, and only a token whose signature holds gets
+  # through.
   defp oidc_key(bearer, addr) do
     proved = {:approvals_proved, :crypto.hash(:sha256, bearer)}
 
@@ -247,11 +254,13 @@ defmodule Healer.Approvals.Router do
   end
 
   defp oidc_check(bearer, buckets) do
-    with true <- Enum.all?(buckets, fn {key, class, r, b} -> Throttle.room?(key, r, b, class) end),
-         {:ok, _key} = ok <- oidc_proven(OIDC.proven_subject(bearer)) do
-      ok
-    else
-      false ->
+    room? = Enum.all?(buckets, fn {key, class, r, b} -> Throttle.room?(key, r, b, class) end)
+
+    case check_signature(bearer, room?) do
+      {:ok, _key} = ok ->
+        ok
+
+      :busy ->
         :error
 
       :error ->
@@ -260,23 +269,36 @@ defmodule Healer.Approvals.Router do
     end
   end
 
+  defp check_signature(bearer, true), do: oidc_proven(OIDC.proven_subject(bearer))
+
+  defp check_signature(bearer, false) do
+    Throttle.slot(
+      :approvals_unproven_checks,
+      rate(:unproven_checks_at_once),
+      rate(:unproven_checks_wait_ms),
+      fn -> check_signature(bearer, true) end
+    )
+  end
+
   defp oidc_proven({:ok, subject}), do: {:ok, {:oidc, subject}}
   defp oidc_proven(:error), do: :error
 
   defp proof_buckets(claimed, addr) do
     {r, b} = {rate(:failed_proofs_per_second), rate(:failed_proofs_burst)}
 
-    with {:ok, identity} <- claimed,
-         true <- Throttle.known?({:approvals_signed_in, identity}, :approvals) do
-      [{{:approvals_proofs, identity}, :approvals, r, b}]
-    else
-      _ ->
-        [
-          {{:approvals_proofs, addr}, :open, r, b},
-          {:approvals_proofs, :approvals, rate(:failed_proofs_total_per_second),
-           rate(:failed_proofs_total_burst)}
-        ]
-    end
+    own =
+      with {:ok, identity} <- claimed,
+           true <- Throttle.known?({:approvals_signed_in, identity}, :approvals) do
+        {:approvals_proofs, identity, addr}
+      else
+        _ -> {:approvals_proofs, addr}
+      end
+
+    [
+      {own, :open, r, b},
+      {:approvals_proofs, :approvals, rate(:failed_proofs_total_per_second),
+       rate(:failed_proofs_total_burst)}
+    ]
   end
 
   # An approver signed in with an OIDC token: the token's hash and its
@@ -434,7 +456,9 @@ defmodule Healer.Approvals.Router do
     failed_proofs_per_second: 2,
     failed_proofs_burst: 10,
     failed_proofs_total_per_second: 20,
-    failed_proofs_total_burst: 50
+    failed_proofs_total_burst: 50,
+    unproven_checks_at_once: 1,
+    unproven_checks_wait_ms: 1_000
   ]
 
   defp rate(key) do

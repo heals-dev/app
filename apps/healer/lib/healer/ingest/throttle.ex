@@ -24,6 +24,10 @@ defmodule Healer.Ingest.Throttle do
   binary in it is copied, so the table never keeps the request body it was
   sliced from alive, and one longer than #{255} bytes is kept as its SHA-256,
   so the tables are bounded in bytes as well as in keys, whatever the caller.
+
+  `slot/4` bounds how many processes run a piece of work at once (the
+  approvals API's signature checks past every bucket, say): a slot whose
+  holder died is taken back, so a killed holder never shrinks the bound.
   """
   use GenServer
 
@@ -34,6 +38,8 @@ defmodule Healer.Ingest.Throttle do
   @open_buckets Module.concat(__MODULE__, OpenBuckets)
   @approvals_buckets Module.concat(__MODULE__, ApprovalsBuckets)
   @dropped Module.concat(__MODULE__, Dropped)
+  @slots Module.concat(__MODULE__, Slots)
+  @slot_poll_ms 2
   @max_failures 10
   @window_ms 60_000
   @max_entries 10_000
@@ -113,7 +119,7 @@ defmodule Healer.Ingest.Throttle do
   """
   @spec known?(term(), class()) :: boolean()
   def known?(key, class) when class in @classes,
-    do: :ets.member(table(class), key)
+    do: :ets.member(table(class), key(key))
 
   @doc """
   A log line's token from the bucket `key` (`take/5`, class `:principal`):
@@ -144,6 +150,45 @@ defmodule Healer.Ingest.Throttle do
     end
   catch
     :exit, _ -> false
+  end
+
+  @doc """
+  Runs `fun` holding one of the `max` slots of `name`, waiting up to
+  `wait_ms` for one to be free; returns its result, or `:busy` if none was
+  free in time. At most `max` processes run under `name` at once.
+  """
+  @spec slot(term(), non_neg_integer(), non_neg_integer(), (-> result)) :: result | :busy
+        when result: term()
+  def slot(name, max, wait_ms, fun),
+    do: slot_until(name, max, now() + wait_ms, fun)
+
+  defp slot_until(name, max, deadline, fun) do
+    case Enum.find(1..max//1, &:ets.insert_new(@slots, {{name, &1}, self()})) do
+      nil ->
+        # Slots whose holders died (killed mid-work) are taken back.
+        free_dead(name, max)
+
+        if now() < deadline do
+          Process.sleep(@slot_poll_ms)
+          slot_until(name, max, deadline, fun)
+        else
+          :busy
+        end
+
+      i ->
+        try do
+          fun.()
+        after
+          :ets.delete_object(@slots, {{name, i}, self()})
+        end
+    end
+  end
+
+  defp free_dead(name, max) do
+    for i <- 1..max//1,
+        [{k, pid}] <- [:ets.lookup(@slots, {name, i})],
+        not Process.alive?(pid),
+        do: :ets.delete_object(@slots, {k, pid})
   end
 
   # The key as it is kept (see the module doc); in the caller, so a slice
@@ -244,6 +289,7 @@ defmodule Healer.Ingest.Throttle do
     :ets.new(@open_buckets, [:named_table, :protected, :set])
     :ets.new(@approvals_buckets, [:named_table, :protected, :set])
     :ets.new(@dropped, [:named_table, :protected, :set])
+    :ets.new(@slots, [:named_table, :public, :set, write_concurrency: true])
     {:ok, nil}
   end
 
