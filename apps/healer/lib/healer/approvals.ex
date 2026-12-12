@@ -161,7 +161,7 @@ defmodule Healer.Approvals do
     reversible? = Enum.all?(t.steps, &(&1["reversibility"] != "forward_only"))
     {required, expiry_ms} = requirement(t.patient, t.level || 0, reversible?)
 
-    principal = charged(t, incident)
+    principal = charged(t, incident, &(not full?(t, &1)))
 
     if full?(t, principal) do
       {:error, :full}
@@ -252,22 +252,26 @@ defmodule Healer.Approvals do
   end
 
   # Who a request is charged to (`max_pending_per_principal`): a sender the
-  # treatment's runbook allows whose signals are in the incident (the
-  # opener, if it is one), not whoever opened the incident first, or a
-  # sender at its cap could get another sender's treatment denied by
-  # opening the incident before it. A breach of a contract (the healer's own
-  # incident) is charged to the principal of the session that will act,
-  # which reported the readings. Only when there is neither: the opener.
+  # treatment's runbook allows whose signals are in the incident, not
+  # whoever opened the incident first, or a sender at its cap could get
+  # another sender's treatment denied by opening the incident before it.
+  # Of those, the first with room (`room?`, the caller's cap check; the
+  # opener first, then by first signal), so one allowed sender at its cap
+  # can't hold off another allowed sender that reported the incident too;
+  # when none has room, the first of them (and the caller refuses). A
+  # breach of a contract (the healer's own incident) is charged to the
+  # principal of the session that will act, which reported the readings.
+  # Only when there is neither: the opener.
   @doc false
-  def charged(t, incident) do
+  def charged(t, incident, room? \\ fn _principal -> true end) do
     opener = opener(incident)
     contract? = opener == Health.contract_sender()
     allowed = if contract?, do: [], else: allowed_senders(t, incident)
+    allowed = if opener in allowed, do: [opener | List.delete(allowed, opener)], else: allowed
 
     cond do
       contract? -> session_principal(t) || opener
-      opener in allowed -> opener
-      allowed != [] -> hd(allowed)
+      allowed != [] -> Enum.find(allowed, hd(allowed), room?)
       true -> opener
     end
   end

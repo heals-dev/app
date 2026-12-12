@@ -129,6 +129,29 @@ defmodule Healer.Healing.OrchestrationTest do
     assert length(Healing.treatments(p)) == 3
   end
 
+  test "a proposal is charged to an allowed sender with room, not an allowed opener at its cap",
+       %{patient: p} do
+    put_healing(
+      limits: %{per_patient: 3, per_fingerprint: 2, proposals_per_patient: 2, window_ms: 600_000}
+    )
+
+    [rb] = Application.get_env(:healer, :runbooks)
+    Application.put_env(:healer, :runbooks, [Map.put(rb, :senders, [:patient, :ingest])])
+
+    # A token the runbook allows fills its share and opens the incident...
+    past(p, "denied", 1, nil, "ingest:noisy")
+    past(p, "denied", 1, nil, "ingest:noisy")
+    {:ok, id} = Healer.Triage.ingest(signal(p, %{source: "orch"}), "ingest:noisy")
+    Healing.sync()
+    assert length(Healing.treatments(p)) == 2
+
+    # ...and the patient's own report of it is still proposed for.
+    {:ok, ^id} = Healer.Triage.ingest(signal(p, %{source: "orch"}))
+    Healing.sync()
+    principal = "patient:" <> p
+    assert [%{principal: ^principal}, _, _] = Healing.treatments(p)
+  end
+
   test "budgets count a treatment from its approval, not its proposal", %{patient: p} do
     # Proposed 30 minutes ago (outside the 10-minute window), approved a
     # minute ago: they count.

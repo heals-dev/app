@@ -537,6 +537,32 @@ defmodule Healer.ApprovalsTest do
       assert principal == "patient:" <> p
     end
 
+    test "a request is charged to an allowed sender with room, not an allowed opener at its cap",
+         %{patient: p} do
+      put_approvals(max_pending_per_principal: 1)
+
+      # A token the runbook allows, past twice its cap...
+      for i <- 0..1 do
+        {:ok, id0} = Healer.Triage.ingest(signal("#{p}-#{i}"), "ingest:noisy")
+        {t0, nil} = waiting("#{p}-#{i}", TestRemedies.Risky, open: false)
+        {:ok, %{principal: "ingest:noisy"}} = Approvals.open(t0, Healer.Incidents.get(id0))
+      end
+
+      # ...opens the incident first, and the patient's own probe reports it too.
+      {:ok, id} = Healer.Triage.ingest(signal(p), "ingest:noisy")
+      {:ok, ^id} = Healer.Triage.ingest(signal(p), "patient:" <> p)
+      {t, nil} = waiting(p, TestRemedies.Risky, open: false)
+      t = Repo.update!(Ecto.Changeset.change(t, senders: ["ingest", "patient"]))
+
+      assert {:ok, %{principal: principal}} = Approvals.open(t, Healer.Incidents.get(id))
+      assert principal == "patient:" <> p
+
+      # When every allowed sender of the incident is at its cap: refused.
+      {t2, nil} = waiting(p, TestRemedies.Risky, open: false)
+      t2 = Repo.update!(Ecto.Changeset.change(t2, senders: ["ingest", "patient"]))
+      assert {:error, :full} = Approvals.open(t2, Healer.Incidents.get(id))
+    end
+
     test "a contract breach is charged to the probe that will act", %{patient: p} do
       put_approvals(max_pending_per_principal: 2)
       link = Application.fetch_env!(:healer, :probe_link)
