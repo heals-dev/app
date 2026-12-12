@@ -130,6 +130,25 @@ defmodule Healer.Healing.ContractsTest do
       assert bad.(%{name: "a", adapter: :no_such_module}) =~ "adapter must be a loaded module"
       assert bad.(%{name: "a", adapter: Enum}) =~ "must implement"
       assert bad.(%{name: "a", adapter: __MODULE__.Opa, args: :x}) =~ "args must be a map"
+      assert bad.(%{name: "a", absent: "x", senders: []}) =~ "senders must be a non-empty list"
+      assert bad.(%{name: "a", absent: "x", senders: "patient"}) =~ "senders must be"
+      assert bad.(%{name: "a", absent: "x", senders: List.duplicate(:patient, 9)}) =~ "at most 8"
+      assert bad.(%{name: "a", absent: "x", senders: [:anyone]}) =~ "is not patient, probe"
+      assert bad.(%{name: "a", absent: "x", senders: ["ingest:"]}) =~ "is not patient, probe"
+      assert bad.(%{name: "a", absent: "x", senders: ["healer:contract"]}) =~ "is not patient"
+      assert bad.(%{name: "a", absent: "x", senders: [7]}) =~ "senders must name principals"
+
+      assert {:ok, [%{rules: rules}]} =
+               Contracts.validate([], [
+                 %{
+                   "patient" => "p",
+                   "rules" => [
+                     %{"name" => "a", "absent" => "x", "senders" => ["patient", "ingest:c"]}
+                   ]
+                 }
+               ])
+
+      assert %{senders: [:patient, "ingest:c"]} = Enum.find(rules, &(&1.name == "a"))
 
       assert error([], [%{"patient" => "p", "rules" => [%{"name" => "a", "adapter" => "Enum"}]}]) =~
                "file contract 0 (\"p\"): rule 0 (\"a\"): adapter rules are config only"

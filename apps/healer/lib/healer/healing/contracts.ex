@@ -57,9 +57,18 @@ defmodule Healer.Healing.Contracts do
 
   Optional on every rule: `window_ms` (#{1_000} to #{900_000}; default the
   healing window), `missing` (what a window without readings is:
-  `:healthy` by default, or `:unknown` or `:degraded`), and `severity`
+  `:healthy` by default, or `:unknown` or `:degraded`), `severity`
   (`warning`, `error` (default) or `critical`) of the signal a breach
-  raises (`Healer.Healing.Contract.Watch`).
+  raises (`Healer.Healing.Contract.Watch`), and `senders`: who is expected
+  to report the rule's readings, a list (at most #{8}) of `patient` (the
+  patient's own probe, the default), `probe` (any operator probe that may
+  report for it), `ingest` (any ingest token that may) or an exact principal
+  (`"ingest:collector"`, `"probe:k8s"`), as for runbooks. The watch
+  evaluates the rule over their readings alone too, so a window empty of
+  theirs (a heartbeat that stopped: `absent`, a count that 0 breaches,
+  `missing: degraded`) is a breach, whoever else reports the vital. A
+  heartbeat that comes through an ingest token or an operator probe must
+  name it here.
 
   Bounds: at most #{256} contracts and #{32} rules a contract. Nothing here
   creates an atom: names, kinds and aggregations are looked up in fixed
@@ -99,7 +108,9 @@ defmodule Healer.Healing.Contracts do
   @types ~w(count vital growth error_rate absent adapter)
 
   @rule_keys ~w(name count vital growth error_rate absent adapter args agg source subject
-                min_severity severity window_ms missing above at_least below at_most)
+                min_severity severity window_ms missing above at_least below at_most senders)
+  @max_rule_senders 8
+  @principal_kinds ~w(patient probe ingest)
   @contract_keys ~w(patient rules builtin)
 
   @doc """
@@ -342,11 +353,13 @@ defmodule Healer.Healing.Contracts do
          {:ok, type} <- type(r),
          {:ok, window} <- window(get(r, "window_ms")),
          {:ok, missing} <- enum(get(r, "missing"), @missing, "healthy", "missing"),
-         {:ok, severity} <- enum(get(r, "severity"), @severities, "error", "severity") do
+         {:ok, severity} <- enum(get(r, "severity"), @severities, "error", "severity"),
+         {:ok, senders} <- rule_senders(get(r, "senders")) do
       base = %Rule{
         name: name,
         type: type,
         window_ms: window,
+        senders: senders,
         missing: String.to_existing_atom(missing),
         severity: String.to_existing_atom(severity)
       }
@@ -547,6 +560,46 @@ defmodule Healer.Healing.Contracts do
   end
 
   defp vital_name(_n, key), do: {:error, "#{key} must be a vital name"}
+
+  # `senders:` as runbooks take them: :patient, :probe, :ingest (atoms or
+  # strings), or an exact principal "<kind>:<id>". Never an atom created.
+  defp rule_senders(nil), do: {:ok, nil}
+
+  defp rule_senders(list)
+       when is_list(list) and list != [] and length(list) <= @max_rule_senders do
+    list
+    |> Enum.reduce_while({:ok, []}, fn who, {:ok, acc} ->
+      case rule_sender(who) do
+        {:ok, who} -> {:cont, {:ok, [who | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, senders} -> {:ok, senders |> Enum.reverse() |> Enum.uniq()}
+      error -> error
+    end
+  end
+
+  defp rule_senders(_list),
+    do: {:error, "senders must be a non-empty list of at most #{@max_rule_senders} principals"}
+
+  defp rule_sender(who) when is_atom(who) and not is_nil(who) and not is_boolean(who),
+    do: rule_sender(Atom.to_string(who))
+
+  defp rule_sender(who) when who in @principal_kinds, do: {:ok, String.to_existing_atom(who)}
+
+  defp rule_sender(who) when is_binary(who) do
+    with true <- name_like?(who, @value_bytes),
+         [kind, id] when kind in @principal_kinds and id != "" <- String.split(who, ":", parts: 2) do
+      {:ok, who}
+    else
+      _ ->
+        {:error,
+         "senders: #{inspect(LogText.cap(who, 64))} is not patient, probe, ingest or <kind>:<id>"}
+    end
+  end
+
+  defp rule_sender(_who), do: {:error, "senders must name principals"}
 
   defp optional_value(nil, _key), do: {:ok, nil}
 

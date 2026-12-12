@@ -11,14 +11,17 @@ defmodule Healer.Healing.Contract.Watch do
     * sender `healer:contract`, a principal no probe or ingest token can
       have.
 
-  Each rule is evaluated over every sender's readings, over the patient's
-  own (`:patient`), and over the senders of each runbook that treats it
+  Each rule is evaluated over every sender's readings, over the rule's own
+  `senders:` (default the patient's own probe, `:patient`), over the
+  senders of each runbook that treats it
   (`Healer.Healing.Runbooks.contract_senders/2`), and over each of the
   last #{8} principals that sent the patient signals in the rules' window,
   alone: it is breached if any of these says so. Readings from one principal
   therefore can't hide a breach another reports, whether or not a runbook
   treats it (a runbook still matches only while its own senders breach the
-  rule).
+  rule). Nor can they fill a window that the rule's senders left empty: a
+  heartbeat the patient stopped sending is a breach even while another
+  principal sends one in its name.
 
   So a breach is an incident like any other, and a runbook can treat it
   (`contract: "<rule>"`, `Healer.Healing.Runbooks`). While the rule stays
@@ -164,7 +167,7 @@ defmodule Healer.Healing.Contract.Watch do
     rules = contract.rules |> Enum.reject(& &1.builtin) |> Map.new(&{&1.name, &1})
     by_rule = Runbooks.contract_senders(patient, runbooks)
     reporters = reporters(patient, Map.values(rules))
-    {:ok, rules, breached(patient, Map.keys(rules), by_rule, reporters)}
+    {:ok, rules, breached(patient, rules, by_rule, reporters)}
   rescue
     e -> {:error, Exception.message(e)}
   catch
@@ -213,16 +216,17 @@ defmodule Healer.Healing.Contract.Watch do
   end
 
   # The rules degraded over some sender set (everyone's readings, the
-  # patient's own, each runbook's senders, each recent reporter's alone),
-  # one evidence each: the first set that saw the breach. Over the patient's
-  # own and a reporter's alone, a rule degraded by an empty window (no
-  # readings: `absent`, a count that 0 breaches, `missing: degraded`)
-  # doesn't count: that sender may never report the vital, and another's
-  # readings may be there. Everyone's and a runbook's senders' do.
-  defp breached(patient, names, by_rule, reporters) do
-    names
-    |> Enum.flat_map(fn name ->
-      trusted = [nil | Map.get(by_rule, name, [])]
+  # rule's senders, each runbook's senders, the patient's own and each
+  # recent reporter's alone), one evidence each: the first set that saw the
+  # breach. Over a reporter's alone (and the patient's own, when the rule
+  # names other senders), a rule degraded by an empty window (no readings:
+  # `absent`, a count that 0 breaches, `missing: degraded`) doesn't count:
+  # that sender may never report the vital, and the rule doesn't expect it
+  # to. Everyone's, the rule's senders' and a runbook's senders' do.
+  defp breached(patient, rules, by_rule, reporters) do
+    rules
+    |> Enum.flat_map(fn {name, rule} ->
+      trusted = Enum.uniq([nil, rule.senders || [:patient] | Map.get(by_rule, name, [])])
       single = [[:patient] | Enum.map(reporters, &[&1])] -- trusted
       Enum.map(trusted, &{&1, {name, :any}}) ++ Enum.map(single, &{&1, {name, :seen}})
     end)
