@@ -100,6 +100,12 @@ func WithIsolation(i Isolation) Option { return func(o *options) { o.isolation =
 // Reversible: the undo deletes exactly the policy it made, checked by UID and
 // id, and takes the pod's label off again. Level 3: it cuts the workload's
 // traffic, so in assist mode it waits for approval.
+//
+// It cuts new connections only: whether connections established before the
+// policy (a reverse shell already open, say) are ended depends on the network
+// plugin, and many let tracked flows go on. heal-k8s neither ends nor checks
+// them, so the applied result says so (AppliedNote); restart or delete the
+// pods to end them.
 type IsolateWorkload struct {
 	cs  kubernetes.Interface
 	ps  patients.Set
@@ -108,8 +114,14 @@ type IsolateWorkload struct {
 
 func (r *IsolateWorkload) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("isolate_workload", 3, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
-		"Cut a deployment or pod off the network with a NetworkPolicy, keeping DNS and allowed peers.")
+		"Cut a deployment or pod off the network with a NetworkPolicy, keeping DNS and allowed peers. "+
+			"New connections only: connections established before it may survive, depending on the network plugin.")
 }
+
+// IsolationNote is the detail of an applied isolation.
+const IsolationNote = "new connections cut; connections established before the policy may survive, depending on the network plugin: restart the pods to end them"
+
+func (r *IsolateWorkload) AppliedNote() string { return IsolationNote }
 
 // isolation is what Validate settles.
 type isolation struct {

@@ -426,6 +426,9 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 			ref := newRef()
 			e.keep(ref, undoEntry{patient: patient, remedy: s.GetRemedy(), undo: undo})
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_APPLIED, ref
+			if n, ok := r.(remedy.Noted); ok {
+				res.Detail = n.AppliedNote()
+			}
 		}
 	}
 	res.DurationMs = uint32(time.Since(started).Milliseconds())

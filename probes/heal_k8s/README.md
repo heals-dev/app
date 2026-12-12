@@ -159,6 +159,12 @@ inspection. In `assist` mode it waits for approval.
   `pods`) and at most 8 ports. A CIDR wider than /8 (IPv4) or /16 (IPv6), an
   empty pod selector, a rule without a peer and unknown fields are refused,
   and so is an IPv4-mapped IPv6 CIDR (`::ffff:0:0/96`; give the IPv4 form).
+- **New connections only.** Kubernetes leaves it to the network plugin
+  whether a new NetworkPolicy ends connections established before it, and
+  many let tracked flows go on: a reverse shell opened before the isolation
+  may stay open. heal-k8s neither ends nor checks those connections, so an
+  applied isolation's result detail says so. Restart or delete the pods to end
+  them.
 - **Other policies add up.** Kubernetes NetworkPolicies are additive: traffic
   that any policy selecting a pod allows stays allowed, whatever another
   denies. So before it makes its policy (in validation, and again just

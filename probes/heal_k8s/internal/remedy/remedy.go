@@ -34,6 +34,13 @@ type Remedy interface {
 	Rollback(ctx context.Context, u Undo) error
 }
 
+// Noted is a remedy whose applied result carries a note: a limit of what it
+// did that the incident should show next to "applied" (treat puts it in the
+// result's detail).
+type Noted interface {
+	AppliedNote() string
+}
+
 // Target is a validated object plus the remedy's own params. UID and
 // Patient pin the object Validate checked: Apply and Rollback read it again
 // by name and refuse it unless it is still that object (same UID) and still

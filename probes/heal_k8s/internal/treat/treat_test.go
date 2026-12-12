@@ -613,6 +613,11 @@ func TestIsolateThroughTheExecutor(t *testing.T) {
 	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || count() != 1 {
 		t.Fatalf("apply: %v, %d policies", r, count())
 	}
+	// Connections established before the policy may survive it: the
+	// applied result says so.
+	if r.GetDetail() != remedy.IsolationNote {
+		t.Fatalf("applied isolation detail %q, want %q", r.GetDetail(), remedy.IsolationNote)
+	}
 	undo := func(s *healsv1.TreatmentStep) {
 		s.Remedy, s.Action, s.UndoRef, s.StepIndex = "isolate_workload", healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000
 	}
