@@ -1,7 +1,15 @@
 defmodule Heals.CLITest do
   use ExUnit.Case, async: true
 
+  require Record
+
   alias Heals.{CLI, HTTP}
+
+  Record.defrecordp(
+    :extension,
+    :Extension,
+    Record.extract(:Extension, from_lib: "public_key/include/public_key.hrl")
+  )
 
   @hash String.duplicate("ab", 48)
   @env %{"HEALS_TOKEN" => "heals_tok", "HEALS_URL" => "http://127.0.0.1:7490"}
@@ -384,6 +392,105 @@ defmodule Heals.CLITest do
       assert opts[:server_name_indication] == ~c"healer.internal"
       assert {:ok, ip} = HTTP.ssl_opts("https://127.0.0.1:7490", ca)
       assert ip[:server_name_indication] == :disable
+      assert {_fun, {127, 0, 0, 1}} = ip[:verify_fun]
+    end
+
+    # A server for one TLS 1.3 handshake, its certificate (P-384) naming `names`.
+    defp tls_server(names) do
+      san = extension(extnID: {2, 5, 29, 17}, critical: false, extnValue: names)
+      key = [key: {:namedCurve, :secp384r1}, digest: :sha384]
+
+      %{server_config: srv, client_config: cli} =
+        :public_key.pkix_test_data(%{
+          server_chain: %{root: key, intermediates: [], peer: key ++ [extensions: [san]]},
+          client_chain: %{root: key, intermediates: [], peer: key}
+        })
+
+      {:ok, listen} =
+        :ssl.listen(
+          0,
+          [versions: [:"tlsv1.3"], active: false, reuseaddr: true] ++
+            Keyword.take(srv, [:cert, :key])
+        )
+
+      {:ok, {_, port}} = :ssl.sockname(listen)
+
+      spawn_link(fn ->
+        {:ok, s} = :ssl.transport_accept(listen)
+        _ = :ssl.handshake(s, 5_000)
+        Process.sleep(1_000)
+      end)
+
+      ca = Path.join(System.tmp_dir!(), "heals-cli-ca-#{System.unique_integer([:positive])}.pem")
+
+      File.write!(
+        ca,
+        :public_key.pem_encode(Enum.map(cli[:cacerts], &{:Certificate, &1, :not_encrypted}))
+      )
+
+      on_exit(fn -> File.rm(ca) end)
+      {port, ca}
+    end
+
+    test "to an IP address, the certificate must name that address" do
+      {:ok, _} = Application.ensure_all_started(:ssl)
+
+      for {names, ok?} <- [
+            {[iPAddress: <<127, 0, 0, 1>>], true},
+            {[iPAddress: <<127, 0, 0, 2>>], false},
+            {[dNSName: ~c"elsewhere.example"], false}
+          ] do
+        {port, ca} = tls_server(names)
+        {:ok, opts} = HTTP.ssl_opts("https://127.0.0.1:#{port}", ca)
+        result = :ssl.connect(~c"127.0.0.1", port, [active: false] ++ opts, 5_000)
+        assert match?({:ok, _}, result) == ok?, inspect({names, result})
+      end
+    end
+
+    test "an answer is cut off as it streams past 4 MB" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listen)
+      me = self()
+
+      serve = fn head ->
+        spawn_link(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          {:ok, _req} = :gen_tcp.recv(sock, 0, 5_000)
+          :ok = :gen_tcp.send(sock, head)
+          chunk = :binary.copy("x", 65_536)
+
+          sent =
+            Enum.reduce_while(1..200, 0, fn _, n ->
+              case :gen_tcp.send(sock, chunk) do
+                :ok -> {:cont, n + 1}
+                _ -> {:halt, n}
+              end
+            end)
+
+          send(me, {:chunks, sent})
+          :gen_tcp.close(sock)
+        end)
+      end
+
+      # No length given: read as it comes, cut off past the limit.
+      serve.("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n")
+
+      assert {:error, "the answer is too large"} =
+               HTTP.request(:get, "http://127.0.0.1:#{port}/x", [], nil, [])
+
+      assert_receive {:chunks, n}, 10_000
+      assert n < 200
+
+      # A length past the limit: refused before the body is read.
+      serve.("HTTP/1.1 200 OK\r\ncontent-length: 13107200\r\nconnection: close\r\n\r\n")
+
+      assert {:error, "the answer is too large"} =
+               HTTP.request(:get, "http://127.0.0.1:#{port}/x", [], nil, [])
+
+      assert_receive {:chunks, _}, 10_000
+      :gen_tcp.close(listen)
     end
 
     test "plain http only to loopback" do
