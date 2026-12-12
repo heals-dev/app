@@ -10,9 +10,12 @@ defmodule Healer.Retention do
       floods a patient evicts its own signals, not the other senders' (an
       operator probe's evidence);
     * a sender keeps at most `max_rows_per_sender` signals for all its
-      patients together (default 1_000_000), its oldest go first: a sender
-      allowed for any patient can't spread a flood over made-up patient
-      names to pass the per-patient bound;
+      patients together (default 1_000_000): a sender allowed for any
+      patient can't spread a flood over made-up patient names to pass the
+      per-patient bound. Past it the sender's patients with the most rows
+      give them up first, their oldest first, down to a level that fits:
+      one patient behind a shared sender (a collector's token) that floods
+      evicts its own signals, not the other patients';
     * a closed incident that no treatment refers to is deleted
       `max_age_days` after it closed (with any signals it still has);
     * of those closed untreated incidents, a patient keeps at most
@@ -22,8 +25,10 @@ defmodule Healer.Retention do
       can't fill the table for 30 days. Past either bound the senders
       whose signals opened the most (the incident's `opener`) give them up
       first, their oldest (by first seen) first, down to a level that
-      fits, as for signals: a flood evicts its own sender's incidents (and
-      their signals), not another sender's. An incident that also holds
+      fits, as for signals, and each opener's level is levelled again
+      between its patients: a flood evicts its own sender's incidents (and
+      their signals), not another sender's, and of a shared sender's (a
+      collector's token), the flooding patient's, not the others'. An incident that also holds
       another sender's signals is not evicted on its opener's account;
       `max_age_days` still applies to it. Incidents opened before the
       opener was kept count as one opener. These bounds read indexes on
@@ -171,6 +176,8 @@ defmodule Healer.Retention do
     if fits?.(mid), do: search(mid, hi, fits?), else: search(lo, mid - 1, fits?)
   end
 
+  # A sender's rows past max_rows_per_sender, levelled between its patients
+  # as by_count/0 levels a patient's between its senders.
   defp by_sender do
     max = cfg(:max_rows_per_sender, 1_000_000)
 
@@ -182,7 +189,27 @@ defmodule Healer.Retention do
       ),
       opts()
     )
-    |> Enum.reduce(0, fn sender, n -> n + keep_newest(dynamic([e], e.sender == ^sender), max) end)
+    |> Enum.reduce(0, fn sender, n ->
+      patients =
+        Repo.all(
+          from(e in SignalEvent,
+            where: e.sender == ^sender,
+            group_by: e.patient,
+            select: {e.patient, count(e.id)}
+          ),
+          opts()
+        )
+
+      level = level(Enum.map(patients, &elem(&1, 1)), max)
+
+      Enum.reduce(patients, n, fn
+        {patient, rows}, n when rows > level ->
+          n + keep_newest(dynamic([e], e.sender == ^sender and e.patient == ^patient), level)
+
+        _, n ->
+          n
+      end)
+    end)
   end
 
   # Of the rows `where` selects, the newest `keep` stay; the older ones go.
@@ -257,19 +284,38 @@ defmodule Healer.Retention do
 
   # Of the closed untreated incidents `where` selects, at most `max` stay:
   # the openers that hold more than the level that fits (level/2) keep
-  # their newest `level`, as by_count/0 does for signals.
+  # their newest `level`, as by_count/0 does for signals, and that level is
+  # levelled again between the opener's patients, so one patient behind a
+  # shared opener (a collector's token) can't evict the others' incidents.
   defp level_openers(where, max) do
-    openers =
+    held =
       Repo.all(
-        from(i in untreated(where), group_by: i.opener, select: {i.opener, count(i.id)}),
+        from(i in untreated(where),
+          group_by: [i.opener, i.patient],
+          select: {i.opener, i.patient, count(i.id)}
+        ),
         opts()
       )
+      |> Enum.group_by(&elem(&1, 0), &Tuple.delete_at(&1, 0))
 
-    level = level(Enum.map(openers, &elem(&1, 1)), max)
+    level = level(Enum.map(held, fn {_, patients} -> sum_held(patients) end), max)
 
-    Enum.reduce(openers, 0, fn
-      {opener, held}, n when held > level ->
-        n + keep_newest_untreated(dynamic([i], ^where and ^opened_by(opener)), level)
+    Enum.reduce(held, 0, fn {opener, patients}, n ->
+      if sum_held(patients) > level,
+        do: n + level_patients(where, opener, patients, level),
+        else: n
+    end)
+  end
+
+  defp sum_held(patients), do: Enum.sum_by(patients, &elem(&1, 1))
+
+  defp level_patients(where, opener, patients, max) do
+    level = level(Enum.map(patients, &elem(&1, 1)), max)
+
+    Enum.reduce(patients, 0, fn
+      {patient, held}, n when held > level ->
+        where = dynamic([i], ^where and i.patient == ^patient and ^opened_by(opener))
+        n + keep_newest_untreated(where, level)
 
       _, n ->
         n
