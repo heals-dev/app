@@ -29,6 +29,7 @@ defmodule Healer.Ingest.Router do
 
   alias Healer.Ingest.{Access, Alertmanager, Body, Limits, OTLP, OTLPProto, Throttle}
 
+  @malformed "malformed export: a field of the wrong type"
   @otlp_hint "OTLP/HTTP needs Content-Type application/x-protobuf or application/json"
   @parsers Plug.Parsers.init(
              parsers: [:json],
@@ -62,7 +63,12 @@ defmodule Healer.Ingest.Router do
 
   post "/ingest/alertmanager" do
     with :ok <- json_only(conn, "Alertmanager webhooks are JSON"),
-         do: respond(conn, Alertmanager.to_signals(conn.body_params))
+         {:ok, converted} <- convert(fn -> Alertmanager.to_signals(conn.body_params) end) do
+      respond(conn, converted)
+    else
+      :malformed -> send_resp(conn, 400, @malformed)
+      conn -> conn
+    end
   end
 
   post "/v1/logs" do
@@ -241,8 +247,8 @@ defmodule Healer.Ingest.Router do
   defp otlp(conn, kind) do
     with {:ok, encoding} <- otlp_encoding(conn),
          {:ok, body, conn} <- Body.read(conn, max_inflated: max_inflated()),
-         {:ok, export} <- otlp_decode(encoding, kind, body) do
-      {signals, skipped} = apply(OTLP, kind, [export])
+         {:ok, export} <- otlp_decode(encoding, kind, body),
+         {:ok, {signals, skipped}} <- convert(fn -> apply(OTLP, kind, [export]) end) do
       {accepted, rejected, limited} = record(conn, signals)
 
       case encoding do
@@ -260,7 +266,18 @@ defmodule Healer.Ingest.Router do
     else
       {:error, status, message, conn} -> send_resp(conn, status, message)
       {:error, status, message} -> send_resp(conn, status, message)
+      :malformed -> send_resp(conn, 400, @malformed)
     end
+  end
+
+  # A well-formed JSON body can still hold a field of the wrong type (a
+  # string where a record goes, a map where a scalar does) that makes the
+  # conversion raise. That is the sender's error: 400, not a 500 whose
+  # trace Bandit logs, outside the sender's log budget, with its values.
+  defp convert(fun) do
+    {:ok, fun.()}
+  rescue
+    _ -> :malformed
   end
 
   defp otlp_encoding(conn) do

@@ -271,6 +271,39 @@ defmodule Healer.Ingest.RouterTest do
     _ -> conn
   end
 
+  test "fields of the wrong type are a 400, not a crash", %{patient: p} do
+    res = fn items_key, scopes_key, item ->
+      %{
+        "resource" => %{
+          "attributes" => [%{"key" => "service.name", "value" => %{"stringValue" => p}}]
+        },
+        scopes_key => [%{items_key => [item]}]
+      }
+    end
+
+    bad_logs = [
+      "not a record",
+      %{"severityNumber" => 17, "body" => %{"stringValue" => 5}},
+      %{
+        "severityNumber" => 17,
+        "attributes" => [%{"key" => "x", "value" => %{"intValue" => %{}}}]
+      }
+    ]
+
+    for item <- bad_logs do
+      body = %{"resourceLogs" => [res.("logRecords", "scopeLogs", item)]}
+      assert %{status: 400} = post_json("/v1/logs", body)
+    end
+
+    span = %{"status" => %{"code" => 2}, "events" => "nope"}
+    body = %{"resourceSpans" => [res.("spans", "scopeSpans", span)]}
+    assert %{status: 400} = post_json("/v1/traces", body)
+
+    alert = Map.put(alert(p), "startsAt", %{"x" => 1})
+    assert %{status: 400} = post_json("/ingest/alertmanager", %{"alerts" => [alert]})
+    assert Incidents.for_patient(p) == []
+  end
+
   test "a signal triage can't take is reported as rejected, and the rest still count", %{
     patient: p
   } do
