@@ -117,6 +117,9 @@ config :healer, :http_ingest,
   # Requests one sender may have read, decoded and recorded at once; past
   # it: 429 before the body is read.
   max_decodes_per_sender: 4,
+  # Connections the listener holds at once, and how long one may be silent.
+  max_connections: 1_024,
+  read_timeout_ms: 15_000,
   start: config_env() != :test
 
 config :healer, :triage,
@@ -314,6 +317,9 @@ config :healer, :approvals_api,
     per_token_per_second: 5,
     per_token_burst: 20
   ],
+  # Connections the listener holds at once, and how long one may be silent.
+  max_connections: 256,
+  read_timeout_ms: 15_000,
   start: config_env() != :test
 
 # The treatment signing key (HEALS_SIGNING_KEY in production). Dev creates

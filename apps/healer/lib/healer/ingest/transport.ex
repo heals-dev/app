@@ -49,7 +49,7 @@ defmodule Healer.Ingest.Transport do
 
     case cfg[:tls] do
       nil ->
-        {:ok, base}
+        {:ok, base ++ [thousand_island_options: limits(cfg)]}
 
       tls when is_list(tls) ->
         {:ok,
@@ -58,8 +58,31 @@ defmodule Healer.Ingest.Transport do
              scheme: :https,
              certfile: Keyword.fetch!(tls, :certfile),
              keyfile: Keyword.fetch!(tls, :keyfile),
-             thousand_island_options: [transport_options: HealProtocol.TLS.ssl_opts()]
+             thousand_island_options:
+               limits(cfg) ++ [transport_options: HealProtocol.TLS.ssl_opts()]
            ]}
     end
+  end
+
+  @acceptors 10
+
+  @doc """
+  Thousand Island options that bound a listener: at most `max_connections`
+  (default `default`) in all, and `read_timeout_ms` (default 15 s) of
+  silence on a connection. Thousand Island's own defaults (100 acceptors of
+  16,384 connections each) are no bound at all: they let unauthenticated
+  clients use up the sockets the whole healer shares. Its limit is per
+  acceptor, so the total is divided among them.
+  """
+  @spec limits(keyword(), pos_integer()) :: keyword()
+  def limits(cfg, default \\ 1_024) do
+    total = cfg[:max_connections] || default
+    acceptors = min(@acceptors, total)
+
+    [
+      num_acceptors: acceptors,
+      num_connections: max(div(total, acceptors), 1),
+      read_timeout: cfg[:read_timeout_ms] || 15_000
+    ]
   end
 end

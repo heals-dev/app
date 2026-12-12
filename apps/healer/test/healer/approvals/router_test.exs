@@ -442,6 +442,13 @@ defmodule Healer.Approvals.RouterTest do
 
       assert tls[:scheme] == :https
       assert tls[:thousand_island_options][:transport_options][:versions] == [:"tlsv1.3"]
+
+      # A real bound on connections, divided among the acceptors.
+      for o <- [opts, tls] do
+        ti = o[:thousand_island_options]
+        assert ti[:num_acceptors] * ti[:num_connections] <= 256
+        assert ti[:read_timeout] == 15_000
+      end
     end
   end
 

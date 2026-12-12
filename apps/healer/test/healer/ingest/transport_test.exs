@@ -137,4 +137,37 @@ defmodule Healer.Ingest.TransportTest do
     assert {:error, %Mint.TransportError{}} =
              https_get(pki, versions: [:"tlsv1.3"], supported_groups: [:x25519])
   end
+
+  test "the listener holds a bounded number of connections, and drops silent ones" do
+    # The defaults: a real bound, divided among the acceptors.
+    {:ok, opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 1, insecure_loopback: true)
+    ti = opts[:thousand_island_options]
+    assert ti[:num_acceptors] * ti[:num_connections] <= 1_024
+    assert ti[:read_timeout] == 15_000
+
+    {:ok, opts} =
+      Transport.bandit_opts(
+        ip: {127, 0, 0, 1},
+        port: @port,
+        insecure_loopback: true,
+        max_connections: 1,
+        read_timeout_ms: 300
+      )
+
+    start_supervised!({Bandit, opts})
+    tcp = fn -> :gen_tcp.connect(~c"127.0.0.1", @port, [:binary, active: false]) end
+    get = "GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n"
+
+    # One idle connection takes the only slot: a second gets no answer.
+    {:ok, idle} = tcp.()
+    Process.sleep(50)
+    {:ok, second} = tcp.()
+    :ok = :gen_tcp.send(second, get)
+    assert {:error, :timeout} = :gen_tcp.recv(second, 0, 200)
+
+    # The silent one is closed after the read timeout, and the waiting one
+    # gets the slot.
+    assert {:error, :closed} = :gen_tcp.recv(idle, 0, 2_000)
+    assert {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(second, 0, 5_000)
+  end
 end

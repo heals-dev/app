@@ -18,11 +18,12 @@ defmodule Healer.Approvals.Transport do
   def bandit_opts(cfg) do
     ip = Keyword.fetch!(cfg, :ip)
     base = [plug: Healer.Approvals.Router, ip: ip, port: Keyword.fetch!(cfg, :port)]
+    limits = Healer.Ingest.Transport.limits(cfg, 256)
 
     case cfg[:tls] do
       nil ->
         if TLS.loopback?(ip),
-          do: {:ok, base},
+          do: {:ok, base ++ [thousand_island_options: limits]},
           else:
             {:error,
              "the approvals API without TLS may only bind to loopback, not #{:inet.ntoa(ip)}: " <>
@@ -35,7 +36,7 @@ defmodule Healer.Approvals.Transport do
              scheme: :https,
              certfile: Keyword.fetch!(tls, :certfile),
              keyfile: Keyword.fetch!(tls, :keyfile),
-             thousand_island_options: [transport_options: HealProtocol.TLS.ssl_opts()]
+             thousand_island_options: limits ++ [transport_options: HealProtocol.TLS.ssl_opts()]
            ]}
     end
   end
