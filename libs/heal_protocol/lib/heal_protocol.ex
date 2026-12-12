@@ -32,15 +32,24 @@ defmodule HealProtocol do
     end
   end
 
+  # The peer's string is bounded before anything is split or parsed: a Hello
+  # is checked before its size, and Integer.parse on a long run of digits
+  # costs superlinear time. Major and minor are at most 6 digits each; what
+  # follows the minor (a patch, say) is not looked at.
+  @max_version_bytes 32
+
+  defp parse(v) when byte_size(v) > @max_version_bytes, do: nil
+
   defp parse(v) do
-    with [major, minor | _] <- String.split(v, ".") ++ ["0"],
-         {ma, ""} <- Integer.parse(major),
-         {mi, ""} <- Integer.parse(minor) do
-      {ma, mi}
+    with [major, minor | _] <- String.split(v, ".", parts: 3) ++ ["0"],
+         true <- digits?(major) and digits?(minor) do
+      {String.to_integer(major), String.to_integer(minor)}
     else
       _ -> nil
     end
   end
+
+  defp digits?(s), do: byte_size(s) in 1..6 and s =~ ~r/\A[0-9]+\z/
 
   @doc "Whether a peer's `protocol_version` is compatible (same major version)."
   @spec compatible?(String.t()) :: boolean()
