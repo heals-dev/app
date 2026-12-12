@@ -323,8 +323,8 @@ wait_flow() {
 # The newest session of the patient's own probe (principal patient:<name>,
 # proved by its certificate) that the healer log shows up and not yet down.
 open_session() { # patient
-  grep -h "playground: session .* patient=$1 principal=patient:$1 " "$state/healer.log" 2>/dev/null |
-    sed 's/.*playground: session //' |
+  grep -hF "patient=\"$1\" principal=\"patient:$1\" " "$state/healer.log" 2>/dev/null | grep "playground: session " |
+    awk '{ print substr($0, index($0, "playground: session ") + 20) }' |
     awk '$1 == "up" { up[$NF] = $0; order[++n] = $NF } $1 == "down" { delete up[$NF] }
       END { for (i = n; i > 0; i--) if (order[i] in up) { sub(/^up /, "", up[order[i]]); print up[order[i]]; exit } }'
 }
