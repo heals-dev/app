@@ -70,13 +70,20 @@ defmodule HealProbe.Remedy.RestartChildTest do
     )
   end
 
-  # Starts normally (returning extra info), or fails once told to.
+  # Starts normally (returning extra info), or fails once told to: for good
+  # (true) or a number of times.
   def start_flaky do
-    if :persistent_term.get({__MODULE__, :fail}, false) do
-      {:error, :dependency_down}
-    else
-      {:ok, pid} = Agent.start_link(fn -> :ok end)
-      {:ok, pid, :started}
+    case :persistent_term.get({__MODULE__, :fail}, false) do
+      true ->
+        {:error, :dependency_down}
+
+      n when is_integer(n) and n > 0 ->
+        :persistent_term.put({__MODULE__, :fail}, n - 1)
+        {:error, :dependency_down}
+
+      _ ->
+        {:ok, pid} = Agent.start_link(fn -> :ok end)
+        {:ok, pid, :started}
     end
   end
 
@@ -256,13 +263,23 @@ defmodule HealProbe.Remedy.RestartChildTest do
              HealProbe.run(:restart_child, %{supervisor: Sup, child: :flaky})
   end
 
-  test "a restart that fails comes back as an error, and the child is left down" do
-    :persistent_term.put({__MODULE__, :fail}, true)
+  test "a start that fails once is tried again" do
+    :persistent_term.put({__MODULE__, :fail}, 1)
 
-    assert {:error, {:restart_failed, :dependency_down}} =
+    assert {:ok, {:restart_child, nil}} =
              HealProbe.run(:restart_child, %{supervisor: Sup, child: :flaky})
 
-    # Visible to the healer as a failed treatment: it must escalate, not retry blindly.
+    assert is_pid(child_pid(:flaky))
+  end
+
+  test "a start that fails twice leaves the child down, reported as a partial change" do
+    :persistent_term.put({__MODULE__, :fail}, true)
+
+    # Not a plain failure (which tells the healer nothing changed): the
+    # executor leaves such a step unanswered, and the healer freezes the patient.
+    assert {:error, {:partial, {:restart_failed, :dependency_down}}} =
+             HealProbe.run(:restart_child, %{supervisor: Sup, child: :flaky})
+
     assert child_pid(:flaky) == :undefined
   end
 

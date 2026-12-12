@@ -20,7 +20,9 @@ defmodule HealProbe.Executor do
 
   A remedy (or rollback) still running at its deadline is stopped, and its
   step is not answered (`handle/3` returns `:unknown`): what it changed
-  before it was stopped is unknown. A failure would tell the healer that
+  before it was stopped is unknown. So is a remedy that fails after it
+  changed something and returns `{:error, {:partial, reason}}` (a restart
+  that stopped a child but couldn't start it again). A failure would tell the healer that
   nothing changed, and it would record the treatment as rolled back while
   the change may be in place. Without an answer the healer times the step
   out and ends the treatment interrupted, freezing the patient until a
@@ -317,6 +319,10 @@ defmodule HealProbe.Executor do
 
         {result(step, :OUTCOME_APPLIED, ms, undo_ref: ref), keep_undo(s, ref, token)}
 
+      # It failed after it changed something: not "nothing changed".
+      {{:error, {:partial, _reason}}, _ms} ->
+        {:unknown, s}
+
       {{:error, reason}, ms} ->
         {result(step, :OUTCOME_FAILED, ms, detail: short(reason)), s}
     end
@@ -502,8 +508,8 @@ defmodule HealProbe.Executor do
   defp audit(step, :unknown) do
     Logger.warning(
       "heal_probe: treatment #{HealProbe.Clean.quoted(step.treatment_id)} step #{step.step_index} " <>
-        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline, outcome unknown; " <>
-        "not answered, so the healer ends it interrupted"
+        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline or failed part way, " <>
+        "outcome unknown; not answered, so the healer ends it interrupted"
     )
   end
 

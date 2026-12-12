@@ -34,6 +34,12 @@ defmodule HealProbe.Remedy.RestartChild do
   The stop and the start run in a process of their own, which the
   executor's deadline does not kill: a child whose shutdown outlasts the
   deadline is still started again once it has stopped.
+
+  A start that fails is tried once more. If that fails too the child is left
+  stopped, and the remedy returns `{:error, {:partial, {:restart_failed,
+  reason}}}`: the executor does not answer such a step, so the healer ends
+  the treatment interrupted and freezes the patient until a person looks,
+  rather than recording it as rolled back.
   """
   @behaviour HealCore.Remedy
 
@@ -91,14 +97,27 @@ defmodule HealProbe.Remedy.RestartChild do
     end
   end
 
+  # Once the child is stopped, a start that fails is tried once more; if it
+  # fails again the child stays down, which is a change: the result is
+  # {:error, {:partial, _}}, which the executor doesn't answer, so the healer
+  # ends the treatment interrupted and freezes the patient, never closing it
+  # as rolled back.
   defp restart(sup, child) do
     :ok = Supervisor.terminate_child(sup, child)
 
+    with {:error, _first} <- start(sup, child),
+         {:error, reason} <- start(sup, child),
+         do: {:error, {:partial, {:restart_failed, reason}}}
+  end
+
+  defp start(sup, child) do
     case Supervisor.restart_child(sup, child) do
       {:ok, _pid} -> {:ok, nil}
       {:ok, _pid, _info} -> {:ok, nil}
-      {:error, reason} -> {:error, {:restart_failed, reason}}
+      {:error, reason} -> {:error, reason}
     end
+  catch
+    :exit, reason -> {:error, {:exit, reason}}
   end
 
   @impl true

@@ -16,7 +16,10 @@ defmodule HealCore.Remedy do
       Params from the healer arrive as JSON: string keys, strings, booleans,
       and numbers as floats (`2` arrives as `2.0`). Turn names into atoms only
       with `String.to_existing_atom/1`.
-    * `apply/1` performs the action and returns an undo token.
+    * `apply/1` performs the action and returns an undo token. One that
+      fails after it changed something returns `{:error, {:partial,
+      reason}}`: the probe then doesn't report a plain failure (which says
+      nothing changed), and the healer ends the treatment interrupted.
     * `rollback/1` takes that token and undoes the action. A `:forward_only`
       remedy returns `{:error, :forward_only}`.
   """

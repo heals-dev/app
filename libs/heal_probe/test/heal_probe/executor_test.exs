@@ -28,8 +28,10 @@ defmodule HealProbe.ExecutorTest do
     def validate(%{"boom" => true}), do: {:ok, :boom}
     def validate(%{"leak" => true}), do: {:ok, :leak}
     def validate(%{"link_crash" => true}), do: {:ok, :link_crash}
+    def validate(%{"partial" => true}), do: {:ok, :partial}
     def validate(_), do: {:error, :need_positive_by}
     def apply(:boom), do: raise("remedy blew up")
+    def apply(:partial), do: {:error, {:partial, :left_stopped}}
     def apply(:leak), do: {:error, {:db_down, "postgres://app:hunter2@db/prod"}}
 
     # A helper the remedy links crashes: only the remedy's own process goes.
@@ -681,6 +683,13 @@ defmodule HealProbe.ExecutorTest do
     # while the remedy's change may be in place.
     assert :unknown = send_step(pair, remedy: "sleepy", params: nil)
 
+    assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a remedy that fails after it changed something is not answered", %{pair: pair} do
+    # A failure would tell the healer nothing changed, so it would close the
+    # treatment as rolled back; unanswered, it ends interrupted.
+    assert :unknown = send_step(pair, params: JSON.to_struct(%{"partial" => true}))
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
   end
 
