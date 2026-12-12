@@ -209,6 +209,20 @@ defmodule Healer.ApprovalsTest do
       assert state(t2) == "awaiting_approval"
     end
 
+    test "an approver who approved may still deny, which ends the request", %{patient: p} do
+      approver!("alice")
+      degraded(p)
+      {t, r} = waiting(p, TestRemedies.Purge)
+      assert {:waiting, 1} = Healing.approve(t.id, by: "alice")
+      assert {:error, :already_decided} = Healing.approve(t.id, by: "alice")
+      assert :ok = Healing.deny(t.id, by: "alice", reason: "not me")
+      assert req(r).state == "denied"
+      assert state(t) == "denied"
+
+      assert %{"decisions" => [%{"decision" => "approve"}, %{"decision" => "deny"}]} =
+               Approvals.present(req(r))
+    end
+
     test "a denial's reason of up to 500 bytes is kept", %{patient: p} do
       approver!("alice")
       degraded(p)

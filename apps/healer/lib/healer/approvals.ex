@@ -15,7 +15,8 @@ defmodule Healer.Approvals do
     * **Distinct people.** `required` approvals from distinct approvers, each
       with the `approve` role for the patient. The proposer can't approve
       their own proposal, and nobody counts twice. Any approver with a role
-      for the patient may deny, with a reason; one denial ends the request.
+      for the patient may deny, with a reason, also after approving it;
+      one denial ends the request.
     * **Relayed answers** (a webhook callback) count, but a request that
       needs two or more approvals needs at least one from an approver signed
       in to the healer itself (API token or IEx).
@@ -449,7 +450,7 @@ defmodule Healer.Approvals do
            ),
          :ok <- rule(answer.steps_hash in [nil, r.steps_hash], :stale_steps),
          :ok <- rule(not (approve? and a.id == r.proposed_by), :self_approval),
-         :ok <- rule(not decided?(r, a.id), :already_decided),
+         :ok <- rule(not decided?(r, a.id, answer.decision), :already_decided),
          :ok <- rule(approve? or not blank?(answer.reason), :reason_required) do
       rule(not too_many_relayed?(r, answer), :needs_direct_approver)
     end
@@ -465,11 +466,14 @@ defmodule Healer.Approvals do
 
   defp blank?(s), do: not is_binary(s) or String.trim(s) == ""
 
-  defp decided?(r, approver_id),
-    do:
-      Repo.exists?(
-        from d in Decision, where: d.request_id == ^r.id and d.approver_id == ^approver_id
-      )
+  # Nobody approves twice, but an approver who approved (or in whose name
+  # someone did, with a stolen token) may still deny: any approver with a
+  # role for the patient may, and one denial ends the request.
+  defp decided?(r, approver_id, decision) do
+    q = from d in Decision, where: d.request_id == ^r.id and d.approver_id == ^approver_id
+    q = if decision == :deny, do: where(q, [d], d.decision == "deny"), else: q
+    Repo.exists?(q)
+  end
 
   # With two or more approvals needed, at most required - 1 may be relayed.
   defp too_many_relayed?(r, %{decision: :approve, relayed: true}) when r.required >= 2 do
