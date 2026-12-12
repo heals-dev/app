@@ -64,8 +64,9 @@ defmodule Healer.Healing.Health do
   @doc """
   The verdict with its evidence: `%{verdict: v, rules: [evidence]}`, one
   entry per rule (`Healer.Healing.Contract.Eval`). Options: `since:`,
-  `senders:`, `require:`, and `only:` (rule names to evaluate; the others
-  are left out).
+  `senders:`, `require:`, `only:` (rule names to evaluate; the others
+  are left out) and `timeout_ms:` (a shorter deadline than the configured
+  one).
   """
   @spec evaluate(String.t(), keyword()) :: %{verdict: Verdict.t(), rules: [Eval.evidence()]}
   def evaluate(patient, opts \\ []) do
@@ -73,7 +74,10 @@ defmodule Healer.Healing.Health do
       %{verdict: :unknown, rules: [], why: "no probe connected"}
     else
       rules = rules(patient, opts[:only])
-      timeout = eval_cfg(:timeout_ms, 5_000)
+
+      timeout =
+        min(opts[:timeout_ms] || eval_cfg(:timeout_ms, 5_000), eval_cfg(:timeout_ms, 5_000))
+
       task = Task.async(fn -> Enum.map(rules, &rule(&1, patient, timeout, opts)) end)
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do

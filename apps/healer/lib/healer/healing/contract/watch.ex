@@ -31,7 +31,9 @@ defmodule Healer.Healing.Contract.Watch do
   order from where the last round stopped (a cursor), so a sender with many
   sessions can't keep the others out of every round. Patients are evaluated
   `concurrency` at a time (default 4), each within `patient_timeout_ms`
-  (default 15 s), and a round stops at `round_ms` (default 30 s); the next
+  (default 15 s), which its sender sets share (a set slow to evaluate is
+  `:unknown` on its own and leaves time for the others), and a round stops
+  at `round_ms` (default 30 s); the next
   one carries on from there. A patient whose evaluation or signal fails is
   logged and skipped; the round carries on with the rest.
   """
@@ -226,17 +228,28 @@ defmodule Healer.Healing.Contract.Watch do
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Enum.sort_by(fn {senders, _} -> senders != nil end)
-    |> Enum.flat_map(fn {senders, only} ->
+    |> then(fn sets -> Enum.map(sets, &{&1, set_budget(length(sets))}) end)
+    |> Enum.flat_map(fn {{senders, only}, budget} ->
       seen_only = for {name, :seen} <- only, into: MapSet.new(), do: name
 
       patient
-      |> Health.evaluate(only: only |> Enum.map(&elem(&1, 0)) |> Enum.uniq(), senders: senders)
+      |> Health.evaluate(
+        only: only |> Enum.map(&elem(&1, 0)) |> Enum.uniq(),
+        senders: senders,
+        timeout_ms: budget
+      )
       |> Map.get(:rules, [])
       |> Enum.filter(&(&1.verdict == :degraded))
       |> Enum.reject(&(MapSet.member?(seen_only, &1.rule) and Map.get(&1, :samples) == 0))
     end)
     |> Enum.uniq_by(& &1.rule)
   end
+
+  # Each sender set's share of the patient's time: a set whose readings are
+  # slow to evaluate (one sender's heavy readings) is `:unknown` on its own,
+  # and the sets after it are still evaluated within the patient's deadline.
+  defp set_budget(sets),
+    do: max(div(cfg(:patient_timeout_ms, 15_000) * 4, 5 * max(sets, 1)), 1)
 
   defp signal(patient, rule, evidence) do
     {:ok, s} =

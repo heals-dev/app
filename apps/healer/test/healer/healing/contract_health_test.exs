@@ -240,6 +240,14 @@ defmodule Healer.Healing.ContractHealthTest do
     def evaluate(%{"answer" => "odd"}, _ctx), do: :yes
     def evaluate(%{"answer" => "exit"}, _ctx), do: exit(:db_gone)
 
+    # Slow over everyone's readings; degraded over the runbook's senders'.
+    def evaluate(%{"answer" => "slow_all"}, %{senders: nil}) do
+      Process.sleep(2_000)
+      {:ok, :healthy, %{}}
+    end
+
+    def evaluate(%{"answer" => "slow_all"}, _ctx), do: {:ok, :degraded, %{}}
+
     def evaluate(%{"answer" => "slow"}, _ctx) do
       Process.sleep(1_000)
       {:ok, :healthy, %{}}
@@ -372,6 +380,31 @@ defmodule Healer.Healing.ContractHealthTest do
 
       assert [t] = Healing.treatments(p)
       assert t.decision == "suggest", t.reason
+    end
+
+    test "one sender set slow to evaluate doesn't discard the others' breaches",
+         %{patient: p} do
+      prev = Application.get_env(:healer, :contract_watch)
+      runbooks = Application.get_env(:healer, :runbooks)
+
+      on_exit(fn ->
+        Application.put_env(:healer, :contract_watch, prev)
+        Application.put_env(:healer, :runbooks, runbooks)
+      end)
+
+      Application.put_env(
+        :healer,
+        :contract_watch,
+        Keyword.merge(prev, patient_timeout_ms: 1_000)
+      )
+
+      Application.put_env(:healer, :runbooks, [
+        %{name: "op", patient: p, contract: "a", executor: "probe:k8s", steps: []}
+      ])
+
+      contract!(p, [%{name: "a", adapter: __MODULE__.Adapter, args: %{"answer" => "slow_all"}}])
+      connected(p)
+      assert {p, "a"} in Watch.check()
     end
 
     test "rounds rotate through the patients past max_patients", %{patient: p} do
