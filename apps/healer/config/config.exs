@@ -44,9 +44,13 @@ config :healer, :probe_link,
   # Signals one sender may send, across all its sessions (a multi-patient
   # probe's certificate is one sender; any other probe is its patient): a token
   # bucket, refilled at signals_per_second up to signals_burst. Signals past it
-  # are rejected in the BatchAck and never stored.
+  # are rejected in the BatchAck, which asks the probe to send them again.
   signals_per_second: 200,
   signals_burst: 1000,
+  # Of a multi-patient probe's signals, one patient's may take at most this
+  # (a bucket per patient, below the shared one).
+  patient_signals_per_second: 50,
+  patient_signals_burst: 250,
   # Sessions one sender may have open, for all its patients together (replicas
   # each have one; a multi-patient probe has one per patient); a Hello past it
   # is refused.

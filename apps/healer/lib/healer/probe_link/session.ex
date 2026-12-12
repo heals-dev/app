@@ -123,11 +123,15 @@ defmodule Healer.ProbeLink.Session do
   defp dispatch(%V1.ProbeMessage{body: {:hello, _}}, s),
     do: refuse(s, "duplicate_hello", "Hello was already received")
 
+  # Signals over the rate are rejected, and the ack asks the probe to send
+  # the batch again later (the ones stored now are then ignored by id): a
+  # moment's flood, of its own or of another patient of the same
+  # multi-patient probe, doesn't lose them for good.
   defp dispatch(%V1.ProbeMessage{body: {:signals, batch}}, %{state: :ready} = s) do
     {batch, over, s} = admit(batch, s)
     {s, tally} = signals(batch, s)
     s = %{s | rejected: s.rejected + over}
-    tally = %{tally | rejected: tally.rejected + over}
+    tally = %{tally | rejected: tally.rejected + over, retry: tally.retry or over > 0}
     {:cont, ack(batch.batch_id, tally), s}
   end
 
@@ -477,12 +481,22 @@ defmodule Healer.ProbeLink.Session do
   # rejected without being looked at (counted in the ack, never stored). The
   # bucket is shared by every session of the same sender (Healer.Ingest.Throttle),
   # so opening more streams or reconnecting doesn't refill it.
+  #
+  # A multi-patient probe's certificate is one sender for every patient it
+  # reports for, so each patient also has a bucket of its own below the
+  # shared one (`patient_signals_per_second`, `patient_signals_burst`): one
+  # patient's pods can't take the whole of it from the others.
   defp admit(%V1.SignalBatch{signals: wire} = batch, s) do
     cfg = Application.fetch_env!(:healer, :probe_link)
     rate = Keyword.get(cfg, :signals_per_second, 200)
     burst = Keyword.get(cfg, :signals_burst, 1000)
     n = length(wire)
-    got = if n == 0, do: 0, else: Throttle.take({:probe_signals, s.principal}, n, rate, burst)
+
+    got =
+      case patient_share(n, s, cfg) do
+        0 -> 0
+        m -> Throttle.take({:probe_signals, s.principal}, m, rate, burst)
+      end
 
     if got == n do
       {batch, 0, s}
@@ -492,6 +506,16 @@ defmodule Healer.ProbeLink.Session do
       {%{batch | signals: kept}, length(over), %{s | rate_limited: s.rate_limited + length(over)}}
     end
   end
+
+  defp patient_share(0, _s, _cfg), do: 0
+
+  defp patient_share(n, %{principal: "probe:" <> _} = s, cfg) do
+    rate = Keyword.get(cfg, :patient_signals_per_second, 50)
+    burst = Keyword.get(cfg, :patient_signals_burst, 250)
+    Throttle.take({:probe_signals, s.principal, s.patient}, n, rate, burst)
+  end
+
+  defp patient_share(n, _s, _cfg), do: n
 
   defp remedies(wire) do
     Enum.reduce_while(wire, {:ok, []}, fn d, {:ok, acc} ->

@@ -112,7 +112,8 @@ defmodule Healer.ProbeLink.SessionTest do
     signals = for i <- 1..5, do: signal(p, %{subject: "rate#{i}"})
     {:cont, [%{body: {:batch_ack, ack}}], s} = Session.handle(batch(signals, 0, 9), s)
 
-    assert %V1.BatchAck{batch_id: 9, accepted: 3, rejected: 2, retry: false} = ack
+    # Rejected for now: the probe is asked to send the batch again.
+    assert %V1.BatchAck{batch_id: 9, accepted: 3, rejected: 2, retry: true} = ack
     assert s.rate_limited == 2
     assert length(Incidents.for_patient(p)) == 3
 
@@ -121,6 +122,39 @@ defmodule Healer.ProbeLink.SessionTest do
       Session.handle(batch([signal(p, %{subject: "rate6"})], 0, 10), s)
 
     assert %V1.BatchAck{accepted: 0, rejected: 1} = ack2
+  end
+
+  test "one patient of a multi-patient probe can't take the whole signal bucket",
+       %{patient: p} do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.merge(cfg,
+        signals_per_second: 0.001,
+        signals_burst: 10,
+        patient_signals_per_second: 0.001,
+        patient_signals_burst: 4,
+        multi_patient_probes: %{"k8s" => :any}
+      )
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, cfg) end)
+
+    k8s = Session.new(nil, {:probe, "k8s"})
+    {:cont, _, flood} = Session.handle(hello("#{p}-flood"), k8s)
+    {:cont, _, quiet} = Session.handle(hello("#{p}-quiet"), k8s)
+    many = for i <- 1..10, do: signal("#{p}-flood", %{subject: "f#{i}"})
+    {:cont, [%{body: {:batch_ack, ack}}], _} = Session.handle(batch(many, 0, 1), flood)
+    assert %V1.BatchAck{accepted: 4, rejected: 6, retry: true} = ack
+
+    # The other patient still has room in the shared bucket.
+    few = for i <- 1..3, do: signal("#{p}-quiet", %{subject: "q#{i}"})
+    {:cont, [%{body: {:batch_ack, ack}}], _} = Session.handle(batch(few, 0, 2), quiet)
+    assert %V1.BatchAck{accepted: 3, rejected: 0, retry: false} = ack
+
+    Enum.each([flood, quiet], &Session.close/1)
   end
 
   test "a new or reconnected session shares the sender's bucket, it gets no fresh burst",
