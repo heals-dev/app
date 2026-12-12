@@ -52,6 +52,13 @@ defmodule Healer.Triage do
   incidents, and treatments, for everyone else: it takes ten principals at
   their cap to reach the global one, which stays as the last resort.
 
+  A principal's cap is shared fairly between its patients: at the cap, a
+  patient that holds fewer of its open incidents than the cap divided by the
+  number of its patients holding open incidents still opens one (up to twice
+  the cap in all, and within `max_open_total`), so the patients holding the
+  most overflow first and a few of them can't push the sender's other
+  patients into its overflow.
+
   Sources `contract/<rule>` are the healer's own breach signals: from any
   other principal such a signal is rejected (`:reserved_source`).
 
@@ -138,7 +145,8 @@ defmodule Healer.Triage do
     overflowed = %{signal | source: "heals.overflow", subject: nil}
 
     cond do
-      principal != Health.contract_sender() and principal_count(principal) >= per_principal ->
+      principal != Health.contract_sender() and
+          over_principal_cap?(patient, principal, per_principal) ->
         warn(principal, fn ->
           "triage: #{LogText.quoted(principal)} has #{per_principal} open incidents; signal goes to its overflow"
         end)
@@ -178,6 +186,37 @@ defmodule Healer.Triage do
       Keyword.get(cfg, :log_lines_per_second, 1),
       Keyword.get(cfg, :log_lines_burst, 10)
     )
+  end
+
+  # The fair-share rule: when a principal is at max_open_per_principal, a
+  # patient still opens a new incident while it holds fewer of that
+  # principal's open incidents than its fair share, the cap divided by the
+  # number of that principal's patients holding open incidents now. So the
+  # patients with the most incidents overflow first, and a few patients can't
+  # push every other patient behind the same sender into an overflow no
+  # runbook treats. What shares open past the cap is bounded by twice the cap
+  # (newcomers' shares would otherwise add up like a harmonic series), and
+  # by max_open_total and max_open_per_patient as always.
+  defp over_principal_cap?(patient, principal, per_principal) do
+    count = principal_count(principal)
+
+    cond do
+      count < per_principal ->
+        false
+
+      count >= 2 * per_principal ->
+        true
+
+      true ->
+        held =
+          Healer.IncidentRegistry
+          |> Registry.select([{{{:"$1", :_}, :_, :"$2"}, [{:==, :"$2", principal}], [:"$1"]}])
+          |> Enum.frequencies()
+          # The principal's own overflow incident is no patient's share.
+          |> Map.delete(@global_overflow_patient)
+
+        Map.get(held, patient, 0) >= div(per_principal, max(map_size(held), 1))
+    end
   end
 
   defp principal_count(principal) do
