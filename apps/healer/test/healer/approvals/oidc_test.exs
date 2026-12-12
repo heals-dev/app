@@ -1019,7 +1019,7 @@ defmodule Healer.Approvals.OIDCTest do
       assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
     end
 
-    test "past the address's limit, failed signature checks are bounded; approvers who signed in keep theirs" do
+    test "past the address's limit, failed signature checks are bounded; linked approvers keep theirs" do
       idp = FakeIdP.start!()
       configure(idp)
       :ok = linked(idp, "alice", "u")
@@ -1052,13 +1052,18 @@ defmodule Healer.Approvals.OIDCTest do
         )
       end
 
-      # Forged tokens naming nobody who signed in: their failed checks use
-      # up the address's room for checks...
+      # Forged tokens naming nobody linked: their failed checks use up the
+      # address's room for checks...
       for _ <- 1..20, do: assert(%{status: 429} = call(:get, "/v1/whoami", forged.("x")))
 
-      # ...so no more is checked: bob, who never signed in since the start,
-      # holds a valid token and is refused too...
-      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "b"))
+      # ...so no more is checked for anyone unlinked, a valid token too...
+      :ok = linked(idp, "carol", "c")
+      :ok = Approvers.disable("carol", by: "test")
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "c"))
+
+      # ...but bob, linked and never signed in since the start, has a bucket
+      # of his own, and gets through.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "b"))
 
       # ...but alice's token, and a fresh one of hers, still get through.
       assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))

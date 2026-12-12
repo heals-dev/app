@@ -430,6 +430,7 @@ defmodule Healer.Approvals.Approvers do
       do: existing |> Ecto.Changeset.change(approver_id: id, revoked_at: nil) |> Repo.update!(),
       else: Repo.insert!(%Credential{id: cred, approver_id: id, method: "oidc", subject: subject})
 
+    ActiveTokens.changed()
     {:ok, cred}
   end
 

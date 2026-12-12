@@ -67,7 +67,7 @@ defmodule Healer.Approvals do
 
   import Ecto.Query
 
-  alias Healer.Approvals.{Approvers, Channel, Decision, Request}
+  alias Healer.Approvals.{Approvers, Channel, Decision, Request, Webhook}
   alias Healer.FairShare
   alias Healer.Healing
   alias Healer.Healing.{Health, IntentEntry, IntentLog, Runbooks, Treatment}
@@ -594,7 +594,7 @@ defmodule Healer.Approvals do
   # `patients` narrowed past the request's patient) no longer counts.
   defp relay_holds?(a, r, %Decision{relayed: true, channel: "webhook:" <> id}) do
     id in a.relays and
-      case Healer.Approvals.Webhook.answering(id) do
+      case Webhook.answering(id) do
         %{callback_secret: secret, patients: scopes} when is_binary(secret) ->
           Enum.any?(scopes, &Approvers.scope_matches?(&1, r.patient))
 

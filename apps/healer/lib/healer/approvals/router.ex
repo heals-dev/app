@@ -234,6 +234,7 @@ defmodule Healer.Approvals.Router do
   # empty: a token this API already proved (its hash kept on sign-in) is
   # not checked again (its claims are); one claiming an approver's identity
   # that signed in since the start is charged to that identity's bucket;
+  # one claiming a linked identity (ActiveTokens) too;
   # any other to its address's and to one bucket for all addresses
   # (`failed_proofs_*`). So forged tokens can't make the healer verify
   # signatures without bound, and those naming nobody who signed in can't
@@ -267,7 +268,7 @@ defmodule Healer.Approvals.Router do
     {r, b} = {rate(:failed_proofs_per_second), rate(:failed_proofs_burst)}
 
     with {:ok, identity} <- claimed,
-         true <- Throttle.known?({:approvals_signed_in, identity}, :approvals) do
+         true <- signed_in_or_linked?(identity) do
       [{{:approvals_proofs, identity}, :approvals, r, b}]
     else
       _ ->
@@ -278,6 +279,15 @@ defmodule Healer.Approvals.Router do
         ]
     end
   end
+
+  # An identity that signed in since the start, or that an active OIDC link
+  # names (Healer.Approvals.ActiveTokens): its failed proofs are its own, so
+  # forged tokens naming nobody can't use up what a linked approver needs,
+  # also before that approver's first sign-in.
+  defp signed_in_or_linked?(identity),
+    do:
+      Throttle.known?({:approvals_signed_in, identity}, :approvals) or
+        ActiveTokens.oidc_linked?(identity)
 
   # An approver signed in with an OIDC token: the token's hash and its
   # identity are kept (in the approvals API's own bucket table, which only
