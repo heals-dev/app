@@ -7,4 +7,8 @@ source "$(dirname "$0")/env.sh"
 cd "$(dirname "$0")/../.."
 dev_db_up >/dev/null
 cd apps/healer
+# patient_zero's probe link is plaintext on loopback, and this healer's
+# ingest takes no token (DEV ONLY): explicit opt-ins, as in healer.sh.
+[ -n "${HEALS_TLS_CERT:-}" ] || export HEALS_INSECURE_LOOPBACK=1
+[ -n "${HEALS_INGEST_TOKEN:-}${HEALS_INGEST_TOKENS:-}" ] || export HEALS_INGEST_INSECURE_LOOPBACK=1
 mix run ../../tools/dev/ask.exs

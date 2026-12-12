@@ -26,7 +26,12 @@ defmodule Healer.ProbeLink.Server do
       `message_timeout_ms` (default 5 s; checked every that long, so it is
       closed within twice that), or the stream is closed
       (`deadline_exceeded`): until it is complete its bytes are buffered for
-      the stream and charged to no budget. Probes send at most 1 MiB.
+      the stream and charged to no budget. Probes send at most 1 MiB. So a
+      peer may have at most `max_incomplete_per_peer` (default 16) of its
+      streams found inside a message at a check at once: a stream found so
+      past it is closed at that check (`resource_exhausted`), so a
+      certificate's many streams can't hold their incomplete messages
+      together for long.
     * A peer may have at most `max_pending_per_peer` streams (default 64)
       waiting for their Hello at a time; a peer is its certificate's identity
       under TLS, else its address. A stream past that is refused at once.
@@ -112,8 +117,12 @@ defmodule Healer.ProbeLink.Server do
   end
 
   defp run(requests, stream, identity, cert) do
-    watchdog = watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream)
-    Codec.bind(peer(identity, address(stream)))
+    peer = peer(identity, address(stream))
+
+    watchdog =
+      watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream, peer)
+
+    Codec.bind(peer)
 
     final =
       Enum.reduce_while(requests, Session.new(stream, identity), fn message, session ->
@@ -238,7 +247,7 @@ defmodule Healer.ProbeLink.Server do
   # nil without TLS) expires or is denied. The stream's process blocks
   # reading the next message, so the watchdog ends it from outside; the
   # session's registry entries go with it.
-  defp watch(rpc, hello_ms, idle_ms, cert, stream) do
+  defp watch(rpc, hello_ms, idle_ms, cert, stream, peer) do
     spawn(fn ->
       ref = Process.monitor(rpc)
 
@@ -259,6 +268,7 @@ defmodule Healer.ProbeLink.Server do
         idle_ms: idle_ms,
         cert: cert,
         handler: handler(stream),
+        peer: peer,
         reading?: true,
         partial?: false
       })
@@ -272,7 +282,7 @@ defmodule Healer.ProbeLink.Server do
     left = max(w.deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      :got -> loop(%{w | reading?: false, partial?: false})
+      :got -> loop(complete(%{w | reading?: false}))
       :seen when w.ready? -> loop(%{w | deadline: idle_deadline(w), reading?: true})
       :seen -> loop(%{w | reading?: true})
       {:ready, patient} -> loop(%{w | ready?: true, patient: patient, deadline: idle_deadline(w)})
@@ -307,9 +317,46 @@ defmodule Healer.ProbeLink.Server do
       incomplete and w.partial? ->
         close(w.rpc, "a message stayed incomplete for #{message_timeout_ms()} ms")
 
+      incomplete and not arriving?(w.peer) ->
+        close(
+          w.rpc,
+          "the peer has more than #{cfg(:max_incomplete_per_peer, 16)} messages arriving at once",
+          :resource_exhausted
+        )
+
+      incomplete ->
+        loop(%{w | partial?: true})
+
       true ->
-        loop(%{w | partial?: incomplete})
+        loop(complete(w))
     end
+  end
+
+  # Counts this stream among its peer's streams inside a message, within
+  # max_incomplete_per_peer (as pending/2 counts streams waiting for a
+  # Hello). The watchdog holds the entry until the message is complete.
+  defp arriving?(peer) do
+    key = {:incomplete, peer}
+    {:ok, _} = Registry.register(Healer.PendingProbeRegistry, :incomplete, key)
+
+    count =
+      Registry.count_select(Healer.PendingProbeRegistry, [
+        {{:incomplete, :_, :"$1"}, [{:==, :"$1", {:const, key}}], [true]}
+      ])
+
+    if count > cfg(:max_incomplete_per_peer, 16) do
+      Registry.unregister(Healer.PendingProbeRegistry, :incomplete)
+      false
+    else
+      true
+    end
+  end
+
+  defp complete(%{partial?: false} = w), do: w
+
+  defp complete(w) do
+    Registry.unregister(Healer.PendingProbeRegistry, :incomplete)
+    %{w | partial?: false}
   end
 
   # Whether the stream's adapter process (GRPC.Server.Adapters.Cowboy.Handler,

@@ -15,7 +15,10 @@ defmodule Healer.ProbeLink.Identity do
   separated, serials in hex, read by `deny_ids/1` and `deny_serials/1`). A
   denied certificate is `:denied` and may report for no one, even while it is
   still valid for the CA. An entry that isn't a SPIFFE URI or a hex serial
-  stops the healer from starting, so a typo can't quietly revoke nothing.
+  stops the healer from starting, so a typo can't quietly revoke nothing;
+  so does a SPIFFE URI that names no identity this healer accepts (another
+  trust domain, or a path other than `/patient/<name>` or `/probe/<id>`:
+  `unmatchable_deny_ids/1`), which no certificate's identity could match.
 
   A certificate past its notAfter is `:expired` and may report for no one
   either. The TLS handshake checks expiry only when a connection opens, and
@@ -169,6 +172,15 @@ defmodule Healer.ProbeLink.Identity do
       end
     end
   end
+
+  @doc """
+  The entries of a deny list (`deny_ids:`) that can't match the identity of
+  any certificate this healer accepts: not `spiffe://<trust
+  domain>/patient/<name>` or `/probe/<id>`.
+  """
+  @spec unmatchable_deny_ids([String.t()], String.t()) :: [String.t()]
+  def unmatchable_deny_ids(ids, domain \\ trust_domain()),
+    do: Enum.reject(ids, &parse(&1, domain))
 
   defp entries(list),
     do: list |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))

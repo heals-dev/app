@@ -132,10 +132,24 @@ defmodule Healer.Ingest.TransportTest do
     start_supervised!({Bandit, opts})
 
     assert {:ok, 200} = https_get(pki, HealProtocol.TLS.ssl_opts())
-    assert {:error, %Mint.TransportError{}} = https_get(pki, versions: [:"tlsv1.2"])
 
-    assert {:error, %Mint.TransportError{}} =
-             https_get(pki, versions: [:"tlsv1.3"], supported_groups: [:x25519])
+    # The failed handshakes write no OTP line of the server's (anyone can
+    # fail one, before any authentication).
+    level = Logger.level()
+    Logger.configure(level: :debug)
+    on_exit(fn -> Logger.configure(level: level) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :debug], fn ->
+        assert {:error, %Mint.TransportError{}} = https_get(pki, versions: [:"tlsv1.2"])
+
+        assert {:error, %Mint.TransportError{}} =
+                 https_get(pki, versions: [:"tlsv1.3"], supported_groups: [:x25519])
+
+        Process.sleep(300)
+      end)
+
+    refute log =~ "TLS :server", log
   end
 
   test "the listener holds a bounded number of connections, and drops silent ones" do

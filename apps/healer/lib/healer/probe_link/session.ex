@@ -403,7 +403,7 @@ defmodule Healer.ProbeLink.Session do
       welcome = %V1.Welcome{
         session_id: id,
         server_time: Convert.timestamp(DateTime.utc_now()),
-        max_batch_size: cfg[:max_batch_size],
+        max_batch_size: batch_size(cfg[:max_batch_size], principal),
         heartbeat_seconds: cfg[:heartbeat_seconds],
         protocol_version: HealProtocol.version()
       }
@@ -613,6 +613,22 @@ defmodule Healer.ProbeLink.Session do
       s = warn(s, fn -> "over the signal rate, #{length(over)} signals rejected" end)
       {%{batch | signals: kept}, length(over), %{s | rate_limited: s.rate_limited + length(over)}}
     end
+  end
+
+  # The batch size the Welcome announces: at most the bursts admit/2 takes
+  # it from. A probe resends a batch whole while part of it is over the
+  # rate, so a batch past a burst would never be taken past it.
+  defp batch_size(size, principal) do
+    cfg = Application.fetch_env!(:healer, :probe_link)
+    burst = Keyword.get(cfg, :signals_burst, 1000)
+
+    burst =
+      case principal do
+        "probe:" <> _ -> min(burst, Keyword.get(cfg, :patient_signals_burst, 250))
+        _ -> burst
+      end
+
+    max(min(size, trunc(burst)), 1)
   end
 
   defp patient_share(0, _s, _cfg), do: 0

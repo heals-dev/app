@@ -50,7 +50,9 @@ defmodule HealProtocol.WireCheck do
       than 5 bytes, and a packed run that ends inside a value make the
       decoder refuse the whole message: each is a fault like a message
       nested too deep, so with `:skip` only the innermost skippable message
-      around it is left out.
+      around it is left out. So is an enum value that is negative as an
+      int32 and not one of the enum's own (the decoder's `key/1` has no
+      clause for it), single, unpacked or packed.
 
   The schema comes from the generated modules (`__message_props__/0`), so any
   generated message can be checked; what each module holds is worked out once
@@ -225,15 +227,18 @@ defmodule HealProtocol.WireCheck do
   # message (packing: how a packed run's values are counted, 8 or 4 bytes
   # each, :varint, or :string and :none for strings and bytes, which aren't
   # packed), :string, or {:scalar, wire} with the wire type its values
-  # take; and the numbers of its singular message fields.
+  # take, or {:enum, known} for an enum (and {:leaf, {:enum, known}} for a
+  # repeated one), with `known` the enum's own negative numbers; and the
+  # numbers of its singular message fields.
   @doc false
   @spec shape(module()) ::
           {%{
              non_neg_integer() =>
                module()
-               | {:leaf, 4 | 8 | :varint | :string | :none}
+               | {:leaf, 4 | 8 | :varint | :string | :none | {:enum, MapSet.t()}}
                | :string
                | {:scalar, 0..5}
+               | {:enum, MapSet.t()}
            }, MapSet.t()}
   def shape(module) do
     key = {__MODULE__, module}
@@ -255,6 +260,8 @@ defmodule HealProtocol.WireCheck do
     fields =
       Map.new(props, fn
         {num, %{embedded?: true, type: type}} -> {num, type}
+        {num, %{repeated?: true, type: {:enum, enum}}} -> {num, {:leaf, {:enum, known(enum)}}}
+        {num, %{type: {:enum, enum}}} -> {num, {:enum, known(enum)}}
         {num, %{repeated?: true, type: type}} -> {num, {:leaf, packing(type)}}
         {num, %{type: :string}} -> {num, :string}
         {num, %{wire_type: wire}} -> {num, {:scalar, wire}}
@@ -268,6 +275,14 @@ defmodule HealProtocol.WireCheck do
           do: num
 
     {fields, singular}
+  end
+
+  # An enum's own negative numbers, which its key/1 takes.
+  defp known(enum) do
+    for {number, _props} <- enum.__message_props__().field_props,
+        number < 0,
+        into: MapSet.new(),
+        do: number
   end
 
   defp packing(type) when type in [:fixed64, :sfixed64, :double], do: 8
@@ -386,6 +401,7 @@ defmodule HealProtocol.WireCheck do
 
   # A known scalar replaces the last one; it doesn't add up.
   defp field({:scalar, wire}, wire, _inner, _depth, counts, _lim), do: {:ok, counts, :same}
+  defp field({:enum, known}, 0, inner, _depth, counts, lim), do: enum(known, inner, counts, lim)
   defp field(:string, 2, inner, _depth, counts, lim), do: utf8(inner, counts, lim)
 
   defp field({:leaf, :string}, 2, inner, _depth, counts, lim) do
@@ -395,6 +411,11 @@ defmodule HealProtocol.WireCheck do
 
   # A repeated scalar: one element, or as many as a packed run holds (the
   # decoder builds a list cell for each).
+  defp field({:leaf, {:enum, known}}, wire, inner, depth, counts, lim) when wire in [0, 2] do
+    with {:ok, counts, :same} <- enum(known, inner, counts, lim),
+         do: field({:leaf, :varint}, wire, inner, depth, counts, lim)
+  end
+
   defp field({:leaf, packing}, 2, inner, _depth, counts, lim) when packing in [4, 8, :varint] do
     if whole?(packing, inner),
       do: same(count(:leaf, packed(packing, inner), counts, lim)),
@@ -423,7 +444,29 @@ defmodule HealProtocol.WireCheck do
 
   defp wrong_wire(lim), do: {:local, "#{lim.label} has a field of the wrong wire type"}
 
+  # Enum values (one, or a packed run, as varints) the decoder takes: none
+  # negative as an int32 unless the enum has that number. A run that ends
+  # inside a value is left to the packed check.
+  defp enum(_known, <<>>, counts, _lim), do: {:ok, counts, :same}
+
+  defp enum(known, inner, counts, lim) do
+    with {value, rest} <- varint(inner),
+         number = int32(value),
+         true <- number >= 0 or MapSet.member?(known, number) do
+      enum(known, rest, counts, lim)
+    else
+      :error -> {:ok, counts, :same}
+      false -> {:local, "#{lim.label} has a negative enum value"}
+    end
+  end
+
+  defp int32(value) do
+    <<number::signed-32>> = <<value::32>>
+    number
+  end
+
   # The wire type of one value of a repeated scalar, sent unpacked.
+  defp leaf_wire({:enum, _known}), do: 0
   defp leaf_wire(8), do: 1
   defp leaf_wire(4), do: 5
   defp leaf_wire(:varint), do: 0
@@ -526,7 +569,12 @@ defmodule HealProtocol.WireCheck do
 
   defp share(_group, _lim, ok), do: ok
 
-  defp skip(0, bin), do: with({_, rest} <- varint(bin), do: {:ok, <<>>, rest})
+  # A varint's bytes are its field's (an enum value is read from them).
+  defp skip(0, bin) do
+    with {_, rest} <- varint(bin),
+         do: {:ok, binary_part(bin, 0, byte_size(bin) - byte_size(rest)), rest}
+  end
+
   defp skip(1, <<_::64, rest::binary>>), do: {:ok, <<>>, rest}
   defp skip(5, <<_::32, rest::binary>>), do: {:ok, <<>>, rest}
 

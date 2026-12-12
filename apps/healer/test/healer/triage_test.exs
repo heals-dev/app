@@ -705,14 +705,17 @@ defmodule Healer.TriageTest do
               "fingerprint" => "f#{i}"
             }
 
-      conn =
-        Plug.Test.conn(:post, "/ingest/alertmanager", Jason.encode!(%{"alerts" => alerts}))
-        |> Map.put(:host, "localhost")
-        |> Plug.Conn.put_req_header("content-type", "application/json")
-        |> Plug.Conn.put_req_header("authorization", "Bearer " <> tok)
-        |> Router.call([])
+      # One notification per patient (Alertmanager grouped by heals_patient).
+      for alert <- alerts do
+        conn =
+          Plug.Test.conn(:post, "/ingest/alertmanager", Jason.encode!(%{"alerts" => [alert]}))
+          |> Map.put(:host, "localhost")
+          |> Plug.Conn.put_req_header("content-type", "application/json")
+          |> Plug.Conn.put_req_header("authorization", "Bearer " <> tok)
+          |> Router.call([])
 
-      assert %{"accepted" => 3} = Jason.decode!(conn.resp_body)
+        assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
+      end
 
       # One incident of its own, a second patient's fair share (1 / 1
       # holder), then its overflow: three under this principal.

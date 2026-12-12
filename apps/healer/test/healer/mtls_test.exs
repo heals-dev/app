@@ -271,6 +271,37 @@ defmodule Healer.MTLSTest do
       assert ssl[:verify] == :verify_peer
       assert ssl[:fail_if_no_peer_cert] == true
     end
+
+    test "a deny list entry no probe certificate could match stops the healer", %{pki: pki} do
+      tls = Keyword.take(pki.server, [:certfile, :keyfile, :cacertfile])
+      good = ["spiffe://heals.dev/patient/a", "spiffe://heals.dev/probe/k8s"]
+      assert {:ok, _} = TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls, deny_ids: good)
+
+      # Another trust domain, a typo in the path, a path too deep: each is a
+      # spiffe:// URI (deny_ids/1 takes it) that no accepted identity has.
+      for bad <- [
+            "spiffe://heals.example/patient/a",
+            "spiffe://heals.dev/patients/a",
+            "spiffe://heals.dev/patient/a/b",
+            "spiffe://heals.dev/patient/"
+          ] do
+        assert Identity.deny_ids(bad) == [bad]
+
+        assert {:error, "HEALS_DENY_IDS: " <> why} =
+                 TLS.adapter_opts(ip: {127, 0, 0, 1}, tls: tls, deny_ids: good ++ [bad])
+
+        assert why =~ inspect(bad)
+      end
+
+      # Its own trust domain is the one that counts.
+      assert {:ok, _} =
+               TLS.adapter_opts(
+                 ip: {127, 0, 0, 1},
+                 tls: tls,
+                 trust_domain: "heals.example",
+                 deny_ids: ["spiffe://heals.example/patient/a"]
+               )
+    end
   end
 
   describe "over TLS" do
@@ -304,6 +335,40 @@ defmodule Healer.MTLSTest do
 
       Process.sleep(800)
       refute connected?(p)
+    end
+
+    test "failed handshakes write no OTP log line (they come before any authentication)", %{
+      pki: pki,
+      patient: p
+    } do
+      start_tls_healer(pki)
+      level = Logger.level()
+      Logger.configure(level: :debug)
+      on_exit(fn -> Logger.configure(level: level) end)
+
+      foreign = TestPKI.client(pki, "probe", "spiffe://heals.dev/patient/#{p}", foreign_ca: true)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :debug], fn ->
+          # No client certificate, one from another CA, and bytes that aren't TLS.
+          no_cert = Keyword.drop(raw_ssl(foreign), [:certfile, :keyfile])
+
+          for opts <- [no_cert, raw_ssl(foreign)], opts = [log_level: :none] ++ opts do
+            case :ssl.connect(~c"localhost", @port, opts, 5_000) do
+              {:ok, sock} -> :ssl.recv(sock, 0, 2_000) && :ssl.close(sock)
+              {:error, _} -> :ok
+            end
+          end
+
+          {:ok, tcp} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+          :ok = :gen_tcp.send(tcp, :binary.copy(<<22, 3, 1, 0, 4, 1, 0, 0, 0>>, 3))
+          :gen_tcp.recv(tcp, 0, 2_000)
+          :gen_tcp.close(tcp)
+          Process.sleep(500)
+        end)
+
+      refute log =~ "TLS", log
+      refute log =~ "ALERT", log
     end
 
     test "a certificate that may report for no one has its stream closed at once", %{

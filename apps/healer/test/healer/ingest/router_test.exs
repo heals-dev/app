@@ -7,6 +7,15 @@ defmodule Healer.Ingest.RouterTest do
   alias Healer.Incidents
   alias Healer.Ingest.{Router, Throttle}
 
+  alias Opentelemetry.Proto.Collector.Logs.V1.{
+    ExportLogsServiceRequest,
+    ExportLogsServiceResponse
+  }
+
+  alias Opentelemetry.Proto.Common.V1.{AnyValue, KeyValue}
+  alias Opentelemetry.Proto.Logs.V1.{LogRecord, ResourceLogs, ScopeLogs}
+  alias Opentelemetry.Proto.Resource.V1.Resource
+
   @moduletag :capture_log
 
   # Tokenless ingest answers only requests naming a loopback host.
@@ -291,15 +300,115 @@ defmodule Healer.Ingest.RouterTest do
     conn = post_json("/ingest/alertmanager", %{"alerts" => many ++ mine}, bearer(t))
     assert %{"accepted" => 2, "rejected" => 10} = Jason.decode!(conn.resp_body)
 
-    # A token for both: an even share each.
+    # A token for both: an even share each (OTLP protobuf, where a
+    # request may hold several patients' records).
     Throttle.reset()
     with_ingest(max_signals: 4, tokens: [%{token: t, patients: :any}])
     two = p <> "-two"
-    more = for i <- 1..2, do: %{alert(two) | "fingerprint" => "m-#{i}"}
-    conn = post_json("/ingest/alertmanager", %{"alerts" => many ++ more}, bearer(t))
-    assert %{"accepted" => 4, "rejected" => 8} = Jason.decode!(conn.resp_body)
+    body = otlp_errors([{flood, 10}, {two, 2}])
+    conn = post_proto("/v1/logs", body, bearer(t))
+    assert conn.status == 200
+    assert %{partial_success: %{rejected_log_records: 8}} = logs_response(conn)
     assert [_ | _] = Incidents.for_patient(two)
   end
+
+  defp otlp_errors(counts) do
+    resources =
+      for {patient, n} <- counts do
+        records =
+          for i <- 1..n do
+            %LogRecord{
+              time_unix_nano: 1_797_000_000_000_000_000 + i,
+              severity_number: :SEVERITY_NUMBER_ERROR,
+              body: %AnyValue{value: {:string_value, "failed #{i}"}},
+              attributes: [
+                %KeyValue{
+                  key: "exception.type",
+                  value: %AnyValue{value: {:string_value, "E#{i}"}}
+                }
+              ]
+            }
+          end
+
+        attr = %KeyValue{key: "service.name", value: %AnyValue{value: {:string_value, patient}}}
+
+        %ResourceLogs{
+          resource: %Resource{attributes: [attr]},
+          scope_logs: [%ScopeLogs{log_records: records}]
+        }
+      end
+
+    ExportLogsServiceRequest.encode(%ExportLogsServiceRequest{resource_logs: resources})
+  end
+
+  defp post_proto(path, body, headers) do
+    conn = conn(:post, path, body) |> put_req_header("content-type", "application/x-protobuf")
+
+    headers
+    |> Enum.reduce(conn, fn {k, v}, c -> put_req_header(c, k, v) end)
+    |> Router.call(Router.init([]))
+  end
+
+  defp logs_response(conn),
+    do: ExportLogsServiceResponse.decode(conn.resp_body)
+
+  test "an Alertmanager notification from a token for several patients holds one patient's alerts",
+       %{patient: p} do
+    flood = p <> "-flood"
+    t = String.duplicate("g", 40)
+    one = String.duplicate("h", 40)
+
+    with_ingest(
+      tokens: [%{id: "shared", token: t, patients: :any}, %{id: "one", token: one, patients: [p]}]
+    )
+
+    mixed = %{"alerts" => [alert(flood), alert(p)]}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        conn = post_json("/ingest/alertmanager", mixed, bearer(t))
+        assert conn.status == 400
+        assert conn.resp_body =~ "group the route by heals_patient"
+      end)
+
+    assert log =~ "ingest: Alertmanager from ingest:shared: notification refused (400): an"
+    assert log =~ "notification refused (400): an Alertmanager notification"
+    assert Incidents.for_patient(p) == []
+
+    # Grouped by heals_patient: each notification on its own.
+    for patient <- [flood, p] do
+      conn = post_json("/ingest/alertmanager", %{"alerts" => [alert(patient)]}, bearer(t))
+      assert %{"accepted" => 1} = Jason.decode!(conn.resp_body)
+    end
+
+    # A token for one patient may send a mixed notification: the other
+    # patient's alerts are rejected, its own kept.
+    conn = post_json("/ingest/alertmanager", mixed, bearer(one))
+    assert %{"rejected" => 1} = Jason.decode!(conn.resp_body)
+  end
+
+  test "an Alertmanager notification past a limit is refused with a log line naming its sender",
+       %{patient: p} do
+    t = String.duplicate("l", 40)
+    with_ingest(tokens: [%{id: "lone", token: t, patients: [p]}])
+    deep = %{"alerts" => [Map.put(alert(p), "annotations", nest(40))]}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        conn =
+          conn(:post, "/ingest/alertmanager", Jason.encode!(deep))
+          |> put_req_header("content-type", "application/json")
+          |> put_req_header("authorization", "Bearer " <> t)
+
+        assert {400, _, "bad request"} = sent_resp(catch_error_conn(conn))
+      end)
+
+    assert log =~
+             "ingest: Alertmanager from ingest:lone: notification refused (400): JSON nested deeper than 32"
+  end
+
+  defp nest(0), do: "x"
+  defp nest(n), do: %{"a" => nest(n - 1)}
 
   test "a sender for several patients has a bucket per patient below its own", %{patient: p} do
     flood = p <> "-flood"
@@ -326,10 +435,10 @@ defmodule Healer.Ingest.RouterTest do
     conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(t))
     assert conn.status == 429
 
-    # ...and the others' signals in the same or the next batch still count.
-    mixed = %{"alerts" => batch.(flood, 5)["alerts"] ++ batch.(p, 2)["alerts"]}
-    conn = post_json("/ingest/alertmanager", mixed, bearer(t))
-    assert %{"accepted" => 2, "rejected" => 5} = Jason.decode!(conn.resp_body)
+    # ...and the others' signals in the next notification still count
+    # (Alertmanager groups a shared sender's notifications by patient).
+    conn = post_json("/ingest/alertmanager", batch.(p, 2), bearer(t))
+    assert %{"accepted" => 2, "rejected" => 0} = Jason.decode!(conn.resp_body)
 
     # A token for one patient has no bucket below its own.
     conn = post_json("/ingest/alertmanager", batch.(flood, 10), bearer(one))
@@ -340,9 +449,8 @@ defmodule Healer.Ingest.RouterTest do
     t = String.duplicate("n", 40)
     with_ingest(tokens: [%{token: t, patients: :any}])
     long = String.duplicate("x", 256)
-    alerts = %{"alerts" => [alert(long), %{alert(p) | "fingerprint" => "ok"}]}
-    conn = post_json("/ingest/alertmanager", alerts, bearer(t))
-    assert %{"accepted" => 1, "rejected" => 1} = Jason.decode!(conn.resp_body)
+    conn = post_proto("/v1/logs", otlp_errors([{long, 1}, {p, 1}]), bearer(t))
+    assert %{partial_success: %{rejected_log_records: 1}} = logs_response(conn)
 
     keys = :ets.select(Throttle.Buckets, [{{:"$1", :_, :_, :_, :_}, [], [:"$1"]}])
     assert Enum.any?(keys, &match?({:signals, _, ^p}, &1))

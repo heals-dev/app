@@ -34,7 +34,8 @@ end
 # 2 GiB): probes send batches of at most 1 MiB of signals (plus a few bytes
 # of framing each), and a Hello is bounded far below this
 # (Healer.ProbeLink.Session). Each of a sender's streams may hold one
-# incomplete message for up to twice message_timeout_ms.
+# incomplete message for up to twice message_timeout_ms, and at most
+# max_incomplete_per_peer of them are found so at a check.
 config :grpc, max_message_length: 1_310_720
 
 config :healer, :probe_link,
@@ -42,11 +43,12 @@ config :healer, :probe_link,
   # or /probe/<id>). Without tls, nothing proves who a probe is: any local process
   # could report for any patient. So plaintext is an explicit opt-in
   # (insecure_loopback, HEALS_INSECURE_LOOPBACK=1), only on loopback, set here for
-  # dev and test only; and in that mode treatments are only suggested, never run
-  # on their own, unless insecure_loopback_act (HEALS_INSECURE_LOOPBACK_ACT=1).
+  # test only (tools/dev/healer.sh sets the variable when it runs without TLS);
+  # and in that mode treatments are only suggested, never run on their own,
+  # unless insecure_loopback_act (HEALS_INSECURE_LOOPBACK_ACT=1).
   ip: {127, 0, 0, 1},
   tls: nil,
-  insecure_loopback: config_env() in [:dev, :test],
+  insecure_loopback: config_env() == :test,
   insecure_loopback_act: config_env() == :test,
   trust_domain: "heals.dev",
   # Multi-patient probes (e.g. the Kubernetes operator): id => :any | [patients].
@@ -82,6 +84,10 @@ config :healer, :probe_link,
   # message_timeout_ms (checked every that long: closed within twice it);
   # until then its bytes are buffered for the stream (Healer.ProbeLink.Server).
   message_timeout_ms: 5_000,
+  # Of a peer's streams, at most this many may be found inside a message at
+  # a check (each holds up to max_message_length until it is complete); one
+  # found past it is closed.
+  max_incomplete_per_peer: 16,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
   # per patient at once). Past it a stream is refused before it is read, and
@@ -150,8 +156,8 @@ config :healer, :http_ingest,
   # when this (or a token's probe_kinds: true) says so.
   allow_probe_kinds: false,
   # Without any token, ingest needs this explicit opt-in (loopback only, for
-  # local development; HEALS_INGEST_INSECURE_LOOPBACK=1).
-  insecure_loopback: config_env() in [:dev, :test],
+  # local development; HEALS_INGEST_INSECURE_LOOPBACK=1), set here for test only.
+  insecure_loopback: config_env() == :test,
   max_signals: 500,
   # Per sender (each token; tokenless loopback ingest is one sender): token
   # buckets for requests and for signals. Past them: 429 with Retry-After.
@@ -203,6 +209,9 @@ config :healer, :triage,
   data_max_entries: 64,
   data_max_elements: 512,
   data_max_bytes: 16_384,
+  # The probe link's Welcome announces at most the sender's signal burst
+  # (probe_link signals_burst, and patient_signals_burst for a multi-patient
+  # probe): a probe resends a batch whole, so a larger one never fits.
   max_batch_size: 500,
   record_timeout_ms: 5_000,
   close_stale_on_start: config_env() != :test,
