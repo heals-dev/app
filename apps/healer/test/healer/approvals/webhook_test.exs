@@ -375,6 +375,34 @@ defmodule Healer.Approvals.WebhookTest do
       refused.(callback(good), 409, "replayed")
     end
 
+    test "a signed callback gets through an address flooded by unsigned requests", %{
+      patient: p
+    } do
+      api = Application.get_env(:healer, :approvals_api)
+      on_exit(fn -> Application.put_env(:healer, :approvals_api, api) end)
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [per_address_per_second: 0.001, per_address_burst: 2]
+      )
+
+      approver!("carol", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Risky)
+
+      for _ <- 1..2, do: conn(:get, "/nope") |> Router.call(Router.init([]))
+      assert %{status: 429} = conn(:get, "/nope") |> Router.call(Router.init([]))
+
+      # Unsigned, wrongly signed, or for no configured webhook: 429.
+      assert callback(params(r, "carol"), sig: "v1=00").status == 429
+      assert callback(params(r, "carol"), secret: String.duplicate("x", 32)).status == 429
+      assert callback(params(r, "carol"), hook: "other").status == 429
+
+      # Signed: through, within the webhook's own bucket.
+      conn = callback(params(r, "carol"))
+      assert conn.status == 200
+      assert %{"state" => "approved"} = Jason.decode!(conn.resp_body)
+    end
+
     test "a callback with no signature, or a body that isn't an object", %{patient: p} do
       approver!("carol", ["*=approve"], ["oncall"])
       {_t, r} = waiting(p, TestRemedies.Risky)

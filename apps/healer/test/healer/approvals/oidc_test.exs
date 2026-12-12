@@ -893,6 +893,45 @@ defmodule Healer.Approvals.OIDCTest do
       refute Enum.any?(Repo.all(IntentEntry), &(inspect(&1.data) =~ id_token))
     end
 
+    test "unauthenticated floods from an address don't lock OIDC approvers out" do
+      idp = FakeIdP.start!()
+      configure(idp)
+      :ok = linked(idp, "alice", "u")
+
+      Application.put_env(:healer, :approvals_api,
+        rate_limit: [
+          per_address_per_second: 0.001,
+          per_address_burst: 2,
+          per_token_per_second: 0.001,
+          per_token_burst: 3
+        ]
+      )
+
+      for _ <- 1..2, do: call(:get, "/nope", nil)
+      assert %{status: 429} = call(:get, "/nope", nil)
+      # A JWT claiming no approver, or from no configured issuer: 429, unverified.
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "stranger"))
+
+      other = %{idp | issuer: "https://elsewhere.example"}
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(other, "u"))
+
+      # The approver's own token still gets through, and a forged one naming
+      # it is still verified (and refused).
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+
+      forged =
+        FakeIdP.jws(
+          %{"alg" => "RS256", "kid" => "k", "typ" => "JWT"},
+          %{"iss" => idp.issuer, "sub" => "u", "aud" => idp.client_id},
+          fn _ -> "sig" end
+        )
+
+      assert %{status: 401} = call(:get, "/v1/whoami", forged)
+      # Its guesses from this address are bounded like a personal token's.
+      assert %{status: 200} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+      assert %{status: 429} = call(:get, "/v1/whoami", FakeIdP.id_token(idp, "u"))
+    end
+
     test "a refused OIDC token counts as a failed attempt; rate limits per identity" do
       idp = FakeIdP.start!()
       configure(idp)
