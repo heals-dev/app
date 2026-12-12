@@ -807,6 +807,21 @@ defmodule Healer.Learning.LearningTest do
       end
     end
 
+    test "newer untreated incidents don't hide the last treated one from the advice", %{
+      patient: p
+    } do
+      now = DateTime.utc_now()
+      treated = incident(p, %{first_seen_at: DateTime.add(now, -600, :second)})
+      treatment(treated, %{state: "rolled_back"})
+
+      # Another sender's signals of the same problem, left untreated, newer.
+      for s <- 1..5, do: incident(p, %{first_seen_at: DateTime.add(now, -s, :second)})
+
+      base = incident(p, %{status: "open"})
+      assert Learning.advice(base) =~ "(#{String.slice(treated.id, 0, 8)}, same fingerprint)"
+      assert Learning.advice(base) =~ "was rolled back last time"
+    end
+
     test "outcome names" do
       assert Enum.map(
                ~w(kept rolled_back rollback_failed interrupted denied suggested applying),
