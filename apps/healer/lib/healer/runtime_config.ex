@@ -66,7 +66,9 @@ defmodule Healer.RuntimeConfig do
       else: value
   end
 
-  @modes ~w(observe assist autopilot)
+  # Literal atoms: the config loads before any module that names :observe,
+  # so String.to_existing_atom/1 could fail on a valid mode.
+  @modes %{"observe" => :observe, "assist" => :assist, "autopilot" => :autopilot}
 
   @doc """
   `HEALS_AUTONOMY`: `observe`, `assist` or `autopilot`. Anything else stops
@@ -74,9 +76,9 @@ defmodule Healer.RuntimeConfig do
   """
   @spec autonomy(String.t()) :: :observe | :assist | :autopilot
   def autonomy(value) do
-    case String.trim(value) do
-      v when v in @modes -> String.to_existing_atom(v)
-      _ -> raise ArgumentError, "HEALS_AUTONOMY must be one of #{Enum.join(@modes, ", ")}"
+    case Map.fetch(@modes, String.trim(value)) do
+      {:ok, mode} -> mode
+      :error -> raise ArgumentError, "HEALS_AUTONOMY must be one of observe, assist, autopilot"
     end
   end
 

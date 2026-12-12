@@ -83,6 +83,26 @@ defmodule Healer.RuntimeConfigTest do
     end
   end
 
+  test "HEALS_AUTONOMY: every mode parses in a fresh VM, before any other module names its atom" do
+    # The app's ebin, not :code.which/1: under coverage the module is compiled in memory.
+    ebin = Application.app_dir(:healer, "ebin")
+
+    for mode <- ~w(observe assist autopilot) do
+      {out, 0} =
+        System.cmd(
+          "elixir",
+          ["-pa", ebin, "-e", "IO.write Healer.RuntimeConfig.autonomy(#{inspect(mode)})"],
+          stderr_to_stdout: true
+        )
+
+      assert out == mode
+    end
+
+    assert_raise ArgumentError, ~r/must be one of observe, assist, autopilot/, fn ->
+      Healer.RuntimeConfig.autonomy("yolo")
+    end
+  end
+
   test "HEALS_KILL_SWITCH: 1 or true is on, 0, false or empty off, anything else refused" do
     for v <- ["1", "true", "TRUE"],
         do: assert(healer(%{"HEALS_KILL_SWITCH" => v})[:healing][:kill_switch])
