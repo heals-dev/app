@@ -524,6 +524,56 @@ defmodule Heals.CLITest do
       :gen_tcp.close(listen)
     end
 
+    test "an answer that isn't 200 is refused past 4 MB while it arrives, not after" do
+      {:ok, listen} =
+        :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listen)
+      me = self()
+
+      # 2 GB at most, far more than the CLI should ever hold: chunked, with
+      # no length (ended by closing), and with a length past the limit.
+      heads = [
+        {"transfer-encoding: chunked\r\n",
+         &["#{Integer.to_string(byte_size(&1), 16)}\r\n", &1, "\r\n"]},
+        {"", & &1},
+        {"content-length: 2000000000\r\n", & &1}
+      ]
+
+      for {header, frame} <- heads do
+        spawn_link(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          {:ok, _req} = :gen_tcp.recv(sock, 0, 5_000)
+
+          :ok =
+            :gen_tcp.send(sock, "HTTP/1.1 500 Oops\r\n#{header}connection: close\r\n\r\n")
+
+          chunk = frame.(:binary.copy("x", 1_000_000))
+
+          sent =
+            Enum.reduce_while(1..2_000, 0, fn _, n ->
+              case :gen_tcp.send(sock, chunk) do
+                :ok -> {:cont, n + 1}
+                _ -> {:halt, n}
+              end
+            end)
+
+          send(me, {:sent, sent})
+          :gen_tcp.close(sock)
+        end)
+
+        {us, result} =
+          :timer.tc(fn -> HTTP.request(:get, "http://127.0.0.1:#{port}/x", [], nil, []) end)
+
+        assert result == {:error, "the answer is too large"}, inspect({header, result})
+        assert us < 10_000_000
+        assert_receive {:sent, n}, 15_000
+        assert n < 2_000, header
+      end
+
+      :gen_tcp.close(listen)
+    end
+
     test "an answer is cut off as it streams past 4 MB" do
       {:ok, listen} =
         :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])

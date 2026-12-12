@@ -45,7 +45,13 @@ defmodule Heals.HTTP do
           else: {to_charlist(url), headers}
 
       http_opts = [ssl: ssl, timeout: @timeout, connect_timeout: 5_000, autoredirect: false]
-      opts_ = [body_format: :binary, sync: false, stream: {:self, :once}]
+
+      opts_ = [
+        body_format: :binary,
+        sync: false,
+        stream: {:self, :once},
+        max_body_size: @max_body
+      ]
 
       case :httpc.request(method, req, http_opts, opts_) do
         {:ok, ref} -> receive_answer(ref, opts)
@@ -57,10 +63,19 @@ defmodule Heals.HTTP do
   # The answer, read as it comes: a 2xx answer is streamed and cut off past
   # @max_body (or refused at once if its content-length says so), so it is
   # never held whole first. httpc streams only 200 and 206; any other answer
-  # comes whole, as httpc read it, and is refused past @max_body.
+  # httpc collects itself, in its own process: its max_body_size refuses one
+  # whose length or chunks pass @max_body, and one with neither (ended by
+  # closing the connection) is watched by the memory it takes here, and
+  # cancelled past @max_growth (the CLI runs nothing else).
+  @max_growth 8 * @max_body
+  @watch_ms 100
+
   defp receive_answer(ref, opts) do
     deadline = System.monotonic_time(:millisecond) + @timeout
+    wait(ref, opts, deadline, :erlang.memory(:total))
+  end
 
+  defp wait(ref, opts, deadline, baseline) do
     receive do
       {:http, {^ref, :stream_start, headers, pid}} ->
         if too_long?(headers),
@@ -73,10 +88,27 @@ defmodule Heals.HTTP do
       {:http, {^ref, {{_, _status, _}, _headers, _resp}}} ->
         {:error, "the answer is too large"}
 
+      # httpc's max_body_size: past it by content-length, or by chunks.
+      {:http, {^ref, {:error, :body_too_big}}} ->
+        {:error, "the answer is too large"}
+
+      {:http, {^ref, {:error, {:body_too_long, _}}}} ->
+        {:error, "the answer is too large"}
+
       {:http, {^ref, {:error, reason}}} ->
         unreachable(reason, opts)
     after
-      @timeout -> cancel(ref, unreachable(:timeout, opts))
+      min(@watch_ms, max(deadline - System.monotonic_time(:millisecond), 0)) ->
+        cond do
+          System.monotonic_time(:millisecond) >= deadline ->
+            cancel(ref, unreachable(:timeout, opts))
+
+          :erlang.memory(:total) - baseline > @max_growth ->
+            cancel(ref)
+
+          true ->
+            wait(ref, opts, deadline, baseline)
+        end
     end
   end
 
