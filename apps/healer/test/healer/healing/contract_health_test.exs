@@ -305,6 +305,20 @@ defmodule Healer.Healing.ContractHealthTest do
       assert {:ok, %{name: "k8s"}} = Runbooks.match(i, ["healer:contract"])
     end
 
+    test "one sender's healthy readings can't hide another's breach, runbook or not",
+         %{patient: p} do
+      contract!(p, [%{name: "pods", vital: "pods", above: 5}])
+      connected(p)
+      before = DateTime.add(DateTime.utc_now(), -2, :second)
+
+      # The operator probe reports the breach; a newer reading from an ingest
+      # token looks healthy. No runbook names either.
+      vital(p, "pods", %{"value" => 9}, at: before, sender: "probe:k8s")
+      vital(p, "pods", %{"value" => 1}, sender: "ingest:noisy")
+      assert Health.verdict(p, only: ["pods"]) == :healthy
+      assert {p, "pods"} in Watch.check()
+    end
+
     test "the gate's verdict counts the runbook's senders too: excluded readings hide nothing",
          %{patient: p} do
       runbooks = Application.get_env(:healer, :runbooks)
