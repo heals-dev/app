@@ -38,7 +38,7 @@ defmodule Orders.Application do
       PatientZero.Orders.Supervisor,
       PatientZero.EventSink,
       {Orders.Checkout, Application.get_env(:orders, :checkout_url)},
-      {Orders.HTTP, port: Application.get_env(:orders, :port, 8080)}
+      {Orders.HTTP, listen: Application.get_env(:orders, :listen, {{127, 0, 0, 1}, 8080})}
     ]
 
     # Standalone, patient zero's own background traffic keeps the pipeline busy.

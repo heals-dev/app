@@ -7,8 +7,8 @@
 #
 # DEV ONLY. This is plain distributed Erlang, which gives full remote code
 # execution to anyone who has the cookie. So the node and epmd listen on
-# 127.0.0.1 only, and the cookie is random for each run unless
-# HEALS_DEV_COOKIE is set (env.sh). Production uses mTLS and a narrow
+# 127.0.0.1 only, and the cookie comes from the owner-only ~/.erlang.cookie,
+# never a flag that `ps` shows (env.sh). Production uses mTLS and a narrow
 # protocol instead (docs/09-security-model.md).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

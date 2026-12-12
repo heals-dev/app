@@ -1,8 +1,10 @@
 package signal
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/protocol/fingerprint"
@@ -61,5 +63,21 @@ func TestToWireRefusesDataStructCantHold(t *testing.T) {
 	_, err := ToWire(detect.Symptom{Severity: "info", Data: map[string]any{"ch": make(chan int)}})
 	if err == nil {
 		t.Fatal("want an error")
+	}
+}
+
+// A string the pod's creator writes without a length limit (an image name)
+// is cut, on a rune boundary, before it can fill the link's buffer.
+func TestToWireCutsLongDataStrings(t *testing.T) {
+	long := strings.Repeat("a", MaxDataString-1) + "é" + strings.Repeat("b", 60_000)
+	s := detect.Symptom{Patient: "p", Namespace: "ns", Kind: "vital", Severity: "error",
+		Reason: "InvalidImageName", Data: map[string]any{"image": long}}
+	w, err := ToWire(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := w.GetData().GetFields()["image"].GetStringValue()
+	if len(got) != MaxDataString-1 || !utf8.ValidString(got) {
+		t.Errorf("image kept %d bytes, valid %v", len(got), utf8.ValidString(got))
 	}
 }

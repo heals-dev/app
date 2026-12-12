@@ -254,3 +254,83 @@ func TestSymptomLogsAreAdmittedLimitedAndQuoted(t *testing.T) {
 		t.Errorf("after a refill: %q", got[len(got)-1])
 	}
 }
+
+// One namespace that invents patient names can't use up the warnings about
+// spoofed patient labels: another namespace's first spoof is still logged,
+// and the flooding namespace is named once its share is full.
+func TestOneNamespaceCantSilenceTheDropWarningsOfOthers(t *testing.T) {
+	_, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	buf := &lockedBuffer{}
+	m := NewManager(ctx, Config{Addr: addr, ProbeVersion: "test",
+		Log: slog.New(slog.NewTextHandler(buf, nil))}, shop)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	for i := range 2000 {
+		m.Emit(sym(fmt.Sprint("fake-", i), "noisy"))
+	}
+	m.Emit(sym("checkout", "elsewhere"))
+
+	warned := buf.lines(`"ignoring symptoms: patient not configured for this namespace"`)
+	if len(warned) != maxWarnedPerNamespace+1 {
+		t.Fatalf("want %d warnings, got %d", maxWarnedPerNamespace+1, len(warned))
+	}
+	if last := warned[len(warned)-1]; !strings.Contains(last, `namespace="\"elsewhere\""`) {
+		t.Errorf("the other namespace's spoof was not logged: %q", last)
+	}
+	if capped := buf.lines(`"ignoring symptoms: too many unconfigured patients in this namespace; further ones are only counted"`); len(capped) != 1 {
+		t.Errorf("want one line naming the full namespace, got %q", capped)
+	}
+
+	// A warning is repeated once its time has passed.
+	clock = clock.Add(warnEvery)
+	m.Emit(sym("checkout", "elsewhere"))
+	if got := buf.lines(`"ignoring symptoms: patient not configured for this namespace"`); len(got) != maxWarnedPerNamespace+2 {
+		t.Errorf("after warnEvery: %d warnings", len(got))
+	}
+}
+
+// One patient's flood of symptoms is cut at its own budget, so it can't use
+// up the signal budget that the healer gives all patients of this operator;
+// another patient's symptoms still go out.
+func TestOnePatientsFloodIsCutAtItsOwnBudget(t *testing.T) {
+	h, addr := startHealer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newManager(ctx, addr, shop)
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+
+	for range 5000 {
+		m.Emit(sym("checkout", "shop"))
+	}
+	m.Emit(sym("payments", "shop"))
+	if d := m.Dropped()["rate_limited"]; d != 5000-SignalBurst {
+		t.Errorf("rate_limited: %d, want %d", d, 5000-SignalBurst)
+	}
+
+	// Refilled over time.
+	clock = clock.Add(time.Second)
+	m.Emit(sym("checkout", "shop"))
+	if d := m.Dropped()["rate_limited"]; d != 5000-SignalBurst {
+		t.Errorf("after a refill, rate_limited: %d", d)
+	}
+
+	sent := map[string]int{}
+	deadline := time.After(5 * time.Second)
+	for sent["checkout"] < SignalBurst+1 || sent["payments"] < 1 {
+		select {
+		case msg := <-h.got:
+			for _, s := range msg.GetSignals().GetSignals() {
+				sent[s.GetPatient()]++
+			}
+		case <-deadline:
+			t.Fatalf("sent: %v", sent)
+		}
+	}
+	if sent["checkout"] != SignalBurst+1 {
+		t.Errorf("sent: %v", sent)
+	}
+}

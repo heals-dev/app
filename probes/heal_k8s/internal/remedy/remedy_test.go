@@ -399,3 +399,26 @@ func TestTargetsAreReadByNameNotListed(t *testing.T) {
 		}
 	}
 }
+
+// A deployment, or the revision it runs, marked heals.dev/no-rollback is
+// never rolled back: a crash a client can provoke must not bring back the
+// revision a security fix replaced.
+func TestRollbackRefusesARevisionMarkedNoRollback(t *testing.T) {
+	ctx := context.Background()
+	for _, onTemplate := range []bool{false, true} {
+		cs := cluster()
+		d := get(t, cs, "checkout")
+		if onTemplate {
+			d.Spec.Template.Annotations = map[string]string{NoRollbackAnnotation: "true"}
+		} else {
+			d.Annotations[NoRollbackAnnotation] = "true"
+		}
+		if _, err := cs.AppsV1().Deployments("shop").Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		r := Catalogue(cs, testPatients)["rollback_rollout"]
+		if _, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil || !strings.Contains(err.Error(), NoRollbackAnnotation) {
+			t.Errorf("on template %v: want a refusal naming the annotation, got %v", onTemplate, err)
+		}
+	}
+}

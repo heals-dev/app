@@ -16,8 +16,8 @@
 # Every process it starts is stopped at the end. Nothing else may listen on
 # 7443, 7480, 7490 or 7491.
 #
-# DEV ONLY: distributed Erlang (loopback only, a random cookie per run; see
-# env.sh), plaintext loopback probe
+# DEV ONLY: distributed Erlang (loopback only, the owner-only
+# ~/.erlang.cookie; see env.sh), plaintext loopback probe
 # link, secrets in a temporary folder.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

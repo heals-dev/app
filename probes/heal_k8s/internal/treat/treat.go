@@ -9,6 +9,14 @@
 // a deadline (RunTimeout) and outside the executor's lock, which guards only
 // the bookkeeping: nonces, rate limits and undo data.
 //
+// A step whose outcome is unknown gets no answer: one that overran its
+// deadline, or whose Kubernetes call ended in a way that leaves open whether
+// the write took effect (a timeout, a lost connection). A failure would tell
+// the healer nothing changed, and it would record the treatment as rolled
+// back while the change stayed in place, with its undo data lost. Without an
+// answer the healer times the step out and ends the treatment interrupted,
+// freezing the patient until a person looks.
+//
 // Undo data is bounded: at most MaxUndo entries, each kept for at most
 // UndoTTL. Past either bound the oldest is forgotten, and a rollback of a
 // forgotten undo_ref is refused (invalid_params), like any unknown one.
@@ -20,10 +28,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -32,6 +43,7 @@ import (
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 	"github.com/heals-dev/app/protocol/probelink"
 	"google.golang.org/protobuf/proto"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // The bounds on undo data, the same in every heals probe and SDK.
@@ -123,7 +135,8 @@ func (e *Executor) SetKillSwitch(on bool) { e.killing.Store(on) }
 
 // Handle admits and runs one step for patient, which arrived on the link
 // session `session` (a step issued for any other session is a replay). It
-// always returns a result. Steps for the same patient run one at a time; a
+// returns a result, or nil when the step's outcome is unknown (see the
+// package doc): nil is not to be answered. Steps for the same patient run one at a time; a
 // step whose ctx (its session) ends while it waits for its turn is refused
 // (rate_limited) without running, and one whose session ends after admission
 // is refused as a replay right before its remedy would run: its result and
@@ -196,6 +209,12 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 		return rejected(env, step, admission.Replay)
 	}
 	result := e.run(ctx, patient, step, target)
+	if result == nil {
+		e.cfg.Log.Warn("treatment step outcome unknown; not answered, so the healer ends it interrupted", "patient", patient,
+			"treatment", probelink.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
+			"action", step.GetAction(), "remedy", probelink.LogString(step.GetRemedy()))
+		return nil
+	}
 	// Ids and names come from the healer: quoted and bounded in the log.
 	e.cfg.Log.Info("treatment step", "patient", patient, "treatment", probelink.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", probelink.LogString(step.GetRemedy()), "outcome", result.GetOutcome(), "detail", result.GetDetail())
@@ -308,6 +327,9 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 		} else {
 			err = r.Rollback(ctx, u.undo)
 		}
+		if err != nil && unknownOutcome(ctx, err) {
+			return nil
+		}
 		if err != nil {
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		} else {
@@ -315,6 +337,9 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 		}
 	} else {
 		undo, err := r.Apply(ctx, t)
+		if err != nil && unknownOutcome(ctx, err) {
+			return nil
+		}
 		if err != nil {
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		} else {
@@ -325,6 +350,18 @@ func (e *Executor) run(ctx context.Context, patient string, s *healsv1.Treatment
 	}
 	res.DurationMs = uint32(time.Since(started).Milliseconds())
 	return res
+}
+
+// unknownOutcome says whether a remedy's error leaves open whether its
+// change took effect: the step's deadline or session ended, or the
+// Kubernetes API's answer was a timeout or never came.
+func unknownOutcome(ctx context.Context, err error) bool {
+	var netErr net.Error
+	return ctx.Err() != nil ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.As(err, &netErr)
 }
 
 // keep stores an undo entry, forgetting the oldest ones past MaxUndo.

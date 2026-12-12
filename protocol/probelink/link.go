@@ -1,15 +1,17 @@
 // Package probelink streams one patient's signals to the healer over the heals
 // probe protocol (docs/14-protocol.md): dial out, Hello, wait for Welcome,
 // then batches and heartbeats. A bounded buffer holds signals while the healer
-// is unreachable; when it is full the oldest are dropped and counted, and the
-// count goes out with the next batch.
+// is unreachable; when it is full (MaxBuffer signals or MaxBufferBytes
+// encoded) the oldest are dropped and counted, and the count goes out with the
+// next batch.
 //
 // Delivery: when the healer acknowledges batches (protocol 1.2, announced in
 // Welcome), each batch carries a batch_id and stays pending until its
 // BatchAck. After a reconnect pending batches are sent again, oldest first;
 // an ack with retry sends the batch again at the next heartbeat. The healer
-// ignores signals it already has. Pending batches are bounded (MaxPending):
-// past it the oldest is given up and reported as dropped. They live in
+// ignores signals it already has. Pending batches are bounded (MaxPending
+// batches, MaxPendingBytes encoded): past either the oldest is given up and
+// reported as dropped. They live in
 // memory, so a restart of the operator loses them.
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
@@ -74,6 +76,10 @@ const (
 	// MaxDataDepth bounds the nesting of a signal's data (Structs and lists);
 	// deeper values are cut, as in the SDKs.
 	MaxDataDepth = 16
+	// Default byte bounds of a link's buffer and of its unacknowledged
+	// batches (Config.MaxBufferBytes, Config.MaxPendingBytes).
+	MaxBufferBytes  = 4 << 20
+	MaxPendingBytes = 8 << 20
 )
 
 // Config for one patient's link.
@@ -87,9 +93,14 @@ type Config struct {
 	MinBackoff   time.Duration // default 500ms
 	MaxBackoff   time.Duration // default 30s
 	MaxPending   int           // unacknowledged batches kept; default 64
-	SendTimeout  time.Duration // default SendTimeout
-	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
-	Log          *slog.Logger
+	// Byte bounds of the buffer and of the unacknowledged batches, so many
+	// large signals can't hold more memory than many small ones would:
+	// default MaxBufferBytes and MaxPendingBytes.
+	MaxBufferBytes  int
+	MaxPendingBytes int
+	SendTimeout     time.Duration // default SendTimeout
+	TLS             *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
+	Log             *slog.Logger
 
 	// Lookup resolves a plaintext healer's host name (default: the system
 	// resolver). Every address it gives must be loopback, and the link dials
@@ -99,7 +110,9 @@ type Config struct {
 	// Remedies are announced in Hello; Treat admits and runs a signed step
 	// for this link's patient, on the session it arrived on (Welcome's
 	// session id: a step issued for another session is a replay; package treat). Without Treat, every
-	// treatment is answered as refused.
+	// treatment is answered as refused. A nil result is not answered: the
+	// step's outcome is unknown, and the healer times it out and ends the
+	// treatment interrupted.
 	Remedies []*healsv1.RemedyDescriptor
 	Treat    func(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
 
@@ -116,6 +129,7 @@ type Link struct {
 
 	mu        sync.Mutex
 	buf       []*healsv1.Signal
+	bufBytes  int // encoded size of buf
 	dropped   uint64
 	status    string
 	sessionID string
@@ -125,6 +139,8 @@ type Link struct {
 	acks      bool
 	nextBatch uint64
 	pending   map[uint64]*healsv1.SignalBatch
+	sizes     map[uint64]int // encoded size of each pending batch
+	pendBytes int            // their sum
 	resend    map[uint64]bool
 	attempts  map[uint64]int // sends of each pending batch
 
@@ -159,13 +175,19 @@ func New(cfg Config) *Link {
 	if cfg.MaxPending <= 0 {
 		cfg.MaxPending = 64
 	}
+	if cfg.MaxBufferBytes <= 0 {
+		cfg.MaxBufferBytes = MaxBufferBytes
+	}
+	if cfg.MaxPendingBytes <= 0 {
+		cfg.MaxPendingBytes = MaxPendingBytes
+	}
 	if cfg.SendTimeout <= 0 {
 		cfg.SendTimeout = SendTimeout
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, attempts: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, sizes: map[uint64]int{}, resend: map[uint64]bool{}, attempts: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
@@ -184,7 +206,20 @@ func (l *Link) Enqueue(s *healsv1.Signal) {
 		return
 	}
 	l.buf = append(l.buf, s)
-	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
+	l.bufBytes += sz
+	l.trim()
+}
+
+// trim drops the oldest buffered signals past MaxBuffer or MaxBufferBytes.
+// Callers hold mu.
+func (l *Link) trim() {
+	over := 0
+	for len(l.buf)-over > l.cfg.MaxBuffer || (l.bufBytes > l.cfg.MaxBufferBytes && over < len(l.buf)) {
+		l.bufBytes -= proto.Size(l.buf[over])
+		over++
+	}
+	if over > 0 {
+		clear(l.buf[:over])
 		l.buf = l.buf[over:]
 		l.dropped += uint64(over)
 	}
@@ -419,6 +454,7 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	for ; i < len(l.buf) && len(batch) < n; i++ {
 		sz := proto.Size(l.buf[i])
 		if sz > MaxSignalBytes {
+			l.bufBytes -= sz
 			l.dropped++
 			continue
 		}
@@ -427,6 +463,7 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 		}
 		batch = append(batch, l.buf[i])
 		size += sz
+		l.bufBytes -= sz
 	}
 	l.buf = l.buf[i:]
 	dropped := l.dropped
@@ -477,11 +514,11 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buf = append(batch, l.buf...)
-	l.dropped += dropped
-	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
-		l.buf = l.buf[over:]
-		l.dropped += uint64(over)
+	for _, s := range batch {
+		l.bufBytes += proto.Size(s)
 	}
+	l.dropped += dropped
+	l.trim()
 }
 
 // dispatch runs a treatment step when a slot is free. Otherwise it answers
@@ -502,6 +539,9 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 	go func() {
 		defer func() { <-l.slots }()
 		r := l.treat(sctx, session, env)
+		if r == nil {
+			return
+		}
 		select {
 		case results <- r:
 		case <-sctx.Done():
@@ -553,8 +593,11 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	b.BatchId = l.nextBatch
 	l.nextBatch++
 	l.pending[b.BatchId] = b
+	l.sizes[b.BatchId] = proto.Size(b)
+	l.pendBytes += l.sizes[b.BatchId]
 	l.attempts[b.BatchId] = 1
-	if len(l.pending) > l.cfg.MaxPending {
+	// The newest batch is always kept: it is about to be sent.
+	for len(l.pending) > l.cfg.MaxPending || (l.pendBytes > l.cfg.MaxPendingBytes && len(l.pending) > 1) {
 		l.giveUp(l.pendingIDs()[0], "no ack for batch; signals dropped")
 	}
 	return true
@@ -564,9 +607,7 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 // hold mu.
 func (l *Link) giveUp(id uint64, why string) {
 	gone := l.pending[id]
-	delete(l.pending, id)
-	delete(l.resend, id)
-	delete(l.attempts, id)
+	l.forget(id)
 	l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
 	l.cfg.Log.Warn(why, "patient", l.cfg.Patient, "batch", id, "signals", len(gone.GetSignals()))
 }
@@ -592,9 +633,16 @@ func (l *Link) ack(a *healsv1.BatchAck) {
 		l.resend[a.GetBatchId()] = true
 		return
 	}
-	delete(l.pending, a.GetBatchId())
-	delete(l.resend, a.GetBatchId())
-	delete(l.attempts, a.GetBatchId())
+	l.forget(a.GetBatchId())
+}
+
+// forget removes a pending batch. Callers hold mu.
+func (l *Link) forget(id uint64) {
+	l.pendBytes -= l.sizes[id]
+	delete(l.pending, id)
+	delete(l.sizes, id)
+	delete(l.resend, id)
+	delete(l.attempts, id)
 }
 
 // pendingIDs, oldest first. Callers hold mu.
@@ -624,6 +672,8 @@ func (l *Link) resendPending(stream linkStream) error {
 	}
 	if !l.acks {
 		l.pending = map[uint64]*healsv1.SignalBatch{}
+		l.sizes = map[uint64]int{}
+		l.pendBytes = 0
 		l.attempts = map[uint64]int{}
 	}
 	l.resend = map[uint64]bool{}

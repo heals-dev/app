@@ -24,7 +24,9 @@ namespace can set `heals.dev/patient` to any value. So:
 - A symptom counts only if its patient is configured and the object is in one
   of that patient's namespaces. Everything else is dropped, counted by reason
   (`unknown_patient`, `foreign_namespace`, `refused_by_healer`), and logged
-  once per patient and namespace.
+  once per patient and namespace every 10 minutes, for at most 16 patients a
+  namespace: past that, only the namespace is named, as often, and the rest
+  are counted.
 - A link to the healer opens only for a configured patient, on its first
   symptom. A link the healer refuses for identity (`not_authorized`: the
   operator's certificate doesn't cover the patient) stops for good.
@@ -75,7 +77,12 @@ quorum table of its own (a full one makes room within that patient only), and
 the owner lookups its pods cause have a budget of their own (1 a second,
 bursts of 10) within the operator's global one (2 a second, bursts of 20).
 Several misbehaving patients together can still use up the global lookup
-budget.
+budget. Each patient may also send only 20 symptoms a second, bursts of 100;
+the rest are dropped and counted (`rate_limited`). The healer takes the
+signals of every patient of the operator's certificate from one budget (200 a
+second) and refuses the excess for good, so without this one patient's pods
+could crowd out the others' symptoms. More than ten patients flooding at once
+can still exceed the healer's budget.
 
 `--namespace` still limits what the operator watches (empty means all). The
 operator needs `get` on replicasets, deployments, statefulsets and daemonsets
@@ -93,6 +100,12 @@ in the watched namespaces, besides watching pods and deployments.
   is left alone. The undo of `scale`, `rollback_rollout` and `set_flag` also
   refuses when the field it set was changed again since (scaled again, a new
   deploy, the flag set again): that later change stays.
+- **An unknown outcome is not answered.** A step that overruns its deadline,
+  or whose Kubernetes call times out or loses its connection, may have taken
+  effect or not. It is not reported as failed (the healer would record the
+  treatment as rolled back while the change stayed): it gets no answer, so
+  the healer ends the treatment `interrupted` and freezes the patient until a
+  person looks.
 - **`rollback_rollout` only after a recent rollout.** It fixes a crash loop
   after a bad deploy, so the revision the deployment runs must have been
   rolled out (its ReplicaSet made) within `rollout_within_minutes` (default
@@ -100,6 +113,10 @@ in the watched namespaces, besides watching pods and deployments.
   rolled back, whoever can make its pods crash: the step fails with that
   reason. A revision rolled back to keeps its old ReplicaSet, so it counts
   from when that ReplicaSet was first made.
+- **`heals.dev/no-rollback: "true"`** on a deployment, or on its pod template
+  (which marks that revision only), refuses `rollback_rollout`. Mark a
+  security fix this way: a crash that a client can provoke in the new
+  revision must not bring back the vulnerable one without a person.
 
 ## Isolation
 
@@ -132,8 +149,11 @@ inspection. In `assist` mode it waits for approval.
   before the create) heal-k8s lists the namespace's NetworkPolicies (at most
   500; more is refused) and refuses the isolation, naming them, if any of
   them selects the target's pods (for a deployment, its pod template's
-  labels) and has an allow rule. A policy that only denies is no obstacle.
-  Remove or narrow those policies first. heal-k8s can't see what lies
+  labels and those of its running pods, at most 500; more is refused) and
+  has an allow rule. Remove or narrow those policies first. A policy that
+  only denies is no obstacle, but a direction it closes stays closed: the
+  isolation then adds no allow rule there (no DNS, kept egress or params
+  rule), since that would add up with it and open what was closed. heal-k8s can't see what lies
   outside the NetworkPolicy API (a network plugin's own or cluster-wide
   policies, such as Calico's GlobalNetworkPolicy or Cilium's), nor a policy
   made after the isolation: either can open an isolated workload again.

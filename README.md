@@ -134,7 +134,9 @@ refuses a `Hello` without a 16-byte nonce (`missing_probe_nonce`).
 
 Every probe bounds its link the same way: connecting (TCP and TLS) and the
 `Welcome` each have a 10 s deadline; a signal over 64 KiB encoded is dropped
-and counted, and batches carry at most 1 MiB; a message from the healer may be
+and counted, and batches carry at most 1 MiB (the Go link, which heal-k8s
+uses, also bounds its buffer to 4 MiB and its unacknowledged batches to
+8 MiB, dropping and counting the oldest); a message from the healer may be
 at most 4 MiB; the kill switch never waits for a running step and is read
 again right before a remedy runs. A plaintext healer name must resolve only
 to loopback addresses, and the probe dials that address. The healer takes at
@@ -156,7 +158,10 @@ issued before the probe's nonce store started. Keep the healer's
 `step_timeout_ms` at 300 s or less (default 15 s). A step that gets no answer in time is
 recorded as `unknown`, not failed: a late `APPLIED` from the bound session
 within `late_result_ms` (60 s) is undone, and with no answer the treatment
-ends `interrupted` and the patient is frozen.
+ends `interrupted` and the patient is frozen. The BEAM probe and heal-k8s
+send no answer for a step whose outcome they don't know (it overran their
+deadline, or a Kubernetes call timed out), so it ends this way too, never
+as a failure that would be recorded as rolled back.
 
 BEAM probes need `tls:` too, or the explicit `insecure_loopback: true` (local
 development, loopback only); without either the link refuses to start.

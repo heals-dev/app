@@ -31,10 +31,11 @@ type Manager struct {
 
 	mu      sync.Mutex
 	links   map[string]*Link
-	refused map[string]bool    // patients the healer refused for identity
-	dropped map[string]uint64  // reason -> symptoms dropped
-	warned  map[[2]string]bool // (patient, namespace) already logged
+	refused map[string]bool        // patients the healer refused for identity
+	dropped map[string]uint64      // reason -> symptoms dropped
+	warned  map[string]*nsWarnings // namespace -> the patients it was warned for
 	logs    map[string]*logBucket
+	budgets map[string]*logBucket // patient -> its signal budget
 	now     func() time.Time
 }
 
@@ -45,6 +46,32 @@ const (
 	SymptomLogBurst = 10
 	symptomLogEvery = 6 * time.Second
 	maxLogBuckets   = 1024
+)
+
+// A dropped symptom is warned about once per (patient, namespace) within
+// warnEvery. Each namespace gets its own share of at most
+// maxWarnedPerNamespace patients, so one namespace inventing patient names
+// can't use up the warnings of the others; past its share, the namespace
+// gets one warning per warnEvery that names it, and the rest are counted.
+const (
+	maxWarnedPerNamespace = 16
+	warnEvery             = 10 * time.Minute
+)
+
+type nsWarnings struct {
+	patients map[string]time.Time // patient -> when it was warned
+	capped   time.Time            // when the namespace's share was last reported full
+}
+
+// Each patient may send SignalBurst symptoms at once, then signalsPerSecond;
+// the rest are dropped and counted (rate_limited). The healer takes the
+// signals of all patients of this operator's certificate from one budget
+// (200 a second), and refuses the excess for good: without a share of its
+// own, one patient's pods could use it all up and the others' symptoms would
+// be lost.
+const (
+	SignalBurst      = 100
+	signalsPerSecond = 20
 )
 
 type logBucket struct {
@@ -59,8 +86,8 @@ func NewManager(ctx context.Context, base Config, ps patients.Set) *Manager {
 	return &Manager{
 		ctx: ctx, base: base, patients: ps,
 		links: map[string]*Link{}, refused: map[string]bool{},
-		dropped: map[string]uint64{}, warned: map[[2]string]bool{},
-		logs: map[string]*logBucket{}, now: time.Now,
+		dropped: map[string]uint64{}, warned: map[string]*nsWarnings{},
+		logs: map[string]*logBucket{}, budgets: map[string]*logBucket{}, now: time.Now,
 	}
 }
 
@@ -71,6 +98,12 @@ func NewManager(ctx context.Context, base Config, ps patients.Set) *Manager {
 func (m *Manager) Emit(s detect.Symptom) {
 	if reason := m.admit(s); reason != "" {
 		m.drop(s, reason)
+		return
+	}
+	if !m.withinBudget(s.Patient) {
+		m.mu.Lock()
+		m.dropped["rate_limited"]++
+		m.mu.Unlock()
 		return
 	}
 	m.logSymptom(s)
@@ -97,6 +130,26 @@ func (m *Manager) admit(s detect.Symptom) string {
 		return "refused_by_healer"
 	}
 	return ""
+}
+
+// withinBudget takes one symptom from the patient's signal budget. Only
+// configured patients get one, so the map is bounded.
+func (m *Manager) withinBudget(patient string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	b, ok := m.budgets[patient]
+	if !ok {
+		b = &logBucket{tokens: SignalBurst, filled: now}
+		m.budgets[patient] = b
+	}
+	b.tokens = min(SignalBurst, b.tokens+now.Sub(b.filled).Seconds()*signalsPerSecond)
+	b.filled = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 // logSymptom logs an admitted symptom, if its namespace's log limit allows.
@@ -131,24 +184,74 @@ func (m *Manager) logSymptom(s detect.Symptom) {
 }
 
 // drop counts a symptom that doesn't count, and logs the first one of each
-// (patient, namespace), so a noisy or hostile namespace can't flood the log.
+// (patient, namespace) within warnEvery, out of the namespace's own share, so
+// a noisy or hostile namespace can't flood the log or silence the warnings
+// about other namespaces.
 func (m *Manager) drop(s detect.Symptom, reason string) {
 	m.mu.Lock()
 	m.dropped[reason]++
-	key := [2]string{s.Patient, s.Namespace}
-	first := !m.warned[key] && len(m.warned) < 1024
-	if first {
-		m.warned[key] = true
-	}
+	first, capped := m.warn(s.Patient, s.Namespace)
 	m.mu.Unlock()
-	if first {
+	q := probelink.LogString
+	switch {
+	case first:
 		logger(m.base).Warn("ignoring symptoms: patient not configured for this namespace",
-			"patient", probelink.LogString(s.Patient), "namespace", probelink.LogString(s.Namespace), "reason", reason)
+			"patient", q(s.Patient), "namespace", q(s.Namespace), "reason", reason)
+	case capped:
+		logger(m.base).Warn("ignoring symptoms: too many unconfigured patients in this namespace; further ones are only counted",
+			"namespace", q(s.Namespace), "patients_warned", maxWarnedPerNamespace, "reason", reason)
+	}
+}
+
+// warn reports whether a dropped symptom of (patient, ns) is to be warned
+// about (first), or whether the namespace's full share is (capped). m.mu held.
+func (m *Manager) warn(patient, ns string) (first, capped bool) {
+	now := m.now()
+	w := m.warned[ns]
+	if w == nil {
+		if len(m.warned) >= maxLogBuckets {
+			m.expireWarnings(now)
+			if len(m.warned) >= maxLogBuckets {
+				return false, false
+			}
+		}
+		w = &nsWarnings{patients: map[string]time.Time{}}
+		m.warned[ns] = w
+	}
+	for p, at := range w.patients {
+		if now.Sub(at) >= warnEvery {
+			delete(w.patients, p)
+		}
+	}
+	if _, seen := w.patients[patient]; seen {
+		return false, false
+	}
+	if len(w.patients) < maxWarnedPerNamespace {
+		w.patients[patient] = now
+		return true, false
+	}
+	if w.capped.IsZero() || now.Sub(w.capped) >= warnEvery {
+		w.capped = now
+		return false, true
+	}
+	return false, false
+}
+
+// expireWarnings forgets the namespaces with nothing warned within warnEvery.
+func (m *Manager) expireWarnings(now time.Time) {
+	for ns, w := range m.warned {
+		live := now.Sub(w.capped) < warnEvery
+		for _, at := range w.patients {
+			live = live || now.Sub(at) < warnEvery
+		}
+		if !live {
+			delete(m.warned, ns)
+		}
 	}
 }
 
 // Dropped returns how many symptoms were dropped, by reason:
-// unknown_patient, foreign_namespace, refused_by_healer.
+// unknown_patient, foreign_namespace, refused_by_healer, rate_limited.
 func (m *Manager) Dropped() map[string]uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()

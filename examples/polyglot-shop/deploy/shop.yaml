@@ -182,6 +182,8 @@ spec:
               value: /etc/heals/tls/ca.crt
             - name: TRAFFIC
               value: "off"
+            - name: LISTEN_ADDR
+              value: ":8080"
           readinessProbe:
             httpGet:
               path: /healthz
@@ -287,6 +289,8 @@ spec:
               value: /etc/heals/tls/ca.crt
             - name: TRAFFIC
               value: "off"
+            - name: LISTEN_ADDR
+              value: ":8080"
           readinessProbe:
             httpGet:
               path: /healthz
@@ -392,10 +396,15 @@ spec:
               value: /etc/heals/tls/ca.crt
             - name: CHECKOUT_URL
               value: http://checkout.shop-checkout.svc
+            - name: LISTEN_ADDR
+              value: ":8080"
             - name: RELEASE_TMP
               value: /tmp
-            - name: RELEASE_COOKIE
-              value: heals-playground-dev-only
+            # No distributed Erlang: nothing connects to this node, and a
+            # node on the pod network would run code for any pod that has
+            # its cookie.
+            - name: RELEASE_DISTRIBUTION
+              value: none
           readinessProbe:
             httpGet:
               path: /healthz

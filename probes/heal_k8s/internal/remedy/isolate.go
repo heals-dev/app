@@ -50,6 +50,7 @@ const (
 	MaxPeerLabels  = 8   // per pods selector
 	maxIsolations  = 100 // heal-k8s policies listed per namespace and patient
 	maxPolicies    = 500 // policies listed per namespace to find others that select the target
+	maxPods        = 500 // a deployment's pods listed to check their own labels
 	minIPv4Prefix  = 8   // a wider CIDR is not isolation
 	minIPv6Prefix  = 16
 	dnsNamespace   = "kube-system"
@@ -133,30 +134,34 @@ func (r *IsolateWorkload) Validate(ctx context.Context, patient string, params m
 		return Target{}, err
 	}
 	var ns string
-	var pods labels.Set // the labels of the pods the policy will select
+	var pods []labels.Set // the labels of the pods the policy will select
 	switch kind {
 	case "deployment":
 		d, err := deployment(ctx, r.cs, r.ps, patient, params)
 		if err != nil {
 			return Target{}, err
 		}
-		if _, err := deploymentPods(d, patient); err != nil {
+		sel, err := deploymentPods(d, patient)
+		if err != nil {
 			return Target{}, err
 		}
-		ns, plan.uid, pods = d.Namespace, d.UID, labels.Set(d.Spec.Template.Labels)
+		if pods, err = r.podLabels(ctx, d, sel); err != nil {
+			return Target{}, err
+		}
+		ns, plan.uid = d.Namespace, d.UID
 	case "pod":
 		p, err := patientPod(ctx, r.cs, r.ps, patient, params, name)
 		if err != nil {
 			return Target{}, err
 		}
-		ns, plan.uid, pods = p.Namespace, p.UID, isolatedPod(p.Labels, "pending")
+		ns, plan.uid, pods = p.Namespace, p.UID, []labels.Set{isolatedPod(p.Labels, "pending")}
 	}
 	if existing, err := r.isolatedBy(ctx, ns, patient, workload); err != nil {
 		return Target{}, err
 	} else if existing != "" {
 		return Target{}, fmt.Errorf("%s is already isolated by networkpolicy %s/%s", workload, ns, existing)
 	}
-	if err := r.nothingElseOpens(ctx, ns, workload, pods); err != nil {
+	if _, err := r.nothingElseOpens(ctx, ns, workload, pods); err != nil {
 		return Target{}, err
 	}
 	return Target{Namespace: ns, Name: name, Params: map[string]any{"isolation": plan}}, nil
@@ -174,7 +179,7 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 	// The target is read again: it must still be the one validated.
 	var selector *metav1.LabelSelector
 	var owner metav1.OwnerReference
-	var pods labels.Set
+	var pods []labels.Set
 	switch plan.kind {
 	case "deployment":
 		d, err := r.cs.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
@@ -187,7 +192,9 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		if selector, err = deploymentPods(d, plan.patient); err != nil {
 			return nil, err
 		}
-		pods = labels.Set(d.Spec.Template.Labels)
+		if pods, err = r.podLabels(ctx, d, selector); err != nil {
+			return nil, err
+		}
 		owner = metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID}
 	case "pod":
 		p, err := r.cs.CoreV1().Pods(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
@@ -197,13 +204,23 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		if p.UID != plan.uid || p.Labels[PatientLabel] != plan.patient {
 			return nil, fmt.Errorf("pod %s/%s changed since validation", t.Namespace, t.Name)
 		}
-		pods = isolatedPod(p.Labels, id)
+		pods = []labels.Set{isolatedPod(p.Labels, id)}
 		selector = &metav1.LabelSelector{MatchLabels: map[string]string{PatientLabel: plan.patient, IsolationLabel: id}}
 		owner = metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: t.Name, UID: plan.uid}
 	}
-	// Checked again just before the policy is made.
-	if err := r.nothingElseOpens(ctx, t.Namespace, plan.kind+"/"+t.Name, pods); err != nil {
+	// Checked again just before the policy is made. A direction that
+	// another policy already closes stays closed: this policy's allow rules
+	// for it (DNS, the kept egress, params) would add to that policy and open
+	// it, so they are left out.
+	closed, err := r.nothingElseOpens(ctx, t.Namespace, plan.kind+"/"+t.Name, pods)
+	if err != nil {
 		return nil, err
+	}
+	if closed.ingress {
+		plan.ingress = []networkingv1.NetworkPolicyIngressRule{}
+	}
+	if closed.egress {
+		plan.egress = []networkingv1.NetworkPolicyEgressRule{}
 	}
 
 	policy := &networkingv1.NetworkPolicy{
@@ -335,40 +352,83 @@ func isolatedPod(podLabels map[string]string, id string) labels.Set {
 	return out
 }
 
+// closedBy says which directions a policy selecting the target already
+// closes without allowing anything.
+type closedBy struct{ ingress, egress bool }
+
 // nothingElseOpens refuses an isolation that would not cut the workload
 // off. NetworkPolicies add up: traffic that any policy selecting a pod
 // allows stays allowed, whatever another one denies. So a policy in the
-// namespace that selects pods with these labels and has
-// an allow rule (ingress or egress) is named and the isolation refused, not
-// reported as applied. At most maxPolicies are listed; more is refused.
-// Policies outside the NetworkPolicy API (a plugin's own, cluster-wide
-// ones) are not seen.
-func (r *IsolateWorkload) nothingElseOpens(ctx context.Context, ns, workload string, pods labels.Set) error {
+// namespace that selects pods with any of these label sets and has an allow
+// rule (ingress or egress) is named and the isolation refused, not reported
+// as applied. It also reports the directions that a policy selecting them
+// closes with no allow rule: an isolation must add no allow rule there, or
+// it would open what was closed. At most maxPolicies are listed; more is
+// refused. Policies outside the NetworkPolicy API (a plugin's own,
+// cluster-wide ones) are not seen.
+func (r *IsolateWorkload) nothingElseOpens(ctx context.Context, ns, workload string, pods []labels.Set) (closedBy, error) {
+	var closed closedBy
 	list, err := r.cs.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{Limit: maxPolicies})
 	if err != nil {
-		return err
+		return closed, err
 	}
 	if list.Continue != "" || len(list.Items) > maxPolicies {
-		return fmt.Errorf("namespace %s: more than %d networkpolicies, so whether others keep %s open can't be told", ns, maxPolicies, workload)
+		return closed, fmt.Errorf("namespace %s: more than %d networkpolicies, so whether others keep %s open can't be told", ns, maxPolicies, workload)
 	}
 	var open []string
 	for _, p := range list.Items {
 		sel, err := metav1.LabelSelectorAsSelector(&p.Spec.PodSelector)
-		if (err != nil || sel.Matches(pods)) && allows(&p) {
-			open = append(open, p.Name)
+		selects := err != nil
+		for _, set := range pods {
+			selects = selects || sel.Matches(set)
 		}
+		if !selects {
+			continue
+		}
+		if allows(&p) {
+			open = append(open, p.Name)
+			continue
+		}
+		in, out := governs(&p)
+		closed.ingress = closed.ingress || in
+		closed.egress = closed.egress || out
 	}
 	if len(open) > 0 {
 		sort.Strings(open)
-		return fmt.Errorf("networkpolicies %s in %s also select %s and allow traffic; policies add up, so it would not be cut off: remove or narrow them first", strings.Join(open, ", "), ns, workload)
+		return closed, fmt.Errorf("networkpolicies %s in %s also select %s and allow traffic; policies add up, so it would not be cut off: remove or narrow them first", strings.Join(open, ", "), ns, workload)
 	}
-	return nil
+	return closed, nil
 }
 
-// allows says whether a policy has a rule that lets traffic in or out of
-// the pods it selects. One with only policy types and no rules only denies.
-func allows(p *networkingv1.NetworkPolicy) bool {
-	ingress, egress := len(p.Spec.PolicyTypes) == 0, len(p.Spec.PolicyTypes) == 0 && len(p.Spec.Egress) > 0
+// podLabels are the label sets a deployment's isolation must be checked
+// against: its pod template's, and those of its running pods, which can
+// carry more (an earlier pod isolation's heals.dev/isolation,
+// pod-template-hash, labels an admission webhook adds). At most maxPods are
+// listed; more is refused.
+func (r *IsolateWorkload) podLabels(ctx context.Context, d *appsv1.Deployment, sel *metav1.LabelSelector) ([]labels.Set, error) {
+	selector, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return nil, fmt.Errorf("deployment %s/%s: %w", d.Namespace, d.Name, err)
+	}
+	list, err := r.cs.CoreV1().Pods(d.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String(), Limit: maxPods})
+	if err != nil {
+		return nil, err
+	}
+	if list.Continue != "" || len(list.Items) > maxPods {
+		return nil, fmt.Errorf("deployment %s/%s: more than %d pods, so whether other policies keep them open can't be told", d.Namespace, d.Name, maxPods)
+	}
+	out := []labels.Set{labels.Set(d.Spec.Template.Labels)}
+	for _, p := range list.Items {
+		out = append(out, labels.Set(p.Labels))
+	}
+	return out, nil
+}
+
+// governs says which directions a policy governs: ingress when its policy
+// types name it or are empty, egress when they name it or are empty and it
+// has egress rules (the API's defaulting).
+func governs(p *networkingv1.NetworkPolicy) (ingress, egress bool) {
+	ingress, egress = len(p.Spec.PolicyTypes) == 0, len(p.Spec.PolicyTypes) == 0 && len(p.Spec.Egress) > 0
 	for _, t := range p.Spec.PolicyTypes {
 		switch t {
 		case networkingv1.PolicyTypeIngress:
@@ -377,6 +437,13 @@ func allows(p *networkingv1.NetworkPolicy) bool {
 			egress = true
 		}
 	}
+	return ingress, egress
+}
+
+// allows says whether a policy has a rule that lets traffic in or out of
+// the pods it selects. One with only policy types and no rules only denies.
+func allows(p *networkingv1.NetworkPolicy) bool {
+	ingress, egress := governs(p)
 	return (ingress && len(p.Spec.Ingress) > 0) || (egress && len(p.Spec.Egress) > 0)
 }
 

@@ -18,6 +18,14 @@ defmodule HealProbe.Executor do
   the same deadline: one that hangs or raises refuses only that step
   (`invalid_params`).
 
+  A remedy (or rollback) still running at its deadline is stopped, and its
+  step is not answered (`handle/3` returns `:unknown`): what it changed
+  before it was stopped is unknown. A failure would tell the healer that
+  nothing changed, and it would record the treatment as rolled back while
+  the change may be in place. Without an answer the healer times the step
+  out and ends the treatment interrupted, freezing the patient until a
+  person looks.
+
   Undo data is bounded: at most 1000 entries (`:max_undo`), each kept for
   at most 24 hours (`:undo_ttl_ms`). Past either bound the oldest is
   forgotten, and a rollback of a forgotten `undo_ref` is refused as
@@ -53,14 +61,16 @@ defmodule HealProbe.Executor do
   @doc """
   Admits and runs one signed step that arrived on the link's session
   `session_id` (`Welcome.session_id`). A step issued for any other session is
-  refused as a replay. Always answers with a `TreatmentResult`.
+  refused as a replay. Answers with a `TreatmentResult`, or `:unknown` for a
+  step that overran its deadline, which is not to be answered.
 
   `live?` says whether that session still is. Steps wait in the executor's
   mailbox while another runs; one still waiting when its session ends is
   refused as a replay, without running, since its result and undo_ref could
   no longer reach the healer.
   """
-  @spec handle(SignedEnvelope.t(), String.t() | nil, (-> boolean())) :: TreatmentResult.t()
+  @spec handle(SignedEnvelope.t(), String.t() | nil, (-> boolean())) ::
+          TreatmentResult.t() | :unknown
   def handle(%SignedEnvelope{} = envelope, session_id, live? \\ fn -> true end),
     do: GenServer.call(__MODULE__, {:handle, envelope, session_id, live?}, @run_timeout + 1_000)
 
@@ -240,6 +250,9 @@ defmodule HealProbe.Executor do
     {name, _} = remedy_name(step.remedy)
 
     case timed(fn -> HealProbe.Remedies.run(name, params(step)) end, s.run_timeout) do
+      {:deadline, _ms} ->
+        {:unknown, s}
+
       {{:ok, token}, ms} ->
         ref = 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
@@ -256,6 +269,9 @@ defmodule HealProbe.Executor do
     s = %{s | undo: undo}
 
     case timed(fn -> HealProbe.Remedies.rollback(token) end, s.run_timeout) do
+      {:deadline, _ms} ->
+        {:unknown, s}
+
       {:ok, ms} ->
         {result(step, :OUTCOME_ROLLED_BACK, ms, undo_ref: ref), s}
 
@@ -281,7 +297,8 @@ defmodule HealProbe.Executor do
   end
 
   # The remedy runs in its own process with a deadline, so a stuck remedy
-  # can't hold the executor forever. That process is monitored, not linked:
+  # can't hold the executor forever. One stopped at the deadline is
+  # `:deadline`, not an error: its outcome is unknown. That process is monitored, not linked:
   # a remedy that links a helper which crashes fails its step, and never
   # takes the executor (with its nonces, undo tokens and rate limit) down.
   defp timed(fun, timeout) do
@@ -313,7 +330,7 @@ defmodule HealProbe.Executor do
           receive do
             {^tag, value} -> value
           after
-            0 -> {:error, :timeout}
+            0 -> :deadline
           end
       end
 
@@ -421,6 +438,14 @@ defmodule HealProbe.Executor do
         bad_signatures: Enum.filter(s.bad_signatures, &(DateTime.compare(&1, cutoff) == :gt)),
         undo: Map.filter(s.undo, fn {_, {_, at, _}} -> at > kept_since end)
     }
+  end
+
+  defp audit(step, :unknown) do
+    Logger.warning(
+      "heal_probe: treatment #{HealProbe.Clean.quoted(step.treatment_id)} step #{step.step_index} " <>
+        "#{step.action} #{HealProbe.Clean.quoted(step.remedy)}: overran its deadline, outcome unknown; " <>
+        "not answered, so the healer ends it interrupted"
+    )
   end
 
   defp audit(step, result) do

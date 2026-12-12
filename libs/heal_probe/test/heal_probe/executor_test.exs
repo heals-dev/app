@@ -78,6 +78,25 @@ defmodule HealProbe.ExecutorTest do
     def rollback(_), do: :ok
   end
 
+  # Its undo hangs.
+  defmodule SlowUndo do
+    @moduledoc false
+    @behaviour HealCore.Remedy
+    def describe,
+      do: %{
+        name: :slow_undo,
+        domain: :app,
+        level: 2,
+        reversibility: :reversible,
+        blast_radius: :process,
+        description: "Its undo hangs."
+      }
+
+    def validate(_), do: {:ok, %{}}
+    def apply(_), do: {:ok, :token}
+    def rollback(_), do: Process.sleep(:infinity)
+  end
+
   # Its validate hangs or raises when asked to.
   defmodule Picky do
     @moduledoc false
@@ -129,7 +148,8 @@ defmodule HealProbe.ExecutorTest do
     pinned = %{"healer-1" => %{algorithm: :ml_dsa_87, public: pair.public}}
 
     start_supervised!(
-      {HealProbe.Remedies, [Tally, Stuck, Sleepy, Flipper, Picky, HealProbe.Remedy.RestartChild]}
+      {HealProbe.Remedies,
+       [Tally, Stuck, Sleepy, SlowUndo, Flipper, Picky, HealProbe.Remedy.RestartChild]}
     )
 
     start_supervised!(
@@ -574,11 +594,26 @@ defmodule HealProbe.ExecutorTest do
     end
   end
 
-  test "a remedy that hangs is stopped at the deadline and reported as failed", %{pair: pair} do
-    assert %{outcome: :OUTCOME_FAILED, detail: "timeout"} =
-             send_step(pair, remedy: "sleepy", params: nil)
+  test "a remedy that hangs is stopped at the deadline and not answered: its outcome is unknown",
+       %{pair: pair} do
+    # A failure would have the healer record the treatment as rolled back
+    # while the remedy's change may be in place.
+    assert :unknown = send_step(pair, remedy: "sleepy", params: nil)
 
     assert %{outcome: :OUTCOME_APPLIED} = send_step(pair)
+  end
+
+  test "a rollback that overruns its deadline is not answered either", %{pair: pair} do
+    assert %{outcome: :OUTCOME_APPLIED, undo_ref: ref} =
+             send_step(pair, remedy: "slow_undo", params: nil)
+
+    assert :unknown =
+             send_step(pair,
+               remedy: "slow_undo",
+               action: :ACTION_ROLLBACK,
+               undo_ref: ref,
+               params: nil
+             )
   end
 
   test "the kill switch is read again right before the remedy runs", %{pair: pair} do
@@ -609,7 +644,7 @@ defmodule HealProbe.ExecutorTest do
     Process.exit(gone, :kill)
     assert_receive {:DOWN, ^ref, :process, ^gone, :killed}
 
-    assert %{outcome: :OUTCOME_FAILED} = Task.await(hold)
+    assert :unknown = Task.await(hold)
 
     assert %TreatmentResult{outcome: :OUTCOME_REJECTED, reject_reason: :REJECT_REASON_REPLAY} =
              Task.await(queued)
@@ -626,7 +661,7 @@ defmodule HealProbe.ExecutorTest do
     {micros, :ok} = :timer.tc(fn -> Executor.kill_switch(true) end)
     assert micros < 50_000
 
-    assert %TreatmentResult{outcome: :OUTCOME_FAILED} = Task.await(task)
+    assert :unknown = Task.await(task)
     assert %{reject_reason: :REJECT_REASON_KILL_SWITCH} = send_step(pair)
     :ok = Executor.kill_switch(false)
   end

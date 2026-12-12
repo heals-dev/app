@@ -146,3 +146,38 @@ func TestTreatmentsAreBoundedAndNeverBlockAfterTheSession(t *testing.T) {
 		t.Fatalf("peak %d > %d", peak.Load(), MaxTreatments)
 	}
 }
+
+// A step whose outcome is unknown (Treat returns nil) is not answered, and
+// its slot is given back.
+func TestAStepWithAnUnknownOutcomeIsNotAnswered(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &treatHealer{hello: make(chan *healsv1.Hello, 2), result: make(chan *healsv1.TreatmentResult, 2)}
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	cfg := testConfig(lis.Addr().String())
+	var ran atomic.Int32
+	cfg.Treat = func(context.Context, string, string, *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		ran.Add(1)
+		return nil
+	}
+	l := runLink(t, cfg)
+	waitStatus(t, l, "ready")
+	deadline := time.Now().Add(5 * time.Second)
+	for (ran.Load() == 0 || l.running() != 0) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ran.Load() != 1 || l.running() != 0 {
+		t.Fatalf("ran %d, running %d", ran.Load(), l.running())
+	}
+	select {
+	case r := <-h.result:
+		t.Fatalf("answered: %v", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+}

@@ -105,20 +105,24 @@ sessions = fn ->
   end)
 end
 
+# A probe's Hello names its kind and remedies and the patient, so they are
+# logged quoted and cut short: a newline in one can't forge a session line.
+q = fn value -> value |> to_string() |> String.slice(0, 100) |> inspect() end
+
 watch = fn watch, seen ->
   Process.sleep(1_000)
   now = sessions.()
 
   for {patient, principal, kind, remedies, id} <- MapSet.difference(now, seen) do
     Logger.info(
-      "playground: session up patient=#{patient} principal=#{principal} probe=#{kind} " <>
-        "remedies=#{Enum.join(remedies, ",")} session=#{String.slice(id, 0, 8)}"
+      "playground: session up patient=#{q.(patient)} principal=#{q.(principal)} probe=#{q.(kind)} " <>
+        "remedies=#{q.(Enum.join(Enum.take(remedies, 20), ","))} session=#{q.(String.slice(id, 0, 8))}"
     )
   end
 
   for {patient, principal, _, _, id} <- MapSet.difference(seen, now) do
     Logger.info(
-      "playground: session down patient=#{patient} principal=#{principal} session=#{String.slice(id, 0, 8)}"
+      "playground: session down patient=#{q.(patient)} principal=#{q.(principal)} session=#{q.(String.slice(id, 0, 8))}"
     )
   end
 

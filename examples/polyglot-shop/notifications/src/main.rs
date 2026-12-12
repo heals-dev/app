@@ -25,7 +25,13 @@
 //!
 //! Also `GET /healthz` and `GET /status`. The probe needs `HEALS_HEALER`;
 //! with `HEALS_TLS_CERT`, `HEALS_TLS_KEY` and `HEALS_TLS_CA` it uses mutual
-//! TLS, and `HEALS_HEALER_KEY` pins the healer's signing key.
+//! TLS (all three, or none), and `HEALS_HEALER_KEY` pins the healer's
+//! signing key.
+//!
+//! It listens on `LISTEN_ADDR` (host:port), by default `127.0.0.1:8080`: run
+//! outside a cluster, the fault switches are for this machine only. The
+//! cluster's manifests set `LISTEN_ADDR=:8080`. A request must arrive within
+//! 5 s, and at most 64 connections are served at once.
 //!
 //! (The roadmap had notifications in TypeScript; there is no TypeScript SDK
 //! yet, so it is Rust.)
@@ -36,6 +42,10 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
@@ -123,7 +133,7 @@ fn status(s: &Shared, probe: &Option<Arc<heals::Probe>>, standalone: bool) -> St
     let link = probe
         .as_ref()
         .map_or_else(|| "off".to_string(), |p| p.status().state);
-    let tls = probe.is_some() && std::env::var("HEALS_TLS_CERT").is_ok();
+    let tls = probe.is_some() && tls_files().is_some();
     serde_json::json!({
         "service": "notifications",
         "mode": if standalone { "standalone" } else { "flow" },
@@ -146,11 +156,7 @@ fn start_probe(s: &Shared) -> Option<Arc<heals::Probe>> {
     if let Ok(key) = std::env::var("HEALS_HEALER_KEY") {
         cfg.healer_keys = vec![key.into()];
     }
-    if let (Ok(cert), Ok(key), Ok(ca)) = (
-        std::env::var("HEALS_TLS_CERT"),
-        std::env::var("HEALS_TLS_KEY"),
-        std::env::var("HEALS_TLS_CA"),
-    ) {
+    if let Some((cert, key, ca)) = tls_files() {
         cfg.tls = Some(heals::client_tls(cert, key, ca).expect("heals TLS files"));
     }
     let probe = heals::Probe::new(cfg).expect("heals config");
@@ -188,6 +194,38 @@ fn start_probe(s: &Shared) -> Option<Arc<heals::Probe>> {
         .expect("remedy");
     probe.start();
     Some(Arc::new(probe))
+}
+
+/// The TLS files, when all three are set. Part of a TLS setting is a
+/// mistake, never a reason for plaintext: it stops the service.
+fn tls_files() -> Option<(String, String, String)> {
+    let vars = ["HEALS_TLS_CERT", "HEALS_TLS_KEY", "HEALS_TLS_CA"].map(|k| std::env::var(k).ok());
+    match vars {
+        [Some(cert), Some(key), Some(ca)] => Some((cert, key, ca)),
+        [None, None, None] => None,
+        _ => {
+            eprintln!("notifications: set HEALS_TLS_CERT, HEALS_TLS_KEY and HEALS_TLS_CA together");
+            std::process::exit(2)
+        }
+    }
+}
+
+/// LISTEN_ADDR as host:port; loopback when unset. An empty host is every
+/// interface (":8080").
+fn listen_addr(value: Option<&str>) -> Result<String, String> {
+    match value {
+        None | Some("") => Ok("127.0.0.1:8080".into()),
+        Some(v) => match v.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => Ok(if host.is_empty() {
+                format!("0.0.0.0:{port}")
+            } else {
+                v.to_string()
+            }),
+            _ => Err(format!(
+                "LISTEN_ADDR {v:?} is not host:port (\":8080\" for every interface)"
+            )),
+        },
+    }
 }
 
 fn order_id(req: &str) -> Option<String> {
@@ -248,15 +286,34 @@ async fn main() -> std::io::Result<()> {
         });
     }
 
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
-    println!("notifications on :{port}");
+    let addr = listen_addr(std::env::var("LISTEN_ADDR").ok().as_deref())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let listener = TcpListener::bind(&addr).await?;
+    println!("notifications on {addr}");
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (mut sock, _) = listener.accept().await?;
+        // An accept error (out of file descriptors, a connection reset
+        // before it was accepted) ends that connection, not the service.
+        let mut sock = match listener.accept().await {
+            Ok((sock, _)) => sock,
+            Err(e) => {
+                eprintln!("notifications: accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // Past MAX_CONNECTIONS a connection is closed at once.
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let (s, probe) = (s.clone(), probe.clone());
         tokio::spawn(async move {
+            let _slot = slot;
             let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let n = match tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => return,
+            };
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let line = req.lines().next().unwrap_or("");
             let (code, body) = match line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
