@@ -325,6 +325,19 @@ defmodule Healer.ApprovalsTest do
       assert {:error, :full} = Approvals.ensure(t2)
     end
 
+    test "the per-patient bound is kept per executor: the app can't fill the operator probe's room",
+         %{patient: p} do
+      put_approvals(max_pending_per_patient: 2)
+      degraded(p)
+      {_, _} = waiting(p, TestRemedies.Risky)
+      {_, _} = waiting(p, TestRemedies.Risky)
+      {t, nil} = waiting(p, TestRemedies.Risky, open: false)
+      assert {:error, :full} = Approvals.ensure(t)
+
+      {t2, nil} = waiting(p, TestRemedies.Risky, open: false, executor: "probe:k8s")
+      assert {:ok, _} = Approvals.ensure(t2)
+    end
+
     test "requests are bounded per principal: one sender can't fill the queue", %{patient: p} do
       put_approvals(max_pending_per_principal: 2)
 

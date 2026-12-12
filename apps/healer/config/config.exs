@@ -293,6 +293,8 @@ config :healer, :approvals,
   #   [{"payments/*", [required: [reversible: 2], expiry_ms: 600_000]}]
   required: [reversible: 1, forward_only: 2, level_4: 2],
   patients: [],
+  # Pending requests of one patient and executor (the patient's own app
+  # can't fill the room of the operator probe's treatments of it).
   max_pending_per_patient: 20,
   # Requests charged to one sender: the one whose signals the runbook acts
   # on (a contract breach: the probe that will act).

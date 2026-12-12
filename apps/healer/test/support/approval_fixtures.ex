@@ -51,7 +51,7 @@ defmodule Healer.ApprovalFixtures do
         runbook: opts[:runbook] || "(operator)",
         origin: opts[:origin] || "operator",
         proposed_by: opts[:proposed_by],
-        executor: "patient",
+        executor: opts[:executor] || "patient",
         senders: ["patient"],
         level: d.level,
         steps: [
