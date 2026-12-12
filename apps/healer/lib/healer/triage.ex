@@ -422,16 +422,18 @@ defmodule Healer.Triage do
         {:ok, pid}
 
       [] ->
-        with :none <- overflowing(key, signal, principal) do
-          # Count, decide and start under one lock, so concurrent senders
-          # can't each see room under a cap and all start an incident.
-          :global.trans(
-            {{__MODULE__, :open}, self()},
-            fn -> open(route(key, signal, principal), principal) end,
-            [node()]
-          )
-        end
+        with :none <- overflowing(key, signal, principal), do: locked_open(key, signal, principal)
     end
+  end
+
+  # Count, decide and start under one lock, so concurrent senders can't
+  # each see room under a cap and all start an incident.
+  defp locked_open(key, signal, principal) do
+    :global.trans(
+      {{__MODULE__, :open}, self()},
+      fn -> open(route(key, signal, principal), principal) end,
+      [node()]
+    )
   end
 
   # A sender past a cap whose overflow incident is open already goes there
