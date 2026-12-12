@@ -517,6 +517,27 @@ defmodule Healer.Learning.LearningTest do
       end
     end
 
+    test "approvals and the verdict are read past the first entries; a cut log is noted",
+         %{patient: p} do
+      i = incident(p)
+      t = treatment(i, %{approved: false})
+
+      for _ <- 1..60,
+          do: {:ok, _} = IntentLog.append(t.id, "approval_refused", %{reason: "busy", by: "bob"})
+
+      {:ok, _} = IntentLog.append(t.id, "approved", %{by: "bob"})
+      {:ok, _} = IntentLog.append(t.id, "kept", %{verdict: "healthy"})
+
+      {:ok, r} = Scribe.write(i.id)
+      [tr] = r.report["treatments"]
+      assert [%{"by" => "bob"}] = tr["approvals"]
+      assert tr["verdict"] == "healthy"
+      assert tr["intent_truncated"]
+      md = Scribe.render(r)
+      assert md =~ "- Verification: healthy"
+      assert md =~ "of #{tr["intent_total"]} entries"
+    end
+
     test "a report can't be removed", %{patient: p} do
       {:ok, r} = Scribe.write(incident(p).id)
       assert_raise Postgrex.Error, ~r/immutable/, fn -> Repo.delete!(r) end

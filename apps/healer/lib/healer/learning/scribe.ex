@@ -15,7 +15,8 @@ defmodule Healer.Learning.Scribe do
       them; then at most #{20}, those that ran first, then the newest, each
       with who proposed it (runbook, operator), the
       policy decision and why, level, steps with their reversibility and
-      outcome, approvals (who, when), the verification verdict, the outcome
+      outcome, approvals (who, when: from their own entries, however many
+      others there are), the verification verdict, the outcome
       (`kept`, `rolled_back`, `frozen`, `denied`, `not_run`), the advice it
       carried, and its intent log entries (seq, event, hash; at most #{50},
       with `intent_total` and `intent_truncated`);
@@ -229,6 +230,16 @@ defmodule Healer.Learning.Scribe do
         do: length(entries),
         else: Repo.aggregate(from(e in IntentEntry, where: e.treatment_id == ^t.id), :count)
 
+    # Approvals and the verdict from their own entries, whatever else (refused
+    # answers, say) fills the first #{@max_entries}.
+    decisive =
+      from(e in IntentEntry,
+        where: e.treatment_id == ^t.id and e.event in ["approved", "kept", "not_healthy"],
+        order_by: [asc: e.seq],
+        limit: @max_entries
+      )
+      |> Repo.all()
+
     %{
       "id" => t.id,
       "runbook" => cap(t.runbook),
@@ -244,10 +255,10 @@ defmodule Healer.Learning.Scribe do
       "steps" => Enum.map(t.steps, &step/1),
       "approvals" =>
         for(
-          %{event: "approved"} = e <- entries,
+          %{event: "approved"} = e <- decisive,
           do: %{"by" => cap(to_string(e.data["by"])), "at" => iso(e.at), "seq" => e.seq}
         ),
-      "verdict" => verdict(entries),
+      "verdict" => verdict(decisive),
       "advice" => t.advice && cap(t.advice, @detail),
       "proposed_at" => iso(t.inserted_at),
       "intent_total" => intent_total,
@@ -426,6 +437,11 @@ defmodule Healer.Learning.Scribe do
             ", ",
             &"#{&1["seq"]} #{&1["event"]} `#{String.slice(&1["hash"], 0, 16)}`"
           ),
+        if(t["intent_truncated"],
+          do:
+            "(the first #{length(t["intent"])} of #{t["intent_total"]} entries; the intent log has them all)",
+          else: []
+        ),
         ""
       ]
     end)
