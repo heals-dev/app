@@ -60,6 +60,11 @@ defmodule HealProbe.Vitals do
 
   defp invalid(%{name: name} = v) when is_binary(name) and byte_size(name) in 1..255 do
     cond do
+      # A signal's source never holds the fingerprint's separator
+      # (HealCore.Signal refuses it), so no reading of this vital could be sent.
+      String.contains?(name, <<0x1F>>) ->
+        {:error, "vital #{inspect(name)}: a name can't hold 0x1F"}
+
       event?(v[:event]) ->
         bounds_error(v[:bounds])
 

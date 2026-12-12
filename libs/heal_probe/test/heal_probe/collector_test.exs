@@ -303,6 +303,54 @@ defmodule HealProbe.CollectorTest do
       assert s.data.reason == "RuntimeError"
     end
 
+    test "a child id or supervisor name with control characters still makes a signal, bounded" do
+      report = [
+        supervisor: {:local, :"sup\x1Fname"},
+        reason: :boom,
+        offender: [id: "user\x1Fid\n" <> String.duplicate("x", 500)]
+      ]
+
+      event = %{
+        msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+        meta: %{}
+      }
+
+      assert {:ok, s} = Signals.from_log_event(event, "p")
+      refute s.source =~ <<0x1F>>
+      refute s.source =~ "\n"
+      assert String.starts_with?(s.source, "user\uFFFDid\uFFFD")
+      assert byte_size(s.source) <= 200
+      assert s.subject == "sup\uFFFDname"
+
+      gave_up = [
+        supervisor: {:local, :"sup\x1Fname"},
+        reason: :reached_max_restart_intensity,
+        offender: [id: :"a\x1Fb"]
+      ]
+
+      event = %{msg: {:report, [label: {:supervisor, :shutdown}, report: gave_up]}, meta: %{}}
+      assert {:ok, s} = Signals.from_log_event(event, "p")
+      assert {s.source, s.data.last_child} == {"sup\uFFFDname", "a\uFFFDb"}
+    end
+
+    test "a report the probe can't make a signal of is counted as dropped" do
+      start(fn _s, _ -> :ok end)
+      before = Collector.stats().dropped
+
+      report = [supervisor: {:local, :sup}, reason: :boom, offender: [id: :child]]
+
+      event = %{
+        msg: {:report, [label: {:supervisor, :child_terminated}, report: report]},
+        meta: %{}
+      }
+
+      # A patient name HealCore.Signal refuses.
+      assert :ok = HealProbe.LoggerHandler.log(event, %{config: %{patient: "p\x1F"}})
+
+      assert Collector.stats().dropped == before + 1
+      report_drops()
+    end
+
     test "a crash reason leaves the app as its type only, never its data" do
       secret = "s3cret-token"
 
@@ -396,6 +444,27 @@ defmodule HealProbe.CollectorTest do
       :telemetry.execute([:shop, :refund], %{}, %{result: :timeout})
       assert_receive {:batch, [%{source: "shop.refund"}]}
     end
+  end
+
+  test "a matching telemetry event that makes no valid signal is counted as dropped" do
+    start(fn _s, _ -> :ok end)
+    before = Collector.stats().dropped
+
+    rule = %{event: [:shop, :void], when: fn _m, _meta -> true end}
+    ids = TelemetryRules.attach([rule], "p\x1F")
+    on_exit(fn -> TelemetryRules.detach(ids) end)
+
+    :telemetry.execute([:shop, :void], %{}, %{})
+    assert Collector.stats().dropped == before + 1
+    report_drops()
+  end
+
+  # The count of drops is the node's (kept across collector restarts): a
+  # delivery reports it, so later tests start from none.
+  defp report_drops do
+    Collector.push(signal(0))
+    :ok = Collector.flush()
+    assert Collector.stats().dropped == 0
   end
 
   test "with a patient but no healer, signals are collected and discarded" do
