@@ -3,6 +3,14 @@ defmodule Healer.RepoTest do
 
   alias Healer.Repo
 
+  test "queries and their parameters are not logged unless configured" do
+    assert {:ok, config} = Repo.init(:runtime, hostname: "localhost")
+    assert config[:log] == false
+    assert {:ok, config} = Repo.init(:runtime, hostname: "localhost", log: :debug)
+    assert config[:log] == :debug
+    assert Repo.config()[:log] == false
+  end
+
   test "loopback hosts may connect without TLS" do
     for host <- ["localhost", "127.0.0.1", "::1"] do
       assert {:ok, config} = Repo.secure(hostname: host)

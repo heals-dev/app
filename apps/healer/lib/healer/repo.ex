@@ -7,11 +7,16 @@ defmodule Healer.Repo do
   `ssl_cacertfile` in config) and connects with the heals TLS profile
   (`HealProtocol.TLS`: TLS 1.3, AES-256-GCM; the server picks P-384 if it
   doesn't offer the hybrid post-quantum group). It refuses to start otherwise.
+
+  Queries are not logged unless `log:` says so (dev does): Ecto logs each
+  query with its parameters at `:debug`, which would put every patient's
+  signal data and the approvers' token hashes and salts in the log, as fast
+  as senders can send.
   """
   use Ecto.Repo, otp_app: :healer, adapter: Ecto.Adapters.Postgres
 
   @impl true
-  def init(_context, config), do: secure(config)
+  def init(_context, config), do: config |> Keyword.put_new(:log, false) |> secure()
 
   @doc false
   @spec secure(keyword()) :: {:ok, keyword()}

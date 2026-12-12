@@ -4,6 +4,11 @@ config :healer, ecto_repos: [Healer.Repo]
 
 config :healer, Healer.Repo, pool_size: 10
 
+# Query logs (with their parameters) only in dev: Healer.Repo turns them off
+# elsewhere. Production logs from :info up.
+if config_env() == :dev, do: config(:healer, Healer.Repo, log: :debug)
+if config_env() == :prod, do: config(:logger, level: :info)
+
 # Dev and test only; the credentials match tools/dev/compose.yml. Production
 # reads DATABASE_URL (runtime.exs).
 if config_env() in [:dev, :test] do
