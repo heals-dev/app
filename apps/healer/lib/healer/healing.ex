@@ -620,6 +620,13 @@ defmodule Healer.Healing do
     e ->
       Logger.error("healer: proposal not recorded: #{LogText.quoted(Exception.message(e))}")
       {:reply, {:error, :not_recorded}, s}
+  catch
+    :exit, reason ->
+      Logger.error(
+        "healer: proposal not recorded: #{LogText.quoted(Exception.format_exit(reason))}"
+      )
+
+      {:reply, {:error, :not_recorded}, s}
   end
 
   defp operator_proposal(incident_id, steps, opts) do
