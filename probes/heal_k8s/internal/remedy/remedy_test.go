@@ -453,3 +453,72 @@ func TestRollbackRefusesATemplateNotRolledOutYet(t *testing.T) {
 		}
 	}
 }
+
+// A rollback, or its undo, never puts back a template whose pods an
+// isolation of the deployment would not hold: without the patient label the
+// current pods carry, or on the host network. Otherwise an isolated workload
+// would be back on the network while the isolation is recorded as in place.
+func TestRollbackNeverLeavesAnIsolationsPods(t *testing.T) {
+	ctx := context.Background()
+	setTemplate := func(t *testing.T, cs *fake.Clientset, rs string, f func(*corev1.PodTemplateSpec)) {
+		t.Helper()
+		set, err := cs.AppsV1().ReplicaSets("shop").Get(ctx, rs, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f(&set.Spec.Template)
+		if _, err := cs.AppsV1().ReplicaSets("shop").Update(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if rs == "checkout-b" {
+			d := get(t, cs, "checkout")
+			f(&d.Spec.Template)
+			if _, err := cs.AppsV1().Deployments("shop").Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	label := func(p *corev1.PodTemplateSpec) { p.Labels[PatientLabel] = "checkout" }
+	params := map[string]any{"workload": "deployment/checkout"}
+
+	// The current pods are labelled; the previous revision's aren't.
+	cs := cluster()
+	setTemplate(t, cs, "checkout-b", label)
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), PatientLabel) {
+		t.Errorf("unlabelled previous revision: want a refusal, got %v", err)
+	}
+
+	// Labelled, but on the host network.
+	setTemplate(t, cs, "checkout-a", label)
+	setTemplate(t, cs, "checkout-a", func(p *corev1.PodTemplateSpec) { p.Spec.HostNetwork = true })
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "host network") {
+		t.Errorf("host-network previous revision: want a refusal, got %v", err)
+	}
+
+	// Labelled and off the host network: rolled back.
+	setTemplate(t, cs, "checkout-a", func(p *corev1.PodTemplateSpec) { p.Spec.HostNetwork = false })
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Errorf("isolable previous revision: %v", err)
+	}
+
+	// Unlabelled current pods roll back to labelled ones; the undo would
+	// take the label away again, so it is refused.
+	cs = cluster()
+	setTemplate(t, cs, "checkout-a", label)
+	r = Catalogue(cs, testPatients)["rollback_rollout"]
+	target, err := r.Validate(ctx, "checkout", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo, err := r.Apply(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rollback(ctx, undo); err == nil || !strings.Contains(err.Error(), PatientLabel) {
+		t.Errorf("undo to unlabelled pods: want a refusal, got %v", err)
+	}
+	if img := get(t, cs, "checkout").Spec.Template.Spec.Containers[0].Image; img != "checkout:v1" {
+		t.Errorf("after a refused undo image is %s, want checkout:v1", img)
+	}
+}
