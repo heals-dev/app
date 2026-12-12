@@ -26,10 +26,12 @@ defmodule Heals.CLI do
       `HEALS_OIDC_ISSUER`, `HEALS_OIDC_CLIENT_ID` and `HEALS_OIDC_CA` stand
       for `--issuer`, `--client-id` and `--idp-ca`.
 
-  `approve` fetches the request first and prints the steps and their hash,
-  then approves exactly that hash. With `--steps-hash` it approves only if
-  the request still has the hash you were shown (by `heals show`). `--json`
-  prints the API's answer as it is, but for control characters.
+  `approve` fetches the request first, prints the steps and their hash, and
+  asks you to confirm on the terminal before it approves exactly that hash.
+  With `--steps-hash` it approves only if the request still has the hash
+  you were shown (by `heals show`), without asking. Without a terminal, or
+  with `--json`, `--steps-hash` is required: nothing is approved unseen.
+  `--json` prints the API's answer as it is, but for control characters.
 
   Every string the healer sends is cleaned before it is printed
   (`Heals.Text`): control characters, escape sequences and bidirectional
@@ -93,7 +95,8 @@ defmodule Heals.CLI do
   Runs a command with an environment and an HTTP function
   (`Heals.HTTP.request/5`'s shape): `{:ok, text}` or `{:error, text}`.
   `deps` may replace `sleep` (ms), `say` (progress for the person, to
-  stderr) and `now` (unix seconds), for tests.
+  stderr), `now` (unix seconds) and `confirm` (asks a yes/no question on
+  the terminal: `true`, `false`, or `:no_terminal`), for tests.
   """
   @spec run([String.t()], map(), function(), map()) :: {:ok, String.t()} | {:error, String.t()}
   def run(argv, env, http, deps \\ %{}) do
@@ -103,7 +106,8 @@ defmodule Heals.CLI do
           http: http,
           sleep: &Process.sleep/1,
           say: &IO.puts(:stderr, &1),
-          now: fn -> System.os_time(:second) end
+          now: fn -> System.os_time(:second) end,
+          confirm: &confirm/1
         },
         deps
       )
@@ -129,7 +133,9 @@ defmodule Heals.CLI do
         ca: opts[:ca] || env["HEALS_CA"],
         token: token,
         http: deps.http,
-        json: opts[:json] == true
+        json: opts[:json] == true,
+        say: deps.say,
+        confirm: deps.confirm
       }
 
       case command(args, opts, ctx) do
@@ -213,12 +219,13 @@ defmodule Heals.CLI do
   defp command(["approve", id], opts, ctx) do
     with {:ok, r} <- call(ctx, :get, "/v1/approvals/" <> seg(id)),
          :ok <- pinned(opts[:steps_hash], r),
+         :ok <- seen(opts[:steps_hash], r, ctx),
          {:ok, result} <-
            call(ctx, :post, "/v1/approvals/#{seg(id)}/approve", %{
              steps_hash: r["steps_hash"],
              reason: opts[:reason]
            }) do
-      shown = "Approving:\n" <> steps(r) <> "\n  steps hash #{r["steps_hash"]}\n"
+      shown = "Approved:\n" <> steps(r) <> "\n  steps hash #{r["steps_hash"]}\n"
       {:ok, if(ctx.json, do: encode(result), else: shown <> outcome(result))}
     end
   end
@@ -270,6 +277,44 @@ defmodule Heals.CLI do
 
   # An id goes into a path: only what a request id can hold.
   defp seg(id), do: URI.encode(id, &URI.char_unreserved?/1)
+
+  # Nothing is approved that the person hasn't seen: pinned by --steps-hash
+  # (shown earlier by heals show), or shown now and confirmed on the
+  # terminal. Without a terminal, or with --json, only a pinned hash does.
+  defp seen(hash, _r, _ctx) when is_binary(hash), do: :ok
+
+  defp seen(nil, _r, %{json: true}),
+    do: {:error, "approve --json needs --steps-hash: run heals show <id> to see the steps first"}
+
+  defp seen(nil, r, ctx) do
+    ctx.say.("Approving:\n" <> steps(r) <> "\n  steps hash #{r["steps_hash"]}")
+
+    case ctx.confirm.("Approve exactly these steps? [y/N] ") do
+      true ->
+        :ok
+
+      :no_terminal ->
+        {:error,
+         "no terminal to confirm on: pass --steps-hash (run heals show <id> to see the steps first)"}
+
+      _ ->
+        {:error, "not approved"}
+    end
+  end
+
+  # A yes/no question on the terminal; :no_terminal when stdin isn't one.
+  defp confirm(prompt) do
+    if :io.getopts(:standard_io)[:terminal] == true do
+      IO.write(:stderr, prompt)
+
+      case IO.gets("") do
+        answer when is_binary(answer) -> String.downcase(String.trim(answer)) in ["y", "yes"]
+        _ -> false
+      end
+    else
+      :no_terminal
+    end
+  end
 
   defp pinned(nil, _r), do: :ok
   defp pinned(hash, %{"steps_hash" => hash}), do: :ok

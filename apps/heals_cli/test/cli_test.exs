@@ -69,7 +69,13 @@ defmodule Heals.CLITest do
     uri.path <> if(uri.query, do: "?" <> uri.query, else: "")
   end
 
-  defp run(argv, answers, env \\ @env), do: CLI.run(argv, env, http(answers))
+  defp run(argv, answers, env \\ @env), do: CLI.run(argv, env, http(answers), yes())
+
+  # The person at the terminal: shown text goes to the test, and they say yes.
+  defp yes(answer \\ true) do
+    me = self()
+    %{say: &send(me, {:said, &1}), confirm: fn q -> send(me, {:asked, q}) && answer end}
+  end
 
   test "main prints, and halts with 1 on an error" do
     import ExUnit.CaptureIO
@@ -230,12 +236,14 @@ defmodule Heals.CLITest do
     }
 
     assert {:ok, text} = run(["approve", id, "--reason", "fine"], answers)
-    assert text =~ "Approving:\n  step 1       purge"
+    assert text =~ "Approved:\n  step 1       purge"
     assert text =~ "steps hash #{@hash}"
     assert text =~ "Recorded: 1 more approval(s) needed."
     assert_received {:sent, :post, _, _, %{"steps_hash" => @hash, "reason" => "fine"}, _}
 
-    assert {:ok, ~s({"remaining":1,"state":"pending"})} = run(["approve", id, "--json"], answers)
+    assert {:ok, ~s({"remaining":1,"state":"pending"})} =
+             run(["approve", id, "--json", "--steps-hash", @hash], answers)
+
     assert_received {:sent, :post, _, _, body, _}
     refute Map.has_key?(body, "reason")
 
@@ -250,6 +258,40 @@ defmodule Heals.CLITest do
 
     assert {:ok, text} = run(["approve", id], approved)
     assert text =~ "Approved: the treatment starts now."
+  end
+
+  test "approve shows the steps and their hash, and asks, before it sends anything" do
+    id = @request["id"]
+
+    answers = %{
+      {:get, "/v1/approvals/#{id}"} => {200, @request},
+      {:post, "/v1/approvals/#{id}/approve"} => {200, %{"state" => "approved"}}
+    }
+
+    assert {:ok, _} = run(["approve", id], answers)
+    assert_received {:sent, :get, _, _, _, _}
+    assert_received {:said, shown}
+    assert shown =~ "step 1       purge" and shown =~ @hash
+    assert_received {:asked, "Approve exactly these steps? [y/N] "}
+    assert_received {:sent, :post, _, _, _, _}
+
+    # Said no: nothing sent.
+    assert {:error, "not approved"} = CLI.run(["approve", id], @env, http(answers), yes(false))
+    refute_received {:sent, :post, _, _, _, _}
+
+    # No terminal to ask on, or --json: only a pinned hash approves.
+    no_tty = %{say: fn _ -> :ok end, confirm: fn _ -> :no_terminal end}
+    assert {:error, "no terminal" <> _} = CLI.run(["approve", id], @env, http(answers), no_tty)
+
+    assert {:error, "approve --json needs --steps-hash" <> _} =
+             run(["approve", id, "--json"], answers)
+
+    refute_received {:sent, :post, _, _, _, _}
+
+    assert {:ok, _} =
+             CLI.run(["approve", id, "--steps-hash", @hash], @env, http(answers), no_tty)
+
+    assert_received {:sent, :post, _, _, %{"steps_hash" => @hash}, _}
   end
 
   test "deny needs a reason" do
