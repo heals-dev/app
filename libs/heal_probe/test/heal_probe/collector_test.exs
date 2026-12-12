@@ -174,6 +174,112 @@ defmodule HealProbe.CollectorTest do
     end
   end
 
+  defp same(subject, i) do
+    {:ok, s} =
+      HealCore.Signal.new(
+        patient: "p",
+        kind: :crash,
+        source: "w",
+        subject: subject,
+        data: %{i: i}
+      )
+
+    s
+  end
+
+  # A sink that refuses until the agent says :ok, then reports each batch.
+  defp held_sink(agent) do
+    test = self()
+
+    fn s, d ->
+      r = Agent.get(agent, & &1)
+      if r == :ok, do: send(test, {:batch, Enum.map(s, &{&1.subject, &1.data.i}), d})
+      r
+    end
+  end
+
+  describe "per fingerprint" do
+    test "one fingerprint adds at most the limit per window; the rest are counted as dropped" do
+      {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+
+      start(held_sink(agent),
+        max_buffer: 100,
+        fingerprint_limit: 3,
+        fingerprint_window_ms: 60_000
+      )
+
+      for i <- 1..20, do: Collector.push(same("flood", i))
+      Collector.push(same("other", 1))
+      assert %{buffered: 4, dropped: 17} = Collector.stats()
+
+      Agent.update(agent, fn _ -> :ok end)
+      :ok = Collector.flush()
+      assert_receive {:batch, [{"flood", 1}, {"flood", 2}, {"flood", 3}], 17}
+      assert_receive {:batch, [{"other", 1}], 0}
+    end
+
+    test "the limit starts again in the next window" do
+      {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+      start(held_sink(agent), max_buffer: 100, fingerprint_limit: 2, fingerprint_window_ms: 50)
+
+      for i <- 1..5, do: Collector.push(same("flood", i))
+      assert %{buffered: 2, dropped: 3} = Collector.stats()
+
+      deadline = System.monotonic_time(:millisecond) + 10_000
+
+      Stream.iterate(6, &(&1 + 1))
+      |> Enum.find(fn i ->
+        Collector.push(same("flood", i))
+        Process.sleep(10)
+        Collector.stats().buffered > 2 or System.monotonic_time(:millisecond) > deadline
+      end)
+
+      assert Collector.stats().buffered > 2
+    end
+
+    test "a full buffer drops from the fingerprint with the most signals before the oldest" do
+      {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+      start(held_sink(agent), max_buffer: 5, batch_size: 10)
+
+      Collector.push(same("a", 1))
+      for i <- 1..3, do: Collector.push(same("b", i))
+      Collector.push(same("c", 1))
+      # Full: b's oldest goes, then b's next, never a's.
+      Collector.push(same("d", 1))
+      Collector.push(same("e", 1))
+      assert %{buffered: 5, dropped: 2} = Collector.stats()
+
+      Agent.update(agent, fn _ -> :ok end)
+      :ok = Collector.flush()
+      assert_receive {:batch, [{"a", 1}, {"b", 3}, {"c", 1}, {"d", 1}, {"e", 1}], 2}
+
+      # All different now: the oldest goes.
+      for s <- ~w(f g h i j k), do: Collector.push(same(s, 1))
+      :ok = Collector.flush()
+      assert_receive {:batch, [{"g", 1}, {"h", 1}, {"i", 1}, {"j", 1}, {"k", 1}], 1}
+    end
+
+    test "the fingerprints counted per window are bounded; past that, new ones share one count" do
+      {:ok, agent} = Agent.start_link(fn -> {:error, :down} end)
+
+      start(held_sink(agent),
+        max_buffer: 5,
+        batch_size: 10,
+        fingerprint_limit: 2,
+        fingerprint_window_ms: 60_000
+      )
+
+      # s1..s5 are counted alone; s6 and s7 share the overflow count, s8 is over it.
+      for i <- 1..8, do: Collector.push(same("s#{i}", 1))
+      assert %{buffered: 5, dropped: 3} = Collector.stats()
+
+      Agent.update(agent, fn _ -> :ok end)
+      :ok = Collector.flush()
+      assert_receive {:batch, batch, 3}
+      assert Enum.map(batch, &elem(&1, 0)) == ~w(s3 s4 s5 s6 s7)
+    end
+  end
+
   test "flushes on its timer" do
     test = self()
 
