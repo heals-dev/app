@@ -17,6 +17,9 @@ defmodule Healer.HTTP.Listener do
       the connection's process.
     * the connection's first request must be in, headers and body, within
       `request_timeout_ms` (`Healer.HTTP.Watchdog`).
+    * under TLS, the rate of new handshakes from the address and in all
+      (`Healer.HandshakeRate`, in the listener's config); a connection past
+      it is closed before its handshake starts.
 
   Without them one client could hold every connection of the listener with
   a byte every few seconds: Bandit's `read_timeout` bounds only the silence
@@ -42,6 +45,7 @@ defmodule Healer.HTTP.Listener do
   taken out before the socket is opened.
   """
 
+  alias Healer.HandshakeRate
   alias Healer.HTTP.{Forwarded, Watchdog}
 
   @registry Healer.HTTP.ConnectionRegistry
@@ -71,11 +75,24 @@ defmodule Healer.HTTP.Listener do
     with {:ok, {_ip, port}} <- inner.sockname(socket),
          {:ok, {ip, _port}} <- inner.peername(socket),
          listener = :persistent_term.get({__MODULE__, port}, nil),
-         :ok <- admit_peer(listener, ip) do
+         :ok <- admit_peer(listener, ip),
+         :ok <- handshake_rate(inner, listener, ip) do
       Watchdog.arm(listener)
       inner.handshake(socket, timeout)
     end
   end
+
+  # Under TLS, the rate of new handshakes (`Healer.HandshakeRate`): a trusted
+  # proxy's connections take only the listener's token.
+  defp handshake_rate(inner, listener, ip) do
+    cond do
+      listener == nil or not inner.secure?() -> :ok
+      HandshakeRate.take(listener, rate_key(listener, ip)) -> :ok
+      true -> {:error, :too_many_handshakes}
+    end
+  end
+
+  defp rate_key(listener, ip), do: if(Forwarded.proxy?(listener, ip), do: nil, else: address(ip))
 
   @doc """
   Counts this process's connection from `ip` toward `listener`'s share for

@@ -499,49 +499,74 @@ defmodule Healer.ProbeLinkTest do
     Mint.HTTP.close(conn)
   end
 
-  test "a peer's streams past max_incomplete_per_peer inside a message are closed at the first check",
+  test "a peer's stream past max_incomplete_per_peer is refused as its message's prefix arrives",
        %{patient: p} do
-    # Checks every 3 s: a stream inside a message is closed at its second
-    # check (6 s) for the time, and at its first (3 s) when its peer
-    # already has max_incomplete_per_peer such streams.
+    # The incomplete-message deadline is far off: only the count at the
+    # prefix can end a stream within this test.
     with_probe_link(
-      message_timeout_ms: 3_000,
+      message_timeout_ms: 60_000,
       max_incomplete_per_peer: 1,
       idle_timeout_ms: 60_000
     )
 
     stop_supervised!(GRPC.Server.Supervisor)
     start_supervised!(App.probe_link_server(@port, ip: {127, 0, 0, 1}))
-    patients = [p, p <> "-2"]
+    key = {:incomplete, {:address, {127, 0, 0, 1}}}
+    incomplete = fn -> Registry.count_match(Healer.PendingProbeRegistry, key, :_) end
+    live? = &(Registry.lookup(Healer.SessionRegistry, &1) != [])
 
-    conns =
-      for patient <- patients do
-        {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
+    open = fn patient ->
+      {:ok, conn} = Mint.HTTP2.connect(:http, "127.0.0.1", @port)
 
-        {:ok, conn, ref} =
-          Mint.HTTP2.request(
-            conn,
-            "POST",
-            "/heals.v1.ProbeLink/Connect",
-            [{"content-type", "application/grpc+proto"}, {"te", "trailers"}],
-            :stream
-          )
+      {:ok, conn, ref} =
+        Mint.HTTP2.request(
+          conn,
+          "POST",
+          "/heals.v1.ProbeLink/Connect",
+          [{"content-type", "application/grpc+proto"}, {"te", "trailers"}],
+          :stream
+        )
 
-        bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: hello(patient)})
-        {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, [<<0, byte_size(bin)::32>>, bin])
-        eventually(fn -> Registry.lookup(Healer.SessionRegistry, patient) != [] end)
+      bin = V1.ProbeMessage.encode(%V1.ProbeMessage{body: hello(patient)})
+      {:ok, conn} = Mint.HTTP2.stream_request_body(conn, ref, [<<0, byte_size(bin)::32>>, bin])
+      assert eventually(fn -> live?.(patient) end)
+      {conn, ref}
+    end
 
-        {:ok, conn} =
-          Mint.HTTP2.stream_request_body(conn, ref, [<<0, 1_048_576::32>>, "x"])
+    beat = V1.ProbeMessage.encode(%V1.ProbeMessage{body: {:heartbeat, %V1.Heartbeat{}}})
+    frame = <<0, byte_size(beat)::32>> <> beat
+    [first, second, third] = [p, p <> "-2", p <> "-3"]
 
-        conn
-      end
+    # The first stream sends a heartbeat's prefix and one byte of it: one
+    # incomplete message, counted at once.
+    {c1, r1} = open.(first)
+    {:ok, c1} = Mint.HTTP2.stream_request_body(c1, r1, binary_part(frame, 0, 6))
+    assert eventually(fn -> incomplete.() == 1 end)
 
+    # A second stream's prefix is past the cap: refused there and then.
+    {c2, r2} = open.(second)
     started = System.monotonic_time(:millisecond)
-    live = fn -> Enum.count(patients, &(Registry.lookup(Healer.SessionRegistry, &1) != [])) end
-    assert eventually(fn -> live.() == 1 end, 4_500)
-    assert System.monotonic_time(:millisecond) - started < 5_000
-    Enum.each(conns, &Mint.HTTP.close/1)
+    {:ok, c2} = Mint.HTTP2.stream_request_body(c2, r2, [<<0, 1_048_576::32>>, "x"])
+    assert eventually(fn -> not live?.(second) end, 5_000)
+    assert System.monotonic_time(:millisecond) - started < 10_000
+    assert live?.(first) and incomplete.() == 1
+
+    # The first message completes: no longer counted, and another stream's
+    # message may begin.
+    {:ok, c1} =
+      Mint.HTTP2.stream_request_body(c1, r1, binary_part(frame, 6, byte_size(frame) - 6))
+
+    assert eventually(fn -> incomplete.() == 0 end)
+    {c3, r3} = open.(third)
+    {:ok, c3} = Mint.HTTP2.stream_request_body(c3, r3, [<<0, 1_048_576::32>>, "x"])
+    assert eventually(fn -> incomplete.() == 1 end)
+    Process.sleep(300)
+    assert live?.(first) and live?.(third)
+
+    # A stream that ends inside a message is no longer counted.
+    Mint.HTTP.close(c3)
+    assert eventually(fn -> incomplete.() == 0 end)
+    Enum.each([c1, c2], &Mint.HTTP.close/1)
   end
 
   defp closed?(sock, timeout) do

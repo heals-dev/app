@@ -121,6 +121,62 @@ defmodule Healer.HTTP.ListenerTest do
     assert :ssl.negotiated_protocol(s) == {:error, :protocol_not_negotiated}
   end
 
+  test "with TLS, new handshakes past the address's or the listener's rate are closed before they start" do
+    dir = Path.join(System.tmp_dir!(), "heals-listener-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    pki = TestPKI.ca(dir)
+
+    {:ok, opts} =
+      Transport.bandit_opts(
+        ip: {127, 0, 0, 1},
+        port: 0,
+        tls: Keyword.take(pki.server, [:certfile, :keyfile]),
+        insecure_loopback: true
+      )
+
+    port = listen(opts)
+
+    client =
+      [:binary, active: false, cacertfile: pki.cacertfile, verify: :verify_peer] ++
+        [server_name_indication: ~c"localhost"] ++ HealProtocol.TLS.ssl_opts()
+
+    connect = fn -> :ssl.connect(~c"127.0.0.1", port, client, 2_000) end
+
+    # The address's bucket: two, then none for a long while.
+    set(:http_ingest, handshakes_per_second_per_address: 0.001, handshakes_burst_per_address: 2)
+    assert {:ok, a} = connect.()
+    assert {:ok, b} = connect.()
+    assert {:error, _} = connect.()
+    # Those already made are served.
+    :ok = :ssl.send(a, @get)
+    assert {:ok, "HTTP/1.1 200" <> _} = :ssl.recv(a, 0, 2_000)
+    Enum.each([a, b], &:ssl.close/1)
+
+    # The listener's bucket, whatever the address's.
+    Throttle.reset()
+
+    set(:http_ingest,
+      handshakes_per_second_per_address: 1_000,
+      handshakes_burst_per_address: 1_000,
+      handshakes_per_second: 0.001,
+      handshakes_burst: 1
+    )
+
+    assert {:ok, c} = connect.()
+    assert {:error, _} = connect.()
+    :ssl.close(c)
+
+    # Plain TCP does no handshake and takes no token.
+    {:ok, tcp_opts} = Transport.bandit_opts(ip: {127, 0, 0, 1}, port: 0, insecure_loopback: true)
+    tcp_port = listen(tcp_opts)
+
+    for _ <- 1..3 do
+      {:ok, s} = tcp(tcp_port)
+      assert {:ok, "HTTP/1.1 200" <> _} = healthz(s)
+      :gen_tcp.close(s)
+    end
+  end
+
   test "a request trickling in past request_timeout_ms is cut off" do
     # The trickle below takes about 40 bytes x 5 ms; the deadline leaves room
     # for a loaded machine so the headers are still coming in when it passes.

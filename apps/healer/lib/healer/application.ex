@@ -212,6 +212,8 @@ defmodule Healer.Application do
       send_timeout: Keyword.get(cfg, :send_timeout_ms, 10_000),
       max_stream_buffer_size: Keyword.get(cfg, :max_stream_buffer_bytes, 262_144),
       max_connection_buffer_size: Keyword.get(cfg, :max_connection_buffer_bytes, 1_048_576),
+      # Counts a peer's incomplete messages as their bytes arrive.
+      stream_handlers: [Healer.ProbeLink.Framing, :grpc_stream_h],
       middlewares: [
         Healer.ProbeLink.Gate,
         GRPC.Server.Adapters.Cowboy.Router,

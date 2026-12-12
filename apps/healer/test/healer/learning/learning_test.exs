@@ -854,8 +854,24 @@ defmodule Healer.Learning.LearningTest do
       {:ok, md} = Learning.report(i.id)
       refute md =~ "\n# Heading"
       refute md =~ "\n- fake"
-      assert md =~ "`evil' # Heading  [x](http://e)\\|`"
+      assert md =~ "`evil' # Heading  [x](http://e)¦`"
       assert md =~ "subject: `-`"
+    end
+
+    test "a backslash before a pipe can't end a step's table cell or code span", %{patient: p} do
+      i = incident(p)
+      bad = "[open runbook](https://evil.example)\\|![x](https://evil.example/i.png)\\`"
+
+      treatment(i, %{
+        steps: [%{"remedy" => "bump", "params" => %{}, "outcome" => bad, "detail" => bad}]
+      })
+
+      {:ok, md} = Learning.report(i.id)
+      [row] = md |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "| 0 |"))
+      refute row =~ "\\"
+      # Six cell delimiters: five cells, each code span closed in its own cell.
+      assert row |> String.graphemes() |> Enum.count(&(&1 == "|")) == 6
+      assert Scribe.code("a\\|b\\`c") == "`a⧵¦b⧵'c`"
     end
   end
 

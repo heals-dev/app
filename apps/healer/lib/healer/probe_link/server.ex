@@ -26,12 +26,13 @@ defmodule Healer.ProbeLink.Server do
       `message_timeout_ms` (default 5 s; checked every that long, so it is
       closed within twice that), or the stream is closed
       (`deadline_exceeded`): until it is complete its bytes are buffered for
-      the stream and charged to no budget. Probes send at most 1 MiB. So a
+      the stream and charged to no budget. Probes send at most 1 MiB. A
       peer may have at most `max_incomplete_per_peer` (default 16) of its
-      streams found inside a message at a check at once: a stream found so
-      past it is closed at that check (`resource_exhausted`), so a
-      certificate's many streams can't hold their incomplete messages
-      together for long.
+      streams inside a message at once, counted from the moment a message's
+      length prefix arrives until its last byte does
+      (`Healer.ProbeLink.Framing`): a stream past it is refused there and
+      then (`resource_exhausted`), so a certificate's many streams can't
+      hold more incomplete messages together, however they time them.
     * A peer may have at most `max_pending_per_peer` streams (default 64)
       waiting for their Hello at a time; a peer is its certificate's identity
       under TLS, else its address. A stream past that is refused at once.
@@ -135,7 +136,7 @@ defmodule Healer.ProbeLink.Server do
     peer = peer(identity, address(stream))
 
     watchdog =
-      watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream, peer)
+      watch(self(), cfg(:hello_timeout_ms, 10_000), idle_timeout_ms(), cert, stream)
 
     Codec.bind(peer)
 
@@ -280,7 +281,7 @@ defmodule Healer.ProbeLink.Server do
   # nil without TLS) expires or is denied. The stream's process blocks
   # reading the next message, so the watchdog ends it from outside; the
   # session's registry entries go with it.
-  defp watch(rpc, hello_ms, idle_ms, cert, stream, peer) do
+  defp watch(rpc, hello_ms, idle_ms, cert, stream) do
     spawn(fn ->
       ref = Process.monitor(rpc)
 
@@ -301,7 +302,6 @@ defmodule Healer.ProbeLink.Server do
         idle_ms: idle_ms,
         cert: cert,
         handler: handler(stream),
-        peer: peer,
         log: log_peer(cert, address(stream)),
         reading?: true,
         partial?: false
@@ -351,13 +351,6 @@ defmodule Healer.ProbeLink.Server do
       incomplete and w.partial? ->
         close(w, "a message stayed incomplete for #{message_timeout_ms()} ms")
 
-      incomplete and not arriving?(w.peer) ->
-        close(
-          w,
-          "the peer has more than #{cfg(:max_incomplete_per_peer, 16)} messages arriving at once",
-          :resource_exhausted
-        )
-
       incomplete ->
         loop(%{w | partial?: true})
 
@@ -366,31 +359,24 @@ defmodule Healer.ProbeLink.Server do
     end
   end
 
-  # Counts this stream among its peer's streams inside a message, within
-  # max_incomplete_per_peer (as pending/2 counts streams waiting for a
-  # Hello). The watchdog holds the entry until the message is complete.
-  defp arriving?(peer) do
-    key = {:incomplete, peer}
-    {:ok, _} = Registry.register(Healer.PendingProbeRegistry, :incomplete, key)
+  defp complete(w), do: %{w | partial?: false}
 
-    count =
-      Registry.count_select(Healer.PendingProbeRegistry, [
-        {{:incomplete, :_, :"$1"}, [{:==, :"$1", {:const, key}}], [true]}
-      ])
+  @doc false
+  # For `Healer.ProbeLink.Framing`: the peer a stream's incomplete messages
+  # are counted under, as its watchdog and pending streams are.
+  @spec peer_of(binary() | nil, {:inet.ip_address(), integer()} | nil) :: term()
+  def peer_of(cert, address), do: peer(Identity.of_cert(cert, tls?()), address)
 
-    if count > cfg(:max_incomplete_per_peer, 16) do
-      Registry.unregister(Healer.PendingProbeRegistry, :incomplete)
-      false
-    else
-      true
-    end
-  end
+  @doc false
+  @spec max_incomplete() :: non_neg_integer()
+  def max_incomplete, do: cfg(:max_incomplete_per_peer, 16)
 
-  defp complete(%{partial?: false} = w), do: w
-
-  defp complete(w) do
-    Registry.unregister(Healer.PendingProbeRegistry, :incomplete)
-    %{w | partial?: false}
+  @doc false
+  # A line about a stream `Healer.ProbeLink.Framing` ended, within its
+  # peer's log budget.
+  @spec closed(binary() | nil, {:inet.ip_address(), integer()} | nil, String.t()) :: :ok
+  def closed(cert, address, why) do
+    log(log_peer(cert, address), "probe stream closed: #{why}")
   end
 
   # Whether the stream's adapter process (GRPC.Server.Adapters.Cowboy.Handler,

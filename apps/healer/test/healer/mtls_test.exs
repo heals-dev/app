@@ -2,6 +2,7 @@ defmodule Healer.MTLSTest do
   @moduledoc "Probe identity from client certificates, end to end over TLS."
   use Healer.DataCase, async: false
 
+  alias Healer.Ingest.Throttle
   alias Healer.ProbeLink.{Connections, Identity, TLS, Transport}
   alias Healer.TestPKI
   alias X509.Certificate.Validity
@@ -649,6 +650,55 @@ defmodule Healer.MTLSTest do
       assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
       assert {:error, :timeout} = :ssl.recv(sock, 0, 300)
       assert Registry.count(Healer.HandshakeRegistry) == 0
+    end
+
+    test "new handshakes past the address's or the endpoint's rate are closed before they start",
+         %{pki: pki, patient: p} do
+      Throttle.reset()
+      on_exit(&Throttle.reset/0)
+
+      with_probe_link(
+        handshake_timeout_ms: 15_000,
+        handshakes_per_second_per_address: 0.001,
+        handshakes_burst_per_address: 2
+      )
+
+      start_tls_healer(pki)
+
+      # Two connections that never send a ClientHello take the address's
+      # burst...
+      stalled =
+        for _ <- 1..2 do
+          {:ok, sock} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+          sock
+        end
+
+      eventually(fn -> Registry.count_match(Healer.HandshakeRegistry, :all, :_) == 2 end)
+
+      # ...and the next is closed at once, before its handshake: it ends
+      # neither of them (no eviction), and a probe on the address waits.
+      {:ok, over} = :gen_tcp.connect(~c"localhost", @port, [:binary, active: false])
+      assert {:error, :closed} = tcp_recv(over, 2_000)
+      assert Enum.map(stalled, &tcp_recv(&1, 300)) == [{:error, :timeout}, {:error, :timeout}]
+      assert Registry.count_match(Healer.HandshakeRegistry, :all, :_) == 2
+
+      client = TestPKI.client(pki, "rated", "spiffe://heals.dev/patient/#{p}")
+      assert {:error, _} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 2_000)
+      Enum.each(stalled, &:gen_tcp.close/1)
+
+      # The endpoint's bucket, whatever the address's.
+      Throttle.reset()
+
+      with_probe_link(
+        handshakes_per_second_per_address: 1_000,
+        handshakes_burst_per_address: 1_000,
+        handshakes_per_second: 0.001,
+        handshakes_burst: 1
+      )
+
+      assert {:ok, sock} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 5_000)
+      assert {:error, _} = :ssl.connect(~c"localhost", @port, raw_ssl(client), 2_000)
+      :ssl.close(sock)
     end
 
     test "stalled handshakes on a probe's address don't keep it out", %{pki: pki, patient: p} do

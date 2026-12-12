@@ -35,7 +35,7 @@ end
 # of framing each), and a Hello is bounded far below this
 # (Healer.ProbeLink.Session). Each of a sender's streams may hold one
 # incomplete message for up to twice message_timeout_ms, and at most
-# max_incomplete_per_peer of them are found so at a check.
+# max_incomplete_per_peer of them may at once (Healer.ProbeLink.Framing).
 config :grpc, max_message_length: 1_310_720
 
 config :healer, :probe_link,
@@ -84,9 +84,10 @@ config :healer, :probe_link,
   # message_timeout_ms (checked every that long: closed within twice it);
   # until then its bytes are buffered for the stream (Healer.ProbeLink.Server).
   message_timeout_ms: 5_000,
-  # Of a peer's streams, at most this many may be found inside a message at
-  # a check (each holds up to max_message_length until it is complete); one
-  # found past it is closed.
+  # Of a peer's streams, at most this many may be inside a message at once
+  # (each holds up to max_message_length until it is complete), counted
+  # from its length prefix to its last byte; one past it is refused as its
+  # prefix arrives (Healer.ProbeLink.Framing).
   max_incomplete_per_peer: 16,
   max_pending_per_peer: 64,
   # Streams a peer may open: a token bucket (a multi-patient probe opens one
@@ -116,6 +117,16 @@ config :healer, :probe_link,
   handshake_ipv6_prefix: 64,
   max_handshakes_per_ipv6_prefix: [{56, 256}, {48, 512}],
   max_handshakes: nil,
+  # New TLS handshakes, before any of that: a token bucket per address
+  # (counted as max_handshakes_per_address counts it) and one for the
+  # endpoint (Healer.HandshakeRate); a connection past either is closed
+  # before its handshake starts. The bursts let a thousand probes behind
+  # one SNAT address, and a quarter of max_connections in all, reconnect at
+  # once after a healer restart.
+  handshakes_per_second_per_address: 50,
+  handshakes_burst_per_address: 1_000,
+  handshakes_per_second: 500,
+  handshakes_burst: 4_096,
   # Replies queued for a probe that doesn't read them: at most these many
   # bytes a stream and a connection, and a send waits at most send_timeout_ms
   # for room; then its stream ends (a treatment step on it times out as a
