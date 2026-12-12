@@ -343,7 +343,10 @@ defmodule Healer.Healing.ContractHealthTest do
 
     test "another sender's silence on a vital is no breach while its heartbeats come in",
          %{patient: p} do
-      contract!(p, [%{name: "hb", absent: "heartbeat", window_ms: 60_000}])
+      contract!(p, [
+        %{name: "hb", absent: "heartbeat", window_ms: 60_000, senders: ["ingest:collector"]}
+      ])
+
       connected(p)
 
       # The heartbeat comes through an ingest token; the app itself only logs.
@@ -352,6 +355,34 @@ defmodule Healer.Healing.ContractHealthTest do
       vital(p, "other", %{"value" => 1}, sender: "ingest:noisy")
 
       refute {p, "hb"} in Watch.check()
+    end
+
+    test "a sender the rule doesn't name can't fill the window its senders left empty",
+         %{patient: p} do
+      contract!(p, [
+        %{name: "hb", absent: "heartbeat", window_ms: 60_000},
+        %{name: "hb2", absent: "heartbeat2", window_ms: 60_000, senders: ["ingest:collector"]}
+      ])
+
+      connected(p)
+
+      # The patient's own heartbeat stopped; another token sends one in its
+      # name. The collector's stopped too; the patient's app sends that one.
+      vital(p, "heartbeat", %{"value" => 1}, sender: "ingest:other")
+      vital(p, "heartbeat2", %{"value" => 1})
+
+      sent = Watch.check()
+      assert {p, "hb"} in sent
+      assert {p, "hb2"} in sent
+
+      # Sent by whom the rules name: no breach.
+      vital(p, "heartbeat", %{"value" => 1})
+      vital(p, "heartbeat2", %{"value" => 1}, sender: "ingest:collector")
+      Process.sleep(1)
+      :sys.replace_state(Watch, &%{&1 | last: %{}})
+      sent = Watch.check()
+      refute {p, "hb"} in sent
+      refute {p, "hb2"} in sent
     end
 
     test "one sender's healthy readings can't hide another's breach, runbook or not",

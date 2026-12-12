@@ -258,6 +258,59 @@ defmodule Healer.HealingTest do
     assert op.decision == "auto", op.reason
   end
 
+  test "the app's treatment waiting for approval doesn't hold off the operator's runbook",
+       %{patient: p} do
+    link = Application.fetch_env!(:healer, :probe_link)
+
+    Application.put_env(
+      :healer,
+      :probe_link,
+      Keyword.put(link, :multi_patient_probes, %{"k8s" => [p]})
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :probe_link, link) end)
+
+    rb = fn name, executor, remedy ->
+      %{
+        name: name,
+        patient: p,
+        kind: "crash",
+        source: "deployment/x",
+        executor: executor,
+        steps: [%{remedy: remedy, params: %{}}]
+      }
+    end
+
+    # The app's runbook first: it matches whenever the app sent a signal.
+    Application.put_env(:healer, :runbooks, [
+      rb.("test/app", :patient, "risky"),
+      rb.("test/op", :probe, "bump")
+    ])
+
+    _app = fake_session(p, TestRemedies.Risky, {:patient, p})
+    operator = fake_session(p, TestRemedies.Bump, {:probe, "k8s"})
+
+    # The app reports; its level 3 treatment waits for people.
+    {:ok, _} =
+      Healer.Triage.ingest(signal(p, %{kind: :crash, source: "deployment/x"}), "patient:" <> p)
+
+    app = treatment(p, ["awaiting_approval"])
+    assert app.executor == "patient"
+
+    # The operator reports the same problem: its runbook still acts.
+    {:ok, _} =
+      Healer.Triage.ingest(
+        signal(p, %{id: "op-1", kind: :crash, source: "deployment/x"}),
+        "probe:k8s"
+      )
+
+    eventually(fn -> Enum.any?(Healing.treatments(p), &(&1.executor == "probe")) end, 5_000)
+    op = Enum.find(Healing.treatments(p), &(&1.executor == "probe"))
+    assert op.session_id == operator
+    assert op.runbook == "test/op"
+    assert %{state: "awaiting_approval"} = Repo.get!(Healer.Healing.Treatment, app.id)
+  end
+
   test "a degraded patient is treated, verified healthy, and the treatment is kept", %{patient: p} do
     runbook(p, [%{remedy: "bump", params: %{"by" => 1}}])
     connect(p)
@@ -311,6 +364,46 @@ defmodule Healer.HealingTest do
     assert "contained" in events(t)
     refute "rollback_intent" in events(t)
     assert t.reason =~ "containment kept"
+  end
+
+  defp contain(remedies) do
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.put(Application.fetch_env!(:healer, :healing), :containment_remedies, remedies)
+    )
+  end
+
+  test "a later step refused doesn't lift an applied containment step", %{patient: p} do
+    contain(["bump"])
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "picky", params: %{}}])
+    connect(p)
+    crash(p)
+
+    t = treatment(p, ["kept", "rolled_back"])
+    assert t.state == "kept"
+    assert t.reason =~ "containment kept (step 1 rejected"
+    assert t.reason =~ "only a person lifts it"
+    assert [%{"outcome" => "applied"}, %{"outcome" => "rejected:invalid_params"}] = t.steps
+    assert TestRemedies.count() == 1
+    assert "containment_kept" in events(t)
+    refute "undone" in events(t)
+  end
+
+  test "the kill switch between steps doesn't lift an applied containment step",
+       %{patient: p} do
+    contain(["bump"])
+    runbook(p, [%{remedy: "bump", params: %{"by" => 1}}, %{remedy: "picky", params: %{}}])
+    connect(p)
+    TestRemedies.on_bump(fn -> :ok = Healing.kill_switch(true, by: "boss") end)
+    crash(p)
+
+    t = treatment(p, ["kept", "rolled_back"])
+    assert t.state == "kept"
+    assert t.reason =~ "containment kept (kill switch on before step 1)"
+    assert TestRemedies.count() == 1
+    assert "stopped_by_kill_switch" in events(t)
+    assert "containment_kept" in events(t)
   end
 
   test "a failure from a principal the runbook's senders leave out doesn't undo the treatment",

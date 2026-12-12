@@ -180,6 +180,67 @@ defmodule Healer.Healing.OrchestrationTest do
       put_healing(kill_switch: false)
     end
 
+    defp delete_entry(seq) do
+      Repo.query!("ALTER TABLE intent_log DISABLE TRIGGER USER")
+      Repo.delete_all(from(e in IntentEntry, where: e.seq == ^seq))
+      Repo.query!("ALTER TABLE intent_log ENABLE TRIGGER USER")
+    end
+
+    test "stays on at boot when the entry that turned it on was removed" do
+      :ok = Healing.kill_switch(false, by: "boss")
+      :ok = Healing.kill_switch(true, by: "boss")
+      on = Repo.one!(from e in IntentEntry, order_by: [desc: e.seq], limit: 1)
+      {:ok, _} = IntentLog.append(Ecto.UUID.generate(), "proposed", %{})
+      put_healing(kill_switch: false)
+
+      # The older "off" entry is now the newest kill_switch entry, and its
+      # own hash holds; the chain after it doesn't.
+      delete_entry(on.seq)
+      assert restart_healing() == true
+      put_healing(kill_switch: false)
+    end
+
+    test "stays on at boot when the only entry that turned it on was removed" do
+      {:ok, _} = IntentLog.append(Ecto.UUID.generate(), "proposed", %{})
+      :ok = Healing.kill_switch(true, by: "boss")
+      on = Repo.one!(from e in IntentEntry, order_by: [desc: e.seq], limit: 1)
+      {:ok, _} = IntentLog.append(Ecto.UUID.generate(), "proposed", %{})
+      put_healing(kill_switch: false)
+
+      delete_entry(on.seq)
+      assert restart_healing() == true
+      put_healing(kill_switch: false)
+    end
+
+    test "stays on at boot when entries were cut off past the configured anchor" do
+      :ok = Healing.kill_switch(false, by: "boss")
+      :ok = Healing.kill_switch(true, by: "boss")
+      head = IntentLog.head()
+      Application.put_env(:healer, :intent_log, Keyword.put(log_config(), :anchor, head))
+      put_healing(kill_switch: false)
+
+      # Off the end: only the anchor shows it.
+      delete_entry(head.seq)
+      assert restart_healing() == true
+      put_healing(kill_switch: false)
+    end
+
+    test "is restored at boot with the configured anchor reached" do
+      :ok = Healing.kill_switch(true, by: "boss")
+      :ok = Healing.kill_switch(false, by: "boss")
+
+      Application.put_env(
+        :healer,
+        :intent_log,
+        Keyword.put(log_config(), :anchor, IntentLog.head())
+      )
+
+      put_healing(kill_switch: false)
+      assert restart_healing() == false
+    end
+
+    defp log_config, do: Application.get_env(:healer, :intent_log, [])
+
     test "a treatment stopped by it doesn't turn it off at the next boot" do
       :ok = Healing.kill_switch(true, by: "boss")
       put_healing(kill_switch: false)

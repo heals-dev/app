@@ -2,7 +2,7 @@ defmodule Healer.RuntimeConfigTest do
   @moduledoc "config/runtime.exs: settings that must not fail open or print a secret."
   use ExUnit.Case, async: false
 
-  @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS)
+  @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR)
 
   setup do
     saved = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -29,6 +29,20 @@ defmodule Healer.RuntimeConfigTest do
     for v <- ["yes", "on", "2"] do
       assert_raise ArgumentError, ~r/HEALS_KILL_SWITCH/, fn ->
         healer(%{"HEALS_KILL_SWITCH" => v})
+      end
+    end
+  end
+
+  test "HEALS_INTENT_LOG_ANCHOR: <seq>:<hex hash> as the head is logged, anything else refused" do
+    hash = :crypto.strong_rand_bytes(48)
+    hex = Base.encode16(hash, case: :lower)
+
+    assert %{seq: 42, hash: ^hash} =
+             healer(%{"HEALS_INTENT_LOG_ANCHOR" => "42:#{hex}"})[:intent_log][:anchor]
+
+    for v <- ["42", "0:#{hex}", "x:#{hex}", "42:#{String.slice(hex, 2..-1//1)}", "42:zz"] do
+      assert_raise ArgumentError, ~r/HEALS_INTENT_LOG_ANCHOR/, fn ->
+        healer(%{"HEALS_INTENT_LOG_ANCHOR" => v})
       end
     end
   end

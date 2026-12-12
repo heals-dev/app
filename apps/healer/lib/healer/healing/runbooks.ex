@@ -314,7 +314,9 @@ defmodule Healer.Healing.Runbooks do
       rb[:patient] in [:any, i.patient] and rb.kind == i.kind and
         rb[:source] in [nil, i.source] and rb[:subject] in [nil, i.subject]
 
-  defp executor(rb), do: rb[:executor] || :patient
+  @doc "Which kind of probe runs a runbook's treatments (`executor:`, default `:patient`)."
+  @spec executor(map()) :: principals()
+  def executor(rb), do: rb[:executor] || :patient
   defp senders(rb), do: rb[:senders] || [executor(rb)]
 
   @doc """

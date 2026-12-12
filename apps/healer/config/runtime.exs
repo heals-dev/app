@@ -8,6 +8,12 @@ if key = System.get_env("HEALS_INTENT_LOG_KEY") do
   config :healer, :intent_log, key: key
 end
 
+# A head of the intent log kept outside the database: checked at boot
+# (Healer.Healing.IntentLog.last/1). A wrong value stops the healer.
+if anchor = System.get_env("HEALS_INTENT_LOG_ANCHOR") do
+  config :healer, :intent_log, anchor: Healer.RuntimeConfig.intent_log_anchor(anchor)
+end
+
 # A value that is not recognised stops the healer (Healer.RuntimeConfig):
 # neither may fail open.
 if switch = System.get_env("HEALS_KILL_SWITCH") do

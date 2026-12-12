@@ -12,7 +12,10 @@ defmodule Healer.Healing.Treatment do
                       └─► applying ─► verifying ─┬─► kept
                              │                   │
                              └─ step failed ─────┴─► rolling_back ─┬─► rolled_back
-                                                                    └─► rollback_failed
+                                                                    ├─► rollback_failed
+                                                                    └─► kept (a containment
+                                                                        step stays: only a
+                                                                        person lifts it)
   """
   use Ecto.Schema
 

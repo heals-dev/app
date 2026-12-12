@@ -29,14 +29,20 @@ defmodule Healer.Healing.Executor do
      and only a person lifts it.
 
   Rolling back undoes the applied steps that can be undone, newest first.
-  Forward-only steps (a restart) can't be undone and are noted. If an undo
+  Forward-only steps (a restart) can't be undone and are noted. A containment
+  step is never undone by a rollback either, whatever started it (a later
+  step rejected or failed, the kill switch between steps, a step answered
+  late): it is noted (`containment_kept`), the other steps are undone, and
+  the treatment ends `kept`, saying containment stays and only a person
+  lifts it (as after the settle window). If an undo
   fails, the treatment ends `rollback_failed` and the patient is frozen: the
   policy gate allows nothing more until a human looks.
 
   A step with an `unknown` outcome keeps the treatment open for `late_result_ms`
   (config `:healing`, default 60 s: a probe admits a step until its expiry
   plus 30 s of clock skew, then runs it with a deadline). A late `APPLIED`
-  from the bound session is recorded and undone like any applied step; any
+  from the bound session is recorded and undone like any applied step (a
+  containment step is kept, as above); any
   other late answer settles the step. If no answer comes, the treatment ends
   `interrupted` and the patient is frozen: it is never recorded as rolled
   back while a change may still be in place. A step that was never sent (the
@@ -78,7 +84,17 @@ defmodule Healer.Healing.Executor do
     send(self(), :next)
 
     {:ok,
-     %{t: t, index: 0, applied: [], waiting: nil, applied_at: nil, unknown: %{}, late_timer: nil}}
+     %{
+       t: t,
+       index: 0,
+       applied: [],
+       waiting: nil,
+       applied_at: nil,
+       unknown: %{},
+       late_timer: nil,
+       contained: [],
+       reason: nil
+     }}
   end
 
   @impl true
@@ -208,10 +224,10 @@ defmodule Healer.Healing.Executor do
   end
 
   # Whether an applied step is a containment remedy.
-  defp contains?(s) do
-    containment = cfg(:containment_remedies) || ["isolate_workload"]
-    Enum.any?(s.applied, &(Enum.at(s.t.steps, &1)["remedy"] in containment))
-  end
+  defp contains?(s), do: Enum.any?(s.applied, &containment?(Enum.at(s.t.steps, &1)))
+
+  defp containment?(step),
+    do: step["remedy"] in (cfg(:containment_remedies) || ["isolate_workload"])
 
   defp apply_step(%{t: t} = s, i) do
     step = Enum.at(t.steps, i)
@@ -239,17 +255,27 @@ defmodule Healer.Healing.Executor do
     %{s | t: Healing.update_step!(s.t, i, %{"outcome" => why})}
   end
 
-  # Undo applied steps newest first; forward-only ones are noted and skipped.
+  # Undo applied steps newest first; forward-only and containment steps are
+  # noted and skipped.
   defp rollback(s, reason) do
     log(s, "rollback_intent", %{reason: reason, steps: s.applied})
     s = %{s | t: Healing.set_state!(s.t, "rolling_back", reason)}
-    next_undo(%{s | applied: s.applied, index: :rolling_back}, :ok)
+    next_undo(%{s | applied: s.applied, index: :rolling_back, reason: reason}, :ok)
   end
 
   # Nothing left to undo, but a step's outcome is still unknown: settle what
   # came in late, or wait for it.
   defp next_undo(%{applied: [], unknown: unknown} = s, status) when map_size(unknown) > 0,
     do: settle_late(s, status)
+
+  # A failed undo freezes the patient (a person looks, and lifts any
+  # containment); otherwise a kept containment step ends the treatment kept.
+  defp next_undo(%{applied: [], contained: [_ | _]} = s, :ok) do
+    log(s, "rolled_back", %{containment_kept: Enum.sort(s.contained)})
+    why = "containment kept (#{s.reason}); only a person lifts it"
+    send(self(), :stop)
+    %{s | t: Healing.set_state!(s.t, "kept", why), index: {:done, :ok}}
+  end
 
   defp next_undo(%{applied: []} = s, status) do
     {state, event} =
@@ -270,12 +296,19 @@ defmodule Healer.Healing.Executor do
   defp next_undo(%{applied: [i | rest]} = s, status) do
     step = Enum.at(s.t.steps, i)
 
-    if step["reversibility"] == "forward_only" do
-      log(s, "cannot_undo", %{step: i, remedy: step["remedy"]})
-      next_undo(%{s | applied: rest}, status)
-    else
-      s = %{s | applied: rest, index: {:undoing, i, status}}
-      send_step(s, @rollback_index + i, :ACTION_ROLLBACK, step["remedy"], %{}, step["undo_ref"])
+    cond do
+      step["reversibility"] == "forward_only" ->
+        log(s, "cannot_undo", %{step: i, remedy: step["remedy"]})
+        next_undo(%{s | applied: rest}, status)
+
+      # Containment: only a person lifts it, never a rollback.
+      containment?(step) ->
+        log(s, "containment_kept", %{step: i, remedy: step["remedy"]})
+        next_undo(%{s | applied: rest, contained: [i | s.contained]}, status)
+
+      true ->
+        s = %{s | applied: rest, index: {:undoing, i, status}}
+        send_step(s, @rollback_index + i, :ACTION_ROLLBACK, step["remedy"], %{}, step["undo_ref"])
     end
   end
 
