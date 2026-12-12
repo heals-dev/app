@@ -55,6 +55,13 @@ defmodule Healer.Application do
     children =
       [
         Healer.Repo,
+        # A stored contract runbook naming a namespace stops the healer, as
+        # a config one does (Runbooks.check/1).
+        %{
+          id: :stored_runbooks,
+          start: {Healer.Learning.Candidates, :check_stored, []},
+          restart: :temporary
+        },
         Healer.Ingest.Throttle,
         {Registry, keys: :duplicate, name: Healer.SessionRegistry},
         {Registry, keys: :duplicate, name: Healer.PendingProbeRegistry},
