@@ -341,6 +341,9 @@ config :healer, :approvals,
     max_queue: 1_000,
     max_queue_per_webhook: 250,
     max_queue_per_patient: 25,
+    # Events about requests charged to one sender (one that reports for
+    # many patients can't fill a webhook's queue).
+    max_queue_per_principal: 50,
     max_concurrency: 4,
     max_concurrency_per_webhook: 1,
     max_attempts: 8,

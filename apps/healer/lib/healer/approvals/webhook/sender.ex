@@ -6,9 +6,11 @@ defmodule Healer.Approvals.Webhook.Sender do
   Config (`:approvals`, `webhook_delivery:`): `max_queue` (#{1_000}: events
   waiting, in flight or due for a retry; past it new events are dropped and
   logged), `max_queue_per_webhook` (#{250}: one webhook's share of it),
-  `max_queue_per_patient` (#{25}: one patient's share of a webhook's, so
-  one sender's flood of requests for its patients can't crowd out the
-  others'),
+  `max_queue_per_patient` (#{25}: one patient's share of a webhook's),
+  `max_queue_per_principal` (#{50}: the share of a webhook's of the
+  requests charged to one sender, so a sender that reports for many
+  patients can't crowd out the others' by flooding requests for its
+  patients),
   `max_concurrency` (4), `max_concurrency_per_webhook` (1: one slow
   receiver never holds every slot), `max_attempts` (8), `base_ms` (1 s,
   doubled each retry, with up to 25% jitter) up to `max_ms` (60 s),
@@ -28,6 +30,7 @@ defmodule Healer.Approvals.Webhook.Sender do
     max_queue: 1_000,
     max_queue_per_webhook: 250,
     max_queue_per_patient: 25,
+    max_queue_per_principal: 50,
     max_concurrency: 4,
     max_concurrency_per_webhook: 1,
     max_attempts: 8,
@@ -40,8 +43,9 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   @doc """
   Queues an event for a webhook. Never blocks. `about`: the request's
-  `patient` and `request` id, for the patient's share and to replace a
-  waiting event about the same request.
+  `patient` and `principal` (the sender it is charged to), for their
+  shares, and `request` id, to replace a waiting event about the same
+  request.
   """
   @spec enqueue(map(), map(), map()) :: :ok
   def enqueue(webhook, payload, about \\ %{}) do
@@ -64,6 +68,7 @@ defmodule Healer.Approvals.Webhook.Sender do
       body: Jason.encode!(payload),
       attempt: 1,
       patient: about[:patient],
+      principal: about[:principal],
       request: about[:request]
     }
 
@@ -72,7 +77,8 @@ defmodule Healer.Approvals.Webhook.Sender do
         {:noreply, %{s | queue: queue}}
 
       total(s) >= cfg(:max_queue) or held(s, webhook.id) >= cfg(:max_queue_per_webhook) or
-          held(s, {webhook.id, d.patient}) >= cfg(:max_queue_per_patient) ->
+        held(s, {webhook.id, d.patient}) >= cfg(:max_queue_per_patient) or
+          held(s, {webhook.id, :principal, d.principal}) >= cfg(:max_queue_per_principal) ->
         Logger.warning(
           "approvals: webhook #{LogText.quoted(webhook.id)} queue full; event dropped"
         )
@@ -80,7 +86,12 @@ defmodule Healer.Approvals.Webhook.Sender do
         {:noreply, s}
 
       true ->
-        s = s |> hold(webhook.id) |> hold({webhook.id, d.patient})
+        s =
+          s
+          |> hold(webhook.id)
+          |> hold({webhook.id, d.patient})
+          |> hold({webhook.id, :principal, d.principal})
+
         {:noreply, pump(%{s | queue: :queue.in(d, s.queue), queued: s.queued + 1})}
     end
   end
@@ -104,7 +115,12 @@ defmodule Healer.Approvals.Webhook.Sender do
 
   defp hold(s, key), do: %{s | held: Map.update(s.held, key, 1, &(&1 + 1))}
 
-  defp release(s, d), do: s |> unhold(d.webhook.id) |> unhold({d.webhook.id, d[:patient]})
+  defp release(s, d),
+    do:
+      s
+      |> unhold(d.webhook.id)
+      |> unhold({d.webhook.id, d[:patient]})
+      |> unhold({d.webhook.id, :principal, d[:principal]})
 
   defp unhold(s, key) do
     case held(s, key) do

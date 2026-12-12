@@ -193,12 +193,20 @@ defmodule Healer.Approvals.Webhook do
     for h <- webhooks(), Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)) do
       __MODULE__.Sender.enqueue(h, payload(h, event, request), %{
         patient: patient,
+        principal: principal(request["id"]),
         request: request["id"]
       })
     end
 
     :ok
   end
+
+  # The sender the request is charged to (Healer.Approvals), for its share
+  # of a webhook's queue.
+  defp principal(id) when is_binary(id),
+    do: Repo.one(from r in Healer.Approvals.Request, where: r.id == ^id, select: r.principal)
+
+  defp principal(_id), do: nil
 
   defp payload(h, event, request) do
     %{

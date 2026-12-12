@@ -269,6 +269,42 @@ defmodule Healer.Approvals.WebhookTest do
       assert Sender.size() == 3
     end
 
+    test "one sender's events for many patients can't fill a shared webhook's queue" do
+      approvals = Application.get_env(:healer, :approvals)
+      on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :webhook_delivery,
+          max_queue: 100,
+          max_queue_per_webhook: 50,
+          max_queue_per_patient: 5,
+          max_queue_per_principal: 3,
+          max_concurrency: 1,
+          max_attempts: 1,
+          timeout_ms: 3_000
+        )
+      )
+
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listen)
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      shared = %{id: "shared-p", url: "http://127.0.0.1:#{port}/", secret: @secret}
+
+      for i <- 1..10,
+          do:
+            Sender.enqueue(shared, %{"n" => i}, %{
+              patient: "p#{i}",
+              principal: "probe:many",
+              request: "m#{i}"
+            })
+
+      assert Sender.size() == 3
+      Sender.enqueue(shared, %{"x" => 1}, %{patient: "q", principal: "patient:q", request: "q1"})
+      assert Sender.size() == 4
+    end
+
     test "an attempt that can't connect, or to https, is an error" do
       h = %{hd(Webhook.webhooks()) | url: "http://127.0.0.1:1/h"}
       assert {:error, _} = Sender.post(%{id: "d", webhook: h, body: "{}", attempt: 1})
