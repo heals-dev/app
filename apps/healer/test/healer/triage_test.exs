@@ -604,11 +604,12 @@ defmodule Healer.TriageTest do
         :triage,
         triage
         |> Keyword.put(:max_open_per_principal, 3)
-        |> Keyword.put(:max_open_total, open_now + 7)
+        |> Keyword.put(:max_open_total, open_now + 9)
       )
 
-      # The flooding sender names 20 patients; it opens 3, a fourth patient's
-      # fair share (3 / 3 holders = 1), then its own overflow.
+      # The flooding sender names 20 patients; it opens 3, then one more for
+      # each patient holding none (below its fair share) until twice the cap
+      # (6), then its own overflow.
       for i <- 1..20,
           do: {:ok, _} = Triage.ingest(signal("#{p}-flood-#{i}", %{}), "ingest:token-1")
 
@@ -617,8 +618,8 @@ defmodule Healer.TriageTest do
           {{:_, :_, :"$1"}, [{:==, :"$1", "ingest:token-1"}], [true]}
         ])
 
-      assert flood == 5
-      assert Registry.count(Healer.IncidentRegistry) == open_now + 5
+      assert flood == 7
+      assert Registry.count(Healer.IncidentRegistry) == open_now + 7
 
       # Another sender still opens its own incident, below the global cap.
       {:ok, id} = Triage.ingest(signal("#{p}-other", %{}), "ingest:token-2")

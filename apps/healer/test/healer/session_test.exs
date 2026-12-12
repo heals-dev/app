@@ -457,8 +457,9 @@ defmodule Healer.ProbeLink.SessionTest do
       Application.put_env(:healer, :triage, triage)
     end)
 
-    # One made-up patient per session: it opens 2, a third patient's fair
-    # share (2 / 2 holders = 1), then its own overflow.
+    # One made-up patient per session: it opens 2, then one for each patient
+    # holding none (below its fair share) until twice the cap (4), then its
+    # own overflow.
     for i <- 1..5 do
       patient = "#{p}-made-up-#{i}"
 
@@ -475,7 +476,7 @@ defmodule Healer.ProbeLink.SessionTest do
         {{:_, :_, :"$1"}, [{:==, :"$1", "probe:k8s"}], [true]}
       ])
 
-    assert by_probe == 4
+    assert by_probe == 5
     assert Incidents.for_patient("#{p}-made-up-5") == []
 
     # A single-patient probe is its patient.

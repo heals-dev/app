@@ -84,6 +84,7 @@ defmodule Healer.Triage do
 
   alias HealCore.Signal
   alias Healer.Copy
+  alias Healer.FairShare
   alias Healer.Healing.Health
   alias Healer.Incident.Case
   alias Healer.Ingest.Throttle
@@ -188,35 +189,26 @@ defmodule Healer.Triage do
     )
   end
 
-  # The fair-share rule: when a principal is at max_open_per_principal, a
-  # patient still opens a new incident while it holds fewer of that
-  # principal's open incidents than its fair share, the cap divided by the
-  # number of that principal's patients holding open incidents now. So the
-  # patients with the most incidents overflow first, and a few patients can't
-  # push every other patient behind the same sender into an overflow no
-  # runbook treats. What shares open past the cap is bounded by twice the cap
-  # (newcomers' shares would otherwise add up like a harmonic series), and
-  # by max_open_total and max_open_per_patient as always.
+  # The fair-share rule (Healer.FairShare), applied to a principal's open
+  # incidents with its patients as the sub-parties: at max_open_per_principal,
+  # a patient still opens a new incident while it holds less than the cap
+  # divided by the number of that principal's patients holding open
+  # incidents. So the patients with the most incidents overflow first, and a
+  # few patients can't push every other patient behind the same sender into
+  # an overflow no runbook treats. Twice the cap bounds what all of them hold,
+  # with max_open_total and max_open_per_patient as always.
   defp over_principal_cap?(patient, principal, per_principal) do
-    count = principal_count(principal)
+    principal_count(principal) >= per_principal and
+      not FairShare.admit?(held_by_patient(principal), per_principal, patient)
+  end
 
-    cond do
-      count < per_principal ->
-        false
-
-      count >= 2 * per_principal ->
-        true
-
-      true ->
-        held =
-          Healer.IncidentRegistry
-          |> Registry.select([{{{:"$1", :_}, :_, :"$2"}, [{:==, :"$2", principal}], [:"$1"]}])
-          |> Enum.frequencies()
-          # The principal's own overflow incident is no patient's share.
-          |> Map.delete(@global_overflow_patient)
-
-        Map.get(held, patient, 0) >= div(per_principal, max(map_size(held), 1))
-    end
+  # The principal's open incidents per patient; its own overflow incident is
+  # no patient's share.
+  defp held_by_patient(principal) do
+    Healer.IncidentRegistry
+    |> Registry.select([{{{:"$1", :_}, :_, :"$2"}, [{:==, :"$2", principal}], [:"$1"]}])
+    |> Enum.frequencies()
+    |> Map.delete(@global_overflow_patient)
   end
 
   defp principal_count(principal) do
