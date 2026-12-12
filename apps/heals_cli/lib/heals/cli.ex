@@ -40,6 +40,10 @@ defmodule Heals.CLI do
   """
 
   @default_url "https://localhost:7490"
+  # Characters shown of a peer's name-like text (kind, source, subject) and
+  # of its prose (a decision's reason, advice).
+  @peer_chars 64
+  @peer_text_chars 160
 
   @usage """
   usage: heals <command> [options]
@@ -399,7 +403,7 @@ defmodule Heals.CLI do
     """
     Request #{r["id"]}  (#{r["state"]})
       patient      #{r["patient"]}
-      incident     #{incident["id"] || "-"}: #{incident["kind"]} #{incident["source"]} #{incident["subject"]}
+      incident     #{incident["id"] || "-"}: #{peer(incident["kind"])} #{peer(incident["source"])} #{peer(incident["subject"])}
                    #{incident["signal_count"]} signal(s), first #{incident["first_seen_at"]}, last #{incident["last_seen_at"]}
       verdict      #{get_in(r, ["verdict", "verdict"])} (last failure #{get_in(r, ["verdict", "last_failure_at"])})
       proposed by  #{proposer["origin"]} #{proposer["runbook"]} #{proposer["by"]}
@@ -410,10 +414,17 @@ defmodule Heals.CLI do
       steps hash   #{r["steps_hash"]}
       approvals    #{r["required"] - r["remaining"]} of #{r["required"]}
     #{decisions(r["decisions"] || [])}  expires      #{r["expires_at"]}
-      advice       #{r["advice"] || "-"}
+      advice       #{peer(r["advice"], @peer_text_chars)}
       timeline     #{Enum.map_join(r["timeline"] || [], ", ", &"#{&1["seq"]} #{&1["event"]}")}\
     """
   end
+
+  # Free text from others (a probe's signal, another approver, the advisor):
+  # quoted and cut short, so padding can't make it wrap into rows that look
+  # like this view's own (a verdict, a step, an approval).
+  defp peer(text, max \\ @peer_chars)
+  defp peer(nil, _max), do: "-"
+  defp peer(text, max), do: text |> Heals.Text.clean(max) |> inspect()
 
   # What an approval is bound to besides its steps.
   defp bound(r),
@@ -441,7 +452,7 @@ defmodule Heals.CLI do
   defp decisions(list) do
     Enum.map_join(list, "", fn d ->
       "  #{if d["decision"] == "deny", do: "denied by  ", else: "approved by"} #{d["approver"]} via #{d["channel"]} at #{d["at"]}" <>
-        if(d["reason"], do: ": #{d["reason"]}", else: "") <> "\n"
+        if(d["reason"], do: ": #{peer(d["reason"], @peer_text_chars)}", else: "") <> "\n"
     end)
   end
 
