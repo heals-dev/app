@@ -133,8 +133,8 @@ incident's in full, the dependency incidents' header and treatments
 - **One namespace per patient.** Whoever can create pods in a patient's
   namespace speaks for it (`probes/heal_k8s/README.md`), so the services don't
   share one. heal-k8s maps each patient to its namespace
-  (`--patients checkout=shop-checkout;...`), reads cluster-wide and may only
-  update Deployments, ReplicaSets and ConfigMaps in the shop's namespaces
+  (`--patients checkout=shop-checkout;...`), reads and watches only those
+  namespaces and may only update Deployments, ReplicaSets and ConfigMaps in the shop's namespaces
   (`deploy/heal-k8s.yaml`).
 - **The healer runs on this machine**, not in the cluster: it is the same
   `mix run` as the other dev demos, with mutual TLS and no plaintext

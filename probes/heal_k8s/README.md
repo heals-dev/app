@@ -85,11 +85,18 @@ second) and refuses the excess for good, so without this one patient's pods
 could crowd out the others' symptoms. More than ten patients flooding at once
 can still exceed the healer's budget.
 
-`--namespace` still limits what the operator watches (empty means all). The
-operator needs `get` on replicasets, deployments, statefulsets and daemonsets
-in the watched namespaces, besides watching pods and deployments.
-`deploy/rbac.yaml` has the roles: seeing, bound cluster-wide (or in the
-`--namespace`), and acting, bound only in each patient namespace.
+The operator lists and watches pods and deployments only in the namespaces
+`--patients` names, with one pair of informers per namespace, and caches only
+the fields detection reads (no managed fields, environment, volumes or other
+annotations). Pods and deployments in any other namespace are never listed,
+so a tenant elsewhere in the cluster can't fill the operator's memory.
+`--namespace` narrows this to one of those namespaces; a value that is none of
+them is refused at start. The operator needs `get` on replicasets,
+deployments, statefulsets and daemonsets in the watched namespaces, besides
+watching pods and deployments. `deploy/rbac.yaml` has the roles: seeing and
+acting, each bound with a RoleBinding in each patient namespace. Upgrading
+from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
+`kubectl delete clusterrolebinding heal-k8s-watch`.
 
 ## Remedies
 
@@ -113,7 +120,10 @@ in the watched namespaces, besides watching pods and deployments.
   60, at most 1440). A deployment that has run its revision for longer is not
   rolled back, whoever can make its pods crash: the step fails with that
   reason. A revision rolled back to keeps its old ReplicaSet, so it counts
-  from when that ReplicaSet was first made.
+  from when that ReplicaSet was first made. A deployment that is paused,
+  that its controller hasn't synced yet, or whose template isn't the one its
+  current ReplicaSet runs is refused too, so a change written to the spec but
+  not rolled out yet is never overwritten.
 - **`heals.dev/no-rollback: "true"`** on a deployment, or on its pod template
   (which marks that revision only), refuses `rollback_rollout`. Mark a
   security fix this way: a crash that a client can provoke in the new
@@ -193,7 +203,7 @@ inspection. In `assist` mode it waits for approval.
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` refuses |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
-| `--kubeconfig`, `--namespace`, `-v` | cluster access, watch scope, debug logs |
+| `--kubeconfig`, `--namespace`, `-v` | cluster access, one patient namespace to watch (default all of `--patients`' namespaces), debug logs |
 
 Local demo: `tools/dev/kind.sh`, then `tools/dev/k8s-probe.sh` (it passes
 `--patients checkout=shop`; override with `HEALS_PATIENTS`).
