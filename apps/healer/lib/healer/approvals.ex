@@ -26,8 +26,9 @@ defmodule Healer.Approvals do
     * **Audited first.** Every answer and state change is written to the
       intent log before it takes effect.
     * **Bounded.** At most `max_pending_per_patient` (20, counted per
-      patient and executor, so a patient's own app can't fill the room an
-      operator probe's or a person's treatment of it needs),
+      patient and executor, and apart for treatments a person proposed, so
+      a patient's own app can't fill the room an operator probe's or a
+      person's treatment of it needs),
       `max_pending_per_principal` (200: requests charged to one sender, the
       one whose signals the runbook acts on, so a sender that reports for
       many patients can't fill the queue for everyone; a contract breach is
@@ -190,10 +191,12 @@ defmodule Healer.Approvals do
   end
 
   # The per-patient count is kept per executor too, like the proposal and
-  # treatment budgets: the patient's own app, flooding its queue with its
-  # own runbooks' requests, must not leave no room for a treatment by the
+  # treatment budgets, and apart for treatments a person proposed (origin
+  # "operator"): the patient's own app, flooding its queue with its own
+  # runbooks' requests, must not leave no room for a treatment by the
   # operator probe (isolating that app, say) or one proposed by a person.
-  defp full?(%Treatment{patient: patient, executor: executor}, principal) do
+  # The total bound counts them all.
+  defp full?(%Treatment{patient: patient, executor: executor, origin: origin}, principal) do
     pending = from(r in Request, where: r.state == "pending")
 
     same_executor =
@@ -201,12 +204,15 @@ defmodule Healer.Approvals do
         do: dynamic([_r, t], is_nil(t.executor)),
         else: dynamic([_r, t], t.executor == ^executor)
 
+    by_person? = origin == "operator"
+
     per_patient =
       from(r in pending,
         join: t in Treatment,
         on: t.id == r.treatment_id,
         where: r.patient == ^patient,
-        where: ^same_executor
+        where: ^same_executor,
+        where: fragment("(coalesce(?, 'runbook') = 'operator')", t.origin) == ^by_person?
       )
       |> Repo.aggregate(:count)
 
