@@ -32,6 +32,8 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            - name: LISTEN_ADDR
+              value: ":8080"
             - name: FAULT
               value: ""
           readinessProbe:
