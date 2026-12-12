@@ -191,6 +191,32 @@ defmodule Healer.Approvals.RouterTest do
     assert again =~ "not_pending:approved"
   end
 
+  test "with the API channel off, its answers are refused", %{patient: p} do
+    degraded(p)
+    {_t, r} = waiting(p, TestRemedies.Risky)
+    tok = token("alice")
+    approvals = Application.get_env(:healer, :approvals)
+    on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+
+    Application.put_env(
+      :healer,
+      :approvals,
+      Keyword.put(approvals, :channels, [Healer.Approvals.Webhook])
+    )
+
+    for {path, body} <- [
+          {"approve", %{steps_hash: r.steps_hash}},
+          {"deny", %{reason: "no", steps_hash: r.steps_hash}}
+        ] do
+      assert %{status: 403, resp_body: b} =
+               call(:post, "/v1/approvals/#{r.id}/#{path}", tok, body)
+
+      assert b =~ "channel_off"
+    end
+
+    assert [] = Healer.Approvals.decisions(r)
+  end
+
   test "deny needs a reason; the wrong role is refused", %{patient: p} do
     degraded(p)
     {_t, r} = waiting(p, TestRemedies.Purge, proposed_by: "alice")

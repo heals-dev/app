@@ -463,6 +463,26 @@ defmodule Healer.Approvals.WebhookTest do
       assert conn.status == 413
     end
 
+    test "with the webhook channel off, its callbacks are refused", %{patient: p} do
+      approver!("carol", ["*=approve"], ["oncall"])
+      degraded(p)
+      {_t, r} = waiting(p, TestRemedies.Risky)
+      approvals = Application.get_env(:healer, :approvals)
+
+      Application.put_env(
+        :healer,
+        :approvals,
+        Keyword.put(approvals, :channels, [Approvals.Channel.API])
+      )
+
+      assert %{status: 403, resp_body: b} = callback(params(r, "carol"))
+      assert b =~ "unknown_webhook"
+      assert [] = Approvals.decisions(Repo.get!(Request, r.id))
+
+      Application.put_env(:healer, :approvals, approvals)
+      assert %{status: 200} = callback(params(r, "carol"))
+    end
+
     test "a webhook without a callback secret takes no answers", %{patient: p} do
       Application.put_env(
         :healer,

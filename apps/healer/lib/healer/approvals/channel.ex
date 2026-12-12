@@ -9,7 +9,8 @@ defmodule Healer.Approvals.Channel do
   was proven; it never decides whether the answer counts.
 
   Several channels can be on at once (`config :healer, :approvals,
-  channels: [...]`). Built:
+  channels: [...]`). A channel not in the list neither delivers nor takes
+  answers (the shell's `Healer.Approvals.Channel.IEx` always may). Built:
 
     * `Healer.Approvals.Channel.API`: the approvals API and the `heals` CLI
       on top of it. People pull requests; answers carry a personal token.
@@ -95,7 +96,8 @@ end
 defmodule Healer.Approvals.Channel.API do
   @moduledoc """
   The approvals API (`Healer.Approvals.Router`) and the `heals` CLI. People
-  pull pending requests; nothing is pushed. An answer is proven by a bearer
+  pull pending requests; nothing is pushed. Answers are taken only while
+  this channel is in `channels` (`:channel_off` otherwise). An answer is proven by a bearer
   token (`Authorization: Bearer`): the approver's personal token, checked
   against its stored hash, or an OIDC token (`Healer.Approvals.OIDC`).
   """
@@ -122,6 +124,14 @@ defmodule Healer.Approvals.Channel.API do
   @impl true
   def verify(%{request_id: id, decision: decision} = input)
       when decision in [:approve, :deny] do
+    if Healer.Approvals.Channel.on?(__MODULE__),
+      do: verify_on(id, decision, input),
+      else: {:error, :channel_off}
+  end
+
+  def verify(_input), do: {:error, :invalid}
+
+  defp verify_on(id, decision, input) do
     case input[:approver] || Approvers.authenticate(input[:bearer] || "") do
       %Healer.Approvals.Approver{} = approver ->
         answer(approver, input[:auth], id, decision, input)
@@ -133,8 +143,6 @@ defmodule Healer.Approvals.Channel.API do
         {:error, :unauthorized}
     end
   end
-
-  def verify(_input), do: {:error, :invalid}
 
   defp answer(approver, auth, id, decision, input),
     do:
