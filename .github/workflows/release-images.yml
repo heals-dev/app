@@ -1,0 +1,198 @@
+name: release-images
+
+# Builds the healer and heal-k8s images for a release tag, pushes them to
+# every registry namespace in HEALS_IMAGE_NAMESPACES, and signs each pushed
+# image keyless (GitHub OIDC -> Fulcio certificate, recorded in Rekor) with
+# two signed attestations: the SPDX SBOM (syft) and SLSA build provenance.
+#
+# Registries (repository variables, Settings > Secrets and variables >
+# Actions > Variables):
+#   HEALS_IMAGE_NAMESPACES  space-separated, default "docker.io/<HEALS_DOCKERHUB_ORG>";
+#                           e.g. "docker.io/milsiz ghcr.io/heals-dev" for both
+#   HEALS_DOCKERHUB_ORG     the Docker Hub namespace (default milsiz)
+# Docker Hub allows one level under a namespace, so there the images are
+# <ns>/heals-healer and <ns>/heals-k8s; anywhere else (GHCR) <ns>/healer and
+# <ns>/heal-k8s, as tools/release/build-images.sh names them.
+# Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token
+# with push rights) for docker.io; GHCR uses the workflow's GITHUB_TOKEN.
+#
+# Verify a published image (README, "Install"):
+#   cosign verify docker.io/milsiz/heals-healer:<tag> \
+#     --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAMESPACES: ${{ vars.HEALS_IMAGE_NAMESPACES || format('docker.io/{0}', vars.HEALS_DOCKERHUB_ORG || 'milsiz') }}
+
+jobs:
+  build:
+    name: build and push
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      healer: ${{ steps.healer.outputs.digest }}
+      k8s: ${{ steps.k8s.outputs.digest }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      # Actions are pinned to full commit SHAs (docs/09-security-model.md).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The repositories for each image and the signing matrix, from
+      # IMAGE_NAMESPACES (names as tools/release/build-images.sh gives them).
+      - id: plan
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a release tag: $VERSION"; exit 1; }
+          healer_tags=() k8s_tags=() images=()
+          for ns in $IMAGE_NAMESPACES; do
+            [[ "$ns" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || { echo "bad namespace: $ns"; exit 1; }
+            case "$ns" in
+              docker.io/*) healer="$ns/heals-healer" k8s="$ns/heals-k8s" ;;
+              *) healer="$ns/healer" k8s="$ns/heal-k8s" ;;
+            esac
+            healer_tags+=("$healer:$VERSION") k8s_tags+=("$k8s:$VERSION")
+            images+=("{\"component\":\"healer\",\"image\":\"$healer\"}" "{\"component\":\"k8s\",\"image\":\"$k8s\"}")
+          done
+          {
+            echo "healer_tags=$(IFS=,; echo "${healer_tags[*]}")"
+            echo "k8s_tags=$(IFS=,; echo "${k8s_tags[*]}")"
+            echo "images=[$(IFS=,; echo "${images[*]}")]"
+            echo "dockerhub=$([[ " $IMAGE_NAMESPACES " == *" docker.io/"* ]] && echo true || echo false)"
+            echo "ghcr=$([[ " $IMAGE_NAMESPACES " == *" ghcr.io/"* ]] && echo true || echo false)"
+          } >>"$GITHUB_OUTPUT"
+
+      - if: steps.plan.outputs.dockerhub == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - if: steps.plan.outputs.ghcr == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # BuildKit's own SBOM and provenance are off: both are made below as
+      # signed cosign attestations instead.
+      - id: healer
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/healer/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.plan.outputs.healer_tags }}
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - id: k8s
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/heal-k8s/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.plan.outputs.k8s_tags }}
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+  sign:
+    name: sign ${{ matrix.image }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing: the job's OIDC token gets the Fulcio certificate.
+      id-token: write
+      # actions/attest-build-provenance records the provenance with GitHub
+      # too (it can't be turned off), besides pushing it to the registry.
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.images) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      DIGEST: ${{ matrix.component == 'healer' && needs.build.outputs.healer || needs.build.outputs.k8s }}
+    steps:
+      - if: startsWith(matrix.image, 'docker.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - if: startsWith(matrix.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ matrix.image }}@${{ env.DIGEST }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # The digest, never a tag: what is signed are the bytes that were built.
+      - name: sign and attest the SBOM (keyless)
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad digest: $DIGEST"; exit 1; }
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$IMAGE@$DIGEST"
+
+      # Docker Hub's subject name is index.docker.io/<ns>/<repo>.
+      - id: subject
+        run: echo "name=${IMAGE/#docker.io\//index.docker.io/}" >>"$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.subject.outputs.name }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+      - name: verify
+        run: |
+          set -euo pipefail
+          id="^https://github\.com/${GITHUB_REPOSITORY//./\\.}/\.github/workflows/release-images\.yml@${GITHUB_REF//./\\.}$"
+          cosign verify "$IMAGE@$DIGEST" --certificate-identity-regexp "$id" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          cosign verify-attestation --type spdxjson "$IMAGE@$DIGEST" --certificate-identity-regexp "$id" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          echo "verified $IMAGE@$DIGEST"
