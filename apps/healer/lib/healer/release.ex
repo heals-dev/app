@@ -20,9 +20,12 @@ defmodule Healer.Release do
   (`deploy/healer/entrypoint.sh`).
   """
 
+  import Ecto.Query
+
   alias Ecto.Adapters.SQL
   alias Healer.Approvals.Approvers
-  alias Healer.Healing.{IntentLog, Signer}
+  alias Healer.Healing.{IntentLog, Signer, Smoke, Treatment}
+  alias Healer.{Repo, Triage}
 
   @app :healer
 
@@ -149,28 +152,157 @@ defmodule Healer.Release do
   end
 
   @doc """
-  `heals doctor --smoke`: asks a connected probe of `patient` a read-only
-  question (`vm`, `Healer.Introspect`), a round trip over the probe link
-  that changes nothing. Printed as one line of JSON and returned.
-  """
-  @spec smoke(String.t(), (String.t() -> any())) :: map()
-  def smoke(patient, print \\ &IO.puts/1) when is_binary(patient) do
-    result =
-      case Healer.Introspect.query(patient, "vm", %{}, 5_000) do
-        {:ok, vm} ->
-          %{
-            "ok" => true,
-            "patient" => patient,
-            "otp_release" => vm["otp_release"],
-            "uptime_ms" => vm["uptime_ms"]
-          }
+  `heals doctor --smoke`: a real heal of `patient`, end to end, that changes
+  nothing (`Healer.Healing.Smoke`). The healer sends itself the smoke
+  signal as `operator:smoke`; it opens an incident, the `heals/smoke`
+  runbook proposes `smoke_noop`, the policy gate decides (level 0), the
+  patient's probe applies the signed step, and the treatment is verified
+  through the settle window and kept. Each stage is reported with its time
+  since the signal; `ok` only for `kept`.
 
-        {:error, why} ->
-          %{"ok" => false, "patient" => patient, "error" => inspect(why)}
+  Safe by construction: one no-op step, which the probe must offer
+  (`HealProbe.Remedy.SmokeNoop`, opt-in); at most one smoke heal of a
+  patient per `smoke_interval_ms` (config `:healing`, default 10 minutes);
+  the start and the end are written to the intent log (`smoke_started`,
+  `smoke_finished`), and the incident is marked by its source,
+  `heals/smoke`, and closes when it goes quiet. It still counts toward the
+  patient's treatment budget (`:healing`, `limits`).
+
+  Waits at most `timeout_ms` (default 120 s: the grace and settle windows
+  come first). Printed as one line of JSON and returned.
+  """
+  @spec smoke_heal(String.t(), (String.t() -> any()), keyword()) :: map()
+  def smoke_heal(patient, print \\ &IO.puts/1, opts \\ []) when is_binary(patient) do
+    started = System.monotonic_time(:millisecond)
+    at = DateTime.utc_now()
+
+    result =
+      with :ok <- smoke_offered(patient),
+           :ok <- smoke_allowed(patient),
+           {:ok, _} <-
+             IntentLog.append(nil, "smoke_started", %{patient: patient, by: "heals doctor"}),
+           {:ok, incident} <- Triage.ingest(smoke_signal(patient, at), Smoke.sender()) do
+        deadline = started + Keyword.get(opts, :timeout_ms, 120_000)
+        r = follow(incident, at, deadline, Keyword.get(opts, :poll_ms, 250))
+
+        {:ok, _} =
+          IntentLog.append(nil, "smoke_finished", %{
+            patient: patient,
+            incident: incident,
+            treatment: r["treatment"],
+            state: r["state"]
+          })
+
+        r
+      else
+        {:error, why} -> %{"ok" => false, "error" => why}
       end
 
+    result = Map.put(result, "patient", patient)
     print.(JSON.encode!(result))
     result
+  end
+
+  defp smoke_offered(patient) do
+    offered? =
+      Enum.any?(Healer.Introspect.probes(), fn p ->
+        p.patient == patient and Enum.any?(p[:remedies] || [], &(remedy_name(&1) == "smoke_noop"))
+      end)
+
+    cond do
+      offered? ->
+        :ok
+
+      Enum.any?(Healer.Introspect.probes(), &(&1.patient == patient)) ->
+        {:error,
+         "#{patient}'s probe doesn't offer smoke_noop: add HealProbe.Remedy.SmokeNoop to its remedies"}
+
+      true ->
+        {:error, "no probe of #{patient} is linked"}
+    end
+  end
+
+  defp remedy_name(%{name: name}), do: to_string(name)
+  defp remedy_name(name), do: to_string(name)
+
+  # At most one smoke heal of a patient per smoke_interval_ms.
+  defp smoke_allowed(patient) do
+    interval = Application.fetch_env!(@app, :healing)[:smoke_interval_ms] || 600_000
+    now = System.monotonic_time(:millisecond)
+    key = {__MODULE__, :smoke, patient}
+
+    case :persistent_term.get(key, nil) do
+      last when is_integer(last) and now - last < interval ->
+        {:error,
+         "a smoke heal of #{patient} ran #{div(now - last, 1000)} s ago; one per #{div(interval, 1000)} s"}
+
+      _ ->
+        :persistent_term.put(key, now)
+        :ok
+    end
+  end
+
+  defp smoke_signal(patient, at) do
+    {:ok, signal} =
+      HealCore.Signal.new(%{
+        patient: patient,
+        kind: :telemetry,
+        source: Smoke.source(),
+        severity: :error,
+        at: at,
+        data: %{"smoke" => true, "by" => "heals doctor"}
+      })
+
+    signal
+  end
+
+  # A treatment row starts "void" until its proposal is written, so void is
+  # an end only at the deadline.
+  @terminal ~w(kept rolled_back rollback_failed interrupted denied suggested awaiting_approval expired)
+
+  # The incident's treatment, followed to an end state: each intent log
+  # event of it with its time (ms) since the signal.
+  defp follow(incident, at, deadline, poll) do
+    t =
+      Repo.one(
+        from t in Treatment,
+          where: t.incident_id == ^incident,
+          order_by: [desc: t.inserted_at],
+          limit: 1
+      )
+
+    cond do
+      t && t.state in @terminal ->
+        smoke_result(incident, at, t)
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        r =
+          if t, do: smoke_result(incident, at, t), else: %{"incident" => incident, "stages" => []}
+
+        Map.merge(r, %{
+          "ok" => false,
+          "error" => if(t, do: "timed out in #{t.state}", else: "no treatment was proposed")
+        })
+
+      true ->
+        Process.sleep(poll)
+        follow(incident, at, deadline, poll)
+    end
+  end
+
+  defp smoke_result(incident, at, t) do
+    stages =
+      for e <- IntentLog.for_treatment(t.id),
+          do: %{"stage" => e.event, "ms" => DateTime.diff(e.at, at, :millisecond)}
+
+    %{
+      "ok" => t.state == "kept",
+      "incident" => incident,
+      "treatment" => t.id,
+      "state" => t.state,
+      "reason" => t.reason,
+      "stages" => [%{"stage" => "signal", "ms" => 0} | stages]
+    }
   end
 
   defp database do

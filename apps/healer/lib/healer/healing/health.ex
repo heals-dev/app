@@ -46,7 +46,7 @@ defmodule Healer.Healing.Health do
 
   alias HealCore.Verdict
   alias Healer.Healing.Contract.{Eval, Rule}
-  alias Healer.Healing.{Contracts, Runbooks}
+  alias Healer.Healing.{Contracts, Runbooks, Smoke}
   alias Healer.Incidents.SignalEvent
   alias Healer.{LogText, Repo}
 
@@ -82,6 +82,8 @@ defmodule Healer.Healing.Health do
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
         {:ok, evidence} ->
+          # The smoke rule only says something while a smoke heal runs.
+          evidence = Enum.reject(evidence, &match?(%{rule: "heals/smoke", value: 0}, &1))
           %{verdict: Eval.combine(evidence), rules: evidence}
 
         _ ->
@@ -108,7 +110,8 @@ defmodule Healer.Healing.Health do
     end
   end
 
-  defp rules(patient, nil), do: Contracts.for_patient(patient).rules
+  # Every contract has the smoke rule too (Healer.Healing.Smoke).
+  defp rules(patient, nil), do: Contracts.for_patient(patient).rules ++ [Smoke.rule()]
 
   defp rules(patient, only),
     do: Enum.filter(rules(patient, nil), &(&1.name in only))

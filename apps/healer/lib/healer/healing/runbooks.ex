@@ -117,7 +117,7 @@ defmodule Healer.Healing.Runbooks do
 
   Besides the config runbooks, runbooks can live in the database
   (`Healer.Learning.Runbook`): learned ones, promoted by a human from a
-  candidate (`Healer.Learning`). `all/0` gives the config runbooks first, in
+  candidate (`Healer.Learning`). `all/0` gives the built-in smoke runbook (`Healer.Healing.Smoke`), then the config runbooks, in
   order, then the database ones; a database runbook whose name a config
   runbook has is ignored. A learned runbook matches its trigger exactly
   (`exact: true`: patient, kind, source and subject, a missing subject only
@@ -129,7 +129,7 @@ defmodule Healer.Healing.Runbooks do
 
   import Ecto.Query
 
-  alias Healer.Healing.Health
+  alias Healer.Healing.{Health, Smoke}
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Ingest.Throttle
   alias Healer.Learning.Library
@@ -304,7 +304,7 @@ defmodule Healer.Healing.Runbooks do
   """
   @spec all() :: [map()]
   def all do
-    config = Application.get_env(:healer, :runbooks, [])
+    config = [Smoke.runbook() | Application.get_env(:healer, :runbooks, [])]
     names = MapSet.new(config, & &1.name)
     config ++ Enum.reject(Library.active(), &MapSet.member?(names, &1.name))
   end

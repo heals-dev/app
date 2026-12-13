@@ -37,16 +37,6 @@ defmodule Healer.IntrospectTest do
              Introspect.query(p, "top_processes", %{"limit" => 3})
   end
 
-  test "heals doctor --smoke: a read-only round trip over the probe link", %{patient: p} do
-    assert %{"ok" => true, "patient" => ^p, "otp_release" => otp} =
-             Healer.Release.smoke(p, fn _ -> :ok end)
-
-    assert otp == System.otp_release()
-
-    assert %{"ok" => false, "error" => ":no_probe"} =
-             Healer.Release.smoke("no-such-patient", fn _ -> :ok end)
-  end
-
   test "the probe's own refusals come back as errors", %{patient: p} do
     assert {:error, {:probe, "limit must be 1-50"}} =
              Introspect.query(p, "top_processes", %{"limit" => 999})

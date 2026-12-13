@@ -61,7 +61,9 @@ defmodule Healer.Triage do
   patients into its overflow.
 
   Sources `contract/<rule>` are the healer's own breach signals: from any
-  other principal such a signal is rejected (`:reserved_source`).
+  other principal such a signal is rejected (`:reserved_source`). So is the
+  source `heals/smoke`, the `heals doctor --smoke` signal, from anyone but
+  the healer's own smoke principal (`Healer.Healing.Smoke`).
 
   The healer's own contract breaches (`Healer.Healing.Health.contract_sender/0`)
   are not one untrusted sender: they are exempt from `max_open_per_principal`
@@ -86,7 +88,7 @@ defmodule Healer.Triage do
   alias HealCore.Signal
   alias Healer.Copy
   alias Healer.FairShare
-  alias Healer.Healing.Health
+  alias Healer.Healing.{Health, Smoke}
   alias Healer.Incident.Case
   alias Healer.Ingest.Throttle
   alias Healer.LogText
@@ -123,6 +125,12 @@ defmodule Healer.Triage do
   # shares (or stalls) a breach incident.
   defp reserved(%Signal{source: "contract/" <> _}, principal) do
     if principal == Health.contract_sender(),
+      do: :ok,
+      else: {:error, {:invalid_signal, :reserved_source}}
+  end
+
+  defp reserved(%Signal{source: "heals/smoke"}, principal) do
+    if principal == Smoke.sender(),
       do: :ok,
       else: {:error, {:invalid_signal, :reserved_source}}
   end

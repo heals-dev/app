@@ -389,7 +389,7 @@ defmodule Healer.Learning.LearningTest do
       config = %{name: rb.name, patient: p, kind: "crash", steps: []}
       Application.put_env(:healer, :runbooks, [config])
       Library.invalidate()
-      assert [^config] = Runbooks.all()
+      assert [%{name: "heals/smoke"}, ^config] = Runbooks.all()
     end
 
     test "the cache is reloaded after cache_ms, and cleared by changes", %{patient: p} do
