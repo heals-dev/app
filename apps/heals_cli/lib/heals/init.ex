@@ -1068,13 +1068,24 @@ defmodule Heals.Init do
        """}
   end
 
-  defp next(out, %{"k8s_namespace" => ns}) when is_binary(ns),
-    do:
-      "kubectl apply -f #{Path.join(out, "k8s")}/    # then helm install heals oci://docker.io/milsiz/heals-chart (deploy/helm/heals/README.md)"
+  # The chart has no database default: it gets the one chosen here.
+  defp next(out, %{"k8s_namespace" => ns} = m) when is_binary(ns),
+    do: """
+    kubectl apply -f #{Path.join(out, "k8s")}/
+      helm install heals oci://docker.io/milsiz/heals-chart -n #{ns} #{chart_database(m)} \\
+        --set-json 'healK8s.patients={"<patient>":["<namespace>"]}'    # deploy/helm/heals/README.md\
+    """
 
   defp next(out, _m),
     do:
       "HEALS_DIR=#{out} docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml up -d    # deploy/compose/README.md"
+
+  defp chart_database(%{"database" => "bundled"}), do: "--set database.bundled.enabled=true"
+
+  defp chart_database(m),
+    do:
+      "--set database.external.enabled=true" <>
+        if(m["db_ca"], do: " --set database.external.caSecret=heals-db-ca", else: "")
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 

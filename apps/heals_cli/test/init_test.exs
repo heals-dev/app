@@ -531,6 +531,8 @@ defmodule Heals.InitTest do
 
     assert {:ok, text} = init(argv ++ ["--yes"])
     assert text =~ "kubectl apply -f #{out}/k8s/"
+    # The chart has no database default: init says which it chose.
+    assert text =~ "helm install heals oci://docker.io/milsiz/heals-chart -n heals --set database.bundled.enabled=true \\\n"
     dir = Path.join(out, "k8s")
     assert mode(dir) == 0o700
     for f <- File.ls!(dir), do: assert(mode(Path.join(dir, f)) == 0o600)
@@ -585,8 +587,11 @@ defmodule Heals.InitTest do
     ca = Path.join(out, "db-ca.pem")
     File.write!(ca, "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n")
 
-    assert {:ok, _} =
+    assert {:ok, text} =
              init(["--out", out, "--yes", "--database-url", "ecto://u:p@db/h", "--db-ca", ca])
+
+    assert text =~
+             "-n heals --set database.external.enabled=true --set database.external.caSecret=heals-db-ca \\\n"
 
     assert data(read.("heals-db-ca.yaml"), "ca.crt") == File.read!(ca)
     refute File.exists?(Path.join(dir, "heals-db.yaml"))

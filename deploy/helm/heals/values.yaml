@@ -106,11 +106,14 @@ healer:
   # changes with them (for example a checksum your pipeline computes).
   restartToken: ""
 
+# -- Choose one: bundled.enabled (heals init's default) or external.enabled
+# (or external.caSecret). With neither, or both, the chart fails to render.
 database:
-  # -- An external Postgres (the default): DATABASE_URL comes from the env
-  # Secret (heals init --database-url). Any host that isn't loopback needs
-  # verified TLS: give its CA here.
+  # -- An external Postgres: DATABASE_URL comes from the env Secret (heals
+  # init --database-url). Any host that isn't loopback needs verified TLS:
+  # give its CA here.
   external:
+    enabled: false
     # -- Secret holding the database server's CA; sets HEALS_DB_CA.
     caSecret: ""
     caKey: ca.crt

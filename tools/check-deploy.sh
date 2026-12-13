@@ -30,7 +30,16 @@ y() { yq "$2" "$tmp/$1.yaml"; }
 args() { y "$1" 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' | grep -c -- --offer-smoke || true; }
 [ "$(args full)" = 1 ] && [ "$(args external-db)" = 0 ] ||
   { echo "healK8s.offerSmoke must set heal-k8s --offer-smoke (and only it)" >&2; exit 1; }
-echo "values: offerSmoke, the headless Service"
+# No database chosen, or both: the chart refuses, naming the value to set.
+for db in "" "--set database.bundled.enabled=true --set database.external.enabled=true"; do
+  # shellcheck disable=SC2086
+  if out=$(helm template t "$chart" -n heals --set-json 'healK8s.patients={"p":["ns"]}' $db 2>&1); then
+    echo "helm template rendered with database '$db'" >&2; exit 1
+  fi
+  grep -q "database.bundled.enabled=true" <<<"$out" ||
+    { echo "no hint at database.bundled.enabled=true: $out" >&2; exit 1; }
+done
+echo "values: offerSmoke, the headless Service, the database choice"
 
 # The same rules, role by role, as the reference manifest.
 rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }

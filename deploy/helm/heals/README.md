@@ -102,11 +102,12 @@ helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns 
   --set database.bundled.enabled=true
 ```
 
-The chart's default is an external database: `heals init` defaults to the
-bundled one, so leaving out `database.bundled.enabled=true` leaves the healer
-with a `DATABASE_URL` on 127.0.0.1 and no Postgres there. With an external
-database (`heals init --database-url ... --db-ca ...`) instead, and the
-NetworkPolicies opened for it and for ingest:
+The chart has no database default: it fails to render, naming the value to
+set, unless you choose one, `database.bundled.enabled=true` (what `heals
+init` makes by default; its `Next:` lines say which) or
+`database.external.enabled=true`. With an external database (`heals init
+--database-url ... --db-ca ...`) instead, and the NetworkPolicies opened for
+it and for ingest:
 
 ```sh
 helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns \
@@ -114,7 +115,7 @@ helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns 
   --set-json 'healK8s.patients={"checkout":["shop"]}' \
   --set-json 'networkPolicy.ingestFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}]' \
   --set-json 'networkPolicy.databaseTo=[{"ipBlock":{"cidr":"10.20.0.5/32"}}]' \
-  --set database.external.caSecret=heals-db-ca
+  --set database.external.enabled=true --set database.external.caSecret=heals-db-ca
 ```
 
 Or put the same in a values file; `values.yaml` documents every value, and

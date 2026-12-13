@@ -4,6 +4,12 @@
 {{- if and .Values.healK8s.enabled (empty .Values.healK8s.patients) -}}
 {{- fail "healK8s.patients is empty: name each patient and its namespaces, or set healK8s.enabled=false" -}}
 {{- end -}}
+{{- $external := or $db.external.enabled $db.external.caSecret -}}
+{{- if and $db.bundled.enabled $external -}}
+{{- fail "database: both bundled and external are set: keep database.bundled.enabled=true or database.external.enabled=true, not both" -}}
+{{- else if not (or $db.bundled.enabled $external) -}}
+{{- fail "database: none chosen. heals init's default, a Postgres in the healer's pod: --set database.bundled.enabled=true. An external Postgres (DATABASE_URL in the heals-healer-env Secret, from heals init --database-url): --set database.external.enabled=true, and database.external.caSecret for its CA" -}}
+{{- end -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
