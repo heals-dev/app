@@ -393,6 +393,52 @@ defmodule Healer.Approvals.Approvers do
   end
 
   @doc """
+  Adds an approver with a personal token made elsewhere (`heals init`),
+  given only as its hash: `credential:` (the token's 24 hex digits),
+  `salt:` (16 bytes), `hash:` (the 48-byte PBKDF2-HMAC-SHA-384 of the
+  token's secret) and `iterations:` (at least `token_iterations`), with
+  `save/2`'s `name:`, `roles:` and `by:`.
+
+  Only an approver that doesn't exist yet is added (`{:error, :exists}`
+  otherwise), so importing the same file again, at every start, never
+  brings back a token or an approver revoked or changed since.
+  """
+  @spec import_token(String.t(), keyword()) :: {:ok, Approver.t()} | {:error, atom()}
+  def import_token(id, opts) do
+    with :ok <- check_id(id),
+         {:ok, by} <- by(opts[:by]),
+         {:ok, cred} <- imported(opts),
+         nil <- Repo.get(Approver, id) && {:error, :exists},
+         nil <- Repo.get(Credential, cred.id) && {:error, :exists},
+         {:ok, a} <- save(id, Keyword.take(opts, [:name, :roles, :by])) do
+      {:ok, _} =
+        IntentLog.append(nil, "approver_token_issued", %{
+          approver: id,
+          credential: cred.id,
+          by: by,
+          imported: true
+        })
+
+      Repo.insert!(%Credential{cred | approver_id: id, method: "token"})
+      ActiveTokens.changed()
+      {:ok, a}
+    end
+  end
+
+  defp imported(opts) do
+    with cred when is_binary(cred) <- opts[:credential],
+         true <- Regex.match?(~r/\A[0-9a-f]{24}\z/, cred),
+         salt when is_binary(salt) and byte_size(salt) == 16 <- opts[:salt],
+         hash when is_binary(hash) and byte_size(hash) == 48 <- opts[:hash],
+         n when is_integer(n) and n >= 1 and n <= 10_000_000 <- opts[:iterations],
+         true <- n >= iterations() do
+      {:ok, %Credential{id: cred, salt: salt, hash: hash, iterations: n}}
+    else
+      _ -> {:error, :invalid_token}
+    end
+  end
+
+  @doc """
   Links an OIDC identity to an enabled approver: `issuer:` (exactly as the
   provider is configured) and `subject:` (the `sub` claim). One identity
   belongs to one approver; an approver may have several.

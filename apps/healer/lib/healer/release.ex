@@ -7,6 +7,7 @@ defmodule Healer.Release do
   `config/runtime.exs`, and starts nothing else):
 
       bin/healer eval 'Healer.Release.migrate()'
+      bin/healer eval 'Healer.Release.seed_approvers()'   # HEALS_APPROVERS_FILE
 
   With its `rpc`, against the running healer (distribution on loopback
   only, `rel/env.sh.eex`):
@@ -14,11 +15,13 @@ defmodule Healer.Release do
       bin/healer rpc 'Healer.Release.health()'   # the container's HEALTHCHECK
       bin/healer rpc 'Healer.Release.doctor()'   # what `heals doctor` reads
 
-  The healer's container runs `migrate/0` before it starts the healer
+  The healer's container runs `migrate/0`, then `seed_approvers/0` if
+  `HEALS_APPROVERS_FILE` is set, before it starts the healer
   (`deploy/healer/entrypoint.sh`).
   """
 
   alias Ecto.Adapters.SQL
+  alias Healer.Approvals.Approvers
   alias Healer.Healing.{IntentLog, Signer}
 
   @app :healer
@@ -34,6 +37,77 @@ defmodule Healer.Release do
 
     :ok
   end
+
+  @doc """
+  Adds the approvers of `heals init`'s `approvers.json` (the file
+  `HEALS_APPROVERS_FILE` names) that the healer doesn't have yet, each
+  with its personal token as only its hash
+  (`Healer.Approvals.Approvers.import_token/2`). An approver that exists
+  is left as it is, so a token revoked or an approver changed since is
+  never brought back. A file that can't be read, or an entry that isn't
+  valid, raises: the container doesn't start.
+
+  Starts only the database connection and the intent log writer (as `mix
+  healer.approvers` does), so it runs before the healer starts. Prints
+  one line per approver and returns them.
+  """
+  @spec seed_approvers(String.t() | nil, (String.t() -> any())) :: [{String.t(), atom()}]
+  def seed_approvers(path \\ System.get_env("HEALS_APPROVERS_FILE"), print \\ &IO.puts/1)
+
+  def seed_approvers(nil, _print), do: []
+
+  def seed_approvers(path, print) do
+    entries =
+      case path |> File.read!() |> JSON.decode!() do
+        %{"version" => 1, "approvers" => list} when is_list(list) -> list
+        _ -> raise ArgumentError, "#{path}: not a heals init approvers file (version 1)"
+      end
+
+    Application.load(@app)
+    {:ok, _} = Application.ensure_all_started(:ecto_sql)
+    {:ok, _} = Application.ensure_all_started(:postgrex)
+    started(Healer.Repo.start_link(pool_size: 2))
+    started(IntentLog.start_link([]))
+
+    for entry <- entries do
+      id = entry["id"]
+
+      case Approvers.import_token(id, import_opts(entry)) do
+        {:ok, _} ->
+          print.("approver #{id}: added, with its personal token")
+          {id, :added}
+
+        {:error, :exists} ->
+          print.("approver #{id}: exists, left as it is")
+          {id, :exists}
+
+        {:error, why} ->
+          raise ArgumentError, "#{path}: approver #{inspect(id)}: #{why}"
+      end
+    end
+  end
+
+  defp import_opts(entry) do
+    b64 = fn v ->
+      case is_binary(v) && Base.decode64(v) do
+        {:ok, bin} -> bin
+        _ -> nil
+      end
+    end
+
+    [
+      by: "heals-init",
+      name: entry["name"],
+      roles: entry["roles"],
+      credential: entry["credential"],
+      salt: b64.(entry["salt"]),
+      hash: b64.(entry["hash"]),
+      iterations: entry["iterations"]
+    ]
+  end
+
+  defp started({:ok, _pid}), do: :ok
+  defp started({:error, {:already_started, _pid}}), do: :ok
 
   @doc """
   Whether the running healer is healthy: its supervisor is up and the
