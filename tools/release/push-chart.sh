@@ -29,7 +29,7 @@ case "${1:-}" in
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a chart version: $version" >&2; exit 2; }
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    helm package deploy/helm/heals --version "$version" --app-version "v$version" -d "$tmp" >/dev/null
+    helm package deploy/helm/heals --version "$version" --app-version "$version" -d "$tmp" >/dev/null
     tgz="$(ls "$tmp"/*.tgz)"
     # The config blob is the chart's Chart.yaml as JSON, as helm push makes it.
     helm show chart "$tgz" | yq -o=json -I=0 . >"$tmp/config.json"
