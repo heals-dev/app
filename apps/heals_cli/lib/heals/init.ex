@@ -1,0 +1,975 @@
+defmodule Heals.Init do
+  @moduledoc """
+  `heals init`: everything a healer needs to start, in one folder.
+
+      heals init [--out <dir>] [--name <dns-or-ip> ...] [--patient <name> ...]
+                 [--k8s] [--sender <name>[:<patients>] ...]
+                 [--approver <id>[:<scope>=<role>,...] ...]
+                 [--alg p384|mldsa87] [--listen <ip>] [--config-dir <path>]
+                 [--database-url <url>] [--db-ca <path>]
+                 [--days <n>] [--ca-days <n>] [--key-id <id>]
+                 [--yes] [--plan] [--json]
+
+  It writes, under `--out` (default `./heals`, every folder 0700):
+
+    * `ca/`: the CA (`ca.crt`, `ca.key`). The CA key stays here: nothing
+      else needs it but a later `heals init` adding certificates.
+    * `healer/`, the folder the healer mounts (read-only, at `--config-dir`,
+      default `/etc/heals`): `tls/healer.crt` and `.key` for the `--name`s
+      (DNS names and IP addresses, default `localhost`, `127.0.0.1` and
+      `healer`) with the URI SAN `spiffe://heals.dev/healer`, `tls/ca.crt`,
+      the ML-DSA-87 step-signing key `keys/healer.key.json`
+      (`HealProtocol.Keys`' format), and `approvers.json`: the approvers'
+      personal tokens as the healer stores them (PBKDF2-HMAC-SHA-384,
+      210,000 iterations, a 16-byte salt), which the healer's container
+      imports at start for approvers it doesn't have yet
+      (`HEALS_APPROVERS_FILE`). No token itself is in it.
+    * `probes/`: a certificate and key per `--patient`
+      (`spiffe://heals.dev/patient/<name>`) and, with `--k8s`, heal-k8s's
+      (`spiffe://heals.dev/probe/k8s`), with `ca.crt` and `healer.pub.json`,
+      the signing key's public half that probes pin.
+    * `keys/intent_log.key`: the intent log's chain key (32 random bytes,
+      hex) and `tokens/ingest/<sender>.token`, an HTTP ingest token per
+      `--sender` for the patients after its `:` (default any); both go into
+      `healer.env`.
+    * `tokens/approvers/<id>.token`: a personal token per `--approver`
+      (default `admin`, with `*=approve,*=deny,*=kill_switch`).
+    * `healer.env`: the healer's environment (`docker run --env-file`, or a
+      systemd `EnvironmentFile`; not shell syntax).
+    * `operator.env`: `HEALS_URL`, `HEALS_CA` and `HEALS_TOKEN_FILE` for the
+      `heals` CLI on this machine (`heals doctor`).
+    * `heals-init.json`: what was asked for, so running `heals init` again
+      in the same folder adds patients, senders and approvers.
+
+  Certificates are P-384 with SHA-384 by default, or ML-DSA-87 (`--alg
+  mldsa87`, OpenSSL 3.5 or later), made with `openssl` exactly as
+  `tools/dev/certs.sh` makes them; the healer serves TLS 1.3 only.
+
+  Every file that holds a secret (keys, tokens, `healer.env`,
+  `approvers.json`, `heals-init.json`) is mode 0600, made in an owner-only
+  folder before it is renamed into place, so no one else can open it, even
+  for a moment. A file that exists is kept, never overwritten:
+  `healer.env`, `operator.env`, `approvers.json` and the CA certificate's
+  copies are written again from what the folder holds.
+
+  Without `--yes`, on a terminal, it asks for what the flags didn't say and
+  shows the plan before writing. `--plan` only prints what it would create,
+  keep and update (`--json` as JSON, for agents and review), and writes
+  nothing.
+  """
+
+  @trust "spiffe://heals.dev"
+  @default_names ["localhost", "127.0.0.1", "healer"]
+  @default_approver_roles ["*=approve", "*=deny", "*=kill_switch"]
+  @iterations 210_000
+  @version 1
+
+  @name_re ~r/\A(?=.{1,253}\z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z/
+  @patient_re ~r/\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/
+  @sender_re ~r/\A[a-z0-9][a-z0-9._-]{0,31}\z/
+  @approver_re ~r/\A[a-z0-9][a-z0-9._@-]{0,63}\z/
+  @scope_re ~r/\A[A-Za-z0-9._:\/@*-]{1,128}\z/
+  @roles ~w(approve deny kill_switch)
+
+  @switches [
+    out: :string,
+    name: :keep,
+    patient: :keep,
+    k8s: :boolean,
+    sender: :keep,
+    approver: :keep,
+    alg: :string,
+    listen: :string,
+    config_dir: :string,
+    database_url: :string,
+    db_ca: :string,
+    days: :integer,
+    ca_days: :integer,
+    key_id: :string,
+    yes: :boolean,
+    plan: :boolean,
+    json: :boolean
+  ]
+
+  @doc "The switches `heals init` takes."
+  def switches, do: @switches
+
+  @typedoc """
+  `openssl` (args -> `{output, exit status}`), `rand` (n -> bytes),
+  `ask` (a prompt -> the line typed, or `:eof`), `terminal?`.
+  """
+  @type deps :: map()
+
+  @doc "Runs `heals init` with parsed options: `{:ok, text}` or `{:error, text}`."
+  @spec run(keyword(), deps()) :: {:ok, String.t()} | {:error, String.t()}
+  def run(opts, deps) do
+    deps = Map.merge(default_deps(), deps)
+    out = Path.expand(opts[:out] || "heals")
+
+    interactive? =
+      deps.terminal? and opts[:yes] != true and opts[:plan] != true and opts[:json] != true
+
+    with {:ok, saved} <- read_manifest(out),
+         {:ok, wanted} <- if(interactive?, do: ask(opts, saved, deps), else: {:ok, opts}),
+         {:ok, m} <- manifest(wanted, saved),
+         plan = plan(out, m),
+         :ok <- check_plan(plan, out) do
+      cond do
+        opts[:plan] == true and opts[:json] == true ->
+          {:ok, JSON.encode!(plan_json(out, m, plan))}
+
+        opts[:plan] == true ->
+          {:ok, plan_text(out, m, plan)}
+
+        interactive? and not confirmed?(out, m, plan, deps) ->
+          {:error, "nothing written"}
+
+        true ->
+          write(out, m, plan, deps, opts[:json] == true)
+      end
+    end
+  end
+
+  defp default_deps do
+    %{
+      openssl: fn args -> System.cmd("openssl", args, stderr_to_stdout: true) end,
+      rand: &:crypto.strong_rand_bytes/1,
+      ask: fn prompt -> IO.gets(prompt) end,
+      terminal?: :io.getopts(:standard_io)[:terminal] == true
+    }
+  end
+
+  # --- What is asked for ----------------------------------------------------
+
+  defp read_manifest(out) do
+    path = Path.join(out, "heals-init.json")
+
+    case File.read(path) do
+      {:ok, body} ->
+        case JSON.decode(body) do
+          {:ok, %{"version" => @version} = m} -> {:ok, m}
+          _ -> {:error, "#{path} is not a heals init manifest (version #{@version})"}
+        end
+
+      {:error, :enoent} ->
+        {:ok, nil}
+
+      {:error, why} ->
+        {:error, "can't read #{path}: #{:file.format_error(why)}"}
+    end
+  end
+
+  # Prompts for what the flags left out, on a terminal. An empty answer
+  # keeps the value shown in brackets.
+  defp ask(opts, saved, deps) do
+    names = Keyword.get_values(opts, :name)
+    names = if names == [], do: (saved && saved["names"]) || @default_names, else: names
+    patients = Keyword.get_values(opts, :patient)
+    patients = if patients == [], do: (saved && saved["patients"]) || [], else: patients
+
+    with {:ok, names} <-
+           prompt(deps, "Healer DNS names and IP addresses", Enum.join(names, ",")),
+         {:ok, patients} <-
+           prompt(deps, "Patients (one certificate each)", Enum.join(patients, ",")),
+         {:ok, k8s} <-
+           prompt(
+             deps,
+             "A certificate for heal-k8s (y/n)",
+             if(opts[:k8s] || (saved && saved["k8s"]), do: "y", else: "n")
+           ),
+         {:ok, senders} <-
+           prompt(
+             deps,
+             "Ingest senders, name[:patients] separated by spaces",
+             Enum.join(Keyword.get_values(opts, :sender), " ")
+           ),
+         {:ok, approvers} <-
+           prompt(
+             deps,
+             "Approvers, id[:scope=role,...] separated by spaces",
+             Enum.join(Keyword.get_values(opts, :approver), " ")
+           ) do
+      split = fn text, sep ->
+        text
+        |> String.split(sep, trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+      end
+
+      {:ok,
+       Keyword.drop(opts, [:name, :patient, :k8s, :sender, :approver]) ++
+         Enum.map(split.(names, ","), &{:name, &1}) ++
+         Enum.map(split.(patients, ","), &{:patient, &1}) ++
+         [k8s: String.downcase(k8s) in ["y", "yes"]] ++
+         Enum.map(split.(senders, " "), &{:sender, &1}) ++
+         Enum.map(split.(approvers, " "), &{:approver, &1})}
+    end
+  end
+
+  defp prompt(deps, question, default) do
+    case deps.ask.("#{question} [#{default}]: ") do
+      line when is_binary(line) ->
+        case String.trim(line) do
+          "" -> {:ok, default}
+          text -> {:ok, text}
+        end
+
+      _ ->
+        {:error, "nothing written: no answer"}
+    end
+  end
+
+  defp confirmed?(out, m, plan, deps) do
+    IO.puts(:stderr, plan_text(out, m, plan))
+
+    case deps.ask.("Write these files? [y/N] ") do
+      line when is_binary(line) -> String.downcase(String.trim(line)) in ["y", "yes"]
+      _ -> false
+    end
+  end
+
+  # The manifest: what was saved, with what the flags add. Names, the
+  # algorithm and the paths are replaced when given; patients, senders and
+  # approvers are added to.
+  defp manifest(opts, saved) do
+    saved = saved || %{}
+    names = Keyword.get_values(opts, :name)
+
+    with {:ok, alg} <- alg(opts[:alg] || saved["alg"] || "p384"),
+         {:ok, names} <- names(if names == [], do: saved["names"] || @default_names, else: names),
+         {:ok, patients} <- patients(Keyword.get_values(opts, :patient)),
+         {:ok, senders} <- senders(Keyword.get_values(opts, :sender)),
+         {:ok, approvers} <- approvers(Keyword.get_values(opts, :approver)),
+         {:ok, listen} <- ip(opts[:listen] || saved["listen"] || "0.0.0.0"),
+         {:ok, days} <- days(opts[:days] || saved["days"] || 365, "--days"),
+         {:ok, ca_days} <- days(opts[:ca_days] || saved["ca_days"] || 3650, "--ca-days"),
+         {:ok, config_dir} <- config_dir(opts[:config_dir] || saved["config_dir"] || "/etc/heals"),
+         {:ok, key_id} <- key_id(opts[:key_id] || saved["key_id"] || "healer") do
+      approvers = Map.merge(saved["approvers"] || %{}, approvers)
+
+      approvers =
+        if approvers == %{}, do: %{"admin" => @default_approver_roles}, else: approvers
+
+      {:ok,
+       %{
+         "version" => @version,
+         "alg" => alg,
+         "names" => names,
+         "patients" => Enum.uniq((saved["patients"] || []) ++ patients),
+         "k8s" => opts[:k8s] == true or saved["k8s"] == true,
+         "senders" => Map.merge(saved["senders"] || %{}, senders),
+         "approvers" => approvers,
+         "listen" => listen,
+         "days" => days,
+         "ca_days" => ca_days,
+         "config_dir" => config_dir,
+         "key_id" => key_id,
+         "database_url" => opts[:database_url] || saved["database_url"],
+         "db_ca" => opts[:db_ca] || saved["db_ca"]
+       }}
+    end
+  end
+
+  defp alg(a) when a in ["p384", "mldsa87"], do: {:ok, a}
+  defp alg(a), do: {:error, "--alg must be p384 or mldsa87, not #{inspect(a)}"}
+
+  defp names([]), do: {:error, "the healer needs at least one --name"}
+
+  defp names(list) do
+    case Enum.find(list, &(not (ip?(&1) or Regex.match?(@name_re, &1)))) do
+      nil -> {:ok, Enum.uniq(list)}
+      bad -> {:error, "--name #{inspect(bad)} is neither a DNS name nor an IP address"}
+    end
+  end
+
+  defp patients(list) do
+    case Enum.find(list, &(not Regex.match?(@patient_re, &1))) do
+      nil -> {:ok, list}
+      bad -> {:error, "--patient #{inspect(bad)}: letters, digits, '.', '_' and '-', at most 63"}
+    end
+  end
+
+  # name or name:patient,patient
+  defp senders(list) do
+    Enum.reduce_while(list, {:ok, %{}}, fn entry, {:ok, acc} ->
+      {name, patients} =
+        case String.split(entry, ":", parts: 2) do
+          [name] -> {name, ["*"]}
+          [name, patients] -> {name, String.split(patients, ",", trim: true)}
+        end
+
+      cond do
+        not Regex.match?(@sender_re, name) ->
+          {:halt, {:error, "--sender #{inspect(name)}: a-z, 0-9, '.', '_' and '-', at most 32"}}
+
+        patients == [] or not Enum.all?(patients, &(&1 == "*" or Regex.match?(@patient_re, &1))) ->
+          {:halt, {:error, "--sender #{name}: patients are names separated by commas, or *"}}
+
+        true ->
+          {:cont, {:ok, Map.put(acc, name, if("*" in patients, do: ["*"], else: patients))}}
+      end
+    end)
+  end
+
+  # id or id:scope=role,scope=role
+  defp approvers(list) do
+    Enum.reduce_while(list, {:ok, %{}}, fn entry, {:ok, acc} ->
+      {id, roles} =
+        case String.split(entry, ":", parts: 2) do
+          [id] -> {id, @default_approver_roles}
+          [id, roles] -> {id, String.split(roles, ",", trim: true)}
+        end
+
+      cond do
+        not Regex.match?(@approver_re, id) or id == "heals" ->
+          {:halt,
+           {:error,
+            "--approver #{inspect(id)}: a-z, 0-9, '.', '_', '@' and '-', at most 64 (not heals)"}}
+
+        roles == [] or not Enum.all?(roles, &role?/1) ->
+          {:halt,
+           {:error, "--approver #{id}: roles are scope=role (role: #{Enum.join(@roles, ", ")})"}}
+
+        true ->
+          {:cont, {:ok, Map.put(acc, id, Enum.uniq(roles))}}
+      end
+    end)
+  end
+
+  defp role?(text) do
+    case String.split(text, "=") do
+      [scope, role] -> Regex.match?(@scope_re, scope) and role in @roles
+      _ -> false
+    end
+  end
+
+  defp ip(text) do
+    if ip?(text), do: {:ok, text}, else: {:error, "--listen must be an IP address"}
+  end
+
+  defp ip?(text), do: match?({:ok, _}, :inet.parse_strict_address(to_charlist(text)))
+
+  defp days(n, _flag) when is_integer(n) and n >= 1 and n <= 36_500, do: {:ok, n}
+  defp days(_n, flag), do: {:error, "#{flag} must be 1 to 36500"}
+
+  defp config_dir("/" <> _ = dir), do: {:ok, String.trim_trailing(dir, "/")}
+  defp config_dir(_dir), do: {:error, "--config-dir must be an absolute path"}
+
+  defp key_id(id) do
+    if Regex.match?(~r/\A[A-Za-z0-9._-]{1,64}\z/, id),
+      do: {:ok, id},
+      else: {:error, "--key-id: letters, digits, '.', '_' and '-', at most 64"}
+  end
+
+  # --- The plan -------------------------------------------------------------
+
+  # Every file, what it is, whether it holds a secret, and whether it would
+  # be created, kept (it exists) or updated (written again from the rest).
+  defp plan(out, m) do
+    alg = if m["alg"] == "p384", do: "P-384", else: "ML-DSA-87"
+
+    certs =
+      [
+        {"ca/ca", "the CA (#{alg}, #{m["ca_days"]} days)"},
+        {"healer/tls/healer", "the healer: #{Enum.join(m["names"], ", ")}, #{@trust}/healer"}
+      ] ++
+        Enum.map(
+          m["patients"],
+          &{"probes/patient-#{&1}", "patient #{&1}: #{@trust}/patient/#{&1}"}
+        ) ++
+        if(m["k8s"], do: [{"probes/probe-k8s", "heal-k8s: #{@trust}/probe/k8s"}], else: [])
+
+    files =
+      Enum.flat_map(certs, fn {base, about} ->
+        [{base <> ".key", true, about <> ": private key"}, {base <> ".crt", false, about}]
+      end) ++
+        [
+          {"healer/keys/healer.key.json", true, "the healer's step-signing key (ML-DSA-87)"},
+          {"probes/healer.pub.json", false, "its public half, for probes to pin"},
+          {"keys/intent_log.key", true, "the intent log's chain key (in healer.env)"}
+        ] ++
+        Enum.map(m["senders"], fn {s, p} ->
+          {"tokens/ingest/#{s}.token", true,
+           "ingest token for #{s} (patients #{Enum.join(p, ",")})"}
+        end) ++
+        Enum.map(m["approvers"], fn {id, roles} ->
+          {"tokens/approvers/#{id}.token", true,
+           "personal token of approver #{id} (#{Enum.join(roles, " ")})"}
+        end)
+
+    derived = [
+      {"healer/tls/ca.crt", false, "the CA certificate, for the healer"},
+      {"probes/ca.crt", false, "the CA certificate, for probes"},
+      {"healer/approvers.json", true, "the approvers' tokens as the healer stores them (hashed)"},
+      {"healer.env", true, "the healer's environment"},
+      {"operator.env", false, "the heals CLI's environment on this machine"},
+      {"heals-init.json", true, "what heals init was asked for"}
+    ]
+
+    Enum.map(files, fn {path, secret, about} ->
+      %{
+        path: path,
+        secret: secret,
+        about: about,
+        action: if(File.exists?(Path.join(out, path)), do: "keep", else: "create")
+      }
+    end) ++
+      Enum.map(derived, fn {path, secret, about} ->
+        %{
+          path: path,
+          secret: secret,
+          about: about,
+          action: if(File.exists?(Path.join(out, path)), do: "update", else: "create")
+        }
+      end)
+  end
+
+  # A certificate without its key (or the other way round) can't be kept
+  # or made again without throwing the other away: the person decides.
+  defp check_plan(plan, out) do
+    by_path = Map.new(plan, &{&1.path, &1.action})
+
+    half =
+      Enum.find(plan, fn %{path: p} ->
+        key = String.replace_suffix(p, ".crt", "") <> ".key"
+        String.ends_with?(p, ".crt") and Map.has_key?(by_path, key) and by_path[p] != by_path[key]
+      end)
+
+    ca_missing? =
+      by_path["ca/ca.key"] == "create" and
+        Enum.any?(plan, &(&1.action == "keep" and String.ends_with?(&1.path, ".crt")))
+
+    cond do
+      half ->
+        base = String.replace_suffix(half.path, ".crt", "")
+
+        {:error,
+         "#{Path.join(out, base)}.crt and .key: only one of them exists; remove it to make both again"}
+
+      ca_missing? ->
+        {:error,
+         "#{Path.join(out, "tls")} holds certificates but no CA: remove them to start again"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp mode(%{secret: true}), do: "0600"
+  defp mode(_), do: "0644"
+
+  defp plan_text(out, m, plan) do
+    lines =
+      Enum.map_join(plan, "\n", fn f ->
+        "  #{String.pad_trailing(f.action, 6)} #{String.pad_trailing(f.path, 34)} #{mode(f)}  #{f.about}"
+      end)
+
+    "heals init in #{out} (paths in healer.env under #{m["config_dir"]}):\n" <> lines
+  end
+
+  defp plan_json(out, m, plan) do
+    %{
+      "out" => out,
+      "config_dir" => m["config_dir"],
+      "writes" => false,
+      "manifest" =>
+        Map.drop(m, ["database_url"]) |> Map.put("database_url", m["database_url"] && "(set)"),
+      "files" =>
+        Enum.map(plan, fn f ->
+          %{
+            "path" => f.path,
+            "action" => f.action,
+            "mode" => mode(f),
+            "secret" => f.secret,
+            "about" => f.about
+          }
+        end),
+      "env" => env_names(m)
+    }
+  end
+
+  # --- Writing --------------------------------------------------------------
+
+  defp write(out, m, plan, deps, json?) do
+    create = for %{action: "create", path: p} <- plan, into: MapSet.new(), do: p
+
+    with :ok <- private_dir(out),
+         :ok <-
+           Enum.reduce_while(
+             ~w(ca healer healer/tls healer/keys probes keys tokens tokens/ingest tokens/approvers),
+             :ok,
+             &mkdir(out, &1, &2)
+           ),
+         :ok <- ca(out, m, create, deps),
+         :ok <- leaves(out, m, create, deps),
+         :ok <- signing_key(out, m, create),
+         :ok <- secret(out, "keys/intent_log.key", create, fn -> hex(deps.rand.(32)) end),
+         :ok <- tokens(out, m, create, deps),
+         {:ok, seed} <- seed(out, m, deps),
+         :ok <- replace(out, "healer/approvers.json", JSON.encode!(seed), 0o600),
+         :ok <- copy_ca(out),
+         {:ok, env} <- healer_env(out, m),
+         :ok <- replace(out, "healer.env", env, 0o600),
+         :ok <- replace(out, "operator.env", operator_env(out, m), 0o644),
+         :ok <- replace(out, "heals-init.json", JSON.encode!(m), 0o600) do
+      done(out, m, plan, json?)
+    end
+  end
+
+  defp mkdir(out, sub, :ok) do
+    case private_dir(Path.join(out, sub)) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
+    end
+  end
+
+  # A folder of ours: made 0700; one that exists must be the owner's only.
+  defp private_dir(dir) do
+    with :ok <- if(File.dir?(dir), do: :ok, else: mkdir_p(dir)) do
+      case File.stat(dir) do
+        {:ok, %{mode: mode}} when Bitwise.band(mode, 0o077) == 0 ->
+          :ok
+
+        {:ok, _} ->
+          {:error, "#{dir} can be read by others: chmod 700 it (it holds keys)"}
+
+        {:error, why} ->
+          {:error, "can't use #{dir}: #{:file.format_error(why)}"}
+      end
+    end
+  end
+
+  defp mkdir_p(dir) do
+    with :ok <- File.mkdir_p(dir), :ok <- File.chmod(dir, 0o700) do
+      :ok
+    else
+      {:error, why} -> {:error, "can't make #{dir}: #{:file.format_error(why)}"}
+    end
+  end
+
+  defp ca(out, m, create, deps) do
+    if "ca/ca.key" in create do
+      with {:ok, key} <- new_key(out, "ca/ca.key", m, deps) do
+        openssl(
+          deps,
+          ["req", "-x509", "-new", "-key", key] ++
+            digest(m) ++
+            [
+              "-days",
+              "#{m["ca_days"]}",
+              "-subj",
+              "/CN=heals CA",
+              "-addext",
+              "basicConstraints=critical,CA:TRUE",
+              "-addext",
+              "keyUsage=critical,keyCertSign,cRLSign",
+              "-out",
+              Path.join(out, "ca/ca.crt")
+            ]
+        )
+      end
+    else
+      :ok
+    end
+  end
+
+  defp leaves(out, m, create, deps) do
+    sans =
+      [{"healer/tls/healer", Enum.map(m["names"], &san/1) ++ ["URI:#{@trust}/healer"]}] ++
+        Enum.map(m["patients"], &{"probes/patient-#{&1}", ["URI:#{@trust}/patient/#{&1}"]}) ++
+        if(m["k8s"], do: [{"probes/probe-k8s", ["URI:#{@trust}/probe/k8s"]}], else: [])
+
+    Enum.reduce_while(sans, :ok, fn {name, san}, :ok ->
+      if "#{name}.key" in create do
+        case issue(out, name, Enum.join(san, ","), m, deps) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+  end
+
+  # The CA certificate next to what uses it: the healer's mount and the
+  # probes' folder.
+  defp copy_ca(out) do
+    case File.read(Path.join(out, "ca/ca.crt")) do
+      {:ok, pem} ->
+        with :ok <- replace(out, "healer/tls/ca.crt", pem, 0o644),
+             do: replace(out, "probes/ca.crt", pem, 0o644)
+
+      {:error, why} ->
+        {:error, "can't read #{Path.join(out, "ca/ca.crt")}: #{:file.format_error(why)}"}
+    end
+  end
+
+  defp san(name), do: if(ip?(name), do: "IP:" <> name, else: "DNS:" <> name)
+
+  defp issue(out, name, san, m, deps) do
+    csr = Path.join(out, "#{name}.csr")
+
+    result =
+      with {:ok, key} <- new_key(out, "#{name}.key", m, deps),
+           :ok <-
+             openssl(
+               deps,
+               ["req", "-new", "-key", key] ++
+                 digest(m) ++
+                 [
+                   "-subj",
+                   "/CN=#{Path.basename(name)}",
+                   "-addext",
+                   "subjectAltName=#{san}",
+                   "-addext",
+                   "extendedKeyUsage=serverAuth,clientAuth",
+                   "-addext",
+                   "keyUsage=critical,digitalSignature",
+                   "-out",
+                   csr
+                 ]
+             ) do
+        openssl(
+          deps,
+          [
+            "x509",
+            "-req",
+            "-in",
+            csr,
+            "-CA",
+            Path.join(out, "ca/ca.crt"),
+            "-CAkey",
+            Path.join(out, "ca/ca.key"),
+            "-set_serial",
+            "0x" <> hex(deps.rand.(16))
+          ] ++
+            digest(m) ++
+            [
+              "-days",
+              "#{m["days"]}",
+              "-copy_extensions",
+              "copy",
+              "-out",
+              Path.join(out, "#{name}.crt")
+            ]
+        )
+      end
+
+    File.rm(csr)
+    result
+  end
+
+  # A private key from openssl, made in an owner-only folder, 0600, then
+  # renamed into place.
+  defp new_key(out, rel, m, deps) do
+    path = Path.join(out, rel)
+
+    private_write(path, fn tmp ->
+      args =
+        case m["alg"] do
+          "p384" ->
+            ["ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", tmp]
+
+          # Seed-only keys: the form Go (crypto/x509) reads; OTP reads it too.
+          "mldsa87" ->
+            [
+              "genpkey",
+              "-algorithm",
+              "ML-DSA-87",
+              "-provparam",
+              "ml-dsa.output_formats=seed-only",
+              "-out",
+              tmp
+            ]
+        end
+
+      openssl(deps, args)
+    end)
+    |> case do
+      :ok -> {:ok, path}
+      error -> error
+    end
+  end
+
+  # ML-DSA signs the message itself: no separate digest.
+  defp digest(%{"alg" => "p384"}), do: ["-sha384"]
+  defp digest(_m), do: []
+
+  defp openssl(deps, args) do
+    case deps.openssl.(args) do
+      {_out, 0} ->
+        :ok
+
+      {output, status} ->
+        {:error, "openssl #{hd(args)} failed (#{status}): #{String.slice(output, 0, 400)}"}
+    end
+  rescue
+    e in ErlangError -> {:error, "can't run openssl: #{Exception.message(e)}"}
+  end
+
+  defp signing_key(out, m, create) do
+    if "healer/keys/healer.key.json" in create do
+      {pub, priv} = :crypto.generate_key(:mldsa87, [])
+
+      public = %{
+        "key_id" => m["key_id"],
+        "algorithm" => "ml-dsa-87",
+        "public" => Base.encode64(pub)
+      }
+
+      with :ok <-
+             private_write(Path.join(out, "healer/keys/healer.key.json"), fn tmp ->
+               File.write(tmp, JSON.encode!(Map.put(public, "private", Base.encode64(priv))), [
+                 :exclusive
+               ])
+             end) do
+        replace(out, "probes/healer.pub.json", JSON.encode!(public), 0o644)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp tokens(out, m, create, deps) do
+    paths =
+      Enum.map(m["senders"], fn {s, _} ->
+        {"tokens/ingest/#{s}.token", fn -> hex(deps.rand.(32)) end}
+      end) ++
+        Enum.map(m["approvers"], fn {id, _} ->
+          {"tokens/approvers/#{id}.token",
+           fn ->
+             "heals_#{hex(deps.rand.(12))}_#{Base.url_encode64(deps.rand.(32), padding: false)}"
+           end}
+        end)
+
+    Enum.reduce_while(paths, :ok, fn {rel, make}, :ok ->
+      case secret(out, rel, create, make) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp secret(out, rel, create, make) do
+    if rel in create,
+      do: private_write(Path.join(out, rel), &File.write(&1, make.() <> "\n", [:exclusive])),
+      else: :ok
+  end
+
+  # The approvers' tokens as the healer stores them: the credential id,
+  # a fresh salt, and PBKDF2-HMAC-SHA-384 of the secret (as
+  # Healer.Approvals.Approvers derives it).
+  defp seed(out, m, deps) do
+    Enum.reduce_while(Enum.sort(m["approvers"]), {:ok, []}, fn {id, roles}, {:ok, acc} ->
+      path = Path.join(out, "tokens/approvers/#{id}.token")
+
+      with {:ok, text} <- File.read(path),
+           [_, cred, secret] <-
+             Regex.run(~r/\Aheals_([0-9a-f]{24})_([A-Za-z0-9_-]{43})\z/, String.trim(text)) do
+        salt = deps.rand.(16)
+        hash = :crypto.pbkdf2_hmac(:sha384, secret, salt, @iterations, 48)
+
+        entry = %{
+          "id" => id,
+          "name" => id,
+          "roles" => roles,
+          "credential" => cred,
+          "salt" => Base.encode64(salt),
+          "hash" => Base.encode64(hash),
+          "iterations" => @iterations
+        }
+
+        {:cont, {:ok, [entry | acc]}}
+      else
+        _ -> {:halt, {:error, "#{path} is not a heals personal token"}}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, %{"version" => 1, "approvers" => Enum.reverse(list)}}
+      error -> error
+    end
+  end
+
+  defp read_token(out, rel) do
+    path = Path.join(out, rel)
+
+    case File.read(path) do
+      {:ok, text} -> {:ok, String.trim(text)}
+      {:error, why} -> {:error, "can't read #{path}: #{:file.format_error(why)}"}
+    end
+  end
+
+  defp healer_env(out, m) do
+    dir = m["config_dir"]
+    tls = fn f -> "#{dir}/tls/#{f}" end
+
+    with {:ok, intent} <- read_token(out, "keys/intent_log.key"),
+         {:ok, ingest} <- ingest_tokens(out, m) do
+      lines =
+        [
+          "# The healer's environment, written by heals init. Secret: mode 0600.",
+          "# For docker run --env-file or a systemd EnvironmentFile (not shell",
+          "# syntax). Paths are where #{Path.join(out, "healer")} is mounted: #{dir}.",
+          "HEALS_TLS_CERT=#{tls.("healer.crt")}",
+          "HEALS_TLS_KEY=#{tls.("healer.key")}",
+          "HEALS_TLS_CA=#{tls.("ca.crt")}",
+          "HEALS_INGEST_TLS_CERT=#{tls.("healer.crt")}",
+          "HEALS_INGEST_TLS_KEY=#{tls.("healer.key")}",
+          "HEALS_PROBE_LINK_IP=#{m["listen"]}",
+          "HEALS_INGEST_IP=#{m["listen"]}",
+          "HEALS_APPROVALS_IP=#{m["listen"]}",
+          "HEALS_SIGNING_KEY=#{dir}/keys/healer.key.json",
+          "HEALS_INTENT_LOG_KEY=#{intent}",
+          "HEALS_APPROVERS_FILE=#{dir}/approvers.json"
+        ] ++
+          if(ingest != "", do: ["HEALS_INGEST_TOKENS=#{ingest}"], else: []) ++
+          if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES=k8s:*"], else: []) ++
+          if(m["database_url"],
+            do: ["DATABASE_URL=#{m["database_url"]}"],
+            else: ["# DATABASE_URL=ecto://heals:<password>@<host>:5432/heals (required)"]
+          ) ++
+          if(m["db_ca"],
+            do: ["HEALS_DB_CA=#{m["db_ca"]}"],
+            else: ["# HEALS_DB_CA=<CA file>   (required for a database host that isn't loopback)"]
+          )
+
+      {:ok, Enum.join(lines, "\n") <> "\n"}
+    end
+  end
+
+  # patients=token;... (Healer.RuntimeConfig.ingest_tokens/1)
+  defp ingest_tokens(out, m) do
+    m["senders"]
+    |> Enum.sort()
+    |> Enum.reduce_while({:ok, []}, fn {s, patients}, {:ok, acc} ->
+      case read_token(out, "tokens/ingest/#{s}.token") do
+        {:ok, t} -> {:cont, {:ok, ["#{Enum.join(patients, ",")}=#{t}" | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, list |> Enum.reverse() |> Enum.join(";")}
+      error -> error
+    end
+  end
+
+  defp env_names(m) do
+    ~w(HEALS_TLS_CERT HEALS_TLS_KEY HEALS_TLS_CA HEALS_INGEST_TLS_CERT HEALS_INGEST_TLS_KEY
+       HEALS_PROBE_LINK_IP HEALS_INGEST_IP HEALS_APPROVALS_IP HEALS_SIGNING_KEY
+       HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE) ++
+      if(m["senders"] != %{}, do: ["HEALS_INGEST_TOKENS"], else: []) ++
+      if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES"], else: []) ++
+      if(m["database_url"], do: ["DATABASE_URL"], else: []) ++
+      if(m["db_ca"], do: ["HEALS_DB_CA"], else: [])
+  end
+
+  defp operator_env(out, m) do
+    host = Enum.find(m["names"], &(not ip?(&1))) || hd(m["names"])
+    host = if String.contains?(host, ":"), do: "[#{host}]", else: host
+    admin = m["approvers"] |> Map.keys() |> Enum.sort() |> hd()
+
+    """
+    # The heals CLI's environment on this machine, written by heals init:
+    #   set -a; . #{Path.join(out, "operator.env")}; set +a; heals whoami
+    HEALS_URL=https://#{host}:7490
+    HEALS_CA=#{Path.join(out, "ca/ca.crt")}
+    HEALS_TOKEN_FILE=#{Path.join(out, "tokens/approvers/#{admin}.token")}
+    """
+  end
+
+  # The ingest principal the healer names a token's sender by
+  # (ingest: and the first 12 hex digits of the token's SHA-256).
+  defp principal(out, sender) do
+    case read_token(out, "tokens/ingest/#{sender}.token") do
+      {:ok, t} -> "ingest:" <> String.slice(hex(:crypto.hash(:sha256, t)), 0, 12)
+      _ -> "-"
+    end
+  end
+
+  defp done(out, m, plan, true) do
+    {:ok,
+     JSON.encode!(
+       plan_json(out, m, plan)
+       |> Map.put("writes", true)
+       |> Map.put("senders", Map.new(m["senders"], fn {s, _} -> {s, principal(out, s)} end))
+     )}
+  end
+
+  defp done(out, m, plan, false) do
+    senders =
+      Enum.map_join(Enum.sort(m["senders"]), "", fn {s, p} ->
+        "  ingest sender #{s} (#{Enum.join(p, ",")}) is #{principal(out, s)} in runbooks' senders:\n"
+      end)
+
+    {:ok,
+     plan_text(out, m, plan) <>
+       "\n\n" <>
+       senders <>
+       """
+       Next:
+         sudo chown -R 10001:10001 #{Path.join(out, "healer")}   # the image's user reads it (Linux)
+         docker run --env-file #{Path.join(out, "healer.env")} -v #{Path.join(out, "healer")}:#{m["config_dir"]}:ro \\
+           -p 7443:7443 -p 7480:7480 -p 7490:7490 docker.io/milsiz/heals-healer@sha256:...
+         set -a; . #{Path.join(out, "operator.env")}; set +a; heals doctor
+       """}
+  end
+
+  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
+
+  # --- Files ----------------------------------------------------------------
+
+  # Writes a file through `fun` (given a path to write to) in a new
+  # owner-only folder next to it, makes it 0600 and renames it into place,
+  # so no one else can open it, even for a moment.
+  defp private_write(path, fun) do
+    dir = Path.dirname(path)
+
+    private =
+      Path.join(
+        dir,
+        ".#{Path.basename(path)}.#{Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)}"
+      )
+
+    tmp = Path.join(private, "f")
+
+    result =
+      with :ok <- File.mkdir(private),
+           :ok <- File.chmod(private, 0o700),
+           :ok <- fun.(tmp),
+           :ok <- File.chmod(tmp, 0o600) do
+        File.rename(tmp, path)
+      end
+
+    File.rm(tmp)
+    File.rmdir(private)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, why} when is_atom(why) ->
+        {:error, "can't write #{path}: #{:file.format_error(why)}"}
+
+      {:error, text} ->
+        {:error, text}
+    end
+  end
+
+  defp replace(out, rel, body, 0o600),
+    do: private_write(Path.join(out, rel), &File.write(&1, body, [:exclusive]))
+
+  defp replace(out, rel, body, mode) do
+    path = Path.join(out, rel)
+
+    private_write(path, fn tmp ->
+      with :ok <- File.write(tmp, body, [:exclusive]), do: File.chmod(tmp, mode)
+    end)
+    |> case do
+      :ok -> File.chmod(path, mode) |> ok_or(path)
+      error -> error
+    end
+  end
+
+  defp ok_or(:ok, _path), do: :ok
+  defp ok_or({:error, why}, path), do: {:error, "can't chmod #{path}: #{:file.format_error(why)}"}
+end

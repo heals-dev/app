@@ -63,6 +63,13 @@ defmodule Heals.CLI do
     login --issuer <url> --client-id <id> [--idp-ca <file>] [--scope <scopes>]
           [--send id_token|access_token]  sign in with your OpenID provider (device flow)
     logout                                forget the saved sign-in
+    init [--out <dir>] [--name <dns-or-ip> ...] [--patient <name> ...] [--k8s]
+         [--sender <name>[:<patients>] ...] [--approver <id>[:<scope>=<role>,...] ...]
+         [--alg p384|mldsa87] [--listen <ip>] [--config-dir <path>]
+         [--database-url <url>] [--db-ca <path>] [--days <n>] [--ca-days <n>]
+         [--yes] [--plan] [--json]       a CA, certificates, keys and tokens for a healer
+    doctor [--ingest-url <url>] [--rpc <command>] [--smoke [--patient <name>]] [--json]
+                                          check a running healer
 
   options: --url <url> (HEALS_URL, default #{@default_url})
            --ca <file> (HEALS_CA, required for https)
@@ -123,6 +130,40 @@ defmodule Heals.CLI do
         deps
       )
 
+    case argv do
+      ["init" | rest] -> init(rest, deps)
+      ["doctor" | rest] -> doctor(rest, env, deps)
+      _ -> command_line(argv, env, deps)
+    end
+  end
+
+  defp init(argv, deps) do
+    case OptionParser.parse(argv, strict: Heals.Init.switches()) do
+      {opts, [], []} ->
+        Heals.Init.run(opts, deps)
+
+      {_opts, [extra | _], []} ->
+        {:error, "init takes no argument #{inspect(extra)}\n\n" <> @usage}
+
+      {_opts, _args, bad} ->
+        {:error, "unknown option #{bad |> hd() |> elem(0)}\n\n" <> @usage}
+    end
+  end
+
+  defp doctor(argv, env, deps) do
+    case OptionParser.parse(argv, strict: @switches ++ Heals.Doctor.switches()) do
+      {opts, [], []} ->
+        Heals.Doctor.run(opts, env, deps)
+
+      {_opts, [extra | _], []} ->
+        {:error, "doctor takes no argument #{inspect(extra)}\n\n" <> @usage}
+
+      {_opts, _args, bad} ->
+        {:error, "unknown option #{bad |> hd() |> elem(0)}\n\n" <> @usage}
+    end
+  end
+
+  defp command_line(argv, env, deps) do
     case OptionParser.parse(argv, strict: @switches) do
       {opts, args, []} ->
         cond do
