@@ -290,6 +290,38 @@ defmodule Healer.TriageTest do
     assert Incidents.get(stale).status == "closed"
   end
 
+  # An incident still inside its quiet period when the healer stopped has no
+  # process (and no quiet timer) after the restart: the startup sweep leaves
+  # it open, so it resumes it, and it closes after a quiet period with no
+  # signal at all.
+  test "on startup, open incidents not yet quiet are resumed and close when quiet", %{patient: p} do
+    triage = Application.fetch_env!(:healer, :triage)
+
+    Application.put_env(
+      :healer,
+      :triage,
+      triage |> Keyword.put(:quiet_after_ms, 1_000) |> Keyword.put(:close_stale_on_start, true)
+    )
+
+    on_exit(fn -> Application.put_env(:healer, :triage, triage) end)
+
+    {:ok, id} = Triage.ingest(signal(p, %{at: DateTime.utc_now()}))
+    key = {p, HealCore.Signal.fingerprint(signal(p))}
+    [{pid, opener}] = Registry.lookup(Healer.IncidentRegistry, key)
+    # The healer stops: the process and its timer are gone, the row stays open.
+    :ok = DynamicSupervisor.terminate_child(Healer.IncidentSupervisor, pid)
+    eventually(fn -> Registry.lookup(Healer.IncidentRegistry, key) == [] end)
+
+    ref = :telemetry_test.attach_event_handlers(self(), [[:healer, :incident, :closed]])
+    Healer.Application.close_stale_on_start()
+    assert Incidents.get(id).status == "open"
+    # Resumed under its opener, so it counts under the opener's caps again.
+    assert [{_resumed, ^opener}] = Registry.lookup(Healer.IncidentRegistry, key)
+
+    assert_receive {[:healer, :incident, :closed], ^ref, _, %{incident: %{id: ^id}}}, 3_000
+    assert %{status: "closed"} = Incidents.get(id)
+  end
+
   test "whole-second timestamps are stored (sources don't all send microseconds)", %{patient: p} do
     {:ok, id} = Triage.ingest(signal(p, %{at: ~U[2026-12-10 12:00:00Z]}))
     assert Incidents.get(id).first_seen_at == ~U[2026-12-10 12:00:00.000000Z]

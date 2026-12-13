@@ -49,6 +49,8 @@ func main() {
 		"the network plugin also ends connections established before a new NetworkPolicy; without it an applied isolation says they may survive")
 	keepEgress := flag.String("isolation-keep-egress", "",
 		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
+	evidenceLogs := flag.Bool("evidence-logs", false,
+		"capture_evidence also captures the last lines of container logs, redacted (best-effort); they can hold secrets")
 	maxPods := flag.Int("max-pods", watch.DefaultPodsPerShare,
 		"pods cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
 	maxDeployments := flag.Int("max-deployments", watch.DefaultDeploymentsPerShare,
@@ -123,7 +125,8 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}))
+	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}),
+		remedy.WithEvidenceLogs(*evidenceLogs))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{

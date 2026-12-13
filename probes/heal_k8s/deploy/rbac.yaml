@@ -64,14 +64,15 @@ rules:
   # quarantine_pod: the pod is read and patched (labels off, its record
   # on), its ReplicaSet read (heal-k8s-watch's replicasets get), and the
   # namespace's Services and NetworkPolicies listed.
-  # capture_evidence (read-only): the pod, a deployment's pods, their logs
-  # (pods/log) and the namespace's NetworkPolicies.
+  # capture_evidence (read-only): the pod, a deployment's pods and the
+  # namespace's NetworkPolicies; their logs (pods/log) only with
+  # --evidence-logs, so that rule is commented out: logs can hold secrets.
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, patch]
-  - apiGroups: [""]
-    resources: [pods/log]
-    verbs: [get]
+  # - apiGroups: [""]
+  #   resources: [pods/log]
+  #   verbs: [get]
   - apiGroups: [""]
     resources: [services]
     verbs: [list]

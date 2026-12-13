@@ -85,7 +85,10 @@ type Isolation struct {
 // Option configures the catalogue.
 type Option func(*options)
 
-type options struct{ isolation Isolation }
+type options struct {
+	isolation    Isolation
+	evidenceLogs bool
+}
 
 // WithIsolation configures isolate_workload.
 func WithIsolation(i Isolation) Option { return func(o *options) { o.isolation = i } }

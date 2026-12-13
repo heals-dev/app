@@ -26,7 +26,7 @@ defmodule Healer.Application do
       ├── Healer.Healing              incident -> runbook -> policy gate -> treatment, approvals
       ├── Healer.Healing.Contract.Watch  health contract breaches -> signals (Healer.Healing.Contracts)
       ├── Healer.Retention            prunes stored signals by age and per patient
-      ├── Task                        closes incidents that went quiet while the healer was down
+      ├── Task                        closes incidents that went quiet while the healer was down, resumes the rest
       ├── GRPC.Server.Supervisor      the ProbeLink endpoint (under TLS its Ranch listener
       │                               directly; not started in tests)
       ├── Bandit                      HTTP ingest: Alertmanager, OTLP JSON (not started in tests)
@@ -88,7 +88,8 @@ defmodule Healer.Application do
         Healer.Healing,
         Healer.Healing.Contract.Watch,
         Healer.Retention,
-        # Closes incidents that went quiet while the healer was down; runs once.
+        # Closes incidents that went quiet while the healer was down and
+        # resumes the other open ones (their quiet timers); runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
       ] ++ probe_link() ++ http_ingest() ++ approvals_api()
 
@@ -127,9 +128,14 @@ defmodule Healer.Application do
   end
 
   @doc false
+  # Closes the incidents that went quiet while the healer was down, and
+  # resumes the rest, which would otherwise have no quiet timer. Returns how
+  # many it closed.
   def close_stale_on_start do
     if Application.fetch_env!(:healer, :triage)[:close_stale_on_start] do
-      Healer.Incidents.close_stale()
+      closed = Healer.Incidents.close_stale()
+      Healer.Triage.resume_open()
+      closed
     else
       0
     end

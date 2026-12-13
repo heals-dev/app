@@ -702,9 +702,11 @@ incident:
 - evidence comes first: when the bound probe offers `capture_evidence`
   (heal-k8s), the healer puts one evidence step first for each pod or
   deployment the steps name (at most 3), in the steps the approver sees
-  and approves. It captures the pod spec, image digests, the last log
-  lines of each container and the NetworkPolicies that select the pod
-  (bounded by heal-k8s to 96 KiB). The healer keeps it bounded again (128
+  and approves. It captures the pod spec, image digests and the
+  NetworkPolicies that select the pod, and, only when heal-k8s runs with
+  `--evidence-logs`, the last log lines of each container with obvious
+  secrets redacted (best-effort; logs can hold secrets, so they are off by
+  default), bounded by heal-k8s to 96 KiB. The healer keeps it bounded again (128
   KiB of JSON, strings at most 16 KiB) in `treatment_evidence`, writes its
   SHA-384 to the intent log (`evidence`), and only then sends the next
   step; an evidence step that brings none, or whose evidence can't be kept,

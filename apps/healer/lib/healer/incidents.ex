@@ -23,8 +23,9 @@ defmodule Healer.Incidents do
 
   Each open incident's process closes it after a quiet period, but only while
   the process runs. Incidents that went quiet while the healer was down would
-  otherwise stay open forever, so the healer runs this on startup.
-  Returns the number closed.
+  otherwise stay open forever, so the healer runs this on startup, and then
+  resumes the ones still open (`Healer.Triage.resume_open/0`): their quiet
+  timers went with the healer. Returns the number closed.
   """
   @spec close_stale(DateTime.t()) :: non_neg_integer()
   def close_stale(now \\ DateTime.utc_now()) do

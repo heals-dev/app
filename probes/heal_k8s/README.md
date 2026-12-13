@@ -248,15 +248,26 @@ by name and refused unless it has the same UID and label, like the others.
   or a deployment's first 3 pods by name (the rest counted): its spec (8 KiB
   of JSON), labels, node, phase and service account; every container's image
   and image digest (`imageID`; init and ephemeral containers too, so a
-  `kubectl debug` shell shows), at most 16; the last 50 lines (at most 4 KiB)
-  of the log of up to 4 containers; and the NetworkPolicies of the namespace
-  that select it (8, each spec cut to 1 KiB, the rest counted). Every string
-  is valid UTF-8, cut on a character boundary; the whole is at most 96 KiB
-  of JSON, and pods past that are left out and counted. A log or list it
-  can't read is recorded with its error; it fails only when the target
-  can't be read. The evidence goes to the healer in the result
-  (`TreatmentResult.evidence`) and is never logged or kept here. The healer
-  puts this step first in every security treatment.
+  `kubectl debug` shell shows), at most 16; and the NetworkPolicies of the
+  namespace that select it (8, each spec cut to 1 KiB, the rest counted).
+  Container logs are left out unless heal-k8s runs with `--evidence-logs`
+  (the evidence says which, `logs_captured`): logs can hold secrets, and
+  the healer keeps evidence for good, in `treatment_evidence` and in the
+  incident report. With it, the last 50 lines (at most 4 KiB) of the log
+  of up to 4 containers are captured, and obvious secrets in them are
+  replaced with `[REDACTED]`: `Authorization` values, bearer and basic
+  credentials, the values of keys like `password=`, `token=`, `secret=`,
+  `api_key=` (also as `key: value` and in JSON), and PEM blocks. Redaction
+  is best-effort: a secret in any other shape (a bare value, a connection
+  string, a PEM block whose BEGIN line is older than the last 50 lines)
+  stays. Turn it on only where a person with access to incident reports
+  may read what the containers log. Every string is valid UTF-8, cut on a
+  character boundary; the whole is at most 96 KiB of JSON, and pods past
+  that are left out and counted. A log or list it can't read is recorded
+  with its error; it fails only when the target can't be read. The
+  evidence goes to the healer in the result (`TreatmentResult.evidence`)
+  and is never logged or kept here. The healer puts this step first in
+  every security treatment.
 - **`quarantine_pod`** (level 3, forward-only). Params `workload`
   (`pod/<name>`), `namespace`. Takes a pod out of its Services and its
   ReplicaSet while it keeps running for forensics: one JSON patch removes
@@ -296,11 +307,13 @@ by name and refused unless it has the same UID and label, like the others.
   without Cilium, and Cilium enforces it too (a CiliumNetworkPolicy, with
   egress to named domains, is not offered).
 
-RBAC (`deploy/rbac.yaml`): these need `pods` get and patch, `pods/log` get,
-`services` list and `networkpolicies` list, get, create and delete in the
-patient namespaces, and `replicasets` get (in `heal-k8s-watch`). Reading
-logs is reading whatever the patient's containers write, secrets included:
-grant it only where heal-k8s may act.
+RBAC (`deploy/rbac.yaml`): these need `pods` get and patch, `services`
+list and `networkpolicies` list, get, create and delete in the patient
+namespaces, and `replicasets` get (in `heal-k8s-watch`). `pods/log` get is
+needed only with `--evidence-logs`, and the manifest leaves it commented
+out: reading logs is reading whatever the patient's containers write,
+secrets included. Without it, `--evidence-logs` records each log's error
+and captures the rest.
 
 ## Flags
 
@@ -315,6 +328,7 @@ grant it only where heal-k8s may act.
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` and `deny_egress` refuse |
 | `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
+| `--evidence-logs` | `capture_evidence` also captures the last log lines of containers, redacted best-effort (off: logs can hold secrets; needs `pods/log` get) |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |
 | `--max-deployments` | deployments cached per patient and namespace, and per namespace for unconfigured patients (default 100); more are not watched |

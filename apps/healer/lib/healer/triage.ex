@@ -96,6 +96,27 @@ defmodule Healer.Triage do
   @attempts 3
 
   @doc """
+  Starts the process of every open incident that has none, as after a
+  restart, so each closes after a quiet period even if no signal comes
+  (`Healer.Incident.Case` resumes it and arms its timer), and counts again
+  under its opener's caps. Run on startup after `Healer.Incidents.close_stale/1`.
+  Returns how many it started.
+  """
+  @spec resume_open() :: non_neg_integer()
+  def resume_open do
+    Healer.Incidents.list_open()
+    |> Enum.count(fn i ->
+      key = {i.patient, i.fingerprint}
+
+      Registry.lookup(Healer.IncidentRegistry, key) == [] and
+        match?(
+          {:ok, _},
+          DynamicSupervisor.start_child(Healer.IncidentSupervisor, {Case, {key, nil, i.opener}})
+        )
+    end)
+  end
+
+  @doc """
   Records a signal against its incident. Returns the incident id.
 
   If the incident's process is gone when the signal arrives (it crashed and
