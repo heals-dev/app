@@ -27,6 +27,68 @@ one way: patients → `heal_probe` → `heal_core`; the healer never ships insid
 
 The polyglot playground (a shop in four languages on kind or k3s, healed live by this repository's healer) and the recipes built on it live in [heals-dev/cookbooks](https://github.com/heals-dev/cookbooks), checked out next to this repository.
 
+## Install
+
+### Images
+
+Two images, built from this repository's root:
+
+| Image | Dockerfile | What it is |
+|-------|------------|------------|
+| `docker.io/milsiz/heals-healer` (or `ghcr.io/heals-dev/healer`) | `deploy/healer/Dockerfile` | The healer as an Elixir release on Debian 13 slim (Erlang/OTP 28.5.0.10, OpenSSL 3.5), user 10001. The entrypoint migrates the database, then starts the healer; its `HEALTHCHECK` is the release itself (`bin/healer rpc 'Healer.Release.health()'`: the supervisor is up and the database answers). Ports 7443 (probe link), 7480 (HTTP ingest), 7490 (approvals API). |
+| `docker.io/milsiz/heals-k8s` (or `ghcr.io/heals-dev/heal-k8s`) | `deploy/heal-k8s/Dockerfile` | heal-k8s, a static Go binary on distroless (`static-debian13:nonroot`), user 65532. |
+
+Base images are pinned by digest. The healer image holds no compilers and
+no Erlang cookie: distributed Erlang listens on 127.0.0.1 only, and each
+container makes its own random cookie (`HEALS_COOKIE_FILE`, default
+`/run/heals/heals.cookie`), so only a process inside the container (such as
+`docker exec <c> /app/bin/healer remote`) can reach the node.
+
+Build them locally, tagged with `git describe`:
+
+```sh
+tools/release/build-images.sh                                   # docker.io/milsiz/heals-{healer,k8s}:<version>
+HEALS_IMAGE_NAMESPACES="docker.io/milsiz ghcr.io/heals-dev" tools/release/build-images.sh
+```
+
+Release tags (`v*`) are built, pushed and signed by
+`.github/workflows/release-images.yml`, to the registry namespaces in the
+repository variable `HEALS_IMAGE_NAMESPACES` (default
+`docker.io/$HEALS_DOCKERHUB_ORG`, `milsiz`; add `ghcr.io/heals-dev` for
+GHCR too). Docker Hub allows one level under a namespace, so the images
+there are `heals-healer` and `heals-k8s`; on GHCR `healer` and `heal-k8s`.
+Docker Hub needs the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`;
+GHCR uses the workflow's own token. Each image, in each registry, is signed
+keyless (the workflow's GitHub OIDC identity, a Fulcio certificate, recorded
+in Rekor) and carries two signed attestations: its SPDX SBOM (syft) and SLSA
+build provenance.
+
+Verify an image before you run it (the same for `ghcr.io/heals-dev/healer`):
+
+```sh
+cosign verify docker.io/milsiz/heals-healer:v0.2.0 \
+  --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign verify-attestation --type spdxjson docker.io/milsiz/heals-healer:v0.2.0 \
+  --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://docker.io/milsiz/heals-healer:v0.2.0 --repo heals-dev/app   # SLSA provenance
+```
+
+Then run it by digest (`docker.io/milsiz/heals-healer@sha256:...`), not by tag.
+
+Air-gapped, or to sign a local registry's copy, sign with a key instead:
+`tools/release/sign-and-sbom.sh` writes an SPDX SBOM (syft) to `dist/sbom/`,
+signs the image's digest and attests the SBOM with `COSIGN_KEY`, records
+nothing in public logs unless `HEALS_TLOG=1`, and verifies both with the
+public key:
+
+```sh
+cosign generate-key-pair
+COSIGN_KEY=cosign.key tools/release/sign-and-sbom.sh registry.internal/heals-healer@sha256:...
+cosign verify --key cosign.pub --insecure-ignore-tlog=true registry.internal/heals-healer@sha256:...
+```
+
 ## Getting started
 
 Erlang and Elixir versions are pinned in `.tool-versions`. With [mise](https://mise.jdx.dev):
