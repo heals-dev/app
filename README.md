@@ -19,7 +19,7 @@ acts. Built on Elixir/OTP, designed to run air-gapped.
 | `protocol/` | The language-neutral probe protocol: `.proto` schema, generated Go code, shared conformance vectors. |
 | `patients/patient_zero` | Playground patient with fault switches (crash loop, slow dependency, mailbox leak). Its probe streams signals to a local healer in dev. |
 | `probes/heal_k8s` | Kubernetes probe, in Go: pods and deployments labelled `heals.dev/patient` become signals, only in the namespaces `--patients` gives each patient. |
-| `apps/heals_cli` | `heals`, the operator's CLI for approvals (an escript on OTP only: `mix escript.build`). It shows characters that print as nothing (format, bidi and zero-width characters, odd spaces) as `<U+XXXX>`, a run of spaces as `<N spaces>`, and prints a peer's free text quoted and cut short (64 characters, reasons and advice 160). `heals approve` refuses when anything the approval binds (patient, executor, steps) would be shown cut short, unless `--full` shows it uncut (with `--steps-hash`, `--full` says it was seen in full). |
+| `apps/heals_cli` | `heals`, the operator's CLI for approvals, `heals init` and `heals doctor` (see Install) (an escript on OTP only: `mix escript.build`). It shows characters that print as nothing (format, bidi and zero-width characters, odd spaces) as `<U+XXXX>`, a run of spaces as `<N spaces>`, and prints a peer's free text quoted and cut short (64 characters, reasons and advice 160). `heals approve` refuses when anything the approval binds (patient, executor, steps) would be shown cut short, unless `--full` shows it uncut (with `--steps-hash`, `--full` says it was seen in full). |
 | `tools/` | `ci.sh` (the CI checks, locally) and `dev/` scripts. |
 
 `apps/healer` is the healer: it receives probe streams over gRPC and turns signals into incidents in Postgres. Dependencies only point
@@ -107,6 +107,75 @@ cosign generate-key-pair
 COSIGN_KEY=cosign.key tools/release/sign-and-sbom.sh registry.internal/heals-healer@sha256:...
 cosign verify --key cosign.pub --insecure-ignore-tlog=true registry.internal/heals-healer@sha256:...
 ```
+
+### `heals init`
+
+`heals init` (in `apps/heals_cli`: `mix escript.build`) writes everything a
+healer needs to start, in one folder (default `./heals`, every folder 0700,
+every secret 0600). Without `--yes`, on a terminal, it asks for what the
+flags left out and shows the plan before writing; `--plan` only prints the
+plan (`--plan --json` for agents and review) and writes nothing.
+
+```sh
+heals init --plan --json --name healer.example.com --patient checkout --k8s \
+  --sender alertmanager:checkout --approver alice
+heals init --yes --name healer.example.com --name 10.0.0.5 --patient checkout --k8s \
+  --sender alertmanager:checkout --sender otel --approver 'alice:*=approve,*=deny,*=kill_switch' \
+  --database-url 'ecto://heals:<password>@db:5432/heals' --db-ca /etc/heals/db-ca.pem
+```
+
+| Path | Mode | What it is |
+|------|------|------------|
+| `ca/ca.crt`, `ca/ca.key` | 0644, 0600 | The CA. Its key stays here: nothing else needs it but a later `heals init`. |
+| `healer/` | 0700 | What the healer mounts, read-only, at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key) and `approvers.json`. |
+| `healer/approvers.json` | 0600 | The approvers and their personal tokens as the healer stores them: PBKDF2-HMAC-SHA-384 (210,000 iterations, a 16-byte salt), never the token. The image imports the approvers it doesn't have yet at each start (`HEALS_APPROVERS_FILE`); one that exists is left as it is, so a token revoked since never comes back. |
+| `probes/` | 0700 | A certificate and key per `--patient` (`spiffe://heals.dev/patient/<name>`), heal-k8s's with `--k8s` (`spiffe://heals.dev/probe/k8s`), `ca.crt`, and `healer.pub.json`, the public key probes pin. |
+| `keys/intent_log.key` | 0600 | The intent log's chain key (32 random bytes). |
+| `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]`; `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
+| `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (default `admin` with every role). |
+| `healer.env` | 0600 | The healer's environment, for `docker run --env-file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, and `DATABASE_URL`/`HEALS_DB_CA` if given. |
+| `operator.env` | 0644 | `HEALS_URL`, `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
+| `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json` and the CA copies are written again. |
+
+Certificates are P-384/SHA-384 by default, or ML-DSA-87 (`--alg mldsa87`,
+OpenSSL 3.5 or later), made with `openssl` as `tools/dev/certs.sh` makes
+them; leaves last `--days` (365), the CA `--ca-days` (3650). Then:
+
+```sh
+sudo chown -R 10001:10001 heals/healer      # the image's user reads it (Linux)
+docker run -d --name heals-healer --env-file heals/healer.env -v "$PWD/heals/healer:/etc/heals:ro" \
+  -p 7443:7443 -p 7480:7480 -p 7490:7490 docker.io/milsiz/heals-healer@sha256:...
+```
+
+The database must be reachable from the container: over TLS with
+`HEALS_DB_CA` for any host that isn't loopback (the healer refuses
+plaintext to another host).
+
+### `heals doctor`
+
+`heals doctor` checks a running healer and prints a `pass`, `warn`, `fail`
+or `skip` line per check; any `fail` exits non-zero (`--json` for agents).
+
+```sh
+set -a; . heals/operator.env; set +a
+heals doctor                                   # through the approvals API only
+heals doctor --rpc 'docker exec heals-healer /app/bin/healer rpc' --smoke
+```
+
+| Check | How |
+|-------|-----|
+| approvals API, ingest | `/healthz` answers (`--ingest-url`, default the API's host on 7480) |
+| certificate | TLS 1.3 to the API: the chain verifies against `HEALS_CA`, the host name matches, the certificate names `spiffe://heals.dev/healer`; its expiry (a warning within 30 days) |
+| token, database | `/v1/whoami` signs in, which also shows the database answers (the healer reads the token's credential from it) |
+| kill switch | from `/v1/whoami`; on is a warning |
+| intent log, signing key, probes, listeners, database | with `--rpc` only: the healer itself (`Healer.Release.doctor/0`) verifies the intent log's chain and prints its head (keep it elsewhere, `HEALS_INTENT_LOG_ANCHOR`), says whether the signing key is loaded, lists the linked probes, and each listener's address and TLS (plaintext off loopback fails) |
+| smoke | with `--rpc --smoke`: a probe of `--patient` (default `patient_zero`) answers a read-only query over the probe link (`Healer.Release.smoke/1`); nothing changes |
+
+The approvals API exposes no intent log, probe list or signing key state,
+so doctor doesn't invent an endpoint for them: it uses the release's own
+`rpc`, which reaches the node only from inside its container or host
+(distributed Erlang on 127.0.0.1, a random cookie per container). Without
+`--rpc` those lines are skipped, saying so.
 
 ## Getting started
 
