@@ -73,7 +73,13 @@ defmodule Heals.Doctor do
 
     report = report(opts[:rpc], ctx)
     smoke = if opts[:smoke] == true, do: [smoke(opts, ctx)], else: []
-    checks = api_checks(ctx) ++ report ++ smoke
+    # With --rpc the healer itself says whether its database answers.
+    api =
+      if opts[:rpc],
+        do: Enum.reject(api_checks(ctx), &(&1.name == "database")),
+        else: api_checks(ctx)
+
+    checks = api ++ report ++ smoke
 
     text =
       if opts[:json] == true,
