@@ -283,8 +283,12 @@ jobs:
           set -euo pipefail
           for ref in $REFS; do
             [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "bad reference: $ref"; exit 1; }
-            cosign sign --yes "$ref"
-            cosign verify "$ref" --certificate-identity "$IDENTITY" \
+            # The classic signature format (a sha256-<digest>.sig tag next to
+            # the chart): Docker Hub doesn't serve OCI referrers for a Helm
+            # chart's manifest, so the newer bundle format can't be found
+            # there (v0.1.0-rc.1). The images keep the bundle format.
+            cosign sign --yes --new-bundle-format=false --use-signing-config=false "$ref"
+            cosign verify --new-bundle-format=false "$ref" --certificate-identity "$IDENTITY" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
             echo "verified $ref"
           done

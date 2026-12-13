@@ -97,10 +97,12 @@ cosign verify-attestation --type slsaprovenance1 docker.io/milsiz/heals-healer:$
 The Helm chart goes through the same gate, as an OCI artifact
 (`tools/release/push-chart.sh`): pushed by digest to `<ns>/heals-chart`,
 signed keyless, verified, and only then tagged with the chart version (the
-release tag without its `v`):
+release tag without its `v`). The chart's signature uses cosign's classic
+format (a `sha256-<digest>.sig` tag next to it), because Docker Hub doesn't
+serve OCI referrers for a Helm chart; hence `--new-bundle-format=false`:
 
 ```sh
-cosign verify docker.io/milsiz/heals-chart:0.2.0 \
+cosign verify --new-bundle-format=false docker.io/milsiz/heals-chart:0.2.0 \
   --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
 helm install heals oci://docker.io/milsiz/heals-chart --version 0.2.0 -n heals ...
 ```
