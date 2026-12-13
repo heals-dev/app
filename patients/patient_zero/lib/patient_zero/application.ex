@@ -13,7 +13,9 @@ defmodule PatientZero.Application do
 
   `config :patient_zero, tls: [certfile:, keyfile:, cacertfile:]` links the
   probe to a real healer over mutual TLS (heals init's
-  probes/patient-patient_zero.* and ca.crt).
+  probes/patient-patient_zero.* and ca.crt). `config/runtime.exs` sets
+  that, the healer, the patient's name and the pinned healer keys from
+  `HEALS_HEALER`, `HEALS_PATIENT`, `HEALS_TLS_*` and `HEALS_HEALER_KEYS`.
 
   The order queue sits outside the orders subtree on purpose: a poison
   message survives restarts, as it would in a real broker, so OTP alone
@@ -29,7 +31,7 @@ defmodule PatientZero.Application do
           HealProbe,
           # Vital signs for the healer's health contract (charge latency and
           # errors, the event sink's mailbox), read every 5 s.
-          patient: "patient_zero",
+          patient: Application.get_env(:patient_zero, :patient, "patient_zero"),
           healer: Application.get_env(:patient_zero, :healer),
           insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
           tls: Application.get_env(:patient_zero, :tls),
