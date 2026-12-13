@@ -31,6 +31,8 @@ defmodule PatientZero.Application do
           healer_keys: healer_keys(),
           remedies: [
             HealProbe.Remedy.RestartChild,
+            # Does nothing: heals doctor --smoke heals with it, end to end.
+            HealProbe.Remedy.SmokeNoop,
             PatientZero.Remedy.QuarantineMessage,
             PatientZero.Remedy.OpenCircuit
           ],
