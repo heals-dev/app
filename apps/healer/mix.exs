@@ -64,9 +64,23 @@ defmodule Healer.MixProject do
       healer: [
         include_executables_for: [:unix],
         applications: [healer: :permanent],
-        strip_beams: true
+        strip_beams: true,
+        steps: [:assemble, &otp_version/1]
       ]
     ]
+  end
+
+  # The healer refuses an OTP without known security fixes, and reads the
+  # full OTP version (28.5.0.10, not just 28) from
+  # releases/<major>/OTP_VERSION under its root (HealProtocol.Runtime),
+  # which a release doesn't copy on its own.
+  defp otp_version(release) do
+    major = System.otp_release()
+    file = Path.join(["releases", major, "OTP_VERSION"])
+    target = Path.join(release.path, file)
+    File.mkdir_p!(Path.dirname(target))
+    File.cp!(Path.join(:code.root_dir(), file), target)
+    release
   end
 
   defp aliases do
