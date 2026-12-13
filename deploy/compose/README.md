@@ -4,7 +4,7 @@ The healer and its Postgres on one machine, from the signed release image
 and what `heals init` writes. The design, and the other install paths, are in
 heals-dev/docs `24-installation.md`.
 
-Status: run end to end from the published, signed v0.1.0-rc.3 image:
+Status: run end to end from the published, signed v0.1.0-rc.4 image:
 `heals init` from the image, both services healthy with read-only root
 filesystems, a patient_zero probe linked over mutual TLS, and every `heals
 doctor --rpc --smoke` line `pass`.

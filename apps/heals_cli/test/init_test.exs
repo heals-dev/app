@@ -643,8 +643,12 @@ defmodule Heals.InitTest do
                  --set images.healer.tag=v#{vsn} --set images.k8s.tag=v#{vsn} \\
                  --set-json 'healK8s.patients={"checkout":["shop"],"payments":["pay","billing","heals"]}' \\
                  --set database.bundled.enabled=true
-               set -a; . #{out}/operator.env; set +a; heals doctor
+               kubectl -n heals exec -i heals-healer-0 -c healer -- \\
+                 heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \\
+                 --rpc '/app/bin/healer rpc' < #{out}/tokens/approvers/admin.token
              """
+
+    refute text =~ "operator.env; set +a; heals doctor"
 
     # The healer's own namespace comes from k8s/; heal-k8s gets its certificate.
     refute text =~ "kubectl create namespace heals"

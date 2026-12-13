@@ -1109,9 +1109,27 @@ defmodule Heals.Init do
        """
        Next:
          #{next(out, m)}
-         set -a; . #{Path.join(out, "operator.env")}; set +a; heals doctor
+         #{doctor(out, m)}
        """}
   end
+
+  # heals doctor where it reaches the healer: in the healer's pod on
+  # Kubernetes (the approvals API is not published outside the cluster;
+  # the chart's NOTES also give the port-forward way), else on this
+  # machine through operator.env.
+  defp doctor(out, %{"k8s_namespace" => ns} = m) when is_binary(ns) do
+    admin = m["approvers"] |> Map.keys() |> Enum.sort() |> hd()
+    token = Path.join(out, "tokens/approvers/#{admin}.token")
+
+    """
+    kubectl -n #{ns} exec -i heals-healer-0 -c healer -- \\
+        heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \\
+        --rpc '/app/bin/healer rpc' < #{token}\
+    """
+  end
+
+  defp doctor(out, _m),
+    do: "set -a; . #{Path.join(out, "operator.env")}; set +a; heals doctor"
 
   # The chart at this CLI's version (Helm finds no release candidate
   # without --version), with the database chosen here (the chart has no

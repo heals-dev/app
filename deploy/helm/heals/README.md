@@ -4,9 +4,10 @@ The healer and heal-k8s on Kubernetes. The design, and the other install
 paths, are in heals-dev/docs `24-installation.md`.
 
 Status: installed on kind (Kubernetes 1.34) from the published, signed
-v0.1.0-rc.3 images and chart, with the bundled Postgres: heal-k8s and a
-patient_zero probe linked, and every `heals doctor --rpc --smoke --patient
-patient_zero` line `pass`. `helm lint`, `helm template` and kubeconform pass
+v0.1.0-rc.4 images and chart, with the bundled Postgres: heal-k8s and a
+patient_zero probe linked, and every `heals doctor --rpc --smoke` line
+`pass`, for patient_zero and for a heal-k8s patient (the smoke heal through
+heal-k8s). `helm lint`, `helm template` and kubeconform pass
 (`tools/check-deploy.sh`).
 
 | Part | Kind | Notes |
