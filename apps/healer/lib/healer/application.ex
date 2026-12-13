@@ -253,7 +253,9 @@ defmodule Healer.Application do
   # in all) is the transport.
   # GRPC.Server.Supervisor takes neither option, so its listener's child spec
   # is changed here; any other shape stops the healer rather than run
-  # without them.
+  # without them. Its adapter also asks for NPN (next_protocols_advertised),
+  # which TLS 1.3 doesn't have (Ranch drops it with a warning at each start):
+  # taken out here, h2 is still offered by ALPN (alpn_preferred_protocols).
   @doc false
   def guard_handshakes(spec, timeout_ms) do
     case spec do
@@ -262,7 +264,14 @@ defmodule Healer.Application do
           {mod, fun,
            [scheme, endpoint, servers, port, {m, f, [ref, :ranch_ssl, trans, :cowboy_tls, proto]}]}
       } ->
-        trans = Map.put(trans, :handshake_timeout, timeout_ms)
+        trans =
+          trans
+          |> Map.put(:handshake_timeout, timeout_ms)
+          |> Map.update!(
+            :socket_opts,
+            &Enum.reject(&1, fn o -> match?({:next_protocols_advertised, _}, o) end)
+          )
+
         args = [ref, Healer.ProbeLink.Transport, trans, :cowboy_tls, proto]
         %{spec | start: {mod, fun, [scheme, endpoint, servers, port, {m, f, args}]}}
 

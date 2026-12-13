@@ -824,6 +824,24 @@ defmodule Healer.MTLSTest do
       end
     end
 
+    test "the listener starts without a warning, and offers h2 by ALPN (no NPN: TLS 1.3)", %{
+      pki: pki
+    } do
+      log = ExUnit.CaptureLog.capture_log([level: :warning], fn -> start_tls_healer(pki) end)
+      refute log =~ "unknown or invalid"
+
+      client = TestPKI.client(pki, "alpn", "spiffe://heals.dev/patient/alpn")
+
+      opts =
+        [certfile: client[:certfile], keyfile: client[:keyfile], cacertfile: client[:cacertfile]] ++
+          [verify: :verify_peer, alpn_advertised_protocols: ["h2"]] ++
+          HealProtocol.TLS.ssl_opts()
+
+      assert {:ok, socket} = :ssl.connect(~c"localhost", @port, opts, 5_000)
+      assert :ssl.negotiated_protocol(socket) == {:ok, "h2"}
+      :ssl.close(socket)
+    end
+
     test "our profile negotiates TLS 1.3 with AES-256-GCM / SHA-384", %{pki: pki} do
       start_tls_healer(pki)
       assert {:ok, info} = handshake(pki, HealProtocol.TLS.ssl_opts())
