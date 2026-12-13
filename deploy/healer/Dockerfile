@@ -30,10 +30,13 @@ COPY apps/healer/config /src/apps/healer/config
 COPY apps/healer/lib /src/apps/healer/lib
 COPY apps/healer/priv /src/apps/healer/priv
 COPY apps/healer/rel /src/apps/healer/rel
-# The heals CLI: OTP and Elixir only, no deps at run time.
+# The heals CLI: OTP and Elixir only, no deps at run time. HEALS_VERSION,
+# the release tag, is its version: heals init's Next: lines name the chart
+# and images by it (tools/release/build-images.sh, release-images.yml).
+ARG HEALS_VERSION=""
 COPY apps/heals_cli/mix.exs apps/heals_cli/mix.lock /src/apps/heals_cli/
 COPY apps/heals_cli/lib /src/apps/heals_cli/lib
-RUN cd /src/apps/heals_cli && mix escript.build
+RUN cd /src/apps/heals_cli && HEALS_VERSION="$HEALS_VERSION" mix escript.build
 RUN mix compile --warnings-as-errors && mix release healer \
     # No cookie in the image, nor on any command line: each container makes
     # its own, in a 0400 file (rel/env.sh.eex, mix.exs no_cookie_argument/1).

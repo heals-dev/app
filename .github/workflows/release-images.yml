@@ -144,6 +144,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           provenance: mode=max
           sbom: false
+          # The release tag: the heals CLI's version (deploy/healer/Dockerfile).
+          build-args: HEALS_VERSION=${{ github.ref_name }}
           outputs: type=image,"name=${{ steps.plan.outputs.names }}",push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.version=${{ github.ref_name }}

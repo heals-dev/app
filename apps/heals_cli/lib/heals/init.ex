@@ -7,7 +7,8 @@ defmodule Heals.Init do
                  [--approver <id>[:<scope>=<role>,...] ...]
                  [--alg p384|mldsa87] [--listen <ip>] [--config-dir <path>]
                  [--bundled-db | --database-url <url> [--db-ca <path>]]
-                 [--operator-url <url>] [--k8s-namespace <ns> [--k8s-service <name>]]
+                 [--operator-url <url>] [--k8s-namespace <ns> [--k8s-service <name>]
+                 [--k8s-patient <name>:<namespace>[,<namespace>...] ...]]
                  [--days <n>] [--ca-days <n>] [--key-id <id>]
                  [--yes] [--plan] [--json]
 
@@ -54,6 +55,16 @@ defmodule Heals.Init do
   `healer.env`, `operator.env`, `approvers.json` and the CA certificate's
   copies are written again from what the folder holds.
 
+  Its `Next:` lines say how to start the healer. With `--k8s-namespace`:
+  `kubectl apply` of `k8s/`, a `kubectl create namespace` per patient
+  namespace, and the `helm install` line of the chart at this CLI's own
+  version (`--version`, so a release candidate resolves), the images by
+  that version's tag (pin their digests instead: the chart README's
+  step 1), the database chosen here, and `healK8s.patients` from
+  `--k8s-patient` (heal-k8s's patients and the namespaces it watches for
+  each; it implies `--k8s`). Otherwise the `docker compose` line to run in
+  the Compose folder (`deploy/compose`, or a copy of it).
+
   Without `--yes`, on a terminal, it asks for what the flags didn't say and
   shows the plan before writing. `--plan` only prints what it would create,
   keep and update (`--json` as JSON, for agents and review), and writes
@@ -69,6 +80,9 @@ defmodule Heals.Init do
   @default_approver_roles ["*=approve", "*=deny", "*=kill_switch"]
   @iterations 210_000
   @version 1
+  # This CLI's release (HEALS_VERSION when it was built, mix.exs): the
+  # chart and image version its Next: lines name.
+  @cli_version Mix.Project.config()[:version]
 
   @name_re ~r/\A(?=.{1,253}\z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z/
   @patient_re ~r/\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/
@@ -93,6 +107,7 @@ defmodule Heals.Init do
     operator_url: :string,
     k8s_namespace: :string,
     k8s_service: :string,
+    k8s_patient: :keep,
     days: :integer,
     ca_days: :integer,
     key_id: :string,
@@ -258,6 +273,7 @@ defmodule Heals.Init do
          {:ok, patients} <- patients(Keyword.get_values(opts, :patient)),
          {:ok, senders} <- senders(Keyword.get_values(opts, :sender)),
          {:ok, approvers} <- approvers(Keyword.get_values(opts, :approver)),
+         {:ok, k8s_patients} <- k8s_patients(Keyword.get_values(opts, :k8s_patient)),
          {:ok, listen} <- ip(pick.(:listen, "0.0.0.0")),
          {:ok, days} <- days(pick.(:days, 365), "--days"),
          {:ok, ca_days} <- days(pick.(:ca_days, 3650), "--ca-days"),
@@ -268,6 +284,7 @@ defmodule Heals.Init do
          {:ok, cluster} <-
            cluster(pick.(:k8s_namespace, nil), pick.(:k8s_service, "heals-healer")) do
       approvers = with_admin(Map.merge(pick.(:approvers, %{}), approvers))
+      k8s_patients = Map.merge(pick.(:k8s_patients, %{}), k8s_patients)
       # The names heals doctor and the cluster reach the healer by.
       names = Enum.uniq(names ++ [operator_host | cluster.names])
 
@@ -277,7 +294,8 @@ defmodule Heals.Init do
          "alg" => alg,
          "names" => names,
          "patients" => Enum.uniq(pick.(:patients, []) ++ patients),
-         "k8s" => opts[:k8s] == true or saved["k8s"] == true,
+         "k8s" => opts[:k8s] == true or saved["k8s"] == true or k8s_patients != %{},
+         "k8s_patients" => k8s_patients,
          "senders" => with_sender(Map.merge(pick.(:senders, %{}), senders)),
          "approvers" => approvers,
          "listen" => listen,
@@ -405,6 +423,33 @@ defmodule Heals.Init do
 
         true ->
           {:cont, {:ok, Map.put(acc, name, if("*" in patients, do: ["*"], else: patients))}}
+      end
+    end)
+  end
+
+  # name:namespace,namespace: heal-k8s's patients, for the chart.
+  defp k8s_patients(list) do
+    label = ~r/\A[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\z/
+
+    Enum.reduce_while(list, {:ok, %{}}, fn entry, {:ok, acc} ->
+      {name, nss} =
+        case String.split(entry, ":", parts: 2) do
+          [name] -> {name, []}
+          [name, nss] -> {name, String.split(nss, ",", trim: true)}
+        end
+
+      cond do
+        not Regex.match?(@patient_re, name) ->
+          {:halt,
+           {:error,
+            "--k8s-patient #{inspect(name)}: letters, digits, '.', '_' and '-', at most 63"}}
+
+        nss == [] or not Enum.all?(nss, &Regex.match?(label, &1)) ->
+          {:halt,
+           {:error, "--k8s-patient #{name}: namespaces after ':', DNS labels separated by commas"}}
+
+        true ->
+          {:cont, {:ok, Map.put(acc, name, Enum.uniq(nss))}}
       end
     end)
   end
@@ -1068,17 +1113,47 @@ defmodule Heals.Init do
        """}
   end
 
-  # The chart has no database default: it gets the one chosen here.
-  defp next(out, %{"k8s_namespace" => ns} = m) when is_binary(ns),
-    do: """
-    kubectl apply -f #{Path.join(out, "k8s")}/
-      helm install heals oci://docker.io/milsiz/heals-chart -n #{ns} #{chart_database(m)} \\
-        --set-json 'healK8s.patients={"<patient>":["<namespace>"]}'    # deploy/helm/heals/README.md\
-    """
+  # The chart at this CLI's version (Helm finds no release candidate
+  # without --version), with the database chosen here (the chart has no
+  # default) and heal-k8s's patients; their namespaces must exist first.
+  defp next(out, %{"k8s_namespace" => ns} = m) when is_binary(ns) do
+    patients = m["k8s_patients"] || %{}
 
-  defp next(out, _m),
-    do:
-      "HEALS_DIR=#{out} docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml up -d    # deploy/compose/README.md"
+    creates =
+      patients
+      |> Map.values()
+      |> List.flatten()
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.reject(&(&1 == ns))
+      |> Enum.map(&"kubectl create namespace #{&1}\n  ")
+
+    {patients_json, patients_note} =
+      if patients == %{},
+        do:
+          {~s({"<patient>":["<namespace>"]}),
+           "# heal-k8s's patients: heals init --k8s-patient <patient>:<namespace>\n  "},
+        else: {JSON.encode!(patients), ""}
+
+    tag = "v" <> @cli_version
+
+    """
+    kubectl apply -f #{Path.join(out, "k8s")}/
+      #{creates}#{patients_note}# Images by tag: pin their digests instead (images.*.digest), deploy/helm/heals/README.md step 1
+      helm install heals oci://docker.io/milsiz/heals-chart --version #{@cli_version} -n #{ns} \\
+        --set images.healer.tag=#{tag} --set images.k8s.tag=#{tag} \\
+        --set-json 'healK8s.patients=#{patients_json}' \\
+        #{chart_database(m)}\
+    """
+  end
+
+  # Compose resolves HEALS_DIR (default ./heals) from its own folder: run
+  # there, naming the folder unless it is ./heals.
+  defp next(out, _m) do
+    dir = if out == Path.expand("heals"), do: "", else: "HEALS_DIR=#{out} "
+
+    "#{dir}docker compose -f compose.yaml -f compose.operator.yaml up -d    # in the Compose folder: deploy/compose/README.md, 3. Start"
+  end
 
   defp chart_database(%{"database" => "bundled"}), do: "--set database.bundled.enabled=true"
 

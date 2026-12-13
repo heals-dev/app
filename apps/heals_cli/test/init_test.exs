@@ -62,6 +62,13 @@ defmodule Heals.InitTest do
     assert text =~ "create healer/tls/healer.crt"
     assert text =~ ~r/ingest sender alertmanager \(checkout,patient_zero\) is ingest:[0-9a-f]{12}/
 
+    # No checkout of the repository: run in the Compose folder, which
+    # resolves HEALS_DIR from itself.
+    assert text =~
+             "  HEALS_DIR=#{out} docker compose -f compose.yaml -f compose.operator.yaml up -d    # in the Compose folder: deploy/compose/README.md, 3. Start\n"
+
+    refute text =~ "deploy/compose/compose.yaml"
+
     assert all_files(out) == [
              ".gitignore",
              "ca/ca.crt",
@@ -532,8 +539,7 @@ defmodule Heals.InitTest do
     assert {:ok, text} = init(argv ++ ["--yes"])
     assert text =~ "kubectl apply -f #{out}/k8s/"
     # The chart has no database default: init says which it chose.
-    assert text =~
-             "helm install heals oci://docker.io/milsiz/heals-chart -n heals --set database.bundled.enabled=true \\\n"
+    assert text =~ "    --set database.bundled.enabled=true\n"
 
     dir = Path.join(out, "k8s")
     assert mode(dir) == 0o700
@@ -593,7 +599,7 @@ defmodule Heals.InitTest do
              init(["--out", out, "--yes", "--database-url", "ecto://u:p@db/h", "--db-ca", ca])
 
     assert text =~
-             "-n heals --set database.external.enabled=true --set database.external.caSecret=heals-db-ca \\\n"
+             "    --set database.external.enabled=true --set database.external.caSecret=heals-db-ca\n"
 
     assert data(read.("heals-db-ca.yaml"), "ca.crt") == File.read!(ca)
     refute File.exists?(Path.join(dir, "heals-db.yaml"))
@@ -605,5 +611,62 @@ defmodule Heals.InitTest do
       assert {:error, text} = init(["--out", out, "--yes", "--k8s-namespace", "x", flag, bad])
       assert text =~ flag
     end
+  end
+
+  test "--k8s-namespace's Next: a helm install that works: version, images, patients, namespaces",
+       %{out: out} do
+    vsn = Mix.Project.config()[:version]
+
+    argv = [
+      "--out",
+      out,
+      "--yes",
+      "--k8s-namespace",
+      "heals",
+      "--k8s-patient",
+      "checkout:shop",
+      "--k8s-patient",
+      "payments:pay,billing,heals"
+    ]
+
+    assert {:ok, text} = init(argv)
+
+    assert text =~
+             """
+             Next:
+               kubectl apply -f #{out}/k8s/
+               kubectl create namespace billing
+               kubectl create namespace pay
+               kubectl create namespace shop
+               # Images by tag: pin their digests instead (images.*.digest), deploy/helm/heals/README.md step 1
+               helm install heals oci://docker.io/milsiz/heals-chart --version #{vsn} -n heals \\
+                 --set images.healer.tag=v#{vsn} --set images.k8s.tag=v#{vsn} \\
+                 --set-json 'healK8s.patients={"checkout":["shop"],"payments":["pay","billing","heals"]}' \\
+                 --set database.bundled.enabled=true
+               set -a; . #{out}/operator.env; set +a; heals doctor
+             """
+
+    # The healer's own namespace comes from k8s/; heal-k8s gets its certificate.
+    refute text =~ "kubectl create namespace heals"
+    m = JSON.decode!(File.read!(Path.join(out, "heals-init.json")))
+    assert m["k8s"] == true
+    assert File.exists?(Path.join(out, "probes/probe-k8s.crt"))
+
+    # Run again, the patients are kept and added to.
+    assert {:ok, text} = init(["--out", out, "--yes", "--k8s-patient", "web:front"])
+
+    assert text =~
+             ~s('healK8s.patients={"checkout":["shop"],"payments":["pay","billing","heals"],"web":["front"]}')
+
+    for bad <- ["checkout", "checkout:", "che ckout:shop", "checkout:Shop", "checkout:a_b"] do
+      assert {:error, "--k8s-patient" <> _} = init(["--out", out, "--yes", "--k8s-patient", bad])
+    end
+  end
+
+  test "--k8s-namespace without --k8s-patient: says how to name heal-k8s's patients", %{out: out} do
+    assert {:ok, text} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])
+    refute text =~ "kubectl create namespace"
+    assert text =~ "  # heal-k8s's patients: heals init --k8s-patient <patient>:<namespace>\n"
+    assert text =~ ~s(--set-json 'healK8s.patients={"<patient>":["<namespace>"]}' \\\n)
   end
 end

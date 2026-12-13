@@ -40,6 +40,7 @@ build() { # healer|k8s|patient-zero dockerfile
   local tags=() ns
   for ns in $namespaces; do tags+=(-t "$(repo "$ns" "$1"):$version"); done
   docker build ${platform[@]+"${platform[@]}"} -f "$2" "${tags[@]}" \
+    --build-arg HEALS_VERSION="$version" \
     --label org.opencontainers.image.version="$version" \
     --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
     --label org.opencontainers.image.source=https://github.com/heals-dev/app \

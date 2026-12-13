@@ -147,6 +147,13 @@ heals init --yes --name healer.example.com --name 10.0.0.5 --patient checkout --
 Erlang/OTP and `openssl`.) Without `--yes`, on a terminal, it asks for what
 the flags left out and shows the plan before writing; `--plan` only prints
 the plan (`--plan --json` for agents and review) and writes nothing.
+Its `Next:` lines say how to start the healer: with `--k8s-namespace`, the
+`helm install` of the chart at the CLI's own version (`--version`, so a
+release candidate resolves), images by that tag (pin digests instead:
+`deploy/helm/heals/README.md` step 1), and heal-k8s's patients from
+`--k8s-patient <patient>:<namespace>[,<namespace>...]`, after a `kubectl
+create namespace` for each of their namespaces; otherwise the `docker
+compose` line to run in the Compose folder.
 
 | Path | Mode | What it is |
 |------|------|------------|

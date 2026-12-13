@@ -51,8 +51,15 @@ ns=heals
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
   docker.io/milsiz/heals-healer@sha256:... \
   heals init --out heals --yes --k8s-namespace $ns \
-  --patient checkout --k8s --sender alertmanager:checkout --approver alice
+  --patient checkout --k8s-patient checkout:shop --sender alertmanager:checkout --approver alice
 ```
+
+`--k8s-patient <patient>:<namespace>[,<namespace>...]` names heal-k8s's
+patients and the namespaces it watches for each (and implies `--k8s`,
+heal-k8s's certificate). `heals init`'s `Next:` lines then print steps 3
+and 4 for you: the `kubectl create namespace` lines and the `helm install`
+line, with these patients, the chart's `--version` and image tags of the
+CLI's own release, and the database chosen.
 
 With the bundled Postgres (the default) it makes its password; for an
 external one add `--database-url 'ecto://heals:<password>@db.example.internal:5432/heals' --db-ca db-ca.pem`.
@@ -95,9 +102,10 @@ equivalent.
 Every namespace in `healK8s.patients` must exist first: the chart binds
 heal-k8s's roles in each, and the install fails (`namespaces "shop" not
 found`) otherwise. From the signed chart (`--version` is the release tag
-without its `v`; `heals init`'s `Next:` line leaves it out, and Helm finds no
-release candidate without it), with the bundled Postgres, which `heals init`
-made the password for:
+without its `v`: Helm finds no release candidate without it), with the
+bundled Postgres, which `heals init` made the password for. `heals init`'s
+`Next:` lines print this with image tags; the digests from step 1 are
+better:
 
 ```sh
 kubectl create namespace shop
