@@ -16,3 +16,6 @@ tools/dev/keys/
 
 # The heals CLI escript (apps/heals_cli: mix escript.build)
 apps/heals_cli/heals
+
+# Release output (tools/release: SBOMs)
+dist/
