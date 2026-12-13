@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the healer and heal-k8s images locally, tagged with the version
+# Builds the healer, heal-k8s and patient_zero images locally, tagged with the version
 # `git describe` gives (v0.2.0, v0.2.0-3-gabc1234, -dirty with uncommitted
 # changes), once for each registry namespace listed. Nothing is pushed.
 #
@@ -9,8 +9,9 @@
 #
 # HEALS_IMAGE_NAMESPACES: space-separated registry namespaces (default
 # docker.io/${HEALS_DOCKERHUB_ORG:-milsiz}). Docker Hub allows one level
-# under a namespace, so there the images are <ns>/heals-healer and
-# <ns>/heals-k8s; anywhere else (GHCR) <ns>/healer and <ns>/heal-k8s.
+# under a namespace, so there the images are <ns>/heals-healer,
+# <ns>/heals-k8s and <ns>/heals-patient-zero; anywhere else (GHCR)
+# <ns>/healer, <ns>/heal-k8s and <ns>/patient-zero.
 # .github/workflows/release-images.yml names them the same way.
 #
 # Prints one line per image: <ref> <image id>.
@@ -22,15 +23,20 @@ namespaces="${HEALS_IMAGE_NAMESPACES:-docker.io/${HEALS_DOCKERHUB_ORG:-milsiz}}"
 platform=()
 [ -n "${HEALS_PLATFORM:-}" ] && platform=(--platform "$HEALS_PLATFORM")
 
-# repo NAMESPACE healer|k8s
+# repo NAMESPACE healer|k8s|patient-zero
 repo() {
-  case "$1" in
-    docker.io/*) [ "$2" = healer ] && echo "$1/heals-healer" || echo "$1/heals-k8s" ;;
-    *) [ "$2" = healer ] && echo "$1/healer" || echo "$1/heal-k8s" ;;
+  case "$1:$2" in
+    docker.io/*:healer) echo "$1/heals-healer" ;;
+    docker.io/*:k8s) echo "$1/heals-k8s" ;;
+    docker.io/*:patient-zero) echo "$1/heals-patient-zero" ;;
+    *:healer) echo "$1/healer" ;;
+    *:k8s) echo "$1/heal-k8s" ;;
+    *:patient-zero) echo "$1/patient-zero" ;;
+    *) echo "unknown component: $2" >&2; exit 1 ;;
   esac
 }
 
-build() { # healer|k8s dockerfile
+build() { # healer|k8s|patient-zero dockerfile
   local tags=() ns
   for ns in $namespaces; do tags+=(-t "$(repo "$ns" "$1"):$version"); done
   docker build ${platform[@]+"${platform[@]}"} -f "$2" "${tags[@]}" \
@@ -48,3 +54,4 @@ build() { # healer|k8s dockerfile
 
 build healer deploy/healer/Dockerfile
 build k8s deploy/heal-k8s/Dockerfile
+build patient-zero deploy/patient-zero/Dockerfile

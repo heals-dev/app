@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks deploy/compose and deploy/helm/heals without images or a cluster:
+# Checks deploy/compose, deploy/helm/heals and deploy/examples without images
+# or a cluster:
 # helm lint and helm template with each ci/*-values.yaml, kubeconform on the
 # result (when installed), the chart's heal-k8s RBAC rules against
 # probes/heal_k8s/deploy/rbac.yaml (yq), and docker compose config.
@@ -22,6 +23,11 @@ for values in "$chart"/ci/*-values.yaml; do
   fi
   echo "helm $name: ok"
 done
+
+# The sample manifests.
+if command -v kubeconform >/dev/null; then
+  kubeconform -strict -summary -kubernetes-version 1.33.0 deploy/examples/*.yaml
+fi
 
 # What the values say reaches the manifests.
 y() { yq "$2" "$tmp/$1.yaml"; }

@@ -144,26 +144,34 @@ A BEAM patient (`heal_probe`), in its supervision tree:
  remedies: [HealProbe.Remedy.RestartChild, HealProbe.Remedy.SmokeNoop]}
 ```
 
-`HealProbe.Remedy.SmokeNoop` is what `heals doctor --smoke` heals with: today
-only the BEAM probe offers it. The Go, Python and Rust SDKs (heals-dev
-`sdk-go`, `sdk-py`, `sdk-rs`) take the same three files; see their READMEs. Without `healer_keys` the probe links and
-streams signals but runs no treatment. To try it with this repository's
-patient_zero, which reads these from its application environment
-(`PatientZero.Application`):
+`HealProbe.Remedy.SmokeNoop` is what `heals doctor --smoke` heals with
+(`smoke_noop`, which does nothing); heal-k8s offers it too
+(`--offer-smoke`), and the Go, Python and Rust SDKs (heals-dev `sdk-go`,
+`sdk-py`, `sdk-rs`) with an opt-in helper. They take the same three files;
+see their READMEs. Without `healer_keys` the probe links and streams signals
+but runs no treatment.
+
+To try it, run this repository's patient_zero from its image
+(`docker.io/milsiz/heals-patient-zero`, verified as the healer's), which
+reads the link from its environment (`patients/patient_zero/config/runtime.exs`).
+`--add-host` points the healer's name (`--name` above) at this host, where
+the probe link is published:
 
 ```sh
 heals init --patient patient_zero ...   # then recreate the healer
-cd patients/patient_zero
-HEALS_OUT=$OLDPWD/heals mix run --no-start -e '
-d = System.fetch_env!("HEALS_OUT")
-Application.load(:patient_zero)
-Application.put_env(:patient_zero, :healer, "localhost:7443")
-Application.put_env(:patient_zero, :insecure_loopback, false)
-Application.put_env(:patient_zero, :tls, certfile: "#{d}/probes/patient-patient_zero.crt", keyfile: "#{d}/probes/patient-patient_zero.key", cacertfile: "#{d}/probes/ca.crt")
-Application.put_env(:patient_zero, :healer_keys, ["#{d}/probes/healer.pub.json"])
-{:ok, _} = Application.ensure_all_started(:patient_zero)
-Process.sleep(:infinity)'
+docker run -d --name patient-zero --user "$(id -u):$(id -g)" --add-host healer.example.com:host-gateway \
+  -v "$PWD/heals/probes:/etc/heals-probe:ro" \
+  -e HEALS_HEALER=healer.example.com:7443 -e HEALS_PATIENT=patient_zero \
+  -e HEALS_TLS_CERT=/etc/heals-probe/patient-patient_zero.crt \
+  -e HEALS_TLS_KEY=/etc/heals-probe/patient-patient_zero.key \
+  -e HEALS_TLS_CA=/etc/heals-probe/ca.crt \
+  -e HEALS_HEALER_KEYS=/etc/heals-probe/healer.pub.json \
+  docker.io/milsiz/heals-patient-zero@sha256:...
 ```
+
+It runs as your user, since the key is 0600 and yours. From a checkout,
+`mix run --no-halt` in `patients/patient_zero` with the same variables does
+the same.
 
 Then `heals doctor ... --smoke --patient patient_zero` (step 4) lists it
 under `probes` and heals it, in about 40 seconds (the settle window).

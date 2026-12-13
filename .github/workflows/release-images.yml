@@ -1,6 +1,6 @@
 name: release-images
 
-# Builds the healer and heal-k8s images for a release tag and publishes them
+# Builds the healer, heal-k8s and patient_zero images for a release tag and publishes them
 # to every registry namespace in HEALS_IMAGE_NAMESPACES. An image gets its
 # version tag only once it is signed and verifiable:
 #
@@ -28,8 +28,10 @@ name: release-images
 #                           e.g. "docker.io/milsiz ghcr.io/heals-dev" for both
 #   HEALS_DOCKERHUB_ORG     the Docker Hub namespace (default milsiz)
 # Docker Hub allows one level under a namespace, so there the images are
-# <ns>/heals-healer and <ns>/heals-k8s; anywhere else (GHCR) <ns>/healer and
-# <ns>/heal-k8s, as tools/release/build-images.sh names them.
+# <ns>/heals-healer, <ns>/heals-k8s and <ns>/heals-patient-zero (each
+# repository made public first); anywhere else (GHCR) <ns>/healer,
+# <ns>/heal-k8s and <ns>/patient-zero, as tools/release/build-images.sh names
+# them.
 # Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token
 # with push rights), used only by the registry login, before the push; the
 # signing and tagging steps use that login. GHCR uses the job's GITHUB_TOKEN.
@@ -71,6 +73,9 @@ jobs:
             dockerfile: deploy/healer/Dockerfile
           - component: k8s
             dockerfile: deploy/heal-k8s/Dockerfile
+          # The playground patient, for heals doctor --smoke in a cluster.
+          - component: patient-zero
+            dockerfile: deploy/patient-zero/Dockerfile
     steps:
       # Actions are pinned to full commit SHAs (docs/09-security-model.md).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,9 +95,14 @@ jobs:
           repos=()
           for ns in $IMAGE_NAMESPACES; do
             [[ "$ns" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || { echo "bad namespace: $ns"; exit 1; }
-            case "$ns" in
-              docker.io/*) [ "$COMPONENT" = healer ] && repos+=("$ns/heals-healer") || repos+=("$ns/heals-k8s") ;;
-              *) [ "$COMPONENT" = healer ] && repos+=("$ns/healer") || repos+=("$ns/heal-k8s") ;;
+            case "$ns:$COMPONENT" in
+              docker.io/*:healer) repos+=("$ns/heals-healer") ;;
+              docker.io/*:k8s) repos+=("$ns/heals-k8s") ;;
+              docker.io/*:patient-zero) repos+=("$ns/heals-patient-zero") ;;
+              *:healer) repos+=("$ns/healer") ;;
+              *:k8s) repos+=("$ns/heal-k8s") ;;
+              *:patient-zero) repos+=("$ns/patient-zero") ;;
+              *) echo "unknown component: $COMPONENT"; exit 1 ;;
             esac
           done
           tags="$VERSION"

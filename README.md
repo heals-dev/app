@@ -31,12 +31,13 @@ The polyglot playground (a shop in four languages on kind or k3s, healed live by
 
 ### Images
 
-Two images, built from this repository's root:
+Three images, built from this repository's root:
 
 | Image | Dockerfile | What it is |
 |-------|------------|------------|
 | `docker.io/milsiz/heals-healer` (or `ghcr.io/heals-dev/healer`) | `deploy/healer/Dockerfile` | The healer as an Elixir release on Debian 13 slim (Erlang/OTP 28.5.0.10, OpenSSL 3.5), user 10001, and the `heals` CLI (`heals init`, `heals doctor`). The entrypoint migrates the database, then starts the healer; its `HEALTHCHECK` is the release itself (`bin/healer rpc 'Healer.Release.health()'`: the supervisor is up and the database answers). Ports 7443 (probe link), 7480 (HTTP ingest), 7490 (approvals API). |
 | `docker.io/milsiz/heals-k8s` (or `ghcr.io/heals-dev/heal-k8s`) | `deploy/heal-k8s/Dockerfile` | heal-k8s, a static Go binary on distroless (`static-debian13:nonroot`), user 65532. |
+| `docker.io/milsiz/heals-patient-zero` (or `ghcr.io/heals-dev/patient-zero`) | `deploy/patient-zero/Dockerfile` | patient_zero, the playground patient, as a release on Debian 13 slim, user 10001, Erlang distribution off. It links to a healer from `HEALS_HEALER`, `HEALS_PATIENT`, `HEALS_TLS_CERT`/`KEY`/`CA` and `HEALS_HEALER_KEYS`, and offers `smoke_noop`: a patient for `heals doctor --smoke` anywhere. |
 
 Base images are pinned by digest. The healer image holds no compilers and
 no Erlang cookie: distributed Erlang listens on 127.0.0.1 only, and each
@@ -50,7 +51,7 @@ can reach the node.
 Build them locally, tagged with `git describe`:
 
 ```sh
-tools/release/build-images.sh                                   # docker.io/milsiz/heals-{healer,k8s}:<version>
+tools/release/build-images.sh                                   # docker.io/milsiz/heals-{healer,k8s,patient-zero}:<version>
 HEALS_IMAGE_NAMESPACES="docker.io/milsiz ghcr.io/heals-dev" tools/release/build-images.sh
 ```
 
@@ -59,8 +60,8 @@ Release tags (`v*`) are built, signed and published by
 repository), to the registry namespaces in the repository variable
 `HEALS_IMAGE_NAMESPACES` (default `docker.io/$HEALS_DOCKERHUB_ORG`,
 `milsiz`; add `ghcr.io/heals-dev` for GHCR too). Docker Hub allows one level
-under a namespace, so the images there are `heals-healer` and `heals-k8s`;
-on GHCR `healer` and `heal-k8s`. Docker Hub needs the secrets
+under a namespace, so the images there are `heals-healer`, `heals-k8s` and
+`heals-patient-zero`; on GHCR `healer`, `heal-k8s` and `patient-zero`. Docker Hub needs the secrets
 `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, which only the registry login
 sees; GHCR uses the workflow's own token.
 
@@ -80,7 +81,7 @@ each image, in each registry, the workflow:
 
 Any failure stops the job before step 4, so no version tag ever points at
 an unsigned or unverified image. Verify one yourself before you run it (the
-same for `ghcr.io/heals-dev/healer`, and for `heals-k8s`):
+same for `ghcr.io/heals-dev/healer`, and for `heals-k8s` and `heals-patient-zero`):
 
 ```sh
 tag=v0.2.0

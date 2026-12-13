@@ -1,0 +1,80 @@
+# patient_zero, the playground patient, in a namespace of its own, linked to
+# the healer the Helm chart installed in namespace heals, so
+# `heals doctor --rpc --smoke --patient patient_zero` heals it end to end
+# (deploy/helm/heals/README.md, "A patient for --smoke").
+#
+# 1. heals init made its certificate: `heals init --patient patient_zero`
+#    in the same folder (then `kubectl apply -f heals/k8s/` and restart the
+#    healer, so it knows the patient).
+# 2. Its files, in the patient's namespace:
+#
+#      kubectl create namespace playground
+#      kubectl -n playground create secret generic patient-zero-probe \
+#        --from-file=tls.crt=heals/probes/patient-patient_zero.crt \
+#        --from-file=tls.key=heals/probes/patient-patient_zero.key \
+#        --from-file=ca.crt=heals/probes/ca.crt \
+#        --from-file=healer.pub.json=heals/probes/healer.pub.json
+#
+# 3. The healer's NetworkPolicy lets the namespace open the probe link:
+#    helm upgrade ... --reuse-values --set-json \
+#      'networkPolicy.probeLinkFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"playground"}}}]'
+# 4. Put the verified image digest below, then
+#    kubectl apply -f deploy/examples/patient-zero.yaml
+#
+# The image's own background traffic and fault switches run inside it; it
+# opens no port and dials only the healer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: patient-zero
+  namespace: playground
+  labels:
+    app.kubernetes.io/name: patient-zero
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: patient-zero
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: patient-zero
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        # The Secret's files are readable by this group.
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: patient-zero
+          # cosign verify it as the healer's image (the chart's README, step 1).
+          image: docker.io/milsiz/heals-patient-zero@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          env:
+            # The healer's Service, which its certificate names
+            # (heals init --k8s-namespace heals).
+            - {name: HEALS_HEALER, value: "heals-healer.heals.svc:7443"}
+            - {name: HEALS_PATIENT, value: patient_zero}
+            - {name: HEALS_TLS_CERT, value: /etc/heals-probe/tls.crt}
+            - {name: HEALS_TLS_KEY, value: /etc/heals-probe/tls.key}
+            - {name: HEALS_TLS_CA, value: /etc/heals-probe/ca.crt}
+            - {name: HEALS_HEALER_KEYS, value: /etc/heals-probe/healer.pub.json}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: probe, mountPath: /etc/heals-probe, readOnly: true}
+            - {name: tmp, mountPath: /run/heals}
+      volumes:
+        - name: probe
+          secret:
+            secretName: patient-zero-probe
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}

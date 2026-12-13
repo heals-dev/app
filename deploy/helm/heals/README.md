@@ -25,7 +25,7 @@ Kubernetes 1.29 or later (native sidecars).
 ```sh
 tag=v0.1.0
 id="https://github.com/heals-dev/app/.github/workflows/release-images.yml@refs/tags/$tag"
-for image in heals-healer heals-k8s; do
+for image in heals-healer heals-k8s heals-patient-zero; do
   cosign verify docker.io/milsiz/$image:$tag --certificate-identity "$id" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     | jq -r '.[0].critical.image."docker-manifest-digest"'
@@ -147,6 +147,29 @@ remedies, and the Go, Python and Rust SDKs with their opt-in smoke helper.
 A BEAM patient outside the cluster can link through
 `kubectl -n $ns port-forward svc/heals-healer 7443:7443` (the certificate
 names `localhost`); see the Compose README, "Link a probe".
+
+### A patient for --smoke
+
+The patient_zero image (`docker.io/milsiz/heals-patient-zero`, verified as
+in step 1) is a small BEAM app that offers `smoke_noop`, and links to the
+healer with heals init's certificate. `deploy/examples/patient-zero.yaml`
+runs it in a namespace of its own; its header has the steps:
+
+```sh
+heals init --out heals --yes --patient patient_zero    # as in step 2, in the same folder: adds the patient
+kubectl apply -f heals/k8s/ && kubectl -n $ns rollout restart statefulset/heals-healer
+kubectl create namespace playground
+kubectl -n playground create secret generic patient-zero-probe \
+  --from-file=tls.crt=heals/probes/patient-patient_zero.crt \
+  --from-file=tls.key=heals/probes/patient-patient_zero.key \
+  --from-file=ca.crt=heals/probes/ca.crt \
+  --from-file=healer.pub.json=heals/probes/healer.pub.json
+helm upgrade heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns --reuse-values \
+  --set-json 'networkPolicy.probeLinkFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"playground"}}}]'
+kubectl apply -f deploy/examples/patient-zero.yaml    # with the image digest filled in
+```
+
+Then `--smoke --patient patient_zero` in the doctor line above.
 
 ## Notes
 

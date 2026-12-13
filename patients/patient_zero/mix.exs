@@ -10,12 +10,36 @@ defmodule PatientZero.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       test_coverage: [summary: [threshold: 95]],
+      releases: releases(),
       description: "The heals playground patient: a small app with switches to inject faults."
     ]
   end
 
   def application do
     [extra_applications: [:logger], mod: {PatientZero.Application, []}]
+  end
+
+  # `MIX_ENV=prod mix release` (deploy/patient-zero/Dockerfile): it links to
+  # a healer from the environment at boot (config/runtime.exs).
+  defp releases do
+    [
+      patient_zero: [
+        include_executables_for: [:unix],
+        strip_beams: true,
+        steps: [:assemble, &otp_version/1]
+      ]
+    ]
+  end
+
+  # The probe warns about an OTP without known security fixes, and reads the
+  # full OTP version from releases/<major>/OTP_VERSION under its root
+  # (HealProtocol.Runtime), which a release doesn't copy on its own.
+  defp otp_version(release) do
+    file = Path.join(["releases", System.otp_release(), "OTP_VERSION"])
+    target = Path.join(release.path, file)
+    File.mkdir_p!(Path.dirname(target))
+    File.cp!(Path.join(:code.root_dir(), file), target)
+    release
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
