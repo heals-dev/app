@@ -94,6 +94,17 @@ cosign verify-attestation --type slsaprovenance1 docker.io/milsiz/heals-healer:$
   --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
 ```
 
+The Helm chart goes through the same gate, as an OCI artifact
+(`tools/release/push-chart.sh`): pushed by digest to `<ns>/heals-chart`,
+signed keyless, verified, and only then tagged with the chart version (the
+release tag without its `v`):
+
+```sh
+cosign verify docker.io/milsiz/heals-chart:0.2.0 \
+  --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
+helm install heals oci://docker.io/milsiz/heals-chart --version 0.2.0 -n heals ...
+```
+
 To accept any release rather than one tag, use
 `--certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v'`.
 Then run the image by the digest `cosign verify` printed

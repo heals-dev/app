@@ -15,6 +15,10 @@ name: release-images
 #   4. only then tag that same digest (no rebuild) with the version, and
 #      `latest` for a release that isn't a prerelease (vX.Y.Z), per registry.
 #
+# The Helm chart (job `chart`) goes the same way to <ns>/heals-chart: pushed
+# by digest, signed keyless, verified, then tagged with the chart version
+# (the tag without its v): helm install heals oci://docker.io/milsiz/heals-chart --version X.Y.Z
+#
 # Any failure stops the job before step 4: no version tag ever points at an
 # unsigned or unverified image.
 #
@@ -204,3 +208,92 @@ jobs:
               echo "$repo:$tag -> $DIGEST"
             done
           done
+
+  # The Helm chart, as an OCI artifact (<ns>/heals-chart in each namespace),
+  # under the same gate: pushed by digest only, signed keyless, verified,
+  # and only then tagged with the chart version (the release tag without
+  # its v). tools/release/push-chart.sh does the pushing and the tagging.
+  chart:
+    name: chart
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: plan
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a release tag: $VERSION"; exit 1; }
+          repos=()
+          for ns in $IMAGE_NAMESPACES; do
+            [[ "$ns" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || { echo "bad namespace: $ns"; exit 1; }
+            repos+=("$ns/heals-chart")
+          done
+          {
+            echo "repos=${repos[*]}"
+            echo "version=${VERSION#v}"
+            echo "dockerhub=$([[ " $IMAGE_NAMESPACES " == *" docker.io/"* ]] && echo true || echo false)"
+            echo "ghcr=$([[ " $IMAGE_NAMESPACES " == *" ghcr.io/"* ]] && echo true || echo false)"
+          } >>"$GITHUB_OUTPUT"
+
+      # The only steps that see the registry secrets.
+      - if: steps.plan.outputs.dockerhub == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - if: steps.plan.outputs.ghcr == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.2.3
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # 1. By digest only, no tag.
+      - id: push
+        env:
+          REPOS: ${{ steps.plan.outputs.repos }}
+          CHART_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          refs=()
+          for repo in $REPOS; do refs+=("$(tools/release/push-chart.sh push "$repo" "$CHART_VERSION")"); done
+          echo "refs=${refs[*]}" >>"$GITHUB_OUTPUT"
+
+      # 2. Signed keyless, and 3. verified, against the digest.
+      - name: sign and verify
+        env:
+          REFS: ${{ steps.push.outputs.refs }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-images.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for ref in $REFS; do
+            [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "bad reference: $ref"; exit 1; }
+            cosign sign --yes "$ref"
+            cosign verify "$ref" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+            echo "verified $ref"
+          done
+
+      # 4. Only now the version tag, on the same digest.
+      - name: tag
+        env:
+          REFS: ${{ steps.push.outputs.refs }}
+          CHART_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          for ref in $REFS; do tools/release/push-chart.sh tag "$ref" "$CHART_VERSION"; done
