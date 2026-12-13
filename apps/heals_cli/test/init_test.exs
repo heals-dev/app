@@ -532,7 +532,9 @@ defmodule Heals.InitTest do
     assert {:ok, text} = init(argv ++ ["--yes"])
     assert text =~ "kubectl apply -f #{out}/k8s/"
     # The chart has no database default: init says which it chose.
-    assert text =~ "helm install heals oci://docker.io/milsiz/heals-chart -n heals --set database.bundled.enabled=true \\\n"
+    assert text =~
+             "helm install heals oci://docker.io/milsiz/heals-chart -n heals --set database.bundled.enabled=true \\\n"
+
     dir = Path.join(out, "k8s")
     assert mode(dir) == 0o700
     for f <- File.ls!(dir), do: assert(mode(Path.join(dir, f)) == 0o600)
