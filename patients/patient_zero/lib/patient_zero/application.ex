@@ -28,6 +28,9 @@ defmodule PatientZero.Application do
           patient: "patient_zero",
           healer: Application.get_env(:patient_zero, :healer),
           insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
+          # Mutual TLS to a real healer: [certfile:, keyfile:, cacertfile:]
+          # (heals init's probes/patient-patient_zero.* and ca.crt).
+          tls: Application.get_env(:patient_zero, :tls),
           healer_keys: healer_keys(),
           remedies: [
             HealProbe.Remedy.RestartChild,

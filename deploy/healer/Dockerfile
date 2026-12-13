@@ -3,6 +3,12 @@
 #   docker build -f deploy/healer/Dockerfile -t heals/healer:dev .
 #   tools/release/build-images.sh          # both images, tagged with git describe
 #
+# The image also carries the heals CLI (/usr/local/bin/heals, an escript on
+# the release's own ERTS), so heals init and heals doctor need nothing else:
+#
+#   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+#     docker.io/milsiz/heals-healer@sha256:... heals init --out heals --yes ...
+#
 # Configuration comes from the environment at boot (apps/healer/config/runtime.exs;
 # `heals init` writes a healer.env). The entrypoint migrates the database, then
 # starts the healer. Listens on 7443 (probe link), 7480 (HTTP ingest), 7490
@@ -24,20 +30,28 @@ COPY apps/healer/config /src/apps/healer/config
 COPY apps/healer/lib /src/apps/healer/lib
 COPY apps/healer/priv /src/apps/healer/priv
 COPY apps/healer/rel /src/apps/healer/rel
+# The heals CLI: OTP and Elixir only, no deps at run time.
+COPY apps/heals_cli/mix.exs apps/heals_cli/mix.lock /src/apps/heals_cli/
+COPY apps/heals_cli/lib /src/apps/heals_cli/lib
+RUN cd /src/apps/heals_cli && mix escript.build
 RUN mix compile --warnings-as-errors && mix release healer \
     # No cookie in the image, nor on any command line: each container makes
     # its own, in a 0400 file (rel/env.sh.eex, mix.exs no_cookie_argument/1).
  && test ! -e _build/prod/rel/healer/releases/COOKIE \
+ # The CLI next to the release, and the boot file escript starts ERTS with.
+ && install -m 0755 /src/apps/heals_cli/heals _build/prod/rel/healer/bin/heals.escript \
+ && cp "$(elixir -e 'IO.write(:code.root_dir())')/bin/no_dot_erlang.boot" _build/prod/rel/healer/bin/ \
  # No compilers or dev tools in the image, and ERTS without debug symbols.
  && cd _build/prod/rel/healer/erts-* \
- && rm bin/erlc bin/dialyzer bin/typer bin/ct_run bin/yielding_c_fun bin/escript \
+ && rm bin/erlc bin/dialyzer bin/typer bin/ct_run bin/yielding_c_fun \
  && strip --strip-unneeded bin/beam.smp
 
 # Run: Debian 13 slim, the release and the shared libraries ERTS needs
-# (OpenSSL 3.5 for crypto and ssl, ncurses for the shell, libstdc++ for the JIT).
+# (OpenSSL 3.5 for crypto and ssl, ncurses for the shell, libstdc++ for the JIT),
+# and the openssl command, which heals init makes certificates with.
 FROM debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libssl3t64 libncursesw6 libstdc++6 ca-certificates \
+ && apt-get install -y --no-install-recommends libssl3t64 libncursesw6 libstdc++6 ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 heals \
  && useradd --system --uid 10001 --gid heals --home-dir /app --no-create-home --shell /usr/sbin/nologin heals \
@@ -48,6 +62,7 @@ ENV LANG=C.UTF-8 \
 WORKDIR /app
 COPY --from=build --chown=root:root /src/apps/healer/_build/prod/rel/healer /app
 COPY --chown=root:root --chmod=0755 deploy/healer/entrypoint.sh /app/bin/entrypoint.sh
+COPY --chown=root:root --chmod=0755 deploy/healer/heals.sh /usr/local/bin/heals
 USER 10001:10001
 EXPOSE 7443 7480 7490
 # The release itself, over loopback distribution: the healer's supervisor

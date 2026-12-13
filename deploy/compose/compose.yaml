@@ -2,11 +2,14 @@
 #
 # It reads what `heals init` wrote, in $HEALS_DIR (default ./heals, next to
 # this file):
-#   healer.env    the healer's environment (env_file)
-#   healer/       mounted read-only at /etc/heals (certificate, CA, signing
-#                 key, approvers.json)
-#   db.password   Postgres' password, also inside DATABASE_URL (README.md)
-# ca/, probes/, tokens/ and keys/ are never mounted.
+#   healer.env    the healer's environment (env_file), DATABASE_URL included
+#   healer/       its certificate, CA, signing key and approvers.json, given
+#                 to the healer as Compose secrets at /etc/heals
+#   db/password   Postgres' password (the same as in DATABASE_URL), a secret
+# Compose copies each secret into the container owned by the user that reads
+# it (uid 10001 for the healer, 70 for Postgres), so the files stay the
+# operator's, 0600, with no chown. ca/, probes/, tokens/ and keys/ are never
+# given to a container.
 #
 # Postgres and the healer share one network namespace: Postgres listens on
 # 127.0.0.1 only, so the healer reaches it over loopback (Healer.Repo allows
@@ -34,7 +37,10 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/db_password
       PGDATA: /var/lib/postgresql/data/pgdata
     secrets:
-      - db_password
+      - source: db_password
+        uid: "70"
+        gid: "70"
+        mode: 0400
     volumes:
       - pgdata:/var/lib/postgresql/data
     tmpfs:
@@ -68,8 +74,12 @@ services:
     environment:
       HEALS_AUTONOMY: ${HEALS_AUTONOMY:-assist}
     # healer.env's paths are under heals init's --config-dir, default /etc/heals.
-    volumes:
-      - ${HEALS_DIR:-./heals}/healer:/etc/heals:ro
+    secrets:
+      - {source: healer_crt, target: /etc/heals/tls/healer.crt, uid: "10001", gid: "10001", mode: 0400}
+      - {source: healer_key, target: /etc/heals/tls/healer.key, uid: "10001", gid: "10001", mode: 0400}
+      - {source: healer_ca, target: /etc/heals/tls/ca.crt, uid: "10001", gid: "10001", mode: 0400}
+      - {source: signing_key, target: /etc/heals/keys/healer.key.json, uid: "10001", gid: "10001", mode: 0400}
+      - {source: approvers, target: /etc/heals/approvers.json, uid: "10001", gid: "10001", mode: 0400}
     # The release writes only its cookie and temporary files (RELEASE_TMP).
     tmpfs:
       - /run/heals:uid=10001,gid=10001,mode=0700
@@ -90,7 +100,17 @@ services:
 
 secrets:
   db_password:
-    file: ${HEALS_DIR:-./heals}/db.password
+    file: ${HEALS_DIR:-./heals}/db/password
+  healer_crt:
+    file: ${HEALS_DIR:-./heals}/healer/tls/healer.crt
+  healer_key:
+    file: ${HEALS_DIR:-./heals}/healer/tls/healer.key
+  healer_ca:
+    file: ${HEALS_DIR:-./heals}/healer/tls/ca.crt
+  signing_key:
+    file: ${HEALS_DIR:-./heals}/healer/keys/healer.key.json
+  approvers:
+    file: ${HEALS_DIR:-./heals}/healer/approvers.json
 
 volumes:
   pgdata:

@@ -31,8 +31,9 @@ defmodule Heals.Init do
       the signing key's public half that probes pin.
     * `keys/intent_log.key`: the intent log's chain key (32 random bytes,
       hex) and `tokens/ingest/<sender>.token`, an HTTP ingest token per
-      `--sender` for the patients after its `:` (default any); both go into
-      `healer.env`.
+      `--sender` for the patients after its `:` (default any; without
+      `--sender`, one named `default`: the healer needs a token to serve
+      ingest off loopback); both go into `healer.env`.
     * `tokens/approvers/<id>.token`: a personal token per `--approver`
       (default `admin`, with `*=approve,*=deny,*=kill_switch`).
     * `healer.env`: the healer's environment (`docker run --env-file`, or a
@@ -277,7 +278,7 @@ defmodule Heals.Init do
          "names" => names,
          "patients" => Enum.uniq(pick.(:patients, []) ++ patients),
          "k8s" => opts[:k8s] == true or saved["k8s"] == true,
-         "senders" => Map.merge(pick.(:senders, %{}), senders),
+         "senders" => with_sender(Map.merge(pick.(:senders, %{}), senders)),
          "approvers" => approvers,
          "listen" => listen,
          "days" => days,
@@ -358,6 +359,11 @@ defmodule Heals.Init do
          }}
     end
   end
+
+  # The healer refuses HTTP ingest off loopback without a token: one sender,
+  # "default", for any patient, unless some are asked for.
+  defp with_sender(senders) when senders == %{}, do: %{"default" => ["*"]}
+  defp with_sender(senders), do: senders
 
   defp with_admin(approvers) when approvers == %{}, do: %{"admin" => @default_approver_roles}
   defp with_admin(approvers), do: approvers

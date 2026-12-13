@@ -34,9 +34,9 @@ done
 echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml"
 
 # compose.yaml with a stand-in heals init folder.
-mkdir -p "$tmp/heals/healer"
-: >"$tmp/heals/healer.env"
-: >"$tmp/heals/db.password"
+mkdir -p "$tmp/heals/healer/tls" "$tmp/heals/healer/keys" "$tmp/heals/db"
+for f in healer.env db/password healer/tls/healer.crt healer/tls/healer.key healer/tls/ca.crt \
+  healer/keys/healer.key.json healer/approvers.json; do : >"$tmp/heals/$f"; done
 HEALS_DIR="$tmp/heals" HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:0000000000000000000000000000000000000000000000000000000000000001 \
   docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml config --quiet
 echo "compose: ok"

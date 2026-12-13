@@ -432,6 +432,9 @@ defmodule Heals.InitTest do
     env = File.read!(Path.join(out, "healer.env"))
     assert env =~ "\nDATABASE_URL=ecto://heals:#{pw}@127.0.0.1:5432/heals\n"
     refute env =~ "HEALS_DB_CA"
+    # Without --sender, one "default" sender: no ingest off loopback without a token.
+    assert env =~ ~r/\nHEALS_INGEST_TOKENS=\*=[0-9a-f]{64}\n/
+    assert File.exists?(Path.join(out, "tokens/ingest/default.token"))
 
     # Kept on the next run; an external database replaces it in healer.env.
     assert {:ok, _} = init(["--out", out, "--yes"])

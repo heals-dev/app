@@ -63,7 +63,8 @@ defmodule Healer.MixProject do
     [
       healer: [
         include_executables_for: [:unix],
-        applications: [healer: :permanent],
+        # inets: loaded only, for the heals CLI the image also carries.
+        applications: [healer: :permanent, inets: :load],
         strip_beams: true,
         steps: [:assemble, &otp_version/1, &no_cookie_argument/1]
       ]

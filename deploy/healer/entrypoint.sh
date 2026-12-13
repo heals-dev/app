@@ -5,6 +5,7 @@
 #              HEALS_APPROVERS_FILE it doesn't have yet (heals init's
 #              approvers.json), then run the healer
 #   migrate    only migrate
+#   heals ...  the heals CLI (heals init, heals doctor, ...)
 #   anything else is passed to bin/healer (rpc, remote, eval, version, ...)
 set -eu
 release=/app/bin/healer
@@ -18,6 +19,10 @@ case "${1:-start}" in
       "$release" eval 'Healer.Release.seed_approvers()'
     fi
     exec "$release" start
+    ;;
+  heals)
+    shift
+    exec /usr/local/bin/heals "$@"
     ;;
   migrate)
     exec "$release" eval 'Healer.Release.migrate()'
