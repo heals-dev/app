@@ -11,11 +11,18 @@ heal-k8s watches: {{ include "heals.patientsArg" . }}
 {{- end }}
 
 The healer's certificate must name {{ include "heals.healer.name" . }}.{{ .Release.Namespace }}.svc
-{{- if not .Values.certManager.enabled }} (heals init --name).{{ end }}
+{{- if not .Values.certManager.enabled }} (heals init --k8s-namespace {{ .Release.Namespace }} adds it).{{ end }}
 
-Check it:
+Check it, from inside the healer's pod (your token on stdin):
 
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "heals.healer.name" . }} 7490:{{ .Values.healer.service.ports.approvals }} &
+  kubectl -n {{ .Release.Namespace }} exec -i {{ include "heals.healer.name" . }}-0 -c healer -- \
+    heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \
+    --rpc '/app/bin/healer rpc' < heals/tokens/approvers/<you>.token
+
+Or with the heals CLI on your machine (mix escript.build in apps/heals_cli):
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "heals.healer.name" . }} 7490:{{ .Values.healer.service.ports.approvals }} 7480:{{ .Values.healer.service.ports.ingest }} &
   set -a; . heals/operator.env; set +a
-  export HEALS_URL=https://localhost:7490
-  heals doctor --rpc 'kubectl -n {{ .Release.Namespace }} exec -i {{ include "heals.healer.name" . }}-0 -c healer -- /app/bin/healer rpc' --smoke --patient <patient>
+  heals doctor --rpc 'kubectl -n {{ .Release.Namespace }} exec -i {{ include "heals.healer.name" . }}-0 -c healer -- /app/bin/healer rpc'
+
+Add --smoke --patient <patient> once a probe offering HealProbe.Remedy.SmokeNoop is linked.

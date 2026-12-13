@@ -4,8 +4,8 @@ The healer and its Postgres on one machine, from the signed release image
 and what `heals init` writes. The design, and the other install paths, are in
 heals-dev/docs `24-installation.md`.
 
-Status: run end to end with a locally built image (no image is published
-yet): `heals init` from the image, both services healthy with read-only root
+Status: run end to end from the published, signed v0.1.0-rc.2 image:
+`heals init` from the image, both services healthy with read-only root
 filesystems, a patient_zero probe linked over mutual TLS, and every `heals
 doctor --rpc --smoke` line `pass`.
 
@@ -114,7 +114,59 @@ prints somewhere else, and set it as `HEALS_INTENT_LOG_ANCHOR` in
 `heals/healer.env`.
 
 With `compose.operator.yaml`, the `heals` CLI on the host works too:
-`set -a; . heals/operator.env; set +a; heals doctor`.
+`set -a; . heals/operator.env; set +a; heals doctor`. That needs the CLI
+installed (`mix escript.build` in `apps/heals_cli`), or the image's, given
+the environment and the host's network:
+`docker run --rm -i --network host --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -e HEALS_URL -e HEALS_CA -e HEALS_TOKEN_FILE "$HEALS_HEALER_IMAGE" heals doctor`
+(without `--rpc`: the image has no `docker` to reach the healer's node).
+
+## Link a probe
+
+`heals init --patient <name>` wrote the probe's certificate and key
+(`heals/probes/patient-<name>.crt`, `.key`), the CA (`heals/probes/ca.crt`)
+and the healer's public signing key (`heals/probes/healer.pub.json`). Give
+them to the patient's probe, with this host's address as `--name` named it.
+Added a patient later? Run `heals init --patient <name>` again in the same
+folder and recreate the healer (Day two).
+
+A BEAM patient (`heal_probe`), in its supervision tree:
+
+```elixir
+{HealProbe,
+ patient: "checkout",
+ healer: "healer.example.com:7443",
+ tls: [
+   certfile: "/etc/heals-probe/patient-checkout.crt",
+   keyfile: "/etc/heals-probe/patient-checkout.key",
+   cacertfile: "/etc/heals-probe/ca.crt"
+ ],
+ healer_keys: ["/etc/heals-probe/healer.pub.json"],
+ remedies: [HealProbe.Remedy.RestartChild, HealProbe.Remedy.SmokeNoop]}
+```
+
+`HealProbe.Remedy.SmokeNoop` is what `heals doctor --smoke` heals with: today
+only the BEAM probe offers it. The Go, Python and Rust SDKs (heals-dev
+`sdk-go`, `sdk-py`, `sdk-rs`) take the same three files; see their READMEs. Without `healer_keys` the probe links and
+streams signals but runs no treatment. To try it with this repository's
+patient_zero, which reads these from its application environment
+(`PatientZero.Application`):
+
+```sh
+heals init --patient patient_zero ...   # then recreate the healer
+cd patients/patient_zero
+HEALS_OUT=$OLDPWD/heals mix run --no-start -e '
+d = System.fetch_env!("HEALS_OUT")
+Application.load(:patient_zero)
+Application.put_env(:patient_zero, :healer, "localhost:7443")
+Application.put_env(:patient_zero, :insecure_loopback, false)
+Application.put_env(:patient_zero, :tls, certfile: "#{d}/probes/patient-patient_zero.crt", keyfile: "#{d}/probes/patient-patient_zero.key", cacertfile: "#{d}/probes/ca.crt")
+Application.put_env(:patient_zero, :healer_keys, ["#{d}/probes/healer.pub.json"])
+{:ok, _} = Application.ensure_all_started(:patient_zero)
+Process.sleep(:infinity)'
+```
+
+Then `heals doctor ... --smoke --patient patient_zero` (step 4) lists it
+under `probes` and heals it, in about 40 seconds (the settle window).
 
 ## Day two
 

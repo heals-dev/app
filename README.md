@@ -134,8 +134,8 @@ folder mounted at the same path, so the files are yours and the paths it
 writes are right on the host:
 
 ```sh
-heals() { docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
-  docker.io/milsiz/heals-healer@sha256:... heals "$@"; }
+heals() { docker run --rm -i --network host --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+  -e HEALS_URL -e HEALS_CA -e HEALS_TOKEN_FILE docker.io/milsiz/heals-healer@sha256:... heals "$@"; }
 heals init --plan --json --name healer.example.com --patient checkout --k8s \
   --sender alertmanager:checkout --approver alice
 heals init --yes --name healer.example.com --name 10.0.0.5 --patient checkout --k8s \
@@ -185,8 +185,12 @@ or `skip` line per check; any `fail` exits non-zero (`--json` for agents).
 ```sh
 set -a; . heals/operator.env; set +a
 heals doctor                                   # through the approvals API only
-heals doctor --rpc 'docker exec heals-healer /app/bin/healer rpc' --smoke
+heals doctor --rpc 'docker exec heals-healer-1 /app/bin/healer rpc' --smoke
 ```
+
+`--rpc 'docker exec ...'` needs the CLI on the host (the image has no
+`docker`): with only the image, run doctor inside the healer's container,
+as `deploy/compose/README.md` and `deploy/helm/heals/README.md` show.
 
 | Check | How |
 |-------|-----|

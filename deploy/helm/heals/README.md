@@ -3,10 +3,11 @@
 The healer and heal-k8s on Kubernetes. The design, and the other install
 paths, are in heals-dev/docs `24-installation.md`.
 
-Status: a skeleton, written against the release images and `heals init`
-(app branch `install`). `helm lint`, `helm template` and kubeconform pass
-(`tools/check-deploy.sh`); not yet installed on a cluster from published
-images.
+Status: installed on kind (Kubernetes 1.34) from the published, signed
+v0.1.0-rc.2 images and chart, with the bundled Postgres: heal-k8s and a
+patient_zero probe linked, and every `heals doctor --rpc --smoke` line
+`pass`. `helm lint`, `helm template` and kubeconform pass
+(`tools/check-deploy.sh`).
 
 | Part | Kind | Notes |
 |---|---|---|
@@ -32,7 +33,9 @@ done
 ```
 
 Set the two digests as `images.healer.digest` and `images.k8s.digest`. A
-digest wins over the tag. To refuse unsigned images at admission, see
+digest wins over the tag. The chart is signed too:
+`cosign verify --new-bundle-format=false docker.io/milsiz/heals-chart:${tag#v}`
+with the same identity and issuer (the repository README, Install). To refuse unsigned images at admission, see
 docs `24-installation.md` (Kyverno or the Sigstore policy-controller).
 
 ## 2. Make the configuration
@@ -89,13 +92,29 @@ equivalent.
 
 ## 4. Install
 
+From the signed chart (`--version` is the release tag without its `v`), with
+the bundled Postgres, which `heals init` made the password for:
+
 ```sh
-helm install heals deploy/helm/heals -n $ns \
+helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns \
+  --set images.healer.digest=sha256:... --set images.k8s.digest=sha256:... \
+  --set-json 'healK8s.patients={"checkout":["shop"]}' \
+  --set database.bundled.enabled=true
+```
+
+The chart's default is an external database: `heals init` defaults to the
+bundled one, so leaving out `database.bundled.enabled=true` leaves the healer
+with a `DATABASE_URL` on 127.0.0.1 and no Postgres there. With an external
+database (`heals init --database-url ... --db-ca ...`) instead, and the
+NetworkPolicies opened for it and for ingest:
+
+```sh
+helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns \
   --set images.healer.digest=sha256:... --set images.k8s.digest=sha256:... \
   --set-json 'healK8s.patients={"checkout":["shop"]}' \
   --set-json 'networkPolicy.ingestFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}]' \
   --set-json 'networkPolicy.databaseTo=[{"ipBlock":{"cidr":"10.20.0.5/32"}}]' \
-  --set database.external.caSecret=heals-db-ca     # external database; or --set database.bundled.enabled=true
+  --set database.external.caSecret=heals-db-ca
 ```
 
 Or put the same in a values file; `values.yaml` documents every value, and
@@ -112,11 +131,18 @@ kubectl -n $ns exec -i heals-healer-0 -c healer -- \
   --rpc '/app/bin/healer rpc' --smoke --patient checkout < heals/tokens/approvers/alice.token
 ```
 
-Or from your machine: `kubectl -n $ns port-forward svc/heals-healer 7490:7490`,
+Or from your machine, with the `heals` CLI installed there (`mix
+escript.build` in `apps/heals_cli`; the image's CLI has no `kubectl` and
+can't reach your port-forward): `kubectl -n $ns port-forward svc/heals-healer 7490:7490 7480:7480`
+(doctor checks ingest on 7480 too),
 then `set -a; . heals/operator.env; set +a; heals doctor --rpc "kubectl -n $ns exec -i heals-healer-0 -c healer -- /app/bin/healer rpc"`
 (`operator.env` points at `https://localhost:7490`, which the certificate
 names). `--smoke` runs a real no-op heal and needs a probe of `--patient`
-linked that offers `HealProbe.Remedy.SmokeNoop`.
+linked that offers `HealProbe.Remedy.SmokeNoop`: today only the BEAM probe
+(`heal_probe`) has it, not heal-k8s or the Go, Python and Rust SDKs. A BEAM
+patient outside the cluster can link through
+`kubectl -n $ns port-forward svc/heals-healer 7443:7443` (the certificate
+names `localhost`); see the Compose README, "Link a probe".
 
 ## Notes
 

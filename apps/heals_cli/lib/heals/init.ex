@@ -1054,7 +1054,7 @@ defmodule Heals.Init do
   defp done(out, m, plan, false) do
     senders =
       Enum.map_join(Enum.sort(m["senders"]), "", fn {s, p} ->
-        "  ingest sender #{s} (#{Enum.join(p, ",")}) is #{principal(out, s)} in runbooks' senders:\n"
+        "  ingest sender #{s} (#{Enum.join(p, ",")}) is #{principal(out, s)} in runbooks' senders\n"
       end)
 
     {:ok,
@@ -1069,11 +1069,12 @@ defmodule Heals.Init do
   end
 
   defp next(out, %{"k8s_namespace" => ns}) when is_binary(ns),
-    do: "kubectl apply -f #{Path.join(out, "k8s")}/    # then helm install (deploy/helm/heals)"
+    do:
+      "kubectl apply -f #{Path.join(out, "k8s")}/    # then helm install heals oci://docker.io/milsiz/heals-chart (deploy/helm/heals/README.md)"
 
   defp next(out, _m),
     do:
-      "HEALS_DIR=#{out} docker compose -f deploy/compose/compose.yaml up -d    # deploy/compose/README.md"
+      "HEALS_DIR=#{out} docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml up -d    # deploy/compose/README.md"
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
