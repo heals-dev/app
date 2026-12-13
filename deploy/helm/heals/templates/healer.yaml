@@ -50,6 +50,9 @@ metadata:
     app.kubernetes.io/component: healer
 spec:
   clusterIP: None
+  # Said outright: the API server warns "spec.SessionAffinity is ignored for
+  # headless services" for anything but None, an unset field included.
+  sessionAffinity: None
   selector:
     {{- include "heals.healer.selector" . | nindent 4 }}
   ports:

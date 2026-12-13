@@ -25,10 +25,12 @@ done
 
 # What the values say reaches the manifests.
 y() { yq "$2" "$tmp/$1.yaml"; }
+[ "$(y full 'select(.kind == "Service" and (.metadata.name | test("-headless$"))) | .spec.sessionAffinity')" = None ] ||
+  { echo "the headless Service must say sessionAffinity: None (else the API server warns)" >&2; exit 1; }
 args() { y "$1" 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' | grep -c -- --offer-smoke || true; }
 [ "$(args full)" = 1 ] && [ "$(args external-db)" = 0 ] ||
   { echo "healK8s.offerSmoke must set heal-k8s --offer-smoke (and only it)" >&2; exit 1; }
-echo "values: offerSmoke"
+echo "values: offerSmoke, the headless Service"
 
 # The same rules, role by role, as the reference manifest.
 rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }
