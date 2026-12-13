@@ -148,6 +148,31 @@ defmodule Healer.Release do
     report
   end
 
+  @doc """
+  `heals doctor --smoke`: asks a connected probe of `patient` a read-only
+  question (`vm`, `Healer.Introspect`), a round trip over the probe link
+  that changes nothing. Printed as one line of JSON and returned.
+  """
+  @spec smoke(String.t(), (String.t() -> any())) :: map()
+  def smoke(patient, print \\ &IO.puts/1) when is_binary(patient) do
+    result =
+      case Healer.Introspect.query(patient, "vm", %{}, 5_000) do
+        {:ok, vm} ->
+          %{
+            "ok" => true,
+            "patient" => patient,
+            "otp_release" => vm["otp_release"],
+            "uptime_ms" => vm["uptime_ms"]
+          }
+
+        {:error, why} ->
+          %{"ok" => false, "patient" => patient, "error" => inspect(why)}
+      end
+
+    print.(JSON.encode!(result))
+    result
+  end
+
   defp database do
     case SQL.query(Healer.Repo, "SELECT 1", []) do
       {:ok, _} -> :ok
