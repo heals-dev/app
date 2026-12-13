@@ -172,7 +172,7 @@ heals doctor --rpc 'docker exec heals-healer /app/bin/healer rpc' --smoke
 | token, database | `/v1/whoami` signs in, which also shows the database answers (the healer reads the token's credential from it) |
 | kill switch | from `/v1/whoami`; on is a warning |
 | intent log, signing key, probes, listeners, database | with `--rpc` only: the healer itself (`Healer.Release.doctor/0`) verifies the intent log's chain and prints its head (keep it elsewhere, `HEALS_INTENT_LOG_ANCHOR`), says whether the signing key is loaded, lists the linked probes, and each listener's address and TLS (plaintext off loopback fails) |
-| smoke | with `--rpc --smoke`: a probe of `--patient` (default `patient_zero`) answers a read-only query over the probe link (`Healer.Release.smoke/1`); nothing changes |
+| smoke | with `--rpc --smoke`: a real heal of `--patient` (default `patient_zero`) that changes nothing, each stage timed: the healer's own smoke signal (source `heals/smoke`, principal `operator:smoke`, which no probe or ingest token can send), an incident, the built-in `heals/smoke` runbook, one signed `smoke_noop` step applied by the patient's probe, verified through the settle window, kept (`Healer.Release.smoke_heal/3`, `Healer.Healing.Smoke`). The probe must offer `HealProbe.Remedy.SmokeNoop` (opt-in on its allow-list; patient_zero does) and be linked. At most one per patient every 10 minutes (`:healing`, `smoke_interval_ms`); it counts toward the patient's treatment budget; `smoke_started` and `smoke_finished` go to the intent log |
 
 The approvals API exposes no intent log, probe list or signing key state,
 so doctor doesn't invent an endpoint for them: it uses the release's own

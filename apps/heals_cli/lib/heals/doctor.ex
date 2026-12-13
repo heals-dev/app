@@ -27,9 +27,13 @@ defmodule Heals.Doctor do
   (`Healer.Release.doctor/0`): the database, the intent log's chain (and
   its head, to keep elsewhere), the signing key, the probes linked, and
   each listener's TLS. Without `--rpc` those are skipped, saying so.
-  `--smoke` (with `--rpc`) asks a probe of `--patient` (default
-  `patient_zero`) a read-only question over the probe link
-  (`Healer.Release.smoke/1`): it changes nothing.
+  `--smoke` (with `--rpc`) runs a real heal of `--patient` (default
+  `patient_zero`) that changes nothing (`Healer.Release.smoke_heal/3`,
+  `Healer.Healing.Smoke`): the healer's own smoke signal, an incident, the
+  built-in `heals/smoke` runbook, a signed `smoke_noop` step applied by the
+  patient's probe (which must offer it: `HealProbe.Remedy.SmokeNoop`),
+  verified through the settle window, kept. Each stage is printed with its
+  time; at most one per patient every 10 minutes.
   """
 
   require Record
@@ -367,31 +371,44 @@ defmodule Heals.Doctor do
 
     cond do
       opts[:rpc] == nil ->
-        check("smoke", :skip, "needs --rpc: the probe link round trip runs inside the healer")
+        check("smoke", :skip, "needs --rpc: the smoke heal is started inside the healer")
 
       not Regex.match?(@patient_re, patient) ->
         check("smoke", :fail, "--patient #{inspect(patient)} is not a patient name")
 
       true ->
-        case rpc_json(opts[:rpc], "Healer.Release.smoke(#{inspect(patient)})", ctx) do
-          {:ok, %{"ok" => true} = r} ->
-            check(
-              "smoke",
-              :pass,
-              "#{patient}'s probe answered a read-only query (OTP #{Heals.Text.clean(to_string(r["otp_release"]), 16)})"
-            )
-
-          {:ok, %{"error" => ":no_probe"}} ->
-            check("smoke", :skip, "#{patient} has no probe linked")
-
-          {:ok, r} ->
-            check("smoke", :fail, "#{patient}: #{Heals.Text.clean(to_string(r["error"]), 160)}")
-
-          {:error, why} ->
-            check("smoke", :fail, why)
-        end
+        expr = "Healer.Release.smoke_heal(#{inspect(patient)})"
+        opts[:rpc] |> rpc_json(expr, ctx) |> smoke_check(patient)
     end
   end
+
+  defp smoke_check({:ok, %{"ok" => true} = r}, patient),
+    do: check("smoke", :pass, "#{patient}: a no-op heal, kept; #{stages(r)}")
+
+  defp smoke_check({:ok, %{"error" => "no probe of " <> _}}, patient),
+    do: check("smoke", :skip, "#{patient} has no probe linked")
+
+  defp smoke_check({:ok, r}, patient) do
+    why = r["error"] || "ended #{r["state"]}: #{r["reason"]}"
+    stages = if r["stages"] in [nil, []], do: "", else: "; #{stages(r)}"
+    check("smoke", :fail, "#{patient}: #{Heals.Text.clean(to_string(why), 200)}#{stages}")
+  end
+
+  defp smoke_check({:error, why}, _patient), do: check("smoke", :fail, why)
+
+  # "signal 0 ms, proposed 40 ms, ..., kept 30.2 s"
+  defp stages(r) do
+    r["stages"]
+    |> List.wrap()
+    |> Enum.take(16)
+    |> Enum.map_join(", ", fn s ->
+      "#{Heals.Text.clean(to_string(s["stage"]), 32)} #{duration(s["ms"])}"
+    end)
+  end
+
+  defp duration(ms) when is_integer(ms) and ms >= 10_000, do: "#{Float.round(ms / 1000, 1)} s"
+  defp duration(ms) when is_integer(ms), do: "#{ms} ms"
+  defp duration(_), do: "?"
 
   # Runs `<rpc> <expression>` and reads the last line it printed as JSON.
   defp rpc_json(rpc, expr, ctx) do

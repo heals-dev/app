@@ -108,7 +108,17 @@ defmodule Heals.DoctorTest do
   defp rpc("Healer.Release.doctor()"), do: {"noise\n" <> JSON.encode!(@report) <> "\n", 0}
 
   defp rpc(_smoke),
-    do: {JSON.encode!(%{"ok" => true, "patient" => "patient_zero", "otp_release" => "28"}), 0}
+    do:
+      {JSON.encode!(%{
+         "ok" => true,
+         "patient" => "patient_zero",
+         "state" => "kept",
+         "stages" => [
+           %{"stage" => "signal", "ms" => 0},
+           %{"stage" => "applied", "ms" => 61},
+           %{"stage" => "kept", "ms" => 30_512}
+         ]
+       }), 0}
 
   defp doctor(ctx, argv, over \\ %{}, env \\ nil),
     do: CLI.run(["doctor" | argv], env || ctx.env, nil, deps(ctx, over))
@@ -154,7 +164,8 @@ defmodule Heals.DoctorTest do
     assert_received {:cmd, "docker",
                      ["exec", "heals-healer", "/app/bin/healer", "rpc", "Healer.Release.doctor()"]}
 
-    assert_received {:cmd, "docker", [_, _, _, "rpc", "Healer.Release.smoke(\"patient_zero\")"]}
+    assert_received {:cmd, "docker",
+                     [_, _, _, "rpc", "Healer.Release.smoke_heal(\"patient_zero\")"]}
 
     l = lines(text)
     assert l["database"] =~ "pass  database      answers (asked inside the healer)"
@@ -167,7 +178,7 @@ defmodule Heals.DoctorTest do
              "pass  listeners     approvals_api 0.0.0.0:7490 tls, probe_link 127.0.0.1:7443 plaintext"
 
     assert l["smoke"] =~
-             "pass  smoke         patient_zero's probe answered a read-only query (OTP 28)"
+             "pass  smoke         patient_zero: a no-op heal, kept; signal 0 ms, applied 61 ms, kept 30.5 s"
   end
 
   test "what the healer reports as wrong fails, and the exit is non-zero", ctx do
@@ -180,8 +191,19 @@ defmodule Heals.DoctorTest do
     }
 
     cmd = fn
-      "Healer.Release.doctor()" -> {JSON.encode!(report), 0}
-      _ -> {JSON.encode!(%{"ok" => false, "error" => "{:probe, \"boom\"}"}), 0}
+      "Healer.Release.doctor()" ->
+        {JSON.encode!(report), 0}
+
+      _ ->
+        {JSON.encode!(%{
+           "ok" => false,
+           "state" => "rolled_back",
+           "reason" => "not healthy",
+           "stages" => [
+             %{"stage" => "signal", "ms" => 0},
+             %{"stage" => "rolled_back", "ms" => "x"}
+           ]
+         }), 0}
     end
 
     assert {:error, text} =
@@ -198,7 +220,8 @@ defmodule Heals.DoctorTest do
     assert l["listeners"] =~
              "fail  listeners     http_ingest 0.0.0.0:7480 plaintext (plaintext off loopback)"
 
-    assert l["smoke"] =~ "fail  smoke         checkout: {:probe, \"boom\"}"
+    assert l["smoke"] =~
+             "fail  smoke         checkout: ended rolled_back: not healthy; signal 0 ms, rolled_back ?"
   end
 
   test "rpc that fails, prints no JSON, or isn't given", ctx do
@@ -223,11 +246,24 @@ defmodule Heals.DoctorTest do
 
     no_probe = fn
       "Healer.Release.doctor()" -> {JSON.encode!(@report), 0}
-      _ -> {JSON.encode!(%{"ok" => false, "error" => ":no_probe"}), 0}
+      _ -> {JSON.encode!(%{"ok" => false, "error" => "no probe of patient_zero is linked"}), 0}
     end
 
     assert {:ok, text} = doctor(ctx, ["--rpc", "x", "--smoke"], %{cmd: no_probe})
     assert lines(text)["smoke"] =~ "skip  smoke         patient_zero has no probe linked"
+
+    refused = fn
+      "Healer.Release.doctor()" ->
+        {JSON.encode!(@report), 0}
+
+      _ ->
+        {JSON.encode!(%{"ok" => false, "error" => "a smoke heal of patient_zero ran 5 s ago"}), 0}
+    end
+
+    assert {:error, text} = doctor(ctx, ["--rpc", "x", "--smoke"], %{cmd: refused})
+
+    assert lines(text)["smoke"] =~
+             "fail  smoke         patient_zero: a smoke heal of patient_zero ran 5 s ago"
 
     failing = fn
       "Healer.Release.doctor()" -> {JSON.encode!(@report), 0}
