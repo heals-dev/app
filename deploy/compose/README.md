@@ -178,13 +178,18 @@ under `probes` and heals it, in about 40 seconds (the settle window).
 
 ## Day two
 
+Started with `compose.operator.yaml` (step 3)? Give every `docker compose`
+command below the same `-f compose.yaml -f compose.operator.yaml`: without
+it Compose recreates `db` without the approvals API's port, and the `heals`
+CLI on this host can no longer reach `127.0.0.1:7490`.
+
 - **Upgrade:** verify the new tag, put its digest in `.env`,
   `docker compose up -d`. The healer migrates at start; back up first.
 - **Back up:** `docker compose exec -T db pg_dump -U heals heals > heals.sql`,
   and the `heals/` folder (it holds secrets: encrypt the copy).
 - **Add a patient, sender or approver:** run `heals init` again in the same
   folder with the new flags, and
-  `docker compose up -d --force-recreate healer`.
+  `docker compose -f compose.yaml -f compose.operator.yaml up -d --force-recreate healer`.
 - **Rotate the healer's certificate:** remove `heals/healer/tls/healer.*`,
   run `heals init` again, and recreate the healer: it reads its files at
   start.
