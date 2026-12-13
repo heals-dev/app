@@ -1,0 +1,22 @@
+apiVersion: v2
+name: heals
+description: >-
+  heals, self-healing for live systems: the healer, and heal-k8s with its
+  RBAC in each patient namespace. Secrets come from heals init, loaded with
+  kubectl, or from cert-manager.
+type: application
+# A skeleton: written against the release images and heals init (app branch
+# install), not yet installed on a cluster from published images.
+version: 0.1.0
+# The release the images are tagged with (v<appVersion>); images.*.tag and
+# images.*.digest override it.
+appVersion: "0.1.0"
+# Native sidecars (initContainers with restartPolicy: Always) for the
+# bundled Postgres.
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/heals-dev/app
+sources:
+  - https://github.com/heals-dev/app
+keywords: [self-healing, remediation, sre, kubernetes]
+annotations:
+  licenses: Apache-2.0

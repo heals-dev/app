@@ -1,0 +1,117 @@
+{{- if .Values.healK8s.enabled -}}
+{{- $k := .Values.healK8s -}}
+{{- $name := include "heals.k8s.name" . -}}
+{{- $healer := printf "%s.%s.svc" (include "heals.healer.name" .) .Release.Namespace -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+---
+# One heal-k8s: it holds the links to the healer for every patient it watches.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+spec:
+  replicas: 1
+  strategy:
+    # Never two at once: each would open its own link per patient.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "heals.k8s.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "heals.labels" . | nindent 8 }}
+        app.kubernetes.io/component: heal-k8s
+      {{- with $k.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $k.podSecurityContext | nindent 8 }}
+      containers:
+        - name: heal-k8s
+          image: {{ include "heals.image" (dict "root" . "key" "k8s") }}
+          imagePullPolicy: {{ .Values.images.k8s.pullPolicy }}
+          args:
+            - --healer={{ $healer }}:{{ .Values.healer.service.ports.probeLink }}
+            - --patients={{ include "heals.patientsArg" . }}
+            - --tls-cert=/etc/heal-k8s/tls/tls.crt
+            - --tls-key=/etc/heal-k8s/tls/tls.key
+            - --tls-ca=/etc/heal-k8s/tls/ca.crt
+            - --healer-key=/etc/heal-k8s/healer/healer.pub.json
+            {{- if $k.networkPolicyEnforced }}
+            - --networkpolicy-enforced
+            {{- end }}
+            {{- if $k.networkPolicyEndsEstablished }}
+            - --networkpolicy-ends-established
+            {{- end }}
+            {{- with $k.isolationKeepEgress }}
+            - --isolation-keep-egress={{ . }}
+            {{- end }}
+            - --max-pods={{ $k.maxPods }}
+            - --max-deployments={{ $k.maxDeployments }}
+            {{- if $k.killSwitch }}
+            - --kill-switch
+            {{- end }}
+            {{- if $k.verbose }}
+            - -v
+            {{- end }}
+            {{- with $k.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- toYaml $k.securityContext | nindent 12 }}
+          # No probes: heal-k8s serves no health endpoint, and distroless has
+          # nothing to exec. It exits on a fatal error and is restarted.
+          resources:
+            {{- toYaml $k.resources | nindent 12 }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/heal-k8s/tls
+              readOnly: true
+            - name: healer-key
+              mountPath: /etc/heal-k8s/healer
+              readOnly: true
+      {{- with $k.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $k.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $k.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $k.secrets.tls }}
+            defaultMode: 0440
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+              - {key: ca.crt, path: ca.crt}
+        - name: healer-key
+          configMap:
+            name: {{ $k.healerKeyConfigMap }}
+            items:
+              - {key: healer.pub.json, path: healer.pub.json}
+{{- end }}

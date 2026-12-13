@@ -1,0 +1,33 @@
+# Sample values for helm lint and helm template (tools/check-deploy.sh): every
+# optional part on.
+images:
+  healer:
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000001
+  k8s:
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000002
+database:
+  bundled:
+    enabled: true
+healK8s:
+  patients:
+    checkout: [shop]
+    payments: [pay, billing]
+  networkPolicyEnforced: true
+  isolationKeepEgress: "10.96.0.0/12:7443/TCP"
+certManager:
+  enabled: true
+  extraDnsNames: [healer.example.com]
+networkPolicy:
+  ingestFrom:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: monitoring}
+      podSelector:
+        matchLabels: {app.kubernetes.io/name: alertmanager}
+  approvalsFrom:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+  healerExtraEgress:
+    - to:
+        - ipBlock: {cidr: 203.0.113.10/32}
+      ports:
+        - {port: 443, protocol: TCP}

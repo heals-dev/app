@@ -1,0 +1,54 @@
+{{- if .Values.certManager.enabled -}}
+{{- $cm := .Values.certManager -}}
+# The healer's certificate: its Service names, and the identity probes pin
+# (spiffe://heals.dev/healer). P-384, as heals init makes them.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "heals.healer.name" . }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+spec:
+  secretName: {{ .Values.healer.secrets.tls }}
+  issuerRef:
+    {{- toYaml $cm.issuerRef | nindent 4 }}
+  duration: {{ $cm.duration }}
+  renewBefore: {{ $cm.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    rotationPolicy: Always
+  usages: [server auth, digital signature]
+  dnsNames:
+    {{- include "heals.healer.dnsNames" . | nindent 4 }}
+    {{- with $cm.extraDnsNames }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  uris:
+    - spiffe://heals.dev/healer
+{{- if .Values.healK8s.enabled }}
+---
+# heal-k8s's client certificate: spiffe://heals.dev/probe/k8s.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "heals.k8s.name" . }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+spec:
+  secretName: {{ .Values.healK8s.secrets.tls }}
+  issuerRef:
+    {{- toYaml $cm.issuerRef | nindent 4 }}
+  duration: {{ $cm.duration }}
+  renewBefore: {{ $cm.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    rotationPolicy: Always
+  usages: [client auth, digital signature]
+  uris:
+    - spiffe://heals.dev/probe/k8s
+{{- end }}
+{{- end }}

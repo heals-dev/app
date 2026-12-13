@@ -1,0 +1,96 @@
+# heals on a single host: the healer and its Postgres (README.md here).
+#
+# It reads what `heals init` wrote, in $HEALS_DIR (default ./heals, next to
+# this file):
+#   healer.env    the healer's environment (env_file)
+#   healer/       mounted read-only at /etc/heals (certificate, CA, signing
+#                 key, approvers.json)
+#   db.password   Postgres' password, also inside DATABASE_URL (README.md)
+# ca/, probes/, tokens/ and keys/ are never mounted.
+#
+# Postgres and the healer share one network namespace: Postgres listens on
+# 127.0.0.1 only, so the healer reaches it over loopback (Healer.Repo allows
+# plaintext there and nowhere else) and nothing else can reach it at all.
+# Because the namespace is Postgres', the healer's published ports are
+# declared on the db service.
+#
+# Published: the probe link (7443, mutual TLS) and HTTP ingest (7480, TLS
+# and tokens), on $HEALS_BIND (default every address). The approvals API
+# (7490) is not published; compose.operator.yaml publishes it on 127.0.0.1
+# for the heals CLI and heals doctor on this host.
+name: heals
+
+services:
+  db:
+    # postgres:17-alpine (PostgreSQL 17.12), the image index pinned by digest.
+    image: docker.io/library/postgres@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    # The image's postgres user (uid 70 on Alpine); the named volume takes
+    # its ownership from the image, so no root step is needed.
+    user: "70:70"
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_USER: heals
+      POSTGRES_DB: heals
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    tmpfs:
+      - /var/run/postgresql:uid=70,gid=70,mode=0700
+      - /tmp:uid=70,gid=70,mode=0700
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      # The healer's listeners (it runs in this namespace).
+      - "${HEALS_BIND:-0.0.0.0}:7443:7443"   # probe link
+      - "${HEALS_BIND:-0.0.0.0}:7480:7480"   # HTTP ingest
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "heals", "-d", "heals"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  healer:
+    # A verified digest: docker.io/milsiz/heals-healer@sha256:... as
+    # `cosign verify` printed it (README.md). No default: never an unverified tag.
+    image: ${HEALS_HEALER_IMAGE:?set HEALS_HEALER_IMAGE to docker.io/milsiz/heals-healer@sha256:<digest> (see README.md)}
+    network_mode: "service:db"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: ${HEALS_DIR:-./heals}/healer.env
+        required: true
+    environment:
+      HEALS_AUTONOMY: ${HEALS_AUTONOMY:-assist}
+    # healer.env's paths are under heals init's --config-dir, default /etc/heals.
+    volumes:
+      - ${HEALS_DIR:-./heals}/healer:/etc/heals:ro
+    # The release writes only its cookie and temporary files (RELEASE_TMP).
+    tmpfs:
+      - /run/heals:uid=10001,gid=10001,mode=0700
+      - /tmp:uid=10001,gid=10001,mode=0700
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # The image's own check: the supervisor is up and the database answers.
+    healthcheck:
+      test: ["CMD", "/app/bin/healer", "rpc", "Healer.Release.health()"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+secrets:
+  db_password:
+    file: ${HEALS_DIR:-./heals}/db.password
+
+volumes:
+  pgdata:

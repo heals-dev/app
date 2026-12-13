@@ -1,0 +1,15 @@
+# Sample values: an external Postgres over verified TLS, heal-k8s watching
+# only, no cert-manager.
+images:
+  healer:
+    tag: v0.1.0
+database:
+  external:
+    caSecret: heals-db-ca
+healK8s:
+  patients:
+    checkout: [shop]
+  remedies: false
+networkPolicy:
+  databaseTo:
+    - ipBlock: {cidr: 10.20.0.5/32}

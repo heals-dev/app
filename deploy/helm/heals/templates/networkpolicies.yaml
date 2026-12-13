@@ -1,0 +1,117 @@
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy -}}
+{{- $ports := .Values.healer.service.ports -}}
+{{- $patientNs := include "heals.patientNamespaces" . | fromJsonArray -}}
+# The healer: in, only its three listeners and only from the peers named;
+# out, only DNS, the database and what healerExtraEgress adds. The bundled
+# Postgres is on loopback and needs no rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "heals.healer.name" . }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "heals.healer.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- /* A rule with no peers would admit everyone: emit it only with one. */}}
+    {{- if or .Values.healK8s.enabled $patientNs $np.probeLinkFrom }}
+    # The probe link: heal-k8s, the patients' namespaces, probeLinkFrom.
+    - ports:
+        - {port: probe-link, protocol: TCP}
+      from:
+        {{- if .Values.healK8s.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "heals.k8s.selector" . | nindent 14 }}
+        {{- end }}
+        {{- if $patientNs }}
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: {{ toJson $patientNs }}
+        {{- end }}
+        {{- with $np.probeLinkFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    {{- end }}
+    {{- with $np.ingestFrom }}
+    - ports:
+        - {port: ingest, protocol: TCP}
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- with $np.approvalsFrom }}
+    - ports:
+        - {port: approvals, protocol: TCP}
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $np.dns.podLabels | nindent 14 }}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    {{- if and (not .Values.database.bundled.enabled) $np.databaseTo }}
+    - to:
+        {{- toYaml $np.databaseTo | nindent 8 }}
+      ports:
+        - {port: {{ $np.databasePort }}, protocol: TCP}
+    {{- end }}
+    {{- with $np.healerExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if .Values.healK8s.enabled }}
+---
+# heal-k8s: nothing in; out, only DNS, the healer's probe link and the
+# Kubernetes API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "heals.k8s.name" . }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "heals.k8s.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $np.dns.podLabels | nindent 14 }}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "heals.healer.selector" . | nindent 14 }}
+      ports:
+        - {port: 7443, protocol: TCP}
+    - to:
+        - ipBlock:
+            cidr: {{ $np.apiServer.cidr }}
+      ports:
+        {{- range $np.apiServer.ports }}
+        - {port: {{ . }}, protocol: TCP}
+        {{- end }}
+{{- end }}
+{{- end }}
