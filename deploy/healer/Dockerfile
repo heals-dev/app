@@ -25,8 +25,9 @@ COPY apps/healer/lib /src/apps/healer/lib
 COPY apps/healer/priv /src/apps/healer/priv
 COPY apps/healer/rel /src/apps/healer/rel
 RUN mix compile --warnings-as-errors && mix release healer \
- # No cookie in the image: each container makes its own (rel/env.sh.eex).
- && rm _build/prod/rel/healer/releases/COOKIE \
+    # No cookie in the image, nor on any command line: each container makes
+    # its own, in a 0400 file (rel/env.sh.eex, mix.exs no_cookie_argument/1).
+ && test ! -e _build/prod/rel/healer/releases/COOKIE \
  # No compilers or dev tools in the image, and ERTS without debug symbols.
  && cd _build/prod/rel/healer/erts-* \
  && rm bin/erlc bin/dialyzer bin/typer bin/ct_run bin/yielding_c_fun bin/escript \
@@ -43,8 +44,7 @@ RUN apt-get update \
  && mkdir -p /run/heals && chown heals:heals /run/heals && chmod 0700 /run/heals
 ENV LANG=C.UTF-8 \
     HOME=/app \
-    RELEASE_TMP=/run/heals \
-    HEALS_COOKIE_FILE=/run/heals/heals.cookie
+    RELEASE_TMP=/run/heals
 WORKDIR /app
 COPY --from=build --chown=root:root /src/apps/healer/_build/prod/rel/healer /app
 COPY --chown=root:root --chmod=0755 deploy/healer/entrypoint.sh /app/bin/entrypoint.sh

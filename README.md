@@ -40,9 +40,12 @@ Two images, built from this repository's root:
 
 Base images are pinned by digest. The healer image holds no compilers and
 no Erlang cookie: distributed Erlang listens on 127.0.0.1 only, and each
-container makes its own random cookie (`HEALS_COOKIE_FILE`, default
-`/run/heals/heals.cookie`), so only a process inside the container (such as
-`docker exec <c> /app/bin/healer remote`) can reach the node.
+container makes its own random cookie in a 0400 file
+(`$RELEASE_TMP/config/erlang/.erlang.cookie`, or from `RELEASE_COOKIE` or
+the file `HEALS_COOKIE_FILE` names, for a mounted secret). No node is ever
+given the cookie as an argument, so `ps` doesn't show it, and only a
+process inside the container (`docker exec <c> /app/bin/healer remote`)
+can reach the node.
 
 Build them locally, tagged with `git describe`:
 

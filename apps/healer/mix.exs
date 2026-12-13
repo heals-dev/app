@@ -65,7 +65,7 @@ defmodule Healer.MixProject do
         include_executables_for: [:unix],
         applications: [healer: :permanent],
         strip_beams: true,
-        steps: [:assemble, &otp_version/1]
+        steps: [:assemble, &otp_version/1, &no_cookie_argument/1]
       ]
     ]
   end
@@ -80,6 +80,26 @@ defmodule Healer.MixProject do
     target = Path.join(release.path, file)
     File.mkdir_p!(Path.dirname(target))
     File.cp!(Path.join(:code.root_dir(), file), target)
+    release
+  end
+
+  # bin/healer passes the cookie as --cookie to every node it starts, so
+  # `ps` shows it to anyone on the host. The flag is taken out (each node
+  # reads the cookie file rel/env.sh.eex makes instead), and so is the
+  # cookie made at build time. A script this doesn't recognise stops the
+  # build rather than ship the flag.
+  defp no_cookie_argument(release) do
+    bin = Path.join([release.path, "bin", to_string(release.name)])
+
+    script =
+      bin
+      |> File.read!()
+      |> String.replace(~r/^[ \t]*--cookie "\$RELEASE_COOKIE" \\\n/m, "")
+      |> String.replace(~s(--hidden --cookie "$RELEASE_COOKIE"), "--hidden")
+
+    if script =~ "--cookie", do: Mix.raise("#{bin} still passes --cookie")
+    File.write!(bin, script)
+    File.rm_rf!(Path.join([release.path, "releases", "COOKIE"]))
     release
   end
 
