@@ -110,23 +110,28 @@ defmodule Heals.Init do
       deps.terminal? and opts[:yes] != true and opts[:plan] != true and opts[:json] != true
 
     with {:ok, saved} <- read_manifest(out),
+         saved = saved || %{},
          {:ok, wanted} <- if(interactive?, do: ask(opts, saved, deps), else: {:ok, opts}),
          {:ok, m} <- manifest(wanted, saved),
          plan = plan(out, m),
          :ok <- check_plan(plan, out) do
-      cond do
-        opts[:plan] == true and opts[:json] == true ->
-          {:ok, JSON.encode!(plan_json(out, m, plan))}
+      output(opts, interactive?, out, m, plan, deps)
+    end
+  end
 
-        opts[:plan] == true ->
-          {:ok, plan_text(out, m, plan)}
+  defp output(opts, interactive?, out, m, plan, deps) do
+    cond do
+      opts[:plan] == true and opts[:json] == true ->
+        {:ok, JSON.encode!(plan_json(out, m, plan))}
 
-        interactive? and not confirmed?(out, m, plan, deps) ->
-          {:error, "nothing written"}
+      opts[:plan] == true ->
+        {:ok, plan_text(out, m, plan)}
 
-        true ->
-          write(out, m, plan, deps, opts[:json] == true)
-      end
+      interactive? and not confirmed?(out, m, plan, deps) ->
+        {:error, "nothing written"}
+
+      true ->
+        write(out, m, plan, deps, opts[:json] == true)
     end
   end
 
@@ -163,9 +168,9 @@ defmodule Heals.Init do
   # keeps the value shown in brackets.
   defp ask(opts, saved, deps) do
     names = Keyword.get_values(opts, :name)
-    names = if names == [], do: (saved && saved["names"]) || @default_names, else: names
+    names = if names == [], do: saved["names"] || @default_names, else: names
     patients = Keyword.get_values(opts, :patient)
-    patients = if patients == [], do: (saved && saved["patients"]) || [], else: patients
+    patients = if patients == [], do: saved["patients"] || [], else: patients
 
     with {:ok, names} <-
            prompt(deps, "Healer DNS names and IP addresses", Enum.join(names, ",")),
@@ -175,7 +180,7 @@ defmodule Heals.Init do
            prompt(
              deps,
              "A certificate for heal-k8s (y/n)",
-             if(opts[:k8s] || (saved && saved["k8s"]), do: "y", else: "n")
+             yes_no(opts[:k8s] || saved["k8s"])
            ),
          {:ok, senders} <-
            prompt(
@@ -206,6 +211,9 @@ defmodule Heals.Init do
     end
   end
 
+  defp yes_no(true), do: "y"
+  defp yes_no(_), do: "n"
+
   defp prompt(deps, question, default) do
     case deps.ask.("#{question} [#{default}]: ") do
       line when is_binary(line) ->
@@ -232,43 +240,43 @@ defmodule Heals.Init do
   # algorithm and the paths are replaced when given; patients, senders and
   # approvers are added to.
   defp manifest(opts, saved) do
-    saved = saved || %{}
     names = Keyword.get_values(opts, :name)
+    pick = fn key, default -> opts[key] || saved[Atom.to_string(key)] || default end
 
-    with {:ok, alg} <- alg(opts[:alg] || saved["alg"] || "p384"),
-         {:ok, names} <- names(if names == [], do: saved["names"] || @default_names, else: names),
+    with {:ok, alg} <- alg(pick.(:alg, "p384")),
+         {:ok, names} <- names(if(names == [], do: pick.(:names, @default_names), else: names)),
          {:ok, patients} <- patients(Keyword.get_values(opts, :patient)),
          {:ok, senders} <- senders(Keyword.get_values(opts, :sender)),
          {:ok, approvers} <- approvers(Keyword.get_values(opts, :approver)),
-         {:ok, listen} <- ip(opts[:listen] || saved["listen"] || "0.0.0.0"),
-         {:ok, days} <- days(opts[:days] || saved["days"] || 365, "--days"),
-         {:ok, ca_days} <- days(opts[:ca_days] || saved["ca_days"] || 3650, "--ca-days"),
-         {:ok, config_dir} <- config_dir(opts[:config_dir] || saved["config_dir"] || "/etc/heals"),
-         {:ok, key_id} <- key_id(opts[:key_id] || saved["key_id"] || "healer") do
-      approvers = Map.merge(saved["approvers"] || %{}, approvers)
-
-      approvers =
-        if approvers == %{}, do: %{"admin" => @default_approver_roles}, else: approvers
+         {:ok, listen} <- ip(pick.(:listen, "0.0.0.0")),
+         {:ok, days} <- days(pick.(:days, 365), "--days"),
+         {:ok, ca_days} <- days(pick.(:ca_days, 3650), "--ca-days"),
+         {:ok, config_dir} <- config_dir(pick.(:config_dir, "/etc/heals")),
+         {:ok, key_id} <- key_id(pick.(:key_id, "healer")) do
+      approvers = with_admin(Map.merge(pick.(:approvers, %{}), approvers))
 
       {:ok,
        %{
          "version" => @version,
          "alg" => alg,
          "names" => names,
-         "patients" => Enum.uniq((saved["patients"] || []) ++ patients),
+         "patients" => Enum.uniq(pick.(:patients, []) ++ patients),
          "k8s" => opts[:k8s] == true or saved["k8s"] == true,
-         "senders" => Map.merge(saved["senders"] || %{}, senders),
+         "senders" => Map.merge(pick.(:senders, %{}), senders),
          "approvers" => approvers,
          "listen" => listen,
          "days" => days,
          "ca_days" => ca_days,
          "config_dir" => config_dir,
          "key_id" => key_id,
-         "database_url" => opts[:database_url] || saved["database_url"],
-         "db_ca" => opts[:db_ca] || saved["db_ca"]
+         "database_url" => pick.(:database_url, nil),
+         "db_ca" => pick.(:db_ca, nil)
        }}
     end
   end
+
+  defp with_admin(approvers) when approvers == %{}, do: %{"admin" => @default_approver_roles}
+  defp with_admin(approvers), do: approvers
 
   defp alg(a) when a in ["p384", "mldsa87"], do: {:ok, a}
   defp alg(a), do: {:error, "--alg must be p384 or mldsa87, not #{inspect(a)}"}
@@ -579,14 +587,12 @@ defmodule Heals.Init do
         Enum.map(m["patients"], &{"probes/patient-#{&1}", ["URI:#{@trust}/patient/#{&1}"]}) ++
         if(m["k8s"], do: [{"probes/probe-k8s", ["URI:#{@trust}/probe/k8s"]}], else: [])
 
-    Enum.reduce_while(sans, :ok, fn {name, san}, :ok ->
-      if "#{name}.key" in create do
-        case issue(out, name, Enum.join(san, ","), m, deps) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-      else
-        {:cont, :ok}
+    sans
+    |> Enum.filter(fn {name, _san} -> "#{name}.key" in create end)
+    |> Enum.reduce_while(:ok, fn {name, san}, :ok ->
+      case issue(out, name, Enum.join(san, ","), m, deps) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
       end
     end)
   end
@@ -717,12 +723,13 @@ defmodule Heals.Init do
         "public" => Base.encode64(pub)
       }
 
+      private = JSON.encode!(Map.put(public, "private", Base.encode64(priv)))
+
       with :ok <-
-             private_write(Path.join(out, "healer/keys/healer.key.json"), fn tmp ->
-               File.write(tmp, JSON.encode!(Map.put(public, "private", Base.encode64(priv))), [
-                 :exclusive
-               ])
-             end) do
+             private_write(
+               Path.join(out, "healer/keys/healer.key.json"),
+               &File.write(&1, private, [:exclusive])
+             ) do
         replace(out, "probes/healer.pub.json", JSON.encode!(public), 0o644)
       end
     else

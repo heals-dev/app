@@ -10,6 +10,8 @@ defmodule Heals.CLI do
       heals kill-switch on|off
       heals login --issuer <url> --client-id <id>   sign in with OIDC (device flow)
       heals logout
+      heals init [--plan --json] ...        a CA, certificates, keys and tokens (Heals.Init)
+      heals doctor [--rpc <cmd>] [--smoke]   check a running healer (Heals.Doctor)
 
   Configuration, from the environment or flags:
 

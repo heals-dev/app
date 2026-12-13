@@ -396,24 +396,22 @@ defmodule Heals.Doctor do
   # Runs `<rpc> <expression>` and reads the last line it printed as JSON.
   defp rpc_json(rpc, expr, ctx) do
     case OptionParser.split(rpc) do
-      [program | args] ->
-        case ctx.deps.cmd.(program, args ++ [expr]) do
-          {out, 0} ->
-            last = out |> String.split("\n", trim: true) |> List.last()
-
-            case last && JSON.decode(last) do
-              {:ok, %{} = map} -> {:ok, map}
-              _ -> {:error, "the healer's rpc printed no JSON: #{Heals.Text.clean(out, 160)}"}
-            end
-
-          {out, status} ->
-            {:error, "--rpc failed (#{status}): #{Heals.Text.clean(out, 160)}"}
-        end
-
-      [] ->
-        {:error, "--rpc is empty"}
+      [program | args] -> program |> ctx.deps.cmd.(args ++ [expr]) |> rpc_answer()
+      [] -> {:error, "--rpc is empty"}
     end
   end
+
+  defp rpc_answer({out, 0}) do
+    last = out |> String.split("\n", trim: true) |> List.last()
+
+    case last && JSON.decode(last) do
+      {:ok, %{} = map} -> {:ok, map}
+      _ -> {:error, "the healer's rpc printed no JSON: #{Heals.Text.clean(out, 160)}"}
+    end
+  end
+
+  defp rpc_answer({out, status}),
+    do: {:error, "--rpc failed (#{status}): #{Heals.Text.clean(out, 160)}"}
 
   defp cmd(program, args) do
     case System.find_executable(program) do

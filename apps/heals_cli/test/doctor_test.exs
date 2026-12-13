@@ -98,22 +98,17 @@ defmodule Heals.DoctorTest do
       tls: over[:tls] || fn "localhost", 7490, _ssl -> {:ok, ctx.healer} end,
       cmd: fn program, args ->
         send(me, {:cmd, program, args})
-        expr = List.last(args)
-
-        cond do
-          over[:cmd] ->
-            over[:cmd].(expr)
-
-          expr == "Healer.Release.doctor()" ->
-            {"noise\n" <> JSON.encode!(@report) <> "\n", 0}
-
-          true ->
-            {JSON.encode!(%{"ok" => true, "patient" => "patient_zero", "otp_release" => "28"}), 0}
-        end
+        (over[:cmd] || (&rpc/1)).(List.last(args))
       end,
       now: over[:now] || fn -> System.os_time(:second) end
     }
   end
+
+  # The healer's rpc answers, as Healer.Release prints them.
+  defp rpc("Healer.Release.doctor()"), do: {"noise\n" <> JSON.encode!(@report) <> "\n", 0}
+
+  defp rpc(_smoke),
+    do: {JSON.encode!(%{"ok" => true, "patient" => "patient_zero", "otp_release" => "28"}), 0}
 
   defp doctor(ctx, argv, over \\ %{}, env \\ nil),
     do: CLI.run(["doctor" | argv], env || ctx.env, nil, deps(ctx, over))
