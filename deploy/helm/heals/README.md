@@ -4,9 +4,9 @@ The healer and heal-k8s on Kubernetes. The design, and the other install
 paths, are in heals-dev/docs `24-installation.md`.
 
 Status: installed on kind (Kubernetes 1.34) from the published, signed
-v0.1.0-rc.2 images and chart, with the bundled Postgres: heal-k8s and a
-patient_zero probe linked, and every `heals doctor --rpc --smoke` line
-`pass`. `helm lint`, `helm template` and kubeconform pass
+v0.1.0-rc.3 images and chart, with the bundled Postgres: heal-k8s and a
+patient_zero probe linked, and every `heals doctor --rpc --smoke --patient
+patient_zero` line `pass`. `helm lint`, `helm template` and kubeconform pass
 (`tools/check-deploy.sh`).
 
 | Part | Kind | Notes |
@@ -92,10 +92,15 @@ equivalent.
 
 ## 4. Install
 
-From the signed chart (`--version` is the release tag without its `v`), with
-the bundled Postgres, which `heals init` made the password for:
+Every namespace in `healK8s.patients` must exist first: the chart binds
+heal-k8s's roles in each, and the install fails (`namespaces "shop" not
+found`) otherwise. From the signed chart (`--version` is the release tag
+without its `v`; `heals init`'s `Next:` line leaves it out, and Helm finds no
+release candidate without it), with the bundled Postgres, which `heals init`
+made the password for:
 
 ```sh
+kubectl create namespace shop
 helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns \
   --set images.healer.digest=sha256:... --set images.k8s.digest=sha256:... \
   --set-json 'healK8s.patients={"checkout":["shop"]}' \
