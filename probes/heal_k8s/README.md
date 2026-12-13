@@ -329,6 +329,7 @@ and captures the rest.
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` and `deny_egress` refuse |
 | `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
 | `--evidence-logs` | `capture_evidence` also captures the last log lines of containers, redacted best-effort (off: logs can hold secrets; needs `pods/log` get) |
+| `--offer-smoke` | offer `smoke_noop` (level 0, reversible, no params, changes nothing; the chart's `healK8s.offerSmoke`, on by default): `heals doctor --rpc --smoke --patient <patient>` heals a watched patient with it, end to end. Only the healer's own smoke signal leads to it |
 | `--isolation-keep-egress` | egress every isolation keeps, `cidr:port[/protocol],...` |
 | `--max-pods` | pods cached per patient and namespace, and per namespace for unconfigured patients (default 1000); more are not watched |
 | `--max-deployments` | deployments cached per patient and namespace, and per namespace for unconfigured patients (default 100); more are not watched |

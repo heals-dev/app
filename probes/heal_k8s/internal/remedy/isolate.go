@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -88,6 +89,8 @@ type Option func(*options)
 type options struct {
 	isolation    Isolation
 	evidenceLogs bool
+	smoke        bool
+	smokeLog     *slog.Logger
 }
 
 // WithIsolation configures isolate_workload.

@@ -138,9 +138,12 @@ can't reach your port-forward): `kubectl -n $ns port-forward svc/heals-healer 74
 then `set -a; . heals/operator.env; set +a; heals doctor --rpc "kubectl -n $ns exec -i heals-healer-0 -c healer -- /app/bin/healer rpc"`
 (`operator.env` points at `https://localhost:7490`, which the certificate
 names). `--smoke` runs a real no-op heal and needs a probe of `--patient`
-linked that offers `HealProbe.Remedy.SmokeNoop`: today only the BEAM probe
-(`heal_probe`) has it, not heal-k8s or the Go, Python and Rust SDKs. A BEAM
-patient outside the cluster can link through
+linked that offers `smoke_noop`, the remedy that does nothing: heal-k8s
+offers it for every patient it watches (`healK8s.offerSmoke`, on by
+default), so `--smoke --patient checkout` works as soon as heal-k8s is
+linked. The BEAM probe offers it with `HealProbe.Remedy.SmokeNoop` in its
+remedies, and the Go, Python and Rust SDKs with their opt-in smoke helper.
+A BEAM patient outside the cluster can link through
 `kubectl -n $ns port-forward svc/heals-healer 7443:7443` (the certificate
 names `localhost`); see the Compose README, "Link a probe".
 

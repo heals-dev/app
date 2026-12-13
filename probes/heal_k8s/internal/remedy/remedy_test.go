@@ -17,6 +17,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
 )
 
 // testPatients: checkout and payments both live in namespace shop.
@@ -582,5 +583,46 @@ func TestRollbackRefusesAnIsolatedDeployment(t *testing.T) {
 	unisolate(t)
 	if err := r.Rollback(ctx, undo); err != nil {
 		t.Errorf("undo once the isolation is gone: %v", err)
+	}
+}
+
+func TestSmokeNoopIsOptInAndDoesNothing(t *testing.T) {
+	if _, ok := Catalogue(fake.NewClientset(), testPatients)["smoke_noop"]; ok {
+		t.Fatal("smoke_noop offered without WithSmoke")
+	}
+	cs := cluster()
+	r, ok := Catalogue(cs, testPatients, WithSmoke(true, nil))["smoke_noop"]
+	if !ok {
+		t.Fatal("WithSmoke(true): no smoke_noop")
+	}
+	d := r.Describe()
+	if d.GetLevel() != 0 || d.GetReversibility() != healsv1.Reversibility_REVERSIBILITY_REVERSIBLE ||
+		d.GetDomain() != healsv1.Domain_DOMAIN_OPS || d.GetBlastRadius() != healsv1.BlastRadius_BLAST_RADIUS_PROCESS {
+		t.Fatalf("descriptor: %v", d)
+	}
+	ctx := context.Background()
+	if _, err := r.Validate(ctx, "checkout", map[string]any{"workload": "deployment/checkout"}); err == nil {
+		t.Fatal("params accepted")
+	}
+	if _, err := r.Validate(ctx, "billing", nil); err == nil {
+		t.Fatal("an unconfigured patient accepted")
+	}
+	tgt, err := r.Validate(ctx, "checkout", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cs.Actions()
+	undo, err := r.Apply(ctx, tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rollback(ctx, undo); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rollback(ctx, "something else"); err == nil {
+		t.Fatal("a foreign undo accepted")
+	}
+	if len(cs.Actions()) != len(before) {
+		t.Fatalf("smoke_noop called the API: %v", cs.Actions()[len(before):])
 	}
 }

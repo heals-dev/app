@@ -25,4 +25,5 @@ Or with the heals CLI on your machine (mix escript.build in apps/heals_cli):
   set -a; . heals/operator.env; set +a
   heals doctor --rpc 'kubectl -n {{ .Release.Namespace }} exec -i {{ include "heals.healer.name" . }}-0 -c healer -- /app/bin/healer rpc'
 
-Add --smoke --patient <patient> once a probe offering HealProbe.Remedy.SmokeNoop is linked.
+Add --smoke --patient <patient> for a real no-op heal of a patient whose probe offers smoke_noop
+{{- if and .Values.healK8s.enabled .Values.healK8s.offerSmoke }} (heal-k8s does, for {{ include "heals.patientsArg" . }}){{ end }}.

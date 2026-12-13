@@ -23,6 +23,13 @@ for values in "$chart"/ci/*-values.yaml; do
   echo "helm $name: ok"
 done
 
+# What the values say reaches the manifests.
+y() { yq "$2" "$tmp/$1.yaml"; }
+args() { y "$1" 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' | grep -c -- --offer-smoke || true; }
+[ "$(args full)" = 1 ] && [ "$(args external-db)" = 0 ] ||
+  { echo "healK8s.offerSmoke must set heal-k8s --offer-smoke (and only it)" >&2; exit 1; }
+echo "values: offerSmoke"
+
 # The same rules, role by role, as the reference manifest.
 rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }
 for role in watch remedies; do

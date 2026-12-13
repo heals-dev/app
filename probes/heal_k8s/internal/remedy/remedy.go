@@ -85,7 +85,8 @@ type Undo any
 var ErrForwardOnly = errors.New("forward_only")
 
 // Catalogue returns every remedy heal-k8s offers, by name. Each acts only in
-// the namespaces ps configures for the treatment's patient.
+// the namespaces ps configures for the treatment's patient. smoke_noop, which
+// does nothing, is there only WithSmoke.
 func Catalogue(cs kubernetes.Interface, ps patients.Set, opts ...Option) map[string]Remedy {
 	var o options
 	for _, opt := range opts {
@@ -94,6 +95,9 @@ func Catalogue(cs kubernetes.Interface, ps patients.Set, opts ...Option) map[str
 	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps},
 		&IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation}, &IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation, egressOnly: true},
 		&QuarantinePod{cs, ps}, &CaptureEvidence{cs: cs, ps: ps, logs: o.evidenceLogs}}
+	if o.smoke {
+		all = append(all, &SmokeNoop{ps: ps, log: o.smokeLog})
+	}
 	out := make(map[string]Remedy, len(all))
 	for _, r := range all {
 		out[r.Describe().GetName()] = r

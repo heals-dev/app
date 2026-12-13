@@ -10,6 +10,7 @@ healK8s:
   patients:
     checkout: [shop]
   remedies: false
+  offerSmoke: false
 networkPolicy:
   databaseTo:
     - ipBlock: {cidr: 10.20.0.5/32}

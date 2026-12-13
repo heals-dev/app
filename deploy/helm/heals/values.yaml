@@ -145,6 +145,11 @@ healK8s:
   remedies: true
   # -- Make the namespaces' RoleBindings (false: you bind them yourself).
   createRoleBindings: true
+  # -- Offer smoke_noop (heal-k8s --offer-smoke): the remedy that does
+  # nothing (level 0, reversible), so `heals doctor --rpc --smoke --patient
+  # <patient>` heals these patients end to end. Only the healer's own smoke
+  # signal leads to it.
+  offerSmoke: true
 
   secrets:
     # -- Secret with tls.crt, tls.key and ca.crt: heal-k8s's client

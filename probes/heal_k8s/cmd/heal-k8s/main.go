@@ -55,6 +55,8 @@ func main() {
 		"pods cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
 	maxDeployments := flag.Int("max-deployments", watch.DefaultDeploymentsPerShare,
 		"deployments cached per patient and namespace (and per namespace for unconfigured patients); more are not watched")
+	offerSmoke := flag.Bool("offer-smoke", false,
+		"offer smoke_noop, the remedy that does nothing, so heals doctor --smoke can heal these patients end to end")
 	patientSpec := flag.String("patients", os.Getenv("HEALS_PATIENTS"),
 		"patients and their namespaces, 'patient=ns[,ns...];...' (default $HEALS_PATIENTS); required")
 	flag.Parse()
@@ -126,7 +128,7 @@ func main() {
 		os.Exit(1)
 	}
 	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}),
-		remedy.WithEvidenceLogs(*evidenceLogs))
+		remedy.WithEvidenceLogs(*evidenceLogs), remedy.WithSmoke(*offerSmoke, log))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 
 	links := link.NewManager(ctx, link.Config{
