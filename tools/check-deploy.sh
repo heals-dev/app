@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Checks deploy/compose and deploy/helm/heals without images or a cluster:
+# helm lint and helm template with each ci/*-values.yaml, kubeconform on the
+# result (when installed), the chart's heal-k8s RBAC rules against
+# probes/heal_k8s/deploy/rbac.yaml (yq), and docker compose config.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+chart=deploy/helm/heals
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+for values in "$chart"/ci/*-values.yaml; do
+  name=$(basename "$values" -values.yaml)
+  helm lint --strict "$chart" -f "$values" >/dev/null
+  helm template t "$chart" -n heals -f "$values" >"$tmp/$name.yaml"
+  if command -v kubeconform >/dev/null; then
+    kubeconform -strict -summary -kubernetes-version 1.33.0 -schema-location default \
+      -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+      "$tmp/$name.yaml"
+  else
+    echo "kubeconform not installed: schemas not checked"
+  fi
+  echo "helm $name: ok"
+done
+
+# The same rules, role by role, as the reference manifest.
+rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }
+for role in watch remedies; do
+  if [ "$(rules "$tmp/full.yaml" "-$role")" != "$(rules probes/heal_k8s/deploy/rbac.yaml "-$role")" ]; then
+    echo "heal-k8s-$role: the chart's rules differ from probes/heal_k8s/deploy/rbac.yaml" >&2
+    exit 1
+  fi
+done
+echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml"
+
+# compose.yaml with a stand-in heals init folder.
+mkdir -p "$tmp/heals/healer"
+: >"$tmp/heals/healer.env"
+: >"$tmp/heals/db.password"
+HEALS_DIR="$tmp/heals" HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:0000000000000000000000000000000000000000000000000000000000000001 \
+  docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml config --quiet
+echo "compose: ok"

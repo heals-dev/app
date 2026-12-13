@@ -1,0 +1,322 @@
+{{- $h := .Values.healer -}}
+{{- $db := .Values.database -}}
+{{- $name := include "heals.healer.name" . -}}
+{{- if and .Values.healK8s.enabled (empty .Values.healK8s.patients) -}}
+{{- fail "healK8s.patients is empty: name each patient and its namespaces, or set healK8s.enabled=false" -}}
+{{- end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+# The healer never calls the Kubernetes API.
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+  {{- with $h.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $h.service.type }}
+  selector:
+    {{- include "heals.healer.selector" . | nindent 4 }}
+  ports:
+    - name: probe-link
+      port: {{ $h.service.ports.probeLink }}
+      targetPort: probe-link
+    - name: ingest
+      port: {{ $h.service.ports.ingest }}
+      targetPort: ingest
+    - name: approvals
+      port: {{ $h.service.ports.approvals }}
+      targetPort: approvals
+---
+# The StatefulSet's governing Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-headless
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+spec:
+  clusterIP: None
+  selector:
+    {{- include "heals.healer.selector" . | nindent 4 }}
+  ports:
+    - name: probe-link
+      port: 7443
+---
+# One healer: no high availability yet (docs 24-installation.md).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: healer
+spec:
+  replicas: 1
+  serviceName: {{ $name }}-headless
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      {{- include "heals.healer.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "heals.labels" . | nindent 8 }}
+        app.kubernetes.io/component: healer
+        {{- with $h.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or $h.restartToken $h.podAnnotations }}
+      annotations:
+        {{- with $h.restartToken }}
+        heals.dev/restart-token: {{ . | quote }}
+        {{- end }}
+        {{- with $h.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $h.podSecurityContext | nindent 8 }}
+      {{- if $db.bundled.enabled }}
+      initContainers:
+        # Postgres as a native sidecar: it starts, and passes its startup
+        # probe, before the healer starts, and listens on 127.0.0.1 only, so
+        # the healer reaches it over loopback and nothing else can.
+        - name: postgres
+          image: {{ include "heals.image" (dict "root" . "key" "postgres") }}
+          imagePullPolicy: {{ .Values.images.postgres.pullPolicy }}
+          restartPolicy: Always
+          args: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+          env:
+            - name: POSTGRES_USER
+              value: heals
+            - name: POSTGRES_DB
+              value: heals
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/secrets/db/{{ $db.bundled.passwordKey }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          securityContext:
+            {{- toYaml $h.securityContext | nindent 12 }}
+            # The image's postgres user (Alpine); the pod's fsGroup makes the
+            # volume writable for it.
+            runAsUser: 70
+            runAsGroup: 70
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "heals", "-d", "heals"]
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "heals", "-d", "heals"]
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml $db.bundled.resources | nindent 12 }}
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: db-password
+              mountPath: /run/secrets/db
+              readOnly: true
+            - name: pg-run
+              mountPath: /var/run/postgresql
+            - name: pg-tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: healer
+          image: {{ include "heals.image" (dict "root" . "key" "healer") }}
+          imagePullPolicy: {{ .Values.images.healer.pullPolicy }}
+          args: ["start"]
+          envFrom:
+            - secretRef:
+                name: {{ $h.secrets.env }}
+            {{- with $h.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # These win over the env Secret (heals init's healer.env): paths
+          # where this pod mounts the files, and addresses inside the pod.
+          env:
+            - name: HEALS_TLS_CERT
+              value: {{ $h.configDir }}/tls/healer.crt
+            - name: HEALS_TLS_KEY
+              value: {{ $h.configDir }}/tls/healer.key
+            - name: HEALS_TLS_CA
+              value: {{ $h.configDir }}/tls/ca.crt
+            - name: HEALS_INGEST_TLS_CERT
+              value: {{ $h.configDir }}/tls/healer.crt
+            - name: HEALS_INGEST_TLS_KEY
+              value: {{ $h.configDir }}/tls/healer.key
+            - name: HEALS_SIGNING_KEY
+              value: {{ $h.configDir }}/keys/healer.key.json
+            - name: HEALS_APPROVERS_FILE
+              value: {{ $h.configDir }}/approvers.json
+            - name: HEALS_PROBE_LINK_IP
+              value: {{ $h.listen | quote }}
+            - name: HEALS_INGEST_IP
+              value: {{ $h.listen | quote }}
+            - name: HEALS_APPROVALS_IP
+              value: {{ $h.listen | quote }}
+            - name: HEALS_AUTONOMY
+              value: {{ $h.autonomy | quote }}
+            - name: HEALS_MIGRATE
+              value: {{ ternary "1" "0" $h.migrate | quote }}
+            {{- if $h.killSwitch }}
+            - name: HEALS_KILL_SWITCH
+              value: "1"
+            {{- end }}
+            {{- if .Values.healK8s.enabled }}
+            # heal-k8s speaks for exactly the patients it is given, not "*".
+            - name: HEALS_MULTI_PATIENT_PROBES
+              value: {{ printf "k8s:%s" (keys .Values.healK8s.patients | sortAlpha | join ",") | quote }}
+            {{- end }}
+            {{- if $db.bundled.enabled }}
+            - name: HEALS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $db.bundled.passwordSecret }}
+                  key: {{ $db.bundled.passwordKey }}
+            - name: DATABASE_URL
+              value: "ecto://heals:$(HEALS_DB_PASSWORD)@127.0.0.1:5432/heals"
+            {{- else if $db.external.caSecret }}
+            - name: HEALS_DB_CA
+              value: /etc/heals-db/{{ $db.external.caKey }}
+            {{- end }}
+            {{- with $h.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: probe-link
+              containerPort: 7443
+            - name: ingest
+              containerPort: 7480
+            - name: approvals
+              containerPort: 7490
+          securityContext:
+            {{- toYaml $h.securityContext | nindent 12 }}
+          # The approvals API answering /healthz over TLS: started and alive.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: approvals
+              scheme: HTTPS
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: approvals
+              scheme: HTTPS
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # The image's own check: the supervisor is up and the database answers.
+          readinessProbe:
+            exec:
+              command: ["/app/bin/healer", "rpc", "Healer.Release.health()"]
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources:
+            {{- toYaml $h.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: {{ $h.configDir }}
+              readOnly: true
+            # RELEASE_TMP: the per-container Erlang cookie, temporary files.
+            - name: run
+              mountPath: /run/heals
+            - name: tmp
+              mountPath: /tmp
+            {{- if and (not $db.bundled.enabled) $db.external.caSecret }}
+            - name: db-ca
+              mountPath: /etc/heals-db
+              readOnly: true
+            {{- end }}
+      terminationGracePeriodSeconds: 30
+      {{- with $h.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        # heals init's healer/ folder, laid out as healer.env expects it.
+        - name: config
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $h.secrets.tls }}
+                  items:
+                    - {key: tls.crt, path: tls/healer.crt}
+                    - {key: tls.key, path: tls/healer.key}
+                    - {key: ca.crt, path: tls/ca.crt}
+              - secret:
+                  name: {{ $h.secrets.keys }}
+                  items:
+                    - {key: healer.key.json, path: keys/healer.key.json}
+                    - {key: approvers.json, path: approvers.json}
+        - name: run
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 256Mi}
+        {{- if $db.bundled.enabled }}
+        - name: db-password
+          secret:
+            secretName: {{ $db.bundled.passwordSecret }}
+            defaultMode: 0440
+        - name: pg-run
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: pg-tmp
+          emptyDir: {sizeLimit: 256Mi}
+        {{- else if $db.external.caSecret }}
+        - name: db-ca
+          secret:
+            secretName: {{ $db.external.caSecret }}
+            defaultMode: 0444
+        {{- end }}
+  {{- if $db.bundled.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+        labels:
+          {{- include "heals.healer.selector" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $db.bundled.storage.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $db.bundled.storage.size }}
+  {{- end }}

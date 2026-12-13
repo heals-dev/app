@@ -1,0 +1,21 @@
+heals {{ .Chart.AppVersion }} in {{ .Release.Namespace }}.
+
+Healer: {{ include "heals.healer.name" . }}.{{ .Release.Namespace }}.svc
+  probe link :{{ .Values.healer.service.ports.probeLink }}   ingest :{{ .Values.healer.service.ports.ingest }}   approvals API :{{ .Values.healer.service.ports.approvals }}
+  image {{ include "heals.image" (dict "root" . "key" "healer") }}
+{{- if not .Values.images.healer.digest }}
+  WARNING: the healer runs by tag. Verify it with cosign and set images.healer.digest.
+{{- end }}
+{{- if .Values.healK8s.enabled }}
+heal-k8s watches: {{ include "heals.patientsArg" . }}
+{{- end }}
+
+The healer's certificate must name {{ include "heals.healer.name" . }}.{{ .Release.Namespace }}.svc
+{{- if not .Values.certManager.enabled }} (heals init --name).{{ end }}
+
+Check it:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "heals.healer.name" . }} 7490:{{ .Values.healer.service.ports.approvals }} &
+  set -a; . heals/operator.env; set +a
+  export HEALS_URL=https://localhost:7490
+  heals doctor --rpc 'kubectl -n {{ .Release.Namespace }} exec -i {{ include "heals.healer.name" . }}-0 -c healer -- /app/bin/healer rpc' --smoke --patient <patient>

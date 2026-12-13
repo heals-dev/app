@@ -1,0 +1,84 @@
+{{- if .Values.healK8s.enabled -}}
+{{- $sa := include "heals.k8s.name" . -}}
+{{- $watch := printf "%s-watch" $sa -}}
+{{- $remedies := printf "%s-remedies" $sa -}}
+# The rules of probes/heal_k8s/deploy/rbac.yaml, kept identical: seeing, and
+# the least heal-k8s needs to act. ClusterRoles only so they can be reused:
+# each is bound with one RoleBinding per patient namespace, never with a
+# ClusterRoleBinding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $watch }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+  # Confirming a pod's owner chain.
+  - apiGroups: [apps]
+    resources: [replicasets, statefulsets, daemonsets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $remedies }}
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+rules:
+  # rollback_rollout, scale, restart_rollout
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, update]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  # set_flag
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, update]
+  # isolate_workload, deny_egress, quarantine_pod, capture_evidence
+  # (probes/heal_k8s/deploy/rbac.yaml says what each needs).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, patch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [list]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list, get, create, delete]
+{{- if .Values.healK8s.createRoleBindings }}
+{{- range $ns := (include "heals.patientNamespaces" $ | fromJsonArray) }}
+{{- range $role := (ternary (list $watch $remedies) (list $watch) $.Values.healK8s.remedies) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $role }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "heals.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $role }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

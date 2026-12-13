@@ -1,0 +1,11 @@
+# Publishes the approvals API on this host's loopback only, for the heals
+# CLI and heals doctor here (README.md). Use it with compose.yaml:
+#
+#   docker compose -f compose.yaml -f compose.operator.yaml up -d
+#
+# Approvers elsewhere reach it through an SSH tunnel or a reverse proxy you
+# run (HEALS_APPROVALS_TRUSTED_PROXIES), never by publishing it widely.
+services:
+  db:
+    ports:
+      - "127.0.0.1:7490:7490"   # approvals API (the healer runs in db's namespace)

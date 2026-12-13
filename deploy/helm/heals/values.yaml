@@ -1,0 +1,235 @@
+# Values for the heals chart. README.md here walks through an install;
+# heals-dev/docs 24-installation.md has the design.
+#
+# Secrets are never made by the chart from values: it reads Secrets you
+# create from `heals init`'s folder with kubectl (README.md), or that
+# cert-manager makes (certManager below). No secret ever goes in values.
+
+# -- Override the chart name in resource names.
+nameOverride: ""
+# -- Override the full name (default: the release name, plus "-heals" unless
+# it already contains "heals").
+fullnameOverride: ""
+
+images:
+  healer:
+    # -- The healer image (Docker Hub; GHCR mirror: ghcr.io/heals-dev/healer).
+    repository: docker.io/milsiz/heals-healer
+    # -- Tag. Empty: v<Chart appVersion>. Release tags exist only on signed
+    # and verified digests (ADR-0015).
+    tag: ""
+    # -- Digest (sha256:...), the one `cosign verify` printed. When set it
+    # wins over the tag: run by digest in production.
+    digest: ""
+    pullPolicy: IfNotPresent
+  k8s:
+    # -- heal-k8s (GHCR mirror: ghcr.io/heals-dev/heal-k8s).
+    repository: docker.io/milsiz/heals-k8s
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  postgres:
+    # -- Postgres for database.bundled only: postgres:17-alpine (17.12),
+    # by digest.
+    repository: docker.io/library/postgres
+    tag: 17-alpine
+    digest: sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    pullPolicy: IfNotPresent
+
+# -- Pull secrets for a private mirror (air-gapped installs).
+imagePullSecrets: []
+
+healer:
+  # -- observe, assist or autopilot (HEALS_AUTONOMY). Start in assist.
+  autonomy: assist
+  # -- Start with the kill switch on: every treatment refused, signals still flow.
+  killSwitch: false
+  # -- Address every listener binds in the pod ("::" on IPv6-only clusters).
+  listen: 0.0.0.0
+  # -- Where the healer's files are mounted; matches heals init --config-dir.
+  configDir: /etc/heals
+  # -- Migrate the database at each start (the image's entrypoint).
+  migrate: true
+
+  secrets:
+    # -- kubernetes.io/tls Secret with tls.crt, tls.key and ca.crt: the
+    # healer's certificate (heals/healer/tls/) and the CA probes are checked
+    # against. Made by cert-manager when certManager.enabled.
+    tls: heals-healer-tls
+    # -- Secret with healer.key.json (the ML-DSA-87 step-signing key) and
+    # approvers.json (hashed approver tokens), from heals/healer/.
+    keys: heals-healer-keys
+    # -- Secret made from heals/healer.env (kubectl --from-env-file): the
+    # intent log key, ingest tokens, DATABASE_URL and HEALS_DB_CA for an
+    # external database. The chart sets every path and address itself,
+    # over what this holds.
+    env: heals-healer-env
+
+  # -- More environment (HEALS_OIDC_*, HEALS_INTENT_LOG_ANCHOR, ...).
+  # Values here override the env Secret.
+  extraEnv: []
+  # -- More envFrom sources.
+  extraEnvFrom: []
+
+  service:
+    type: ClusterIP
+    # -- Annotations, such as for an internal load balancer.
+    annotations: {}
+    ports:
+      probeLink: 7443
+      ingest: 7480
+      approvals: 7490
+
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1Gi}
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    # Secret files are readable by this group; the PVC of the bundled
+    # Postgres is writable by it.
+    fsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: [ALL]}
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # -- Restart the healer when a Secret changes: set to a value that
+  # changes with them (for example a checksum your pipeline computes).
+  restartToken: ""
+
+database:
+  # -- An external Postgres (the default): DATABASE_URL comes from the env
+  # Secret (heals init --database-url). Any host that isn't loopback needs
+  # verified TLS: give its CA here.
+  external:
+    # -- Secret holding the database server's CA; sets HEALS_DB_CA.
+    caSecret: ""
+    caKey: ca.crt
+  # -- A Postgres in the healer's pod, for trials and small installs: it
+  # listens on 127.0.0.1 only, so the healer reaches it over loopback. Not
+  # highly available; back it up.
+  bundled:
+    enabled: false
+    # -- Secret with the database password (key below). The chart builds
+    # DATABASE_URL from it, over the env Secret's.
+    passwordSecret: heals-db
+    passwordKey: password
+    storage:
+      size: 10Gi
+      # -- Empty: the cluster's default StorageClass.
+      storageClass: ""
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}
+
+healK8s:
+  # -- Run heal-k8s, the Kubernetes probe.
+  enabled: true
+  # -- Patients and their namespaces: heal-k8s watches only these, and gets
+  # a RoleBinding in each. heals treats the right to create pods in a
+  # patient's namespace as authority over that patient (probes/heal_k8s
+  # README): don't list namespaces untrusted principals deploy to.
+  patients: {}
+  #   checkout: [shop]
+  #   payments: [pay, billing]
+  # -- Bind the remedies role too. false: heal-k8s only watches and reports.
+  remedies: true
+  # -- Make the namespaces' RoleBindings (false: you bind them yourself).
+  createRoleBindings: true
+
+  secrets:
+    # -- Secret with tls.crt, tls.key and ca.crt: heal-k8s's client
+    # certificate (heals/probes/probe-k8s.*, spiffe://heals.dev/probe/k8s)
+    # and the CA that signed the healer's. Made by cert-manager when
+    # certManager.enabled.
+    tls: heals-k8s-tls
+  # -- ConfigMap with healer.pub.json (heals/probes/healer.pub.json), the
+  # healer's public key heal-k8s pins. Without it no treatment runs.
+  healerKeyConfigMap: heals-healer-pub
+
+  # -- The network plugin enforces NetworkPolicy (needed for isolate_workload
+  # and deny_egress).
+  networkPolicyEnforced: false
+  # -- The network plugin also ends established connections on a new policy.
+  networkPolicyEndsEstablished: false
+  # -- Egress every isolation keeps open, cidr:port[/protocol],...
+  isolationKeepEgress: ""
+  # -- Pods and deployments cached per patient and namespace.
+  maxPods: 1000
+  maxDeployments: 100
+  killSwitch: false
+  verbose: false
+  extraArgs: []
+
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: [ALL]}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+certManager:
+  # -- Make the healer's and heal-k8s's certificates with cert-manager,
+  # into healer.secrets.tls and healK8s.secrets.tls. The step-signing key,
+  # tokens and approvers still come from heals init. Probes outside the
+  # cluster need certificates from the same CA: a CA Issuer over heals
+  # init's CA puts that key in the cluster (README.md).
+  enabled: false
+  issuerRef:
+    name: heals-ca
+    kind: Issuer
+    group: cert-manager.io
+  duration: 2160h
+  renewBefore: 720h
+  # -- More DNS names for the healer's certificate (an ingress name, say);
+  # the Service's names are always in it.
+  extraDnsNames: []
+
+networkPolicy:
+  # -- NetworkPolicies for the healer and heal-k8s. They do nothing without
+  # a network plugin that enforces them.
+  enabled: true
+  dns:
+    namespace: kube-system
+    podLabels: {k8s-app: kube-dns}
+  # -- Who may open the probe link, besides heal-k8s and the patients'
+  # namespaces (NetworkPolicy peers).
+  probeLinkFrom: []
+  # -- Who may send to HTTP ingest (Alertmanager, a Collector). Empty: no one.
+  ingestFrom: []
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  # -- Who may reach the approvals API (a reverse proxy, CI). Empty: no one
+  # (kubectl port-forward still works).
+  approvalsFrom: []
+  # -- The external database: NetworkPolicy peers and its port.
+  databaseTo: []
+  #   - ipBlock: {cidr: 10.20.0.5/32}
+  databasePort: 5432
+  # -- More egress for the healer (OIDC issuer, webhooks), NetworkPolicy
+  # egress rules.
+  healerExtraEgress: []
+  # -- The Kubernetes API for heal-k8s. Narrow the CIDR to your API
+  # server's addresses where you can.
+  apiServer:
+    cidr: 0.0.0.0/0
+    ports: [443, 6443]

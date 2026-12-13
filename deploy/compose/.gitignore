@@ -1,0 +1,3 @@
+# heals init output and local settings: secrets, never committed.
+heals/
+.env
