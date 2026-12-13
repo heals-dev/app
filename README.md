@@ -51,31 +51,50 @@ tools/release/build-images.sh                                   # docker.io/mils
 HEALS_IMAGE_NAMESPACES="docker.io/milsiz ghcr.io/heals-dev" tools/release/build-images.sh
 ```
 
-Release tags (`v*`) are built, pushed and signed by
-`.github/workflows/release-images.yml`, to the registry namespaces in the
-repository variable `HEALS_IMAGE_NAMESPACES` (default
-`docker.io/$HEALS_DOCKERHUB_ORG`, `milsiz`; add `ghcr.io/heals-dev` for
-GHCR too). Docker Hub allows one level under a namespace, so the images
-there are `heals-healer` and `heals-k8s`; on GHCR `healer` and `heal-k8s`.
-Docker Hub needs the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`;
-GHCR uses the workflow's own token. Each image, in each registry, is signed
-keyless (the workflow's GitHub OIDC identity, a Fulcio certificate, recorded
-in Rekor) and carries two signed attestations: its SPDX SBOM (syft) and SLSA
-build provenance.
+Release tags (`v*`) are built, signed and published by
+`.github/workflows/release-images.yml` (it runs only once enabled on the
+repository), to the registry namespaces in the repository variable
+`HEALS_IMAGE_NAMESPACES` (default `docker.io/$HEALS_DOCKERHUB_ORG`,
+`milsiz`; add `ghcr.io/heals-dev` for GHCR too). Docker Hub allows one level
+under a namespace, so the images there are `heals-healer` and `heals-k8s`;
+on GHCR `healer` and `heal-k8s`. Docker Hub needs the secrets
+`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, which only the registry login
+sees; GHCR uses the workflow's own token.
 
-Verify an image before you run it (the same for `ghcr.io/heals-dev/healer`):
+**An image gets a version tag only once it is signed and verified.** For
+each image, in each registry, the workflow:
+
+1. builds it and pushes it **by digest only**, with no tag;
+2. signs the digest keyless (the workflow's GitHub OIDC identity, a Fulcio
+   certificate, recorded in Rekor) and attaches two signed attestations:
+   its SPDX SBOM (syft) and the build's SLSA v1 provenance (BuildKit's,
+   signed with cosign);
+3. verifies, in the same job and against that digest, the signature and
+   both attestations, each for exactly this workflow on this tag
+   (`--certificate-identity`) and GitHub's OIDC issuer;
+4. only then tags that same digest, without a rebuild, with the version,
+   and `latest` for a release that isn't a prerelease.
+
+Any failure stops the job before step 4, so no version tag ever points at
+an unsigned or unverified image. Verify one yourself before you run it (the
+same for `ghcr.io/heals-dev/healer`, and for `heals-k8s`):
 
 ```sh
-cosign verify docker.io/milsiz/heals-healer:v0.2.0 \
-  --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-cosign verify-attestation --type spdxjson docker.io/milsiz/heals-healer:v0.2.0 \
-  --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://docker.io/milsiz/heals-healer:v0.2.0 --repo heals-dev/app   # SLSA provenance
+tag=v0.2.0
+id="https://github.com/heals-dev/app/.github/workflows/release-images.yml@refs/tags/$tag"
+issuer=https://token.actions.githubusercontent.com
+cosign verify docker.io/milsiz/heals-healer:$tag \
+  --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
+cosign verify-attestation --type spdxjson docker.io/milsiz/heals-healer:$tag \
+  --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
+cosign verify-attestation --type slsaprovenance1 docker.io/milsiz/heals-healer:$tag \
+  --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
 ```
 
-Then run it by digest (`docker.io/milsiz/heals-healer@sha256:...`), not by tag.
+To accept any release rather than one tag, use
+`--certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v'`.
+Then run the image by the digest `cosign verify` printed
+(`docker.io/milsiz/heals-healer@sha256:...`), not by tag.
 
 Air-gapped, or to sign a local registry's copy, sign with a key instead:
 `tools/release/sign-and-sbom.sh` writes an SPDX SBOM (syft) to `dist/sbom/`,

@@ -1,9 +1,22 @@
 name: release-images
 
-# Builds the healer and heal-k8s images for a release tag, pushes them to
-# every registry namespace in HEALS_IMAGE_NAMESPACES, and signs each pushed
-# image keyless (GitHub OIDC -> Fulcio certificate, recorded in Rekor) with
-# two signed attestations: the SPDX SBOM (syft) and SLSA build provenance.
+# Builds the healer and heal-k8s images for a release tag and publishes them
+# to every registry namespace in HEALS_IMAGE_NAMESPACES. An image gets its
+# version tag only once it is signed and verifiable:
+#
+#   1. build, and push by digest only: no tag at all yet;
+#   2. sign the digest keyless (the job's GitHub OIDC token -> a Fulcio
+#      certificate, recorded in Rekor) and attach two signed attestations:
+#      the SPDX SBOM (syft) and the SLSA v1 provenance of the build (BuildKit's,
+#      signed with cosign);
+#   3. verify, in the same job and against that digest, the signature and
+#      both attestations, each with this workflow's exact identity on this
+#      tag and GitHub's OIDC issuer;
+#   4. only then tag that same digest (no rebuild) with the version, and
+#      `latest` for a release that isn't a prerelease (vX.Y.Z), per registry.
+#
+# Any failure stops the job before step 4: no version tag ever points at an
+# unsigned or unverified image.
 #
 # Registries (repository variables, Settings > Secrets and variables >
 # Actions > Variables):
@@ -14,11 +27,12 @@ name: release-images
 # <ns>/heals-healer and <ns>/heals-k8s; anywhere else (GHCR) <ns>/healer and
 # <ns>/heal-k8s, as tools/release/build-images.sh names them.
 # Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token
-# with push rights) for docker.io; GHCR uses the workflow's GITHUB_TOKEN.
+# with push rights), used only by the registry login, before the push; the
+# signing and tagging steps use that login. GHCR uses the job's GITHUB_TOKEN.
 #
 # Verify a published image (README, "Install"):
 #   cosign verify docker.io/milsiz/heals-healer:<tag> \
-#     --certificate-identity-regexp '^https://github\.com/heals-dev/app/\.github/workflows/release-images\.yml@refs/tags/v' \
+#     --certificate-identity https://github.com/heals-dev/app/.github/workflows/release-images.yml@refs/tags/<tag> \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
 on:
@@ -36,48 +50,59 @@ env:
   IMAGE_NAMESPACES: ${{ vars.HEALS_IMAGE_NAMESPACES || format('docker.io/{0}', vars.HEALS_DOCKERHUB_ORG || 'milsiz') }}
 
 jobs:
-  build:
-    name: build and push
+  release:
+    name: ${{ matrix.component }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      # GHCR pushes (Docker Hub uses its own token).
       packages: write
-    outputs:
-      healer: ${{ steps.healer.outputs.digest }}
-      k8s: ${{ steps.k8s.outputs.digest }}
-      images: ${{ steps.plan.outputs.images }}
+      # Keyless signing: the job's OIDC token gets the Fulcio certificate.
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: healer
+            dockerfile: deploy/healer/Dockerfile
+          - component: k8s
+            dockerfile: deploy/heal-k8s/Dockerfile
     steps:
       # Actions are pinned to full commit SHAs (docs/09-security-model.md).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The repositories for each image and the signing matrix, from
-      # IMAGE_NAMESPACES (names as tools/release/build-images.sh gives them).
+      # The image's repository in each namespace (as
+      # tools/release/build-images.sh names them), the tags it will get,
+      # and which registries to log in to.
       - id: plan
         env:
           VERSION: ${{ github.ref_name }}
+          COMPONENT: ${{ matrix.component }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a release tag: $VERSION"; exit 1; }
-          healer_tags=() k8s_tags=() images=()
+          repos=()
           for ns in $IMAGE_NAMESPACES; do
             [[ "$ns" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || { echo "bad namespace: $ns"; exit 1; }
             case "$ns" in
-              docker.io/*) healer="$ns/heals-healer" k8s="$ns/heals-k8s" ;;
-              *) healer="$ns/healer" k8s="$ns/heal-k8s" ;;
+              docker.io/*) [ "$COMPONENT" = healer ] && repos+=("$ns/heals-healer") || repos+=("$ns/heals-k8s") ;;
+              *) [ "$COMPONENT" = healer ] && repos+=("$ns/healer") || repos+=("$ns/heal-k8s") ;;
             esac
-            healer_tags+=("$healer:$VERSION") k8s_tags+=("$k8s:$VERSION")
-            images+=("{\"component\":\"healer\",\"image\":\"$healer\"}" "{\"component\":\"k8s\",\"image\":\"$k8s\"}")
           done
+          tags="$VERSION"
+          # latest only for a release, never a prerelease (v1.2.3-rc.1).
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && tags="$tags latest"
           {
-            echo "healer_tags=$(IFS=,; echo "${healer_tags[*]}")"
-            echo "k8s_tags=$(IFS=,; echo "${k8s_tags[*]}")"
-            echo "images=[$(IFS=,; echo "${images[*]}")]"
+            echo "repos=${repos[*]}"
+            echo "names=$(IFS=,; echo "${repos[*]}")"
+            echo "tags=$tags"
             echo "dockerhub=$([[ " $IMAGE_NAMESPACES " == *" docker.io/"* ]] && echo true || echo false)"
             echo "ghcr=$([[ " $IMAGE_NAMESPACES " == *" ghcr.io/"* ]] && echo true || echo false)"
           } >>"$GITHUB_OUTPUT"
 
+      # The only steps that see the registry secrets.
       - if: steps.plan.outputs.dockerhub == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -94,105 +119,88 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # BuildKit's own SBOM and provenance are off: both are made below as
-      # signed cosign attestations instead.
-      - id: healer
+      # 1. Pushed by digest to every repository, with no tag. BuildKit's
+      # provenance (SLSA, mode=max) goes with it, unsigned, to be signed
+      # below; its own SBOM is off (syft's is attested instead).
+      - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: deploy/healer/Dockerfile
+          file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
+          provenance: mode=max
           sbom: false
-          tags: ${{ steps.plan.outputs.healer_tags }}
+          outputs: type=image,"name=${{ steps.plan.outputs.names }}",push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
-      - id: k8s
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: deploy/heal-k8s/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          sbom: false
-          tags: ${{ steps.plan.outputs.k8s_tags }}
-          labels: |
-            org.opencontainers.image.version=${{ github.ref_name }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.licenses=Apache-2.0
-
-  sign:
-    name: sign ${{ matrix.image }}
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-      # Keyless signing: the job's OIDC token gets the Fulcio certificate.
-      id-token: write
-      # actions/attest-build-provenance records the provenance with GitHub
-      # too (it can't be turned off), besides pushing it to the registry.
-      attestations: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.build.outputs.images) }}
-    env:
-      IMAGE: ${{ matrix.image }}
-      DIGEST: ${{ matrix.component == 'healer' && needs.build.outputs.healer || needs.build.outputs.k8s }}
-    steps:
-      - if: startsWith(matrix.image, 'docker.io/')
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - if: startsWith(matrix.image, 'ghcr.io/')
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      - id: digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPOS: ${{ steps.plan.outputs.repos }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad digest: $DIGEST"; exit 1; }
+          echo "first=${REPOS%% *}@$DIGEST" >>"$GITHUB_OUTPUT"
+
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: ${{ matrix.image }}@${{ env.DIGEST }}
+          image: ${{ steps.digest.outputs.first }}
           format: spdx-json
           output-file: sbom.spdx.json
           upload-artifact: false
           upload-release-assets: false
 
-      # The digest, never a tag: what is signed are the bytes that were built.
-      - name: sign and attest the SBOM (keyless)
+      # 2. Keyless signature and signed attestations, on the digest in each
+      # repository. The provenance is BuildKit's for linux/amd64 (both
+      # platforms come from one build of the same sources and inputs).
+      - name: sign and attest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPOS: ${{ steps.plan.outputs.repos }}
+          FIRST: ${{ steps.digest.outputs.first }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad digest: $DIGEST"; exit 1; }
-          cosign sign --yes "$IMAGE@$DIGEST"
-          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$IMAGE@$DIGEST"
+          docker buildx imagetools inspect "$FIRST" --format '{{ json .Provenance }}' \
+            | jq -e 'if has("SLSA") then .SLSA else .["linux/amd64"].SLSA end | select(. != null)' >provenance.json
+          for repo in $REPOS; do
+            cosign sign --yes "$repo@$DIGEST"
+            cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$repo@$DIGEST"
+            cosign attest --yes --type slsaprovenance1 --predicate provenance.json "$repo@$DIGEST"
+          done
 
-      # Docker Hub's subject name is index.docker.io/<ns>/<repo>.
-      - id: subject
-        run: echo "name=${IMAGE/#docker.io\//index.docker.io/}" >>"$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ steps.subject.outputs.name }}
-          subject-digest: ${{ env.DIGEST }}
-          push-to-registry: true
-
+      # 3. Verified against the digest: this workflow, on this tag, exactly.
       - name: verify
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPOS: ${{ steps.plan.outputs.repos }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-images.yml@${{ github.ref }}
         run: |
           set -euo pipefail
-          id="^https://github\.com/${GITHUB_REPOSITORY//./\\.}/\.github/workflows/release-images\.yml@${GITHUB_REF//./\\.}$"
-          cosign verify "$IMAGE@$DIGEST" --certificate-identity-regexp "$id" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
-          cosign verify-attestation --type spdxjson "$IMAGE@$DIGEST" --certificate-identity-regexp "$id" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
-          echo "verified $IMAGE@$DIGEST"
+          check=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          for repo in $REPOS; do
+            cosign verify "${check[@]}" "$repo@$DIGEST" >/dev/null
+            cosign verify-attestation --type spdxjson "${check[@]}" "$repo@$DIGEST" >/dev/null
+            cosign verify-attestation --type slsaprovenance1 "${check[@]}" "$repo@$DIGEST" >/dev/null
+            echo "verified $repo@$DIGEST: signature, SBOM, provenance"
+          done
+
+      # 4. Only now the human tags, on the same digest, without a rebuild.
+      - name: tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPOS: ${{ steps.plan.outputs.repos }}
+          TAGS: ${{ steps.plan.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for repo in $REPOS; do
+            for tag in $TAGS; do
+              docker buildx imagetools create --tag "$repo:$tag" "$repo@$DIGEST"
+              echo "$repo:$tag -> $DIGEST"
+            done
+          done
