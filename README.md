@@ -35,7 +35,7 @@ Two images, built from this repository's root:
 
 | Image | Dockerfile | What it is |
 |-------|------------|------------|
-| `docker.io/milsiz/heals-healer` (or `ghcr.io/heals-dev/healer`) | `deploy/healer/Dockerfile` | The healer as an Elixir release on Debian 13 slim (Erlang/OTP 28.5.0.10, OpenSSL 3.5), user 10001. The entrypoint migrates the database, then starts the healer; its `HEALTHCHECK` is the release itself (`bin/healer rpc 'Healer.Release.health()'`: the supervisor is up and the database answers). Ports 7443 (probe link), 7480 (HTTP ingest), 7490 (approvals API). |
+| `docker.io/milsiz/heals-healer` (or `ghcr.io/heals-dev/healer`) | `deploy/healer/Dockerfile` | The healer as an Elixir release on Debian 13 slim (Erlang/OTP 28.5.0.10, OpenSSL 3.5), user 10001, and the `heals` CLI (`heals init`, `heals doctor`). The entrypoint migrates the database, then starts the healer; its `HEALTHCHECK` is the release itself (`bin/healer rpc 'Healer.Release.health()'`: the supervisor is up and the database answers). Ports 7443 (probe link), 7480 (HTTP ingest), 7490 (approvals API). |
 | `docker.io/milsiz/heals-k8s` (or `ghcr.io/heals-dev/heal-k8s`) | `deploy/heal-k8s/Dockerfile` | heal-k8s, a static Go binary on distroless (`static-debian13:nonroot`), user 65532. |
 
 Base images are pinned by digest. The healer image holds no compilers and
@@ -113,46 +113,56 @@ cosign verify --key cosign.pub --insecure-ignore-tlog=true registry.internal/hea
 
 ### `heals init`
 
-`heals init` (in `apps/heals_cli`: `mix escript.build`) writes everything a
-healer needs to start, in one folder (default `./heals`, every folder 0700,
-every secret 0600). Without `--yes`, on a terminal, it asks for what the
-flags left out and shows the plan before writing; `--plan` only prints the
-plan (`--plan --json` for agents and review) and writes nothing.
+`heals init` writes everything a healer needs to start, in one folder
+(default `./heals`, every folder 0700, every secret 0600, and a `.gitignore`
+that keeps the folder out of git). The healer image carries the CLI, so
+nothing else needs installing: run it as your own user, with the current
+folder mounted at the same path, so the files are yours and the paths it
+writes are right on the host:
 
 ```sh
+heals() { docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+  docker.io/milsiz/heals-healer@sha256:... heals "$@"; }
 heals init --plan --json --name healer.example.com --patient checkout --k8s \
   --sender alertmanager:checkout --approver alice
 heals init --yes --name healer.example.com --name 10.0.0.5 --patient checkout --k8s \
-  --sender alertmanager:checkout --sender otel --approver 'alice:*=approve,*=deny,*=kill_switch' \
-  --database-url 'ecto://heals:<password>@db:5432/heals' --db-ca /etc/heals/db-ca.pem
+  --sender alertmanager:checkout --sender otel --approver 'alice:*=approve,*=deny,*=kill_switch'
 ```
+
+(Or build it: `mix escript.build` in `apps/heals_cli`; it needs only
+Erlang/OTP and `openssl`.) Without `--yes`, on a terminal, it asks for what
+the flags left out and shows the plan before writing; `--plan` only prints
+the plan (`--plan --json` for agents and review) and writes nothing.
 
 | Path | Mode | What it is |
 |------|------|------------|
 | `ca/ca.crt`, `ca/ca.key` | 0644, 0600 | The CA. Its key stays here: nothing else needs it but a later `heals init`. |
-| `healer/` | 0700 | What the healer mounts, read-only, at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key) and `approvers.json`. |
+| `healer/` | 0700 | What the healer reads at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, the `--operator-url` host, default `localhost`, and with `--k8s-namespace` the Service's `heals-healer.<ns>.svc` names; and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key) and `approvers.json`. |
 | `healer/approvers.json` | 0600 | The approvers and their personal tokens as the healer stores them: PBKDF2-HMAC-SHA-384 (210,000 iterations, a 16-byte salt), never the token. The image imports the approvers it doesn't have yet at each start (`HEALS_APPROVERS_FILE`); one that exists is left as it is, so a token revoked since never comes back. |
 | `probes/` | 0700 | A certificate and key per `--patient` (`spiffe://heals.dev/patient/<name>`), heal-k8s's with `--k8s` (`spiffe://heals.dev/probe/k8s`), `ca.crt`, and `healer.pub.json`, the public key probes pin. |
 | `keys/intent_log.key` | 0600 | The intent log's chain key (32 random bytes). |
-| `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]`; `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
+| `db/password` | 0600 | With the bundled Postgres (the default, `--bundled-db`): its random password, also in `DATABASE_URL` (`127.0.0.1:5432`, database and user `heals`). `--database-url` (and `--db-ca`) name an external one instead. |
+| `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]` (without any, one named `default`, for any patient: ingest off loopback needs a token); `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
 | `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (default `admin` with every role). |
-| `healer.env` | 0600 | The healer's environment, for `docker run --env-file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, and `DATABASE_URL`/`HEALS_DB_CA` if given. |
-| `operator.env` | 0644 | `HEALS_URL`, `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
-| `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json` and the CA copies are written again. |
+| `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, and `DATABASE_URL` (and `HEALS_DB_CA`). |
+| `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. |
+| `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
+| `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json`, `k8s/` and the CA copies are written again. |
 
 Certificates are P-384/SHA-384 by default, or ML-DSA-87 (`--alg mldsa87`,
 OpenSSL 3.5 or later), made with `openssl` as `tools/dev/certs.sh` makes
-them; leaves last `--days` (365), the CA `--ca-days` (3650). Then:
+them; leaves last `--days` (365), the CA `--ca-days` (3650). The healer
+reads its files at start: after rotating a certificate (remove
+`healer/tls/healer.*` and run `heals init` again), restart it (the chart:
+`healer.restartToken`).
 
-```sh
-sudo chown -R 10001:10001 heals/healer      # the image's user reads it (Linux)
-docker run -d --name heals-healer --env-file heals/healer.env -v "$PWD/heals/healer:/etc/heals:ro" \
-  -p 7443:7443 -p 7480:7480 -p 7490:7490 docker.io/milsiz/heals-healer@sha256:...
-```
-
-The database must be reachable from the container: over TLS with
-`HEALS_DB_CA` for any host that isn't loopback (the healer refuses
-plaintext to another host).
+Then run it: `deploy/compose` (one host: the healer and its Postgres, the
+files given as Compose secrets, no `chown`) or `deploy/helm/heals`
+(Kubernetes), each with a README. The healer runs with a read-only root
+filesystem; it writes only under `RELEASE_TMP` (`/run/heals`) and `/tmp`.
+The database must be reachable from the healer: over TLS with `HEALS_DB_CA`
+for any host that isn't loopback (the healer refuses plaintext to another
+host).
 
 ### `heals doctor`
 
