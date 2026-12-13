@@ -380,11 +380,18 @@ defmodule Heals.LoginTest do
     assert Login.path([login_file: "/o"], %{"HEALS_LOGIN_FILE" => "/f"}) == "/o"
     assert Login.path([], %{}) == nil
 
-    # The environment instead of flags; a folder that can't be made.
+    # The environment instead of flags; a folder that can't be made, even as
+    # root: its parent is a regular file.
+    blocker =
+      Path.join(System.tmp_dir!(), "heals-login-blocker-#{System.unique_integer([:positive])}")
+
+    File.write!(blocker, "")
+    on_exit(fn -> File.rm(blocker) end)
+
     env = %{
       "HEALS_OIDC_ISSUER" => @issuer,
       "HEALS_OIDC_CLIENT_ID" => @client,
-      "HEALS_LOGIN_FILE" => "/nonexistent-heals/x/l.json"
+      "HEALS_LOGIN_FILE" => Path.join([blocker, "x", "l.json"])
     }
 
     assert {:error, "can't save the session" <> _} =

@@ -109,11 +109,16 @@ defmodule Healer.Ingest.TransportTest do
   defp receive_status(conn, ref) do
     receive do
       message ->
-        {:ok, conn, responses} = Mint.HTTP.stream(conn, message)
+        case Mint.HTTP.stream(conn, message) do
+          # Not this connection's (another client in the test).
+          :unknown ->
+            receive_status(conn, ref)
 
-        case Enum.find(responses, &match?({:status, ^ref, _}, &1)) do
-          {:status, ^ref, status} -> status
-          nil -> receive_status(conn, ref)
+          {:ok, conn, responses} ->
+            case Enum.find(responses, &match?({:status, ^ref, _}, &1)) do
+              {:status, ^ref, status} -> status
+              nil -> receive_status(conn, ref)
+            end
         end
     after
       5_000 -> :timeout

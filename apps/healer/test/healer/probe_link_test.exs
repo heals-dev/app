@@ -651,21 +651,28 @@ defmodule Healer.ProbeLinkTest do
   defp collect(conn, ref, acc) do
     receive do
       message ->
-        {:ok, conn, responses} = Mint.HTTP2.stream(conn, message)
-
-        acc =
-          Enum.reduce(responses, acc, fn
-            {:status, ^ref, status}, acc -> Map.put(acc, :status, status)
-            {:headers, ^ref, headers}, acc -> Map.update(acc, :headers, headers, &(&1 ++ headers))
-            _, acc -> acc
-          end)
-
-        if Enum.any?(responses, &match?({:done, ^ref}, &1)),
-          do: acc,
-          else: collect(conn, ref, acc)
+        case Mint.HTTP2.stream(conn, message) do
+          # Not this connection's: another client in the test (a gRPC
+          # channel going down, say) can put messages in the mailbox.
+          :unknown -> collect(conn, ref, acc)
+          {:ok, conn, responses} -> collect_responses(conn, ref, acc, responses)
+        end
     after
       3_000 -> acc
     end
+  end
+
+  defp collect_responses(conn, ref, acc, responses) do
+    acc =
+      Enum.reduce(responses, acc, fn
+        {:status, ^ref, status}, acc -> Map.put(acc, :status, status)
+        {:headers, ^ref, headers}, acc -> Map.update(acc, :headers, headers, &(&1 ++ headers))
+        _, acc -> acc
+      end)
+
+    if Enum.any?(responses, &match?({:done, ^ref}, &1)),
+      do: acc,
+      else: collect(conn, ref, acc)
   end
 
   test "requests the adapter can't serve are refused before it, unlogged, and take stream-open tokens",
@@ -782,12 +789,19 @@ defmodule Healer.ProbeLinkTest do
   defp collect_body(conn, ref, acc) do
     receive do
       message ->
-        {:ok, conn, responses} = Mint.HTTP2.stream(conn, message)
-        data = for {:data, ^ref, d} <- responses, into: acc, do: d
+        case Mint.HTTP2.stream(conn, message) do
+          # Not this connection's (another client in the test).
+          :unknown ->
+            collect_body(conn, ref, acc)
 
-        if Enum.any?(responses, &match?({:done, ^ref}, &1)) or data =~ "unsupported_protocol",
-          do: data,
-          else: collect_body(conn, ref, data)
+          {:ok, conn, responses} ->
+            data = for {:data, ^ref, d} <- responses, into: acc, do: d
+
+            if Enum.any?(responses, &match?({:done, ^ref}, &1)) or
+                 data =~ "unsupported_protocol",
+               do: data,
+               else: collect_body(conn, ref, data)
+        end
     after
       3_000 -> acc
     end
