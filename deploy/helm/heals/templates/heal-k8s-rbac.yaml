@@ -49,9 +49,12 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, patch]
+  {{- if $.Values.healK8s.evidenceLogs }}
+  # Container logs in evidence (--evidence-logs), redacted best-effort.
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
+  {{- end }}
   - apiGroups: [""]
     resources: [services]
     verbs: [list]

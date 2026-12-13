@@ -159,6 +159,10 @@ healK8s:
   # -- The network plugin enforces NetworkPolicy (needed for isolate_workload
   # and deny_egress).
   networkPolicyEnforced: false
+  # -- Include the last container log lines in security evidence (heal-k8s
+  # --evidence-logs, and the pods/log permission). Off by default: logs can
+  # hold secrets, redaction is best-effort, and incident reports are kept.
+  evidenceLogs: false
   # -- The network plugin also ends established connections on a new policy.
   networkPolicyEndsEstablished: false
   # -- Egress every isolation keeps open, cidr:port[/protocol],...

@@ -55,6 +55,9 @@ spec:
             - --tls-key=/etc/heal-k8s/tls/tls.key
             - --tls-ca=/etc/heal-k8s/tls/ca.crt
             - --healer-key=/etc/heal-k8s/healer/healer.pub.json
+            {{- if $k.evidenceLogs }}
+            - --evidence-logs
+            {{- end }}
             {{- if $k.networkPolicyEnforced }}
             - --networkpolicy-enforced
             {{- end }}
