@@ -4,7 +4,8 @@ defmodule Healer.Healing.Evidence do
   incident, the healer puts a read-only evidence step first in the
   treatment, for each pod or deployment its steps name (`plan/2`), when the
   bound probe offers one (heal-k8s `capture_evidence`): the pod spec, image
-  digests, recent log lines and the NetworkPolicies that select the pod,
+  digests, the NetworkPolicies that select the pod and, when heal-k8s runs
+  with `--evidence-logs`, recent log lines (redacted best-effort),
   captured before anything changes. The step is in the treatment's steps, so
   the approver sees it and the approval covers it.
 

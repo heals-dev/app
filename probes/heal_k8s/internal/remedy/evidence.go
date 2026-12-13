@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -45,10 +46,15 @@ var evidenceBytes = EvidenceBytes
 // what a person investigating will want and may not find afterwards: for a
 // pod (or each of a deployment's first EvidencePods pods) its spec, labels,
 // node and phase, every container's image and image digest (ephemeral
-// containers included: a `kubectl debug` shell is one), the last
-// EvidenceLogLines lines of up to EvidenceContainers containers' logs, and
-// the NetworkPolicies in the namespace that select it. Read-only: level 0,
-// and its undo does nothing.
+// containers included: a `kubectl debug` shell is one), and the
+// NetworkPolicies in the namespace that select it. Read-only: level 0, and
+// its undo does nothing.
+//
+// Container logs can hold secrets, and evidence is kept for good, so they
+// are captured only when the operator turns them on (WithEvidenceLogs,
+// --evidence-logs): then the last EvidenceLogLines lines of up to
+// EvidenceContainers containers' logs, with obvious secrets redacted
+// (redact: best-effort). The evidence says which (logs_captured).
 //
 // What it captures goes to the healer in the result's evidence, never into
 // heal-k8s's own log or undo data. A part it can't read (a container's log,
@@ -58,13 +64,22 @@ var evidenceBytes = EvidenceBytes
 // Params: workload ("pod/<name>" or "deployment/<name>"), namespace
 // (optional), as isolate_workload takes them.
 type CaptureEvidence struct {
-	cs kubernetes.Interface
-	ps patients.Set
+	cs   kubernetes.Interface
+	ps   patients.Set
+	logs bool // capture container logs (redacted)
 }
 
+// WithEvidenceLogs makes capture_evidence capture the last lines of
+// container logs, redacted. Off by default: logs can hold secrets.
+func WithEvidenceLogs(on bool) Option { return func(o *options) { o.evidenceLogs = on } }
+
 func (r *CaptureEvidence) Describe() *healsv1.RemedyDescriptor {
+	what := "spec, image digests"
+	if r.logs {
+		what += ", last log lines (redacted)"
+	}
 	return descriptor("capture_evidence", 0, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
-		"Read-only: capture a pod's (or a deployment's pods') spec, image digests, last log lines and the NetworkPolicies that select it into the treatment's record.")
+		"Read-only: capture a pod's (or a deployment's pods') "+what+" and the NetworkPolicies that select it into the treatment's record.")
 }
 
 func (r *CaptureEvidence) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
@@ -100,9 +115,10 @@ func (r *CaptureEvidence) Apply(ctx context.Context, t Target) (Undo, error) {
 	policies, policiesErr := r.policies(ctx, t.Namespace)
 
 	ev := map[string]any{
-		"captured_at": time.Now().UTC().Format(time.RFC3339),
-		"workload":    kind + "/" + t.Name,
-		"namespace":   t.Namespace,
+		"captured_at":   time.Now().UTC().Format(time.RFC3339),
+		"workload":      kind + "/" + t.Name,
+		"namespace":     t.Namespace,
+		"logs_captured": r.logs,
 	}
 	if policiesErr != nil {
 		ev["network_policies_error"] = cut(policiesErr.Error(), evidenceErrorBytes)
@@ -234,22 +250,24 @@ func (r *CaptureEvidence) pod(ctx context.Context, p corev1.Pod, policies []netw
 	out["images"] = images
 	out["images_omitted"] = float64(len(statuses) - len(images))
 
-	containers := []string{}
-	for _, c := range p.Spec.Containers {
-		containers = append(containers, c.Name)
-	}
-	for _, c := range p.Spec.EphemeralContainers {
-		containers = append(containers, c.Name)
-	}
-	logs := []any{}
-	for i, c := range containers {
-		if i == EvidenceContainers {
-			break
+	if r.logs {
+		containers := []string{}
+		for _, c := range p.Spec.Containers {
+			containers = append(containers, c.Name)
 		}
-		logs = append(logs, r.log(ctx, p, c))
+		for _, c := range p.Spec.EphemeralContainers {
+			containers = append(containers, c.Name)
+		}
+		logs := []any{}
+		for i, c := range containers {
+			if i == EvidenceContainers {
+				break
+			}
+			logs = append(logs, r.log(ctx, p, c))
+		}
+		out["logs"] = logs
+		out["logs_omitted"] = float64(len(containers) - len(logs))
 	}
-	out["logs"] = logs
-	out["logs_omitted"] = float64(len(containers) - len(logs))
 
 	selecting := []any{}
 	more := 0
@@ -273,20 +291,48 @@ func (r *CaptureEvidence) pod(ctx context.Context, p corev1.Pod, policies []netw
 }
 
 // log is the last EvidenceLogLines lines of one container's log, at most
-// EvidenceLogBytes of them, or the error reading it.
+// EvidenceLogBytes of them, redacted, or the error reading it.
 func (r *CaptureEvidence) log(ctx context.Context, p corev1.Pod, container string) map[string]any {
 	lines, limit := int64(EvidenceLogLines), int64(EvidenceLogBytes)
-	raw, err := r.cs.CoreV1().Pods(p.Namespace).GetLogs(p.Name, &corev1.PodLogOptions{
-		Container: container, TailLines: &lines, LimitBytes: &limit,
-	}).DoRaw(ctx)
+	raw, err := readLog(ctx, r.cs, p, &corev1.PodLogOptions{Container: container, TailLines: &lines, LimitBytes: &limit})
 	out := map[string]any{"container": cut(container, EvidenceFieldBytes)}
 	if err != nil {
 		out["error"] = cut(err.Error(), evidenceErrorBytes)
 		return out
 	}
-	out["lines"] = cut(string(raw), EvidenceLogBytes)
+	out["lines"] = cut(redact(strings.ToValidUTF8(string(raw), "�")), EvidenceLogBytes)
 	out["truncated"] = len(raw) >= EvidenceLogBytes
 	return out
+}
+
+// readLog reads a container's log; a test replaces it (the fake clientset's
+// logs are always "fake logs").
+var readLog = func(ctx context.Context, cs kubernetes.Interface, p corev1.Pod, o *corev1.PodLogOptions) ([]byte, error) {
+	return cs.CoreV1().Pods(p.Namespace).GetLogs(p.Name, o).DoRaw(ctx)
+}
+
+// Redacted replaces what redact takes out.
+const Redacted = "[REDACTED]"
+
+var (
+	// A PEM block, to its END line or the end of the log (cut short).
+	pemBlock = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*-----(?s:.*?)(?:-----END [A-Z0-9 ]*-----|\z)`)
+	// An Authorization header's value, with or without its scheme.
+	authorization = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token|digest|negotiate)\s+)?[^\s"',;&]+`)
+	// A bearer or basic credential anywhere else.
+	bearer = regexp.MustCompile(`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	// key=value, key: value, "key":"value" where the key names a secret.
+	secretKV = regexp.MustCompile(`(?i)([a-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[a-z0-9_.-]*["']?\s*[:=]\s*["']?)[^\s"',;&]+`)
+)
+
+// redact takes obvious secrets out of log text: PEM blocks, Authorization
+// and bearer values, and the values of keys like password=, token=,
+// secret=, api_key=. Best-effort: a secret in any other shape stays.
+func redact(s string) string {
+	s = pemBlock.ReplaceAllString(s, "-----"+Redacted+" PEM-----")
+	s = authorization.ReplaceAllString(s, "${1}"+Redacted)
+	s = bearer.ReplaceAllString(s, "${1}${2}"+Redacted)
+	return secretKV.ReplaceAllString(s, "${1}"+Redacted)
 }
 
 // cut is s as valid UTF-8, at most n bytes, cut on a character boundary.

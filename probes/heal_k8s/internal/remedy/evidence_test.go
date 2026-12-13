@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -56,9 +57,9 @@ func evidenceCluster(objs ...runtime.Object) *fake.Clientset {
 	return fake.NewClientset(all...)
 }
 
-func capture(t *testing.T, cs *fake.Clientset, params map[string]any) map[string]any {
+func capture(t *testing.T, cs *fake.Clientset, params map[string]any, opts ...Option) map[string]any {
 	t.Helper()
-	r := Catalogue(cs, testPatients)["capture_evidence"]
+	r := Catalogue(cs, testPatients, opts...)["capture_evidence"]
 	target, err := r.Validate(context.Background(), "checkout", params)
 	if err != nil {
 		t.Fatal(err)
@@ -82,11 +83,12 @@ func TestCaptureEvidenceDescriptorIsReadOnly(t *testing.T) {
 }
 
 // A pod's spec, labels, images with their digests (the ephemeral debug
-// container's too), the last log lines of each container, and the policies
-// that select it; not the ones that don't.
+// container's too), the last log lines of each container (with
+// --evidence-logs), and the policies that select it; not the ones that
+// don't.
 func TestCaptureEvidenceOfAPod(t *testing.T) {
-	ev := capture(t, evidenceCluster(), map[string]any{"workload": "pod/checkout-1"})
-	if ev["workload"] != "pod/checkout-1" || ev["namespace"] != "shop" || ev["pods_omitted"] != 0.0 {
+	ev := capture(t, evidenceCluster(), map[string]any{"workload": "pod/checkout-1"}, WithEvidenceLogs(true))
+	if ev["workload"] != "pod/checkout-1" || ev["namespace"] != "shop" || ev["pods_omitted"] != 0.0 || ev["logs_captured"] != true {
 		t.Fatalf("evidence: %v", ev)
 	}
 	pods := ev["pods"].([]any)
@@ -157,7 +159,7 @@ func TestCaptureEvidenceIsBoundedAndValidUTF8(t *testing.T) {
 				Egress: []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/8", Except: []string{strings.Repeat("1", 3000)}}}}}}},
 		}, metav1.CreateOptions{})
 	}
-	r := Catalogue(cs, testPatients)["capture_evidence"]
+	r := Catalogue(cs, testPatients, WithEvidenceLogs(true))["capture_evidence"]
 	target, err := r.Validate(context.Background(), "checkout", map[string]any{"workload": "deployment/checkout"})
 	if err != nil {
 		t.Fatal(err)
@@ -218,13 +220,83 @@ func TestCaptureEvidenceRecordsWhatItCantRead(t *testing.T) {
 	cs.PrependReactor("list", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("forbidden")
 	})
-	ev := capture(t, cs, map[string]any{"workload": "pod/checkout-1"})
+	ev := capture(t, cs, map[string]any{"workload": "pod/checkout-1"}, WithEvidenceLogs(true))
 	if ev["network_policies_error"] != "forbidden" {
 		t.Fatalf("policies error: %v", ev["network_policies_error"])
 	}
 	p := ev["pods"].([]any)[0].(map[string]any)
-	if p["name"] != "checkout-1" {
+	if p["name"] != "checkout-1" || !strings.Contains(p["logs"].([]any)[0].(map[string]any)["error"].(string), "logs unavailable") {
 		t.Fatalf("pod: %v", p)
+	}
+}
+
+// Logs can hold secrets and evidence is kept for good: without
+// --evidence-logs no log is read (no pods/log request at all) and the
+// evidence says so; everything else is still captured.
+func TestCaptureEvidenceLeavesLogsOutByDefault(t *testing.T) {
+	cs := evidenceCluster()
+	read := 0
+	cs.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "log" {
+			read++
+		}
+		return false, nil, nil
+	})
+	ev := capture(t, cs, map[string]any{"workload": "pod/checkout-1"})
+	p := ev["pods"].([]any)[0].(map[string]any)
+	if read != 0 || ev["logs_captured"] != false || p["logs"] != nil || p["logs_omitted"] != nil {
+		t.Fatalf("%d log reads, logs_captured %v, logs %v", read, ev["logs_captured"], p["logs"])
+	}
+	if p["name"] != "checkout-1" || len(p["images"].([]any)) != 3 || len(p["network_policies"].([]any)) != 1 || p["spec"] == "" {
+		t.Fatalf("pod: %v", p)
+	}
+	d := Catalogue(cs, testPatients)["capture_evidence"].Describe().GetDescription()
+	if strings.Contains(d, "log") || !strings.Contains(Catalogue(cs, testPatients, WithEvidenceLogs(true))["capture_evidence"].Describe().GetDescription(), "log lines (redacted)") {
+		t.Fatalf("description: %q", d)
+	}
+}
+
+// With --evidence-logs, obvious secrets in the log lines are redacted
+// before they leave heal-k8s.
+func TestCaptureEvidenceRedactsLogs(t *testing.T) {
+	cs := evidenceCluster()
+	logged := "GET / Authorization: Bearer eyJhbGciOi.secretpart\n" +
+		"db password=hunter2 user=app\n" +
+		`{"api_key":"sk-live-123","level":"info"}` + "\n" +
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter\n" +
+		"-----BEGIN PRIVATE KEY-----\nMIIEcutshort"
+	orig := readLog
+	defer func() { readLog = orig }()
+	readLog = func(context.Context, kubernetes.Interface, corev1.Pod, *corev1.PodLogOptions) ([]byte, error) {
+		return []byte(logged), nil
+	}
+	ev := capture(t, cs, map[string]any{"workload": "pod/checkout-1"}, WithEvidenceLogs(true))
+	got := ev["pods"].([]any)[0].(map[string]any)["logs"].([]any)[0].(map[string]any)["lines"].(string)
+	for _, secret := range []string{"eyJhbGciOi", "secretpart", "hunter2", "sk-live-123", "MIIEpAIBAAKCAQEA", "MIIEcutshort"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("%q left in %q", secret, got)
+		}
+	}
+	for _, kept := range []string{"GET / Authorization: [REDACTED]", "password=[REDACTED] user=app", `"api_key":"[REDACTED]","level":"info"`, "\nafter\n"} {
+		if !strings.Contains(got, kept) {
+			t.Fatalf("%q not in %q", kept, got)
+		}
+	}
+}
+
+func TestRedact(t *testing.T) {
+	for in, want := range map[string]string{
+		"curl -H 'Authorization: Basic dXNlcjpwYXNz'": "curl -H 'Authorization: [REDACTED]'",
+		"sent bearer abcdefgh12345678 upstream":       "sent bearer [REDACTED] upstream",
+		"TOKEN=abc&next=1":                            "TOKEN=[REDACTED]&next=1",
+		"client_secret: s3cr3t, retries: 3":           "client_secret: [REDACTED], retries: 3",
+		"DB_PASSWORD='p@ss' ok":                       "DB_PASSWORD='[REDACTED]' ok",
+		"a bearer of bad news":                        "a bearer of bad news",
+		"nothing secret here":                         "nothing secret here",
+	} {
+		if got := redact(in); got != want {
+			t.Errorf("redact(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
