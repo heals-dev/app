@@ -233,8 +233,15 @@ defmodule Healer.Healing.Runbooks do
         }
       end)
 
-    {executor(rb), steps}
+    {executor(rb, incident), steps}
   end
+
+  # The built-in smoke runbook runs on whichever linked probe of the patient
+  # offers smoke_noop (Healer.Healing.Smoke.executor/1).
+  defp executor(%{smoke: true} = rb, incident),
+    do: Smoke.executor(incident.patient) || executor(rb)
+
+  defp executor(rb, _incident), do: executor(rb)
 
   # The namespace the runbook acts in must be the one its senders' newest
   # signal came from: `namespace:`, and any fixed "namespace" param. With no
@@ -304,7 +311,12 @@ defmodule Healer.Healing.Runbooks do
   """
   @spec all() :: [map()]
   def all do
-    config = [Smoke.runbook() | Application.get_env(:healer, :runbooks, [])]
+    # Only the built-in smoke runbook picks its executor by patient.
+    config = [
+      Smoke.runbook()
+      | Enum.map(Application.get_env(:healer, :runbooks, []), &Map.delete(&1, :smoke))
+    ]
+
     names = MapSet.new(config, & &1.name)
     config ++ Enum.reject(Library.active(), &MapSet.member?(names, &1.name))
   end

@@ -156,7 +156,9 @@ defmodule Healer.Release do
   nothing (`Healer.Healing.Smoke`). The healer sends itself the smoke
   signal as `operator:smoke`; it opens an incident, the `heals/smoke`
   runbook proposes `smoke_noop`, the policy gate decides (level 0), the
-  patient's probe applies the signed step, and the treatment is verified
+  linked probe that offers it applies the signed step (the patient's own,
+  else a multi-patient probe that serves it, such as heal-k8s:
+  `Healer.Healing.Smoke.executor/1`), and the treatment is verified
   through the settle window and kept. Each stage is reported with its time
   since the signal; `ok` only for `kept`.
 
@@ -203,27 +205,21 @@ defmodule Healer.Release do
     result
   end
 
+  # The same rule as the runbook's executor (Smoke.executor/1), so this
+  # check and the policy gate can't disagree.
   defp smoke_offered(patient) do
-    offered? =
-      Enum.any?(Healer.Introspect.probes(), fn p ->
-        p.patient == patient and Enum.any?(p[:remedies] || [], &(remedy_name(&1) == "smoke_noop"))
-      end)
-
     cond do
-      offered? ->
+      Smoke.executor(patient) != nil ->
         :ok
 
-      Enum.any?(Healer.Introspect.probes(), &(&1.patient == patient)) ->
+      Registry.lookup(Healer.SessionRegistry, patient) != [] ->
         {:error,
-         "#{patient}'s probe doesn't offer smoke_noop: add HealProbe.Remedy.SmokeNoop to its remedies"}
+         "no linked probe of #{patient} offers smoke_noop: add HealProbe.Remedy.SmokeNoop to its remedies, or link heal-k8s with healK8s.offerSmoke"}
 
       true ->
         {:error, "no probe of #{patient} is linked"}
     end
   end
-
-  defp remedy_name(%{name: name}), do: to_string(name)
-  defp remedy_name(name), do: to_string(name)
 
   # At most one smoke heal of a patient per smoke_interval_ms.
   defp smoke_allowed(patient) do

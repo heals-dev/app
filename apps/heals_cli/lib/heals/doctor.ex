@@ -30,9 +30,10 @@ defmodule Heals.Doctor do
   `--smoke` (with `--rpc`) runs a real heal of `--patient` (default
   `patient_zero`) that changes nothing (`Healer.Release.smoke_heal/3`,
   `Healer.Healing.Smoke`): the healer's own smoke signal, an incident, the
-  built-in `heals/smoke` runbook, a signed `smoke_noop` step applied by the
-  patient's probe (which must offer it: `HealProbe.Remedy.SmokeNoop`),
-  verified through the settle window, kept. Each stage is printed with its
+  built-in `heals/smoke` runbook, a signed `smoke_noop` step applied by a
+  linked probe that offers it (the patient's own, with
+  `HealProbe.Remedy.SmokeNoop`, else a multi-patient probe that serves the
+  patient, such as heal-k8s), verified through the settle window, kept. Each stage is printed with its
   time; at most one per patient every 10 minutes.
   """
 

@@ -15,15 +15,26 @@ defmodule Healer.Healing.Smoke do
       `:degraded`, so the policy gate considers the treatment. Nothing else
       sends that source, so the rule is healthy otherwise.
     * **The runbook**: `heals/smoke` (`runbook/0`), first among them, for any
-      patient: triggered only by `operator:smoke`, executed by the patient's
-      own probe, one step, `smoke_noop` (`HealProbe.Remedy.SmokeNoop`: level
-      0, reversible, does nothing), which a probe offers only if its
-      allow-list names it. A probe that doesn't has the treatment denied.
+      patient: triggered only by `operator:smoke`, one step, `smoke_noop`
+      (`HealProbe.Remedy.SmokeNoop`: level 0, reversible, does nothing),
+      which a probe offers only if its allow-list names it. A probe that
+      doesn't has the treatment denied.
+    * **The executor** (`executor/1`, the same rule for `heals doctor`'s
+      check before the signal and for the runbook's plan): a linked probe
+      of the patient that offers `smoke_noop`. The patient's own probe
+      (`:patient`) if one does; else a multi-patient probe that serves the
+      patient (its certificate's `probe:<id>`, allowed for the patient by
+      `:multi_patient_probes` now, not only when it linked), such as
+      heal-k8s (`"probe:k8s"`), named exactly as a runbook names it; the
+      oldest such session first. A probe that doesn't serve the patient is
+      never used.
     * Verified as any treatment: healthy through the settle window (the
       patient's own failures count too), then kept.
   """
 
   alias Healer.Healing.Contract.Rule
+  alias Healer.Healing.Runbooks
+  alias Healer.ProbeLink.Identity
 
   @sender "operator:smoke"
   @source "heals/smoke"
@@ -49,7 +60,50 @@ defmodule Healer.Healing.Smoke do
       builtin: true
     }
 
-  @doc "The built-in runbook of the smoke heal."
+  @remedy "smoke_noop"
+
+  @doc """
+  Which linked probe of `patient` runs its smoke heal: `:patient` for its
+  own probe, `"probe:<id>"` for a multi-patient probe that serves it, nil
+  when no linked probe of it offers `smoke_noop` (see the moduledoc).
+  """
+  @spec executor(String.t()) :: Runbooks.principals() | nil
+  def executor(patient) do
+    offering =
+      Healer.SessionRegistry
+      |> Registry.lookup(patient)
+      |> Enum.map(fn {_pid, meta} -> meta end)
+      |> Enum.filter(&offers?/1)
+      |> Enum.sort_by(&connected_at/1)
+
+    cond do
+      Enum.any?(offering, &Runbooks.allows?(:patient, &1[:principal], patient)) ->
+        :patient
+
+      probe = Enum.find(offering, &serves?(&1[:principal], patient)) ->
+        probe[:principal]
+
+      true ->
+        nil
+    end
+  end
+
+  defp offers?(meta), do: Enum.any?(meta[:remedies] || [], &(to_string(&1) == @remedy))
+
+  defp serves?("probe:" <> id, patient) when id != "",
+    do: Identity.allows?({:probe, id}, patient)
+
+  defp serves?(_principal, _patient), do: false
+
+  defp connected_at(%{connected_at: %DateTime{} = at}), do: DateTime.to_unix(at, :microsecond)
+  defp connected_at(_meta), do: 0
+
+  @doc """
+  The built-in runbook of the smoke heal. Its `executor:` here is only the
+  default: a plan of it takes `executor/1` of the incident's patient
+  (`Healer.Healing.Runbooks`), falling back to `:patient` (and so a
+  denied treatment) when no probe offers `smoke_noop`.
+  """
   @spec runbook() :: map()
   def runbook,
     do: %{
@@ -58,8 +112,9 @@ defmodule Healer.Healing.Smoke do
       kind: "telemetry",
       source: @source,
       executor: :patient,
+      smoke: true,
       senders: [@sender],
       reason: "heals doctor --smoke: a no-op heal, end to end",
-      steps: [%{remedy: "smoke_noop", params: %{}}]
+      steps: [%{remedy: @remedy, params: %{}}]
     }
 end
