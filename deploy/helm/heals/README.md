@@ -37,58 +37,55 @@ docs `24-installation.md` (Kyverno or the Sigstore policy-controller).
 
 ## 2. Make the configuration
 
-The healer's certificate must name its Service:
+`heals init` from the healer image (it carries the CLI), as your own user,
+with this folder mounted at the same path. `--k8s-namespace` adds the
+healer Service's in-cluster names (`heals-healer.<ns>.svc` and
+`.svc.cluster.local`) to its certificate, and writes `k8s/`: the Secrets and
+the ConfigMap this chart reads, by the names it expects.
 
 ```sh
-ns=heals; svc=heals-healer          # <release>-heals-healer, or "heals-healer" for a release named heals
-heals init --out heals --yes \
-  --name $svc.$ns.svc --name $svc.$ns.svc.cluster.local --name localhost \
-  --patient checkout --k8s --sender alertmanager:checkout --approver alice \
-  --database-url 'ecto://heals:<password>@db.example.internal:5432/heals' --db-ca db-ca.pem
+ns=heals
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+  docker.io/milsiz/heals-healer@sha256:... \
+  heals init --out heals --yes --k8s-namespace $ns \
+  --patient checkout --k8s --sender alertmanager:checkout --approver alice
 ```
 
-`--db-ca` is only written into `healer.env`; the chart mounts the CA from
-`database.external.caSecret` and sets `HEALS_DB_CA` itself. With the bundled
-Postgres leave `--database-url` out: the chart builds `DATABASE_URL` from
-the password Secret.
+With the bundled Postgres (the default) it makes its password; for an
+external one add `--database-url 'ecto://heals:<password>@db.example.internal:5432/heals' --db-ca db-ca.pem`.
+A release not named `heals` has a different Service name: give it with
+`--k8s-service <release>-heals-healer`.
 
 ## 3. Load the Secrets
 
-The chart reads Secrets by name and never makes one. From `heals init`'s
-folder (`ca/`, `tokens/` and `operator.env` stay on the operator's machine):
-
 ```sh
-kubectl create namespace $ns
-kubectl -n $ns create secret generic heals-healer-tls \
-  --from-file=tls.crt=heals/healer/tls/healer.crt \
-  --from-file=tls.key=heals/healer/tls/healer.key \
-  --from-file=ca.crt=heals/healer/tls/ca.crt
-kubectl -n $ns create secret generic heals-healer-keys \
-  --from-file=healer.key.json=heals/healer/keys/healer.key.json \
-  --from-file=approvers.json=heals/healer/approvers.json
-kubectl -n $ns create secret generic heals-healer-env --from-env-file=heals/healer.env
-kubectl -n $ns create secret generic heals-k8s-tls \
-  --from-file=tls.crt=heals/probes/probe-k8s.crt \
-  --from-file=tls.key=heals/probes/probe-k8s.key \
-  --from-file=ca.crt=heals/probes/ca.crt
-kubectl -n $ns create configmap heals-healer-pub \
-  --from-file=healer.pub.json=heals/probes/healer.pub.json
-# external database over TLS:
-kubectl -n $ns create secret generic heals-db-ca --from-file=ca.crt=db-ca.pem
-# or the bundled Postgres:
-kubectl -n $ns create secret generic heals-db --from-literal=password="$(openssl rand -hex 32)"
+kubectl apply -f heals/k8s/
 ```
 
-`heals-healer-env` holds the intent log key and the ingest tokens. The
-chart sets every path and listen address over what it holds, so
-`healer.env`'s paths don't matter here.
+| Object | Keys | From |
+|---|---|---|
+| Namespace `$ns` | | |
+| Secret `heals-healer-tls` (kubernetes.io/tls) | `tls.crt`, `tls.key`, `ca.crt` | `heals/healer/tls/` |
+| Secret `heals-healer-keys` | `healer.key.json`, `approvers.json` | `heals/healer/` |
+| Secret `heals-healer-env` | every variable of `healer.env` | the intent log key, ingest tokens, `DATABASE_URL` |
+| ConfigMap `heals-healer-pub` | `healer.pub.json` | `heals/probes/` |
+| Secret `heals-k8s-tls` (with `--k8s`) | `tls.crt`, `tls.key`, `ca.crt` | `heals/probes/probe-k8s.*` |
+| Secret `heals-db` (bundled Postgres) | `password` | `heals/db/password` |
+| Secret `heals-db-ca` (external, with `--db-ca`) | `ca.crt` | the file given |
 
-With cert-manager (`certManager.enabled`), skip the two `tls` Secrets:
-cert-manager writes them from `certManager.issuerRef`. The healer checks
-probes against that issuer's CA, so probes outside the cluster need
-certificates from the same CA. A cert-manager CA Issuer over `heals init`'s
-CA does that, but puts the CA key in the cluster. Certificates are P-384:
-`--alg mldsa87` has no cert-manager equivalent.
+The files are 0600 in a 0700 folder that `heals/.gitignore` keeps out of
+git; `ca/`, `tokens/` and `operator.env` stay on the operator's machine.
+The chart sets every path and listen address over what `heals-healer-env`
+holds. Running `heals init` again rewrites `k8s/` (and drops a manifest that
+no longer applies): apply it again, then restart the healer (Notes).
+
+With cert-manager (`certManager.enabled`), delete the two `tls` manifests
+before applying: cert-manager writes those Secrets from
+`certManager.issuerRef`. The healer checks probes against that issuer's CA,
+so probes outside the cluster need certificates from the same CA. A
+cert-manager CA Issuer over `heals init`'s CA does that, but puts the CA key
+in the cluster. Certificates are P-384: `--alg mldsa87` has no cert-manager
+equivalent.
 
 ## 4. Install
 
@@ -98,7 +95,7 @@ helm install heals deploy/helm/heals -n $ns \
   --set-json 'healK8s.patients={"checkout":["shop"]}' \
   --set-json 'networkPolicy.ingestFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}]' \
   --set-json 'networkPolicy.databaseTo=[{"ipBlock":{"cidr":"10.20.0.5/32"}}]' \
-  --set database.external.caSecret=heals-db-ca
+  --set database.external.caSecret=heals-db-ca     # external database; or --set database.bundled.enabled=true
 ```
 
 Or put the same in a values file; `values.yaml` documents every value, and
@@ -106,13 +103,20 @@ Or put the same in a values file; `values.yaml` documents every value, and
 
 ## 5. Check: heals doctor
 
+From inside the healer's pod, with the CLI the image carries; your token
+goes in on stdin, for this command only (never an argument):
+
 ```sh
-kubectl -n $ns port-forward svc/heals-healer 7490:7490 &
-set -a; . heals/operator.env; set +a
-export HEALS_URL=https://localhost:7490
-heals doctor --rpc "kubectl -n $ns exec -i heals-healer-0 -c healer -- /app/bin/healer rpc" \
-  --smoke --patient checkout
+kubectl -n $ns exec -i heals-healer-0 -c healer -- \
+  heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \
+  --rpc '/app/bin/healer rpc' --smoke --patient checkout < heals/tokens/approvers/alice.token
 ```
+
+Or from your machine: `kubectl -n $ns port-forward svc/heals-healer 7490:7490`,
+then `set -a; . heals/operator.env; set +a; heals doctor --rpc "kubectl -n $ns exec -i heals-healer-0 -c healer -- /app/bin/healer rpc"`
+(`operator.env` points at `https://localhost:7490`, which the certificate
+names). `--smoke` runs a real no-op heal and needs a probe of `--patient`
+linked that offers `HealProbe.Remedy.SmokeNoop`.
 
 ## Notes
 

@@ -4,8 +4,10 @@ The healer and its Postgres on one machine, from the signed release image
 and what `heals init` writes. The design, and the other install paths, are in
 heals-dev/docs `24-installation.md`.
 
-Status: written against the release images and `heals init` (app branch
-`install`); not yet run end to end against a published image.
+Status: run end to end with a locally built image (no image is published
+yet): `heals init` from the image, both services healthy with read-only root
+filesystems, a patient_zero probe linked over mutual TLS, and every `heals
+doctor --rpc --smoke` line `pass`.
 
 | Service | Image | User | Listens |
 |---|---|---|---|
@@ -20,9 +22,11 @@ with a read-only root filesystem, no capabilities and `no-new-privileges`.
 ## Requirements
 
 - Linux with Docker Engine 25 or later and Compose v2.24 or later (for
-  `env_file` with `required:`), or Docker Desktop.
+  `env_file` with `required:`, and secrets owned by a container's user), or
+  Docker Desktop.
 - `cosign` 2 or later, to verify the image.
-- The `heals` CLI, for `heals init` and `heals doctor`.
+- Nothing else: the healer image carries the `heals` CLI (`heals init`,
+  `heals doctor`) and the `openssl` it makes certificates with.
 - 2 CPUs, 2 GB of memory, 10 GB of disk for Postgres to start with.
 - Probes and senders must reach this host on 7443 and 7480.
 
@@ -39,7 +43,7 @@ cosign verify docker.io/milsiz/heals-healer:$tag \
   | jq -r '.[0].critical.image."docker-manifest-digest"'
 ```
 
-Put it in `.env` (copy `.env.example`):
+Put it in `.env` (copy `.env.example`), and in your shell for the next step:
 
 ```sh
 HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:<the digest above>
@@ -47,32 +51,31 @@ HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:<the digest above>
 
 ## 2. Make the configuration
 
-In this folder (or a copy of it, such as `/opt/heals`), make the database
-password first, then let `heals init` put it into `DATABASE_URL`. The host is
-`127.0.0.1`: the healer reaches Postgres over loopback, so no `--db-ca`.
+In this folder (or a copy of it, such as `/opt/heals`), run `heals init`
+from the image itself, as your own user, with this folder mounted at the
+same path (so the paths it writes are right on the host too):
 
 ```sh
-umask 077
-mkdir -p heals && openssl rand -hex 32 > heals/db.password
-heals init --out heals --yes \
-  --name healer.example.com --name localhost \
-  --patient checkout --sender alertmanager:checkout --approver alice \
-  --database-url "ecto://heals:$(cat heals/db.password)@127.0.0.1:5432/heals"
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" "$HEALS_HEALER_IMAGE" \
+  heals init --out heals --yes \
+  --name healer.example.com \
+  --patient checkout --sender alertmanager:checkout --approver alice
 ```
 
-`--name` must include every name probes and senders use for this host, and
-`localhost` for `heals doctor` on the host itself. Keep `heals/ca/` (the CA
-key) somewhere safe and off this machine if you can: it is never mounted.
+It writes everything into `heals/` (every folder 0700, every secret 0600,
+and a `.gitignore` that keeps it out of git), including `heals/db/password`,
+a random password for this Postgres, and the matching `DATABASE_URL`
+(`127.0.0.1:5432`: the healer reaches Postgres over loopback, so no
+`--db-ca`). `--plan --json` shows what it would write first.
 
-On Linux, the containers' users must be able to read what is mounted. The
-files stay 0600 and their folders 0700; only the owner changes:
+`--name` must include every name probes and senders use for this host;
+`localhost` is added for `heals doctor` here (`--operator-url` changes that).
+Keep `heals/ca/` (the CA key) somewhere safe and off this machine if you
+can: it is never given to a container.
 
-```sh
-sudo chown -R 10001:10001 heals/healer     # the healer (uid 10001)
-sudo chown 70:70 heals/db.password         # Postgres (uid 70)
-```
-
-Docker Desktop on macOS and Windows maps ownership itself; skip that there.
+No `chown`: Compose gives the healer its files, and Postgres its password,
+as secrets copied into each container and owned by its user (uid 10001,
+uid 70). On the host they stay yours, 0600.
 
 ## 3. Start
 
@@ -91,18 +94,27 @@ API through an SSH tunnel or a reverse proxy otherwise.
 
 ## 4. Check: heals doctor
 
+From inside the healer's container, with the CLI it carries; your token
+goes in on stdin, for this command only (never an argument):
+
 ```sh
-set -a; . heals/operator.env; set +a
-export HEALS_URL=https://localhost:7490
-heals doctor --rpc 'docker compose exec -T healer /app/bin/healer rpc' --smoke --patient checkout
+docker compose exec -T healer \
+  heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \
+  --rpc '/app/bin/healer rpc' --smoke --patient checkout < heals/tokens/approvers/alice.token
 ```
 
 Every line should be `pass` (or `skip`, saying why). `--rpc` lets the healer
 check its intent log, signing key, linked probes and listeners from inside
-its container; `--smoke` runs one read-only query through a linked probe of
-`--patient`, so link a probe first (its certificate is in `heals/probes/`).
-Keep the intent log head that doctor prints somewhere else, and set it as
-`HEALS_INTENT_LOG_ANCHOR` in `heals/healer.env`.
+its container. `--smoke` runs a real heal of `--patient` that changes
+nothing (one `smoke_noop` step, applied, verified, kept, each stage timed):
+it needs a probe of that patient linked (its certificate is in
+`heals/probes/`) that offers `HealProbe.Remedy.SmokeNoop`, and runs at most
+once per patient every 10 minutes. Keep the intent log head that doctor
+prints somewhere else, and set it as `HEALS_INTENT_LOG_ANCHOR` in
+`heals/healer.env`.
+
+With `compose.operator.yaml`, the `heals` CLI on the host works too:
+`set -a; . heals/operator.env; set +a; heals doctor`.
 
 ## Day two
 
@@ -111,8 +123,11 @@ Keep the intent log head that doctor prints somewhere else, and set it as
 - **Back up:** `docker compose exec -T db pg_dump -U heals heals > heals.sql`,
   and the `heals/` folder (it holds secrets: encrypt the copy).
 - **Add a patient, sender or approver:** run `heals init` again in the same
-  folder with the new flags, `chown` again on Linux, and
+  folder with the new flags, and
   `docker compose up -d --force-recreate healer`.
+- **Rotate the healer's certificate:** remove `heals/healer/tls/healer.*`,
+  run `heals init` again, and recreate the healer: it reads its files at
+  start.
 - **Stop healing at once:** `HEALS_KILL_SWITCH=1` in `heals/healer.env` and
   recreate the healer, or `heals kill-switch on` through the API.
 - **Uninstall:** `docker compose down` keeps the data;
