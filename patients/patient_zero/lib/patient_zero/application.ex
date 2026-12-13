@@ -11,6 +11,10 @@ defmodule PatientZero.Application do
       ├── PatientZero.EventSink
       └── PatientZero.Traffic       background load (off in tests)
 
+  `config :patient_zero, tls: [certfile:, keyfile:, cacertfile:]` links the
+  probe to a real healer over mutual TLS (heals init's
+  probes/patient-patient_zero.* and ca.crt).
+
   The order queue sits outside the orders subtree on purpose: a poison
   message survives restarts, as it would in a real broker, so OTP alone
   can't fix the crash loop.
@@ -28,8 +32,6 @@ defmodule PatientZero.Application do
           patient: "patient_zero",
           healer: Application.get_env(:patient_zero, :healer),
           insecure_loopback: Application.get_env(:patient_zero, :insecure_loopback, false),
-          # Mutual TLS to a real healer: [certfile:, keyfile:, cacertfile:]
-          # (heals init's probes/patient-patient_zero.* and ca.crt).
           tls: Application.get_env(:patient_zero, :tls),
           healer_keys: healer_keys(),
           remedies: [
