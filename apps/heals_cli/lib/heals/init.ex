@@ -6,7 +6,8 @@ defmodule Heals.Init do
                  [--k8s] [--sender <name>[:<patients>] ...]
                  [--approver <id>[:<scope>=<role>,...] ...]
                  [--alg p384|mldsa87] [--listen <ip>] [--config-dir <path>]
-                 [--database-url <url>] [--db-ca <path>]
+                 [--bundled-db | --database-url <url> [--db-ca <path>]]
+                 [--operator-url <url>] [--k8s-namespace <ns> [--k8s-service <name>]]
                  [--days <n>] [--ca-days <n>] [--key-id <id>]
                  [--yes] [--plan] [--json]
 
@@ -58,8 +59,12 @@ defmodule Heals.Init do
   nothing.
   """
 
+  alias Heals.Init.K8s
+
   @trust "spiffe://heals.dev"
   @default_names ["localhost", "127.0.0.1", "healer"]
+  @operator_url "https://localhost:7490"
+  @gitignore "# heals init: keys, tokens and passwords. Never commit.\n*\n"
   @default_approver_roles ["*=approve", "*=deny", "*=kill_switch"]
   @iterations 210_000
   @version 1
@@ -83,6 +88,10 @@ defmodule Heals.Init do
     config_dir: :string,
     database_url: :string,
     db_ca: :string,
+    bundled_db: :boolean,
+    operator_url: :string,
+    k8s_namespace: :string,
+    k8s_service: :string,
     days: :integer,
     ca_days: :integer,
     key_id: :string,
@@ -252,8 +261,14 @@ defmodule Heals.Init do
          {:ok, days} <- days(pick.(:days, 365), "--days"),
          {:ok, ca_days} <- days(pick.(:ca_days, 3650), "--ca-days"),
          {:ok, config_dir} <- config_dir(pick.(:config_dir, "/etc/heals")),
-         {:ok, key_id} <- key_id(pick.(:key_id, "healer")) do
+         {:ok, key_id} <- key_id(pick.(:key_id, "healer")),
+         {:ok, database} <- database(opts, saved),
+         {:ok, operator_url, operator_host} <- operator_url(pick.(:operator_url, @operator_url)),
+         {:ok, cluster} <-
+           cluster(pick.(:k8s_namespace, nil), pick.(:k8s_service, "heals-healer")) do
       approvers = with_admin(Map.merge(pick.(:approvers, %{}), approvers))
+      # The names heals doctor and the cluster reach the healer by.
+      names = Enum.uniq(names ++ [operator_host | cluster.names])
 
       {:ok,
        %{
@@ -269,9 +284,78 @@ defmodule Heals.Init do
          "ca_days" => ca_days,
          "config_dir" => config_dir,
          "key_id" => key_id,
-         "database_url" => pick.(:database_url, nil),
-         "db_ca" => pick.(:db_ca, nil)
+         "database" => database,
+         "database_url" => if(database == "external", do: pick.(:database_url, nil)),
+         "db_ca" => if(database == "external", do: pick.(:db_ca, nil)),
+         "operator_url" => operator_url,
+         "k8s_namespace" => cluster.namespace,
+         "k8s_service" => cluster.service
        }}
+    end
+  end
+
+  # The bundled Postgres (a password made here) unless an external one is
+  # given; once chosen, kept until the other is asked for.
+  defp database(opts, saved) do
+    external? = opts[:database_url] != nil or opts[:db_ca] != nil
+
+    case {opts[:bundled_db] == true, external?} do
+      {true, true} -> {:error, "--bundled-db or --database-url/--db-ca, not both"}
+      {true, false} -> {:ok, "bundled"}
+      {false, false} -> {:ok, saved["database"] || "bundled"}
+      {false, true} -> external(opts, saved)
+    end
+  end
+
+  defp external(opts, saved) do
+    if opts[:database_url] || saved["database"] == "external",
+      do: {:ok, "external"},
+      else: {:error, "--db-ca is for an external database: give --database-url too"}
+  end
+
+  # heals doctor's URL for the approvals API, which Compose and the chart
+  # don't publish: by default the API on this machine (a port published to
+  # loopback, or kubectl port-forward). Its host goes into the healer's
+  # certificate.
+  defp operator_url(url) do
+    case URI.parse(url) do
+      %URI{scheme: "https", host: host, port: port, path: path, query: nil, userinfo: nil}
+      when is_binary(host) and host != "" and path in [nil, "", "/"] ->
+        host = host |> String.trim_leading("[") |> String.trim_trailing("]")
+
+        if ip?(host) or Regex.match?(@name_re, host),
+          do: {:ok, "https://#{bracket(host)}:#{port}", host},
+          else:
+            {:error, "--operator-url: #{inspect(host)} is neither a DNS name nor an IP address"}
+
+      _ ->
+        {:error, "--operator-url must be https://host[:port]"}
+    end
+  end
+
+  defp bracket(host), do: if(String.contains?(host, ":"), do: "[#{host}]", else: host)
+
+  # --k8s-namespace: the Service's in-cluster names go into the healer's
+  # certificate, and k8s/ holds the chart's Secrets.
+  defp cluster(nil, _service), do: {:ok, %{namespace: nil, service: nil, names: []}}
+
+  defp cluster(ns, service) do
+    label = ~r/\A[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\z/
+
+    cond do
+      not Regex.match?(label, ns) ->
+        {:error, "--k8s-namespace #{inspect(ns)}: a DNS label (a-z, 0-9, '-', at most 63)"}
+
+      not Regex.match?(label, service) ->
+        {:error, "--k8s-service #{inspect(service)}: a DNS label (a-z, 0-9, '-', at most 63)"}
+
+      true ->
+        {:ok,
+         %{
+           namespace: ns,
+           service: service,
+           names: ["#{service}.#{ns}.svc", "#{service}.#{ns}.svc.cluster.local"]
+         }}
     end
   end
 
@@ -403,16 +487,28 @@ defmodule Heals.Init do
         Enum.map(m["approvers"], fn {id, roles} ->
           {"tokens/approvers/#{id}.token", true,
            "personal token of approver #{id} (#{Enum.join(roles, " ")})"}
-        end)
+        end) ++
+        if(m["database"] == "bundled",
+          do: [{"db/password", true, "the bundled Postgres' password (in DATABASE_URL)"}],
+          else: []
+        )
 
-    derived = [
-      {"healer/tls/ca.crt", false, "the CA certificate, for the healer"},
-      {"probes/ca.crt", false, "the CA certificate, for probes"},
-      {"healer/approvers.json", true, "the approvers' tokens as the healer stores them (hashed)"},
-      {"healer.env", true, "the healer's environment"},
-      {"operator.env", false, "the heals CLI's environment on this machine"},
-      {"heals-init.json", true, "what heals init was asked for"}
-    ]
+    k8s =
+      if m["k8s_namespace"],
+        do: Enum.map(K8s.files(m), fn {f, about} -> {"k8s/" <> f, true, about} end),
+        else: []
+
+    derived =
+      [
+        {".gitignore", false, "keeps this folder out of any git repository"},
+        {"healer/tls/ca.crt", false, "the CA certificate, for the healer"},
+        {"probes/ca.crt", false, "the CA certificate, for probes"},
+        {"healer/approvers.json", true,
+         "the approvers' tokens as the healer stores them (hashed)"},
+        {"healer.env", true, "the healer's environment"},
+        {"operator.env", false, "the heals CLI's environment on this machine"},
+        {"heals-init.json", true, "what heals init was asked for"}
+      ] ++ k8s
 
     Enum.map(files, fn {path, secret, about} ->
       %{
@@ -502,25 +598,60 @@ defmodule Heals.Init do
     create = for %{action: "create", path: p} <- plan, into: MapSet.new(), do: p
 
     with :ok <- private_dir(out),
-         :ok <-
-           Enum.reduce_while(
-             ~w(ca healer healer/tls healer/keys probes keys tokens tokens/ingest tokens/approvers),
-             :ok,
-             &mkdir(out, &1, &2)
-           ),
+         :ok <- Enum.reduce_while(folders(m), :ok, &mkdir(out, &1, &2)),
          :ok <- ca(out, m, create, deps),
          :ok <- leaves(out, m, create, deps),
          :ok <- signing_key(out, m, create),
          :ok <- secret(out, "keys/intent_log.key", create, fn -> hex(deps.rand.(32)) end),
          :ok <- tokens(out, m, create, deps),
+         :ok <- db_password(out, m, create, deps),
          {:ok, seed} <- seed(out, m, deps),
          :ok <- replace(out, "healer/approvers.json", JSON.encode!(seed), 0o600),
          :ok <- copy_ca(out),
          {:ok, env} <- healer_env(out, m),
          :ok <- replace(out, "healer.env", env, 0o600),
+         :ok <- replace(out, ".gitignore", @gitignore, 0o644),
+         :ok <- k8s(out, m, env),
          :ok <- replace(out, "operator.env", operator_env(out, m), 0o644),
          :ok <- replace(out, "heals-init.json", JSON.encode!(m), 0o600) do
       done(out, m, plan, json?)
+    end
+  end
+
+  defp folders(m) do
+    ~w(ca healer healer/tls healer/keys probes keys tokens tokens/ingest tokens/approvers) ++
+      if(m["database"] == "bundled", do: ["db"], else: []) ++
+      if(m["k8s_namespace"], do: ["k8s"], else: [])
+  end
+
+  defp db_password(out, %{"database" => "bundled"}, create, deps),
+    do: secret(out, "db/password", create, fn -> hex(deps.rand.(32)) end)
+
+  defp db_password(_out, _m, _create, _deps), do: :ok
+
+  defp k8s(_out, %{"k8s_namespace" => nil}, _env), do: :ok
+
+  defp k8s(out, m, env) do
+    with {:ok, files} <- K8s.render(out, m, env) do
+      # A manifest from an earlier run that no longer applies (heals-db
+      # after a switch to an external database) is removed, so that
+      # kubectl apply -f k8s/ doesn't bring it back.
+      stale(Path.join(out, "k8s"), MapSet.new(files, &elem(&1, 0)))
+
+      Enum.reduce_while(files, :ok, &write_manifest(out, &1, &2))
+    end
+  end
+
+  defp write_manifest(out, {f, yaml}, :ok) do
+    case replace(out, "k8s/" <> f, yaml, 0o600) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
+    end
+  end
+
+  defp stale(dir, keep) do
+    for f <- File.ls!(dir), String.ends_with?(f, ".yaml"), f not in keep do
+      File.rm!(Path.join(dir, f))
     end
   end
 
@@ -811,7 +942,8 @@ defmodule Heals.Init do
     tls = fn f -> "#{dir}/tls/#{f}" end
 
     with {:ok, intent} <- read_token(out, "keys/intent_log.key"),
-         {:ok, ingest} <- ingest_tokens(out, m) do
+         {:ok, ingest} <- ingest_tokens(out, m),
+         {:ok, db} <- database_env(out, m) do
       lines =
         [
           "# The healer's environment, written by heals init. Secret: mode 0600.",
@@ -831,17 +963,30 @@ defmodule Heals.Init do
         ] ++
           if(ingest != "", do: ["HEALS_INGEST_TOKENS=#{ingest}"], else: []) ++
           if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES=k8s:*"], else: []) ++
-          if(m["database_url"],
-            do: ["DATABASE_URL=#{m["database_url"]}"],
-            else: ["# DATABASE_URL=ecto://heals:<password>@<host>:5432/heals (required)"]
-          ) ++
-          if(m["db_ca"],
-            do: ["HEALS_DB_CA=#{m["db_ca"]}"],
-            else: ["# HEALS_DB_CA=<CA file>   (required for a database host that isn't loopback)"]
-          )
+          db
 
       {:ok, Enum.join(lines, "\n") <> "\n"}
     end
+  end
+
+  # The bundled Postgres listens on the healer's loopback (Compose: the
+  # healer in its network namespace; the chart: a sidecar), as user heals,
+  # database heals.
+  defp database_env(out, %{"database" => "bundled"}) do
+    with {:ok, pw} <- read_token(out, "db/password"),
+         do: {:ok, ["DATABASE_URL=ecto://heals:#{pw}@127.0.0.1:5432/heals"]}
+  end
+
+  defp database_env(_out, m) do
+    {:ok,
+     if(m["database_url"],
+       do: ["DATABASE_URL=#{m["database_url"]}"],
+       else: ["# DATABASE_URL=ecto://heals:<password>@<host>:5432/heals (required)"]
+     ) ++
+       if(m["db_ca"],
+         do: ["HEALS_DB_CA=#{m["db_ca"]}"],
+         else: ["# HEALS_DB_CA=<CA file>   (required for a database host that isn't loopback)"]
+       )}
   end
 
   # patients=token;... (Healer.RuntimeConfig.ingest_tokens/1)
@@ -866,19 +1011,17 @@ defmodule Heals.Init do
        HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE) ++
       if(m["senders"] != %{}, do: ["HEALS_INGEST_TOKENS"], else: []) ++
       if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES"], else: []) ++
-      if(m["database_url"], do: ["DATABASE_URL"], else: []) ++
+      if(m["database"] == "bundled" or m["database_url"], do: ["DATABASE_URL"], else: []) ++
       if(m["db_ca"], do: ["HEALS_DB_CA"], else: [])
   end
 
   defp operator_env(out, m) do
-    host = Enum.find(m["names"], &(not ip?(&1))) || hd(m["names"])
-    host = if String.contains?(host, ":"), do: "[#{host}]", else: host
     admin = m["approvers"] |> Map.keys() |> Enum.sort() |> hd()
 
     """
     # The heals CLI's environment on this machine, written by heals init:
     #   set -a; . #{Path.join(out, "operator.env")}; set +a; heals whoami
-    HEALS_URL=https://#{host}:7490
+    HEALS_URL=#{m["operator_url"]}
     HEALS_CA=#{Path.join(out, "ca/ca.crt")}
     HEALS_TOKEN_FILE=#{Path.join(out, "tokens/approvers/#{admin}.token")}
     """
@@ -914,12 +1057,17 @@ defmodule Heals.Init do
        senders <>
        """
        Next:
-         sudo chown -R 10001:10001 #{Path.join(out, "healer")}   # the image's user reads it (Linux)
-         docker run --env-file #{Path.join(out, "healer.env")} -v #{Path.join(out, "healer")}:#{m["config_dir"]}:ro \\
-           -p 7443:7443 -p 7480:7480 -p 7490:7490 docker.io/milsiz/heals-healer@sha256:...
+         #{next(out, m)}
          set -a; . #{Path.join(out, "operator.env")}; set +a; heals doctor
        """}
   end
+
+  defp next(out, %{"k8s_namespace" => ns}) when is_binary(ns),
+    do: "kubectl apply -f #{Path.join(out, "k8s")}/    # then helm install (deploy/helm/heals)"
+
+  defp next(out, _m),
+    do:
+      "HEALS_DIR=#{out} docker compose -f deploy/compose/compose.yaml up -d    # deploy/compose/README.md"
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 

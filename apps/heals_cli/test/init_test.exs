@@ -54,13 +54,16 @@ defmodule Heals.InitTest do
                "--database-url",
                "ecto://heals:pw@db:5432/heals",
                "--db-ca",
-               "/etc/heals/db-ca.pem"
+               "/etc/heals/db-ca.pem",
+               "--operator-url",
+               "https://healer.example.com:7490"
              ])
 
     assert text =~ "create healer/tls/healer.crt"
     assert text =~ ~r/ingest sender alertmanager \(checkout,patient_zero\) is ingest:[0-9a-f]{12}/
 
     assert all_files(out) == [
+             ".gitignore",
              "ca/ca.crt",
              "ca/ca.key",
              "healer.env",
@@ -201,7 +204,7 @@ defmodule Heals.InitTest do
 
     assert files["probes/patient-patient_zero.crt"]["mode"] == "0644"
     assert files["tokens/approvers/admin.token"]["action"] == "create"
-    assert "HEALS_INTENT_LOG_KEY" in plan["env"] and "DATABASE_URL" not in plan["env"]
+    assert "HEALS_INTENT_LOG_KEY" in plan["env"] and "DATABASE_URL" in plan["env"]
     refute json =~ "BEGIN"
 
     # Once written: the same plan keeps what exists and updates what is derived.
@@ -315,7 +318,8 @@ defmodule Heals.InitTest do
     end)
 
     m = JSON.decode!(File.read!(Path.join(out, "heals-init.json")))
-    assert m["names"] == ["h.example.com"] and m["patients"] == ["p1", "p2"] and m["k8s"] == true
+    assert m["names"] == ["h.example.com", "localhost"]
+    assert m["patients"] == ["p1", "p2"] and m["k8s"] == true
     assert m["senders"] == %{"am" => ["p1"]} and Map.keys(m["approvers"]) == ["carol"]
   end
 
@@ -405,5 +409,191 @@ defmodule Heals.InitTest do
              init(["--out", out <> "3", "--yes"], leaf)
 
     refute File.exists?(Path.join(out <> "3", "healer/tls/healer.csr"))
+  end
+
+  # The value of `key` in a manifest's data, base64-decoded.
+  defp data(yaml, key) do
+    [_, b64] = Regex.run(~r/^  #{Regex.escape(key)}: (\S+)$/m, yaml)
+    Base.decode64!(b64)
+  end
+
+  test "the bundled database: a password of its own, in DATABASE_URL", %{out: out} do
+    assert {:ok, json} = init(["--out", out, "--plan", "--json"])
+    plan = JSON.decode!(json)
+    assert plan["manifest"]["database"] == "bundled"
+
+    assert %{"action" => "create", "mode" => "0600", "secret" => true} =
+             Enum.find(plan["files"], &(&1["path"] == "db/password"))
+
+    assert {:ok, _} = init(["--out", out, "--yes"])
+    pw = String.trim(File.read!(Path.join(out, "db/password")))
+    assert pw =~ ~r/\A[0-9a-f]{64}\z/
+    assert mode(Path.join(out, "db/password")) == 0o600 and mode(Path.join(out, "db")) == 0o700
+    env = File.read!(Path.join(out, "healer.env"))
+    assert env =~ "\nDATABASE_URL=ecto://heals:#{pw}@127.0.0.1:5432/heals\n"
+    refute env =~ "HEALS_DB_CA"
+
+    # Kept on the next run; an external database replaces it in healer.env.
+    assert {:ok, _} = init(["--out", out, "--yes"])
+    assert String.trim(File.read!(Path.join(out, "db/password"))) == pw
+    assert {:ok, _} = init(["--out", out, "--yes", "--database-url", "ecto://u:p@db/h"])
+    assert File.read!(Path.join(out, "healer.env")) =~ "\nDATABASE_URL=ecto://u:p@db/h\n"
+
+    assert {:error, "--bundled-db or --database-url/--db-ca, not both"} =
+             init(["--out", out, "--yes", "--bundled-db", "--database-url", "ecto://u:p@db/h"])
+
+    assert {:ok, _} = init(["--out", out, "--yes", "--bundled-db"])
+    assert File.read!(Path.join(out, "healer.env")) =~ "@127.0.0.1:5432/heals\n"
+
+    assert {:error, "--db-ca is for an external database" <> _} =
+             init(["--out", out, "--yes", "--db-ca", "/ca.pem"])
+
+    assert File.read!(Path.join(out, ".gitignore")) =~ "\n*\n"
+  end
+
+  test "--operator-url: heals doctor's address, and a name in the healer's certificate", %{
+    out: out
+  } do
+    assert {:ok, _} = init(["--out", out, "--yes", "--name", "h.example.com"])
+    assert File.read!(Path.join(out, "operator.env")) =~ "HEALS_URL=https://localhost:7490\n"
+
+    sans =
+      openssl([
+        "x509",
+        "-in",
+        Path.join(out, "healer/tls/healer.crt"),
+        "-noout",
+        "-ext",
+        "subjectAltName"
+      ])
+
+    assert sans =~ "DNS:h.example.com" and sans =~ "DNS:localhost"
+
+    out2 = out <> "-2"
+
+    assert {:ok, _} =
+             init([
+               "--out",
+               out2,
+               "--yes",
+               "--name",
+               "h.example.com",
+               "--operator-url",
+               "https://[::1]:17490/"
+             ])
+
+    assert File.read!(Path.join(out2, "operator.env")) =~ "HEALS_URL=https://[::1]:17490\n"
+
+    sans =
+      openssl([
+        "x509",
+        "-in",
+        Path.join(out2, "healer/tls/healer.crt"),
+        "-noout",
+        "-ext",
+        "subjectAltName"
+      ])
+
+    assert sans =~ "IP Address:0:0:0:0:0:0:0:1"
+
+    for bad <- [
+          "http://localhost:7490",
+          "https://localhost:7490/api",
+          "https://bad_host:1",
+          "nope"
+        ] do
+      assert {:error, "--operator-url" <> _} =
+               init(["--out", out, "--yes", "--operator-url", bad])
+    end
+  end
+
+  test "--k8s-namespace: the chart's Secrets and ConfigMap, and the Service's names", %{out: out} do
+    argv = ["--out", out, "--k8s-namespace", "heals", "--k8s", "--patient", "p", "--sender", "am"]
+    assert {:ok, json} = init(argv ++ ["--plan", "--json"])
+    plan = JSON.decode!(json)
+    k8s = for %{"path" => "k8s/" <> f} = file <- plan["files"], do: {f, file["mode"]}
+
+    assert k8s == [
+             {"00-namespace.yaml", "0600"},
+             {"heals-healer-tls.yaml", "0600"},
+             {"heals-healer-keys.yaml", "0600"},
+             {"heals-healer-env.yaml", "0600"},
+             {"heals-healer-pub.yaml", "0600"},
+             {"heals-k8s-tls.yaml", "0600"},
+             {"heals-db.yaml", "0600"}
+           ]
+
+    assert "heals-healer.heals.svc" in plan["manifest"]["names"]
+    refute File.exists?(out)
+
+    assert {:ok, text} = init(argv ++ ["--yes"])
+    assert text =~ "kubectl apply -f #{out}/k8s/"
+    dir = Path.join(out, "k8s")
+    assert mode(dir) == 0o700
+    for f <- File.ls!(dir), do: assert(mode(Path.join(dir, f)) == 0o600)
+    read = &File.read!(Path.join(dir, &1))
+
+    assert read.("00-namespace.yaml") =~ "kind: Namespace\nmetadata:\n  name: heals\n"
+
+    tls = read.("heals-healer-tls.yaml")
+    assert tls =~ "kind: Secret\nmetadata:\n  name: heals-healer-tls\n  namespace: heals\n"
+    assert tls =~ "type: kubernetes.io/tls\n"
+    assert data(tls, "tls.crt") == File.read!(Path.join(out, "healer/tls/healer.crt"))
+    assert data(tls, "tls.key") == File.read!(Path.join(out, "healer/tls/healer.key"))
+    assert data(tls, "ca.crt") == File.read!(Path.join(out, "ca/ca.crt"))
+
+    keys = read.("heals-healer-keys.yaml")
+
+    assert data(keys, "healer.key.json") ==
+             File.read!(Path.join(out, "healer/keys/healer.key.json"))
+
+    assert data(keys, "approvers.json") == File.read!(Path.join(out, "healer/approvers.json"))
+
+    env = read.("heals-healer-env.yaml")
+    intent = String.trim(File.read!(Path.join(out, "keys/intent_log.key")))
+    assert data(env, "HEALS_INTENT_LOG_KEY") == intent
+    assert data(env, "DATABASE_URL") =~ "@127.0.0.1:5432/heals"
+    refute env =~ "#"
+
+    pub = read.("heals-healer-pub.yaml")
+    assert pub =~ "kind: ConfigMap\nmetadata:\n  name: heals-healer-pub\n"
+    [_, json] = Regex.run(~r/^  healer.pub.json: (.+)$/m, pub)
+    assert JSON.decode!(json) == File.read!(Path.join(out, "probes/healer.pub.json"))
+
+    k8s_tls = read.("heals-k8s-tls.yaml")
+    assert data(k8s_tls, "tls.crt") == File.read!(Path.join(out, "probes/probe-k8s.crt"))
+
+    db = read.("heals-db.yaml")
+    assert data(db, "password") == String.trim(File.read!(Path.join(out, "db/password")))
+
+    sans =
+      openssl([
+        "x509",
+        "-in",
+        Path.join(out, "healer/tls/healer.crt"),
+        "-noout",
+        "-ext",
+        "subjectAltName"
+      ])
+
+    assert sans =~ "DNS:heals-healer.heals.svc, DNS:heals-healer.heals.svc.cluster.local"
+
+    # An external database with its CA: heals-db-ca instead of heals-db.
+    ca = Path.join(out, "db-ca.pem")
+    File.write!(ca, "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n")
+
+    assert {:ok, _} =
+             init(["--out", out, "--yes", "--database-url", "ecto://u:p@db/h", "--db-ca", ca])
+
+    assert data(read.("heals-db-ca.yaml"), "ca.crt") == File.read!(ca)
+    refute File.exists?(Path.join(dir, "heals-db.yaml"))
+
+    File.rm!(ca)
+    assert {:error, "can't read " <> _} = init(["--out", out, "--yes"])
+
+    for {flag, bad} <- [{"--k8s-namespace", "Heals"}, {"--k8s-service", "a.b"}] do
+      assert {:error, text} = init(["--out", out, "--yes", "--k8s-namespace", "x", flag, bad])
+      assert text =~ flag
+    end
   end
 end
