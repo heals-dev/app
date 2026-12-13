@@ -1,0 +1,3 @@
+## The healer's VM flags (bin/healer start). Distribution on loopback only
+## (rel/env.sh.eex).
+-kernel inet_dist_use_interface {127,0,0,1}

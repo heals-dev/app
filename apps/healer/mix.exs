@@ -10,6 +10,7 @@ defmodule Healer.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       aliases: aliases(),
+      releases: releases(),
       test_coverage: [
         summary: [threshold: 95],
         ignore_modules: [
@@ -52,6 +53,19 @@ defmodule Healer.MixProject do
       {:telemetry, "~> 1.3"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
+    ]
+  end
+
+  # `MIX_ENV=prod mix release healer` (deploy/healer/Dockerfile): config is
+  # read at boot from the environment (config/runtime.exs); migrations run
+  # with `bin/healer eval 'Healer.Release.migrate()'`.
+  defp releases do
+    [
+      healer: [
+        include_executables_for: [:unix],
+        applications: [healer: :permanent],
+        strip_beams: true
+      ]
     ]
   end
 
