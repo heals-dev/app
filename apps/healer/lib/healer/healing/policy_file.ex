@@ -3,8 +3,10 @@ defmodule Healer.Healing.PolicyFile do
   The healing policy file (`HEALS_POLICY_FILE`, `config :healer,
   :policy_file`): runbooks, security signal rules, per-patient modes and the
   quiet period of a released healer, in JSON, without rebuilding its image.
-  Read once when the healer starts (`load/0`); a change takes effect at the
-  next start.
+  Read when the healer starts (`load/0`), and again when an approver with
+  the `policy_reload` role asks (`reload/1`, `POST /v1/policy/reload`,
+  `heals policy reload`): a reload puts a newly signed file in force
+  without a restart, or is refused and changes nothing.
 
       {
         "runbooks": [
@@ -87,7 +89,7 @@ defmodule Healer.Healing.PolicyFile do
   require Logger
 
   alias Healer.Healing.{IntentLog, PolicySignature, Runbooks, Security, Signer, Smoke}
-  alias Healer.Ingest.Limits
+  alias Healer.Ingest.{Limits, Throttle}
   alias Healer.LogText
 
   @max_file_bytes 1_048_576
@@ -101,6 +103,8 @@ defmodule Healer.Healing.PolicyFile do
   @min_quiet 1_000
   @max_quiet 86_400_000
   @key {__MODULE__, :loaded}
+  @compiled {__MODULE__, :compiled}
+  @settings [:runbooks, :security_signals, :modes, :quiet_after_ms]
 
   @top ~w(runbooks security_signals modes quiet_after_ms)
   @runbook_keys ~w(name patient kind source subject contract namespace reason executor senders steps)
@@ -145,6 +149,9 @@ defmodule Healer.Healing.PolicyFile do
 
         case read(path, pub) do
           {:ok, policy} ->
+            # What a key the file leaves out falls back to, now and at
+            # every reload.
+            :persistent_term.put(@compiled, current())
             apply(policy)
             summary = summary(path, policy)
             :persistent_term.put(@key, summary)
@@ -245,39 +252,195 @@ defmodule Healer.Healing.PolicyFile do
 
   @doc """
   Puts a checked policy in force: each key the file has replaces the
-  compiled-in value; the others are kept.
+  compiled-in value; each key it leaves out is the compiled-in value (not
+  a previous file's). All four are set at once, under the lock the kill
+  switch takes for the same settings (`Healer.Healing.kill_switch/2`), so
+  neither undoes the other; nothing here can fail halfway, as the policy
+  is checked whole before.
   """
   @spec apply(t()) :: :ok
   def apply(policy) do
-    if policy.runbooks, do: Application.put_env(:healer, :runbooks, policy.runbooks)
+    base = :persistent_term.get(@compiled, nil) || current()
+    eff = Map.new(@settings, fn k -> {k, if(policy[k] == nil, do: base[k], else: policy[k])} end)
 
-    healing = Application.get_env(:healer, :healing, [])
+    :global.trans(
+      {{Healer.Healing, :kill_switch}, self()},
+      fn ->
+        healing =
+          Application.get_env(:healer, :healing, [])
+          |> Keyword.put(:security_signals, eff.security_signals)
+          |> Keyword.put(:modes, eff.modes)
 
-    healing =
-      healing
-      |> put_if(:security_signals, policy.security_signals)
-      |> put_if(:modes, policy.modes)
+        triage =
+          Application.get_env(:healer, :triage, [])
+          |> Keyword.put(:quiet_after_ms, eff.quiet_after_ms)
 
-    Application.put_env(:healer, :healing, healing)
-
-    if q = policy.quiet_after_ms do
-      triage = Application.get_env(:healer, :triage, [])
-      Application.put_env(:healer, :triage, Keyword.put(triage, :quiet_after_ms, q))
-    end
+        Application.put_env(:healer, :runbooks, eff.runbooks)
+        Application.put_env(:healer, :healing, healing)
+        Application.put_env(:healer, :triage, triage)
+      end,
+      [node()]
+    )
 
     :ok
   end
 
-  defp put_if(kw, _key, nil), do: kw
-  defp put_if(kw, key, value), do: Keyword.put(kw, key, value)
+  # The four settings as they are now (before a file is applied at start:
+  # the compiled-in ones).
+  defp current do
+    healing = Application.get_env(:healer, :healing, [])
+
+    %{
+      runbooks: Application.get_env(:healer, :runbooks, []),
+      security_signals: Keyword.get(healing, :security_signals, []),
+      modes: Keyword.get(healing, :modes, %{}),
+      quiet_after_ms: Application.get_env(:healer, :triage, [])[:quiet_after_ms]
+    }
+  end
 
   @doc """
-  What the healer loaded at start: the file, its SHA-256, how many of each
+  Reads the policy file again and puts it in force, without a restart
+  (the approvals API's `POST /v1/policy/reload`, the `policy_reload`
+  role). `by:` who asked (required), `channel:` how.
+
+  The file, its signature and the pinned public key are read as at start
+  (the same paths, bounds and checks, `read/2` and `verified/3`), and the
+  security rules are bounded with the ingest tokens' (`Security.check/1`).
+  It is refused, and the policy in force kept, when anything fails, when
+  there was no policy file at start, or when the public key is not the
+  one the healer pinned at start (a new key needs a restart, which is
+  seen). The same bytes as the policy in force: `{:ok, :unchanged,
+  summary}`, nothing written. Otherwise `policy_reloaded` is written to
+  the intent log (the old and new SHA-256, the signing key, the counts and
+  runbook names, who asked), and only then is the policy applied
+  (`apply/1`): `{:ok, :reloaded, summary}`. A refusal is written as
+  `policy_reload_refused` (who asked, the reason, never the file's
+  contents), at most #{5} at once and one a minute after that for each
+  approver; the rest are logged only.
+
+  Treatments already proposed or running keep their signed steps; new
+  incidents and proposals use the new policy, and an open incident keeps
+  the quiet period it started with until it closes. A pending approval
+  whose runbook changed is void, as for any runbook change. Learned
+  runbooks, the smoke runbook, the kill switch and ingest tokens are not
+  affected. One reload at a time.
+  """
+  @spec reload(keyword()) ::
+          {:ok, :reloaded | :unchanged, map()} | {:error, String.t()}
+  def reload(opts) do
+    by = LogText.cap(to_string(opts[:by] || ""), 64)
+    channel = LogText.cap(to_string(opts[:channel] || "iex"), 64)
+
+    if by == "" do
+      {:error, "who asked is required (by:)"}
+    else
+      :global.trans({{__MODULE__, :reload}, self()}, fn -> reload(by, channel) end, [node()])
+    end
+  end
+
+  defp reload(by, channel) do
+    path = Application.get_env(:healer, :policy_file)
+
+    with {:ok, old} <- in_force(path),
+         {:ok, policy} <- read(path, Application.get_env(:healer, :policy_pubkey)),
+         :ok <- same_key(old, policy),
+         :ok <- security_bound(policy) do
+      if policy.sha256 == old.sha256,
+        do: {:ok, :unchanged, old},
+        else: reloaded(path, old, policy, by, channel)
+    else
+      {:error, why} -> refused(path, why, by, channel)
+    end
+  end
+
+  defp in_force(path) do
+    case loaded() do
+      %{file: ^path} = old when is_binary(path) ->
+        {:ok, old}
+
+      _ ->
+        {:error,
+         "no policy file was loaded at start (HEALS_POLICY_FILE): a policy file needs a restart"}
+    end
+  end
+
+  defp same_key(%{signed_by: fp}, %{signed_by: fp}), do: :ok
+
+  defp same_key(old, new),
+    do:
+      {:error,
+       "the policy public key changed since start (pinned #{PolicySignature.short(old.signed_by)}, " <>
+         "now #{PolicySignature.short(new.signed_by)}): a new policy key needs a restart"}
+
+  defp security_bound(%{security_signals: nil}), do: :ok
+
+  defp security_bound(%{security_signals: rules}) do
+    case Security.check(rules) do
+      :ok -> :ok
+      {:error, _why} -> {:error, "security_signals: too many rules with the ingest tokens'"}
+    end
+  end
+
+  defp reloaded(path, old, policy, by, channel) do
+    new = summary(path, policy)
+
+    data =
+      record_data(new)
+      |> Map.merge(%{old_sha256: old.sha256, by: by, channel: channel})
+
+    case append("policy_reloaded", data) do
+      :ok ->
+        apply(policy)
+        :persistent_term.put(@key, new)
+
+        Logger.warning(
+          "healer: policy file #{path} reloaded by #{LogText.quoted(by)}: sha256 " <>
+            "#{old.sha256} -> #{new.sha256}, signed by #{PolicySignature.short(new.signed_by)}: " <>
+            text(new)
+        )
+
+        {:ok, :reloaded, new}
+
+      :error ->
+        refused(path, "not recorded in the intent log; the policy in force is kept", by, channel)
+    end
+  end
+
+  defp refused(path, why, by, channel) do
+    why = if is_binary(path), do: "policy file #{path}: #{why}", else: why
+    why = LogText.cap(why, 1_024)
+    Logger.warning("healer: policy reload by #{LogText.quoted(by)} refused: #{why}")
+
+    if Throttle.take({:policy_reload_refused, by}, 1, 1 / 60, 5, :approvals) == 1,
+      do: append("policy_reload_refused", %{by: by, channel: channel, reason: why})
+
+    {:error, why}
+  end
+
+  defp append(event, data) do
+    case IntentLog.append(nil, event, data) do
+      {:ok, _} -> :ok
+      _ -> :error
+    end
+  catch
+    :exit, _ -> :error
+  end
+
+  @doc """
+  The policy in force (loaded at start, or by the last reload): the file, its SHA-256, how many of each
   it holds (nil for a key it leaves out) and the runbooks' names; nil
   without a policy file.
   """
   @spec loaded() :: map() | nil
   def loaded, do: :persistent_term.get(@key, nil)
+
+  defp record_data(s) do
+    %{file: s.file, sha256: s.sha256, signed_by: s.signed_by, key_id: s.key_id}
+    |> put_count(:runbooks, s.runbooks)
+    |> put_count(:security_signals, s.security_signals)
+    |> put_count(:modes, s.modes)
+    |> then(&if(s.runbooks, do: Map.put(&1, :runbook_names, s.runbook_names), else: &1))
+  end
 
   @doc """
   Writes the loaded policy to the intent log (`policy_loaded`), once per
@@ -293,14 +456,7 @@ defmodule Healer.Healing.PolicyFile do
         :ignore
 
       s ->
-        data =
-          %{file: s.file, sha256: s.sha256, signed_by: s.signed_by, key_id: s.key_id}
-          |> put_count(:runbooks, s.runbooks)
-          |> put_count(:security_signals, s.security_signals)
-          |> put_count(:modes, s.modes)
-          |> then(&if(s.runbooks, do: Map.put(&1, :runbook_names, s.runbook_names), else: &1))
-
-        case IntentLog.append(nil, "policy_loaded", data) do
+        case IntentLog.append(nil, "policy_loaded", record_data(s)) do
           {:ok, _} ->
             :ignore
 

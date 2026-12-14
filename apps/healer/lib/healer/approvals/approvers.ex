@@ -11,7 +11,10 @@ defmodule Healer.Approvals.Approvers do
     * `approve`: may see, approve and deny the patient's requests;
     * `deny`: may see and deny them (an on-call engineer who can stop a
       treatment but not start one);
-    * `kill_switch`: may turn the healer's kill switch on or off (scope `*`).
+    * `kill_switch`: may turn the healer's kill switch on or off (scope `*`);
+    * `policy_reload`: may have the healer read its signed policy file
+      again (`Healer.Healing.PolicyFile.reload/1`, scope `*`). It can't
+      change the policy: only the policy key's signature can.
 
   ## Tokens
 
@@ -64,7 +67,7 @@ defmodule Healer.Approvals.Approvers do
   alias Healer.LogText
   alias Healer.Repo
 
-  @roles ~w(approve deny kill_switch)
+  @roles ~w(approve deny kill_switch policy_reload)
   @max_approvers 1_000
   @max_roles 32
   @max_relays 16
@@ -328,7 +331,7 @@ defmodule Healer.Approvals.Approvers do
   defp role({scope, role}) when is_binary(scope) and role in @roles do
     cond do
       not Regex.match?(@scope_re, scope) -> nil
-      role == "kill_switch" and scope != "*" -> nil
+      role in ["kill_switch", "policy_reload"] and scope != "*" -> nil
       true -> %{"scope" => scope, "role" => role}
     end
   end
@@ -732,6 +735,11 @@ defmodule Healer.Approvals.Approvers do
   @spec kill_switch?(Approver.t()) :: boolean()
   def kill_switch?(%Approver{roles: roles}),
     do: Enum.any?(roles, &(&1["role"] == "kill_switch" and &1["scope"] == "*"))
+
+  @doc "Whether the approver may reload the policy file (scope `*`)."
+  @spec policy_reload?(Approver.t()) :: boolean()
+  def policy_reload?(%Approver{roles: roles}),
+    do: Enum.any?(roles, &(&1["role"] == "policy_reload" and &1["scope"] == "*"))
 
   @doc """
   Whether a patient glob covers a patient: `*` is any run of characters, and

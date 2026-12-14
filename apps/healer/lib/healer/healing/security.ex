@@ -86,29 +86,35 @@ defmodule Healer.Healing.Security do
       |> Enum.filter(&is_map/1)
       |> Enum.map(&%{sender: &1[:sender], sources: &1[:sources], kinds: &1[:kinds]})
 
-    tokens =
-      Application.get_env(:healer, :http_ingest, [])
-      |> Access.tokens()
-      |> Enum.filter(& &1[:security])
-      |> Enum.map(&%{sender: &1.principal, sources: nil, kinds: nil})
+    configured ++ token_rules()
+  end
 
-    configured ++ tokens
+  defp configured_raw,
+    do: Application.get_env(:healer, :healing, []) |> Keyword.get(:security_signals, [])
+
+  defp token_rules do
+    Application.get_env(:healer, :http_ingest, [])
+    |> Access.tokens()
+    |> Enum.filter(& &1[:security])
+    |> Enum.map(&%{sender: &1.principal, sources: nil, kinds: nil})
   end
 
   @doc "The most rules, configured and from ingest tokens together."
   @spec max_rules() :: pos_integer()
   def max_rules, do: @max_rules
 
-  @doc "Checks the rules at start: `:ok` or `{:error, reason}`."
-  @spec check() :: :ok | {:error, String.t()}
-  def check do
-    raw = Application.get_env(:healer, :healing, []) |> Keyword.get(:security_signals, [])
-
+  @doc """
+  Checks the rules at start (or `raw`, rules about to replace them, as a
+  policy reload does): `:ok` or `{:error, reason}`. The ingest tokens'
+  rules count toward the bound.
+  """
+  @spec check(term()) :: :ok | {:error, String.t()}
+  def check(raw \\ configured_raw()) do
     cond do
       not is_list(raw) ->
         {:error, "healing security_signals must be a list of rules"}
 
-      length(rules()) > @max_rules ->
+      length(raw) + length(token_rules()) > @max_rules ->
         {:error, "healing security_signals: at most #{@max_rules} rules"}
 
       bad = Enum.find(raw, &(check_rule(&1) != :ok)) ->

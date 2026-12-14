@@ -68,8 +68,9 @@ defmodule Healer.Approvals.Approver do
       log records.
     * `roles`: `%{"scope" => glob, "role" => role}` entries. The scope is a
       patient glob (`checkout`, `checkout/*`, `*`); the role is `approve`
-      (approve and deny), `deny` (deny only), or `kill_switch` (turn the
-      healer's kill switch on or off; scope `*`).
+      (approve and deny), `deny` (deny only), `kill_switch` (turn the
+      healer's kill switch on or off; scope `*`) or `policy_reload` (have
+      the healer read its signed policy file again; scope `*`).
     * `relays`: the webhooks allowed to relay this person's answers
       (`Healer.Approvals.Webhook`). Empty: answers only through the healer
       itself (the API with a personal token, or IEx).

@@ -12,7 +12,7 @@ defmodule Healer.Approvals.CLI do
                                      its OIDC sign-in by email and webhook relays until `add`
       disable <id> --by <you>        the approver can no longer answer anything
 
-  Roles: `approve`, `deny`, `kill_switch` (scope `*` only), each for a
+  Roles: `approve`, `deny`, `kill_switch` and `policy_reload` (scope `*` only), each for a
   patient glob: `--role 'checkout/*=approve' --role '*=deny'`. `add` on an
   existing approver replaces its name (if given), roles and relays.
   """
@@ -31,7 +31,8 @@ defmodule Healer.Approvals.CLI do
                                 OIDC sign-in by email and webhook relays until `add`
     disable <id> --by <you>     the approver can no longer answer
 
-  roles: approve | deny | kill_switch (scope * only), e.g. --role 'checkout/*=approve'
+  roles: approve | deny | kill_switch | policy_reload (the last two scope * only),
+         e.g. --role 'checkout/*=approve'
   """
 
   @spec run([String.t()]) :: {:ok, String.t()} | {:error, String.t()}

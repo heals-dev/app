@@ -13,6 +13,12 @@ defmodule Healer.Approvals.Router do
     * `POST /v1/approvals/<id>/deny`: `{"reason": "...", "steps_hash": "..."}`;
       a reason is required
     * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch` role
+    * `POST /v1/policy/reload`: `{}`, for the `policy_reload` role: the
+      healer reads its signed policy file again
+      (`Healer.Healing.PolicyFile.reload/1`). `200` with `reloaded` (or
+      `false`: the same bytes as the policy in force), its `sha256`,
+      `signed_by` and counts; `409` `policy_refused` with the `reason`,
+      and the policy in force kept
     * `POST /v1/webhooks/<id>/callback`: a webhook relaying a named approver's
       answer, signed (`Healer.Approvals.Webhook`); no bearer token
 
@@ -46,6 +52,7 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{ActiveTokens, Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
+  alias Healer.Healing.PolicyFile
   alias Healer.HTTP.{Close, Deadline, Forwarded, Listener, Watchdog}
   alias Healer.Ingest.Throttle
 
@@ -128,6 +135,37 @@ defmodule Healer.Approvals.Router do
            true <- Approvers.kill_switch?(a) || {:error, :forbidden},
            :ok <- Healing.kill_switch(on?, by: a.id, channel: "api") do
         json(conn, 200, %{kill_switch: on?})
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  post "/v1/policy/reload" do
+    authed(conn, fn conn, a, auth ->
+      with {:ok, %{}, conn} <- body(conn),
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
+           true <- Approvers.policy_reload?(a) || {:error, :forbidden} do
+        case PolicyFile.reload(by: a.id, channel: "api") do
+          {:ok, outcome, s} ->
+            json(conn, 200, %{
+              reloaded: outcome == :reloaded,
+              file: s.file,
+              sha256: s.sha256,
+              signed_by: s.signed_by,
+              key_id: s.key_id,
+              runbooks: s.runbooks,
+              security_signals: s.security_signals,
+              modes: s.modes,
+              quiet_after_ms: s.quiet_after_ms
+            })
+
+          {:error, why} ->
+            json(conn, 409, %{error: "policy_refused", reason: why})
+        end
       else
         {:ok, _, conn} -> error(conn, :invalid)
         {:error, why, conn} -> error(conn, why)
