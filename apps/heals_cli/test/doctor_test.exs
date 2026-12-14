@@ -260,10 +260,11 @@ defmodule Heals.DoctorTest do
         {JSON.encode!(%{"ok" => false, "error" => "a smoke heal of patient_zero ran 5 s ago"}), 0}
     end
 
-    assert {:error, text} = doctor(ctx, ["--rpc", "x", "--smoke"], %{cmd: refused})
+    # The healer's one-per-interval rule: not run, a skip that says why.
+    assert {:ok, text} = doctor(ctx, ["--rpc", "x", "--smoke"], %{cmd: refused})
 
     assert lines(text)["smoke"] =~
-             "fail  smoke         patient_zero: a smoke heal of patient_zero ran 5 s ago"
+             "skip  smoke         not run: a smoke heal of patient_zero ran 5 s ago"
 
     failing = fn
       "Healer.Release.doctor()" -> {JSON.encode!(@report), 0}

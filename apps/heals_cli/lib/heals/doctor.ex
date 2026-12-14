@@ -389,6 +389,11 @@ defmodule Heals.Doctor do
   defp smoke_check({:ok, %{"error" => "no probe of " <> _}}, patient),
     do: check("smoke", :skip, "#{patient} has no probe linked")
 
+  # The healer allows one smoke heal per patient per interval: not run now,
+  # which is a skip that says why, not a failure.
+  defp smoke_check({:ok, %{"error" => "a smoke heal of " <> _ = why}}, _patient),
+    do: check("smoke", :skip, "not run: " <> Heals.Text.clean(why, 200))
+
   defp smoke_check({:ok, r}, patient) do
     why = r["error"] || "ended #{r["state"]}: #{r["reason"]}"
     stages = if r["stages"] in [nil, []], do: "", else: "; #{stages(r)}"
