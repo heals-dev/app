@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
@@ -18,7 +19,13 @@ import (
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
 )
 
-const revisionAnnotation = "deployment.kubernetes.io/revision"
+const (
+	revisionAnnotation = "deployment.kubernetes.io/revision"
+	// historyAnnotation lists the earlier revision numbers of a ReplicaSet
+	// the deployment controller took up again: a deploy of a template seen
+	// before reuses its old ReplicaSet, made back then.
+	historyAnnotation = "deployment.kubernetes.io/revision-history"
+)
 
 // NoRollbackAnnotation, set to "true" on a deployment or on its pod
 // template, keeps rollback_rollout from returning it to an older revision.
@@ -138,8 +145,8 @@ type templateUndo struct {
 }
 
 // previous is the pod template of the newest revision older than the one the
-// deployment runs now, which must have been rolled out within window (its
-// ReplicaSet made since then). Only the ReplicaSets the deployment's
+// deployment runs now, which must have been rolled out within window
+// (rolledOutAt). Only the ReplicaSets the deployment's
 // selector matches are listed, at most maxReplicaSets of them.
 func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment, window time.Duration) (corev1.PodTemplateSpec, error) {
 	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
@@ -190,7 +197,14 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 			now = &sets.Items[i]
 		}
 	}
-	if now == nil || time.Since(now.CreationTimestamp.Time) > window {
+	if now == nil {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: no rollout within the last %s, so a crash loop isn't the deploy's; not rolled back", d.Namespace, d.Name, window)
+	}
+	at, err := rolledOutAt(ctx, cs, d, now)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
+	if time.Since(at) > window {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s: no rollout within the last %s, so a crash loop isn't the deploy's; not rolled back", d.Namespace, d.Name, window)
 	}
 	if !sameTemplate(d.Spec.Template, now.Spec.Template) {
@@ -206,6 +220,50 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 		return corev1.PodTemplateSpec{}, err
 	}
 	return tmpl, nil
+}
+
+// rolledOutAt is when the deployment's current revision (its ReplicaSet rs)
+// was rolled out: when rs was made, unless rs was made for an earlier
+// revision and taken up again (a template deployed before, deployed again).
+// Then it is when that rollout completed, if it did (the Progressing
+// condition names rs as available); while it hasn't (a crash loop), when the
+// oldest pod rs runs now was made, the start of this rollout. A revision
+// that completed long ago stays long ago, however its pods were replaced
+// since.
+func rolledOutAt(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment, rs *appsv1.ReplicaSet) (time.Time, error) {
+	if rs.Annotations[historyAnnotation] == "" {
+		return rs.CreationTimestamp.Time, nil
+	}
+	for _, c := range d.Status.Conditions {
+		if c.Type == appsv1.DeploymentProgressing && c.Reason == "NewReplicaSetAvailable" {
+			if strings.Contains(c.Message, `"`+rs.Name+`"`) && !c.LastUpdateTime.IsZero() {
+				return c.LastUpdateTime.Time, nil
+			}
+			// Available, but the message names another: can't tell when.
+			return rs.CreationTimestamp.Time, nil
+		}
+	}
+	selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)
+	if err != nil || rs.Spec.Selector == nil || selector.Empty() {
+		return rs.CreationTimestamp.Time, nil
+	}
+	pods, err := cs.CoreV1().Pods(d.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String(), Limit: maxPods})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var first time.Time
+	for _, p := range pods.Items {
+		if !metav1.IsControlledBy(&p, rs) || p.DeletionTimestamp != nil {
+			continue
+		}
+		if first.IsZero() || p.CreationTimestamp.Time.Before(first) {
+			first = p.CreationTimestamp.Time
+		}
+	}
+	if first.IsZero() || pods.Continue != "" {
+		return rs.CreationTimestamp.Time, nil
+	}
+	return first, nil
 }
 
 // notIsolated refuses to change the template of a deployment that an

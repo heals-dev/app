@@ -387,7 +387,11 @@ func (e *Executor) validate(ctx context.Context, patient string, s *healsv1.Trea
 func (e *Executor) run(ctx context.Context, patient string, s *healsv1.TreatmentStep, t remedy.Target) *healsv1.TreatmentResult {
 	r := e.cfg.Remedies[s.GetRemedy()]
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, e.cfg.RunTimeout)
+	timeout := e.cfg.RunTimeout
+	if tm, ok := r.(remedy.Timed); ok && tm.RunTimeout() > timeout {
+		timeout = tm.RunTimeout()
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res := &healsv1.TreatmentResult{TreatmentId: s.GetTreatmentId(), StepIndex: s.GetStepIndex()}
 

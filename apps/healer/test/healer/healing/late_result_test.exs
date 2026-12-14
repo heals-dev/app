@@ -19,6 +19,7 @@ defmodule Healer.Healing.LateResultTest do
       :healing,
       Keyword.merge(healing,
         step_timeout_ms: 200,
+        containment_step_timeout_ms: 200,
         settle_ms: 100,
         grace_ms: 0,
         late_result_ms: 600
@@ -163,6 +164,27 @@ defmodule Healer.Healing.LateResultTest do
 
     assert events(t.id) ==
              ~w(apply_intent step_unknown rollback_intent late_result applied_late containment_kept rolled_back)
+  end
+
+  # A containment step may wait for the network plugin before it answers, so
+  # it is issued with, and waited for, its own longer deadline.
+  test "a containment step gets the containment deadline", %{patient: p} do
+    healing = Application.fetch_env!(:healer, :healing)
+
+    Application.put_env(
+      :healer,
+      :healing,
+      Keyword.merge(healing, containment_remedies: ["bump"], containment_step_timeout_ms: 5_000)
+    )
+
+    {t, _pid} = start(p)
+    assert_receive {:sent, req}, 1_000
+    step = step(req)
+    valid_ms = (step.expires_at.seconds - step.issued_at.seconds) * 1_000
+    assert valid_ms in 4_000..6_000
+    # Past the ordinary step timeout (200 ms), still waiting.
+    Process.sleep(500)
+    refute "step_unknown" in events(t.id)
   end
 
   test "a late answer from another session is ignored", %{patient: p} do

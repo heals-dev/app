@@ -424,13 +424,13 @@ defmodule Healer.Healing.Executor do
       params: JSON.to_struct(params || %{}),
       undo_ref: undo_ref,
       issued_at: Convert.timestamp(now),
-      expires_at: Convert.timestamp(DateTime.add(now, cfg(:step_timeout_ms), :millisecond)),
+      expires_at: Convert.timestamp(DateTime.add(now, step_timeout(remedy), :millisecond)),
       nonce: :crypto.strong_rand_bytes(16),
       # Probes admit a step only on the session it was issued for (1.3).
       session_id: s.t.session_id || ""
     }
 
-    timer = Process.send_after(self(), {:step_timeout, index}, cfg(:step_timeout_ms))
+    timer = Process.send_after(self(), {:step_timeout, index}, step_timeout(remedy))
 
     sent? =
       with {:ok, envelope} <- Signer.sign(step),
@@ -550,6 +550,14 @@ defmodule Healer.Healing.Executor do
 
   defp json(v) when is_atom(v) and not is_boolean(v) and not is_nil(v), do: Atom.to_string(v)
   defp json(v), do: v
+
+  # A containment step may wait for the network plugin to enforce it (heal-k8s
+  # --networkpolicy-check) before it answers, so it gets the longer deadline.
+  defp step_timeout(remedy) do
+    if remedy in (cfg(:containment_remedies) || []),
+      do: cfg(:containment_step_timeout_ms) || cfg(:step_timeout_ms),
+      else: cfg(:step_timeout_ms)
+  end
 
   defp cfg(key), do: Application.fetch_env!(:healer, :healing)[key]
 end

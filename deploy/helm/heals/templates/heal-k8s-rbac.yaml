@@ -61,6 +61,13 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [list, get, create, delete]
+  {{- if eq .Values.healK8s.networkPolicyCheck "cilium" }}
+  # --networkpolicy-check=cilium: an isolation is applied once each pod's
+  # CiliumEndpoint shows it enforced.
+  - apiGroups: [cilium.io]
+    resources: [ciliumendpoints]
+    verbs: [get]
+  {{- end }}
 {{- if .Values.healK8s.createRoleBindings }}
 {{- range $ns := (include "heals.patientNamespaces" $ | fromJsonArray) }}
 {{- range $role := (ternary (list $watch $remedies) (list $watch) $.Values.healK8s.remedies) }}

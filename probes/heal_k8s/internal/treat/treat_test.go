@@ -844,3 +844,31 @@ func TestEvidenceAndQuarantineThroughTheExecutor(t *testing.T) {
 		t.Fatalf("labels after quarantine: %v", got.Labels)
 	}
 }
+
+// timed waits longer than the executor's RunTimeout but within its own.
+type timed struct{ counter }
+
+func (*timed) RunTimeout() time.Duration { return time.Second }
+func (c *timed) Apply(ctx context.Context, t remedy.Target) (remedy.Undo, error) {
+	select {
+	case <-time.After(300 * time.Millisecond):
+		return c.counter.Apply(ctx, t)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// A remedy that needs a longer deadline (an isolation waiting for its
+// network plugin) gets it; the others keep the executor's.
+func TestARemedyMayAskForALongerDeadline(t *testing.T) {
+	f := setup(t)
+	f.e.cfg.Remedies["count"] = &timed{}
+	if r := f.send(t, nil); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("a timed remedy was cut at the executor's deadline: %v", r)
+	}
+	f.c.slow = true
+	f.e.cfg.Remedies["count"] = f.c
+	if r := f.send(t, nil); r != nil {
+		t.Fatalf("an untimed remedy past its deadline must have an unknown outcome, got %v", r)
+	}
+}

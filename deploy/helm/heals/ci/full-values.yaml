@@ -16,6 +16,7 @@ healK8s:
     checkout: [shop]
     payments: [pay, billing]
   networkPolicyEnforced: true
+  networkPolicyCheck: cilium
   isolationKeepEgress: "10.96.0.0/12:7443/TCP"
 certManager:
   enabled: true

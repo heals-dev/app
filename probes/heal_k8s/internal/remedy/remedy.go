@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/heals-dev/app/probes/heal_k8s/internal/detect"
 	"github.com/heals-dev/app/probes/heal_k8s/internal/patients"
@@ -51,6 +52,10 @@ type Captured struct{ Evidence *structpb.Struct }
 // detail: quarantine_pod names the labels it took off, the record a person
 // needs to put the pod back.
 type Explained interface{ Note() string }
+
+// Timed is a remedy whose steps may need longer than the executor's
+// default deadline (an isolation waiting for its network plugin).
+type Timed interface{ RunTimeout() time.Duration }
 
 // Target is a validated object plus the remedy's own params. UID and
 // Patient pin the object Validate checked: Apply and Rollback read it again

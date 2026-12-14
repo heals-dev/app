@@ -81,6 +81,14 @@ type Isolation struct {
 	// KeepEgress is egress every isolation keeps (--isolation-keep-egress),
 	// such as the link from the patient's own heals probe to the healer.
 	KeepEgress []networkingv1.NetworkPolicyEgressRule
+	// Check, when set (--networkpolicy-check), is asked whether the plugin
+	// enforces the isolation on each pod it selects: Apply waits for it, for
+	// up to CheckTimeout (default DefaultEnforcementTimeout), and is reported
+	// applied only then. A policy that isn't enforced in that time is
+	// undone and the step fails: never "applied" while the pod's traffic
+	// still flows. Without it, applied means the policy and label are made.
+	Check        Enforcement
+	CheckTimeout time.Duration
 }
 
 // Option configures the catalogue.
@@ -316,6 +324,7 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		return nil, err
 	}
 	undo := isolationUndo{namespace: t.Namespace, policy: created.Name, policyUID: created.UID, id: id}
+	want := selector.MatchLabels
 	if plan.kind == "pod" {
 		// Only the pod validated, and only while it still carries the
 		// patient label, gets the isolation label.
@@ -333,7 +342,62 @@ func (r *IsolateWorkload) Apply(ctx context.Context, t Target) (Undo, error) {
 		}
 		undo.pod, undo.podUID = t.Name, plan.uid
 	}
+	if err := r.enforced(ctx, plan.kind, t, plan.uid, selector, want); err != nil {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if rerr := r.Rollback(cctx, undo); rerr != nil {
+			return nil, fmt.Errorf("%w; and undoing the isolation failed: %v", err, rerr)
+		}
+		return nil, fmt.Errorf("%w; undone", err)
+	}
 	return undo, nil
+}
+
+// enforced waits until the network plugin enforces the isolation on every
+// pod it selects (Isolation.Check), or not at all without a check. A pod
+// isolated on its own is enforced once the plugin has taken in its new
+// label; a deployment's pods are selected by labels they already carry.
+func (r *IsolateWorkload) enforced(ctx context.Context, kind string, t Target, uid types.UID, sel *metav1.LabelSelector, want map[string]string) error {
+	if r.cfg.Check == nil {
+		return nil
+	}
+	if kind == "pod" {
+		return waitEnforced(ctx, r.cfg.Check, r.checkTimeout(), t.Namespace, t.Name, uid, want)
+	}
+	s, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return err
+	}
+	list, err := r.cs.CoreV1().Pods(t.Namespace).List(ctx, metav1.ListOptions{LabelSelector: s.String(), Limit: maxPods})
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(r.checkTimeout())
+	for _, p := range list.Items {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil {
+			continue
+		}
+		if err := waitEnforced(ctx, r.cfg.Check, time.Until(deadline), t.Namespace, p.Name, p.UID, want); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *IsolateWorkload) checkTimeout() time.Duration {
+	if r.cfg.CheckTimeout > 0 {
+		return r.cfg.CheckTimeout
+	}
+	return DefaultEnforcementTimeout
+}
+
+// RunTimeout is the step deadline an isolation needs: with a check, room
+// for the wait, its undo, and the calls around them.
+func (r *IsolateWorkload) RunTimeout() time.Duration {
+	if r.cfg.Check == nil {
+		return 0
+	}
+	return r.checkTimeout() + cleanupTimeout + 20*time.Second
 }
 
 func (r *IsolateWorkload) Rollback(ctx context.Context, u Undo) error {

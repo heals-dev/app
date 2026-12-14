@@ -193,6 +193,13 @@ healK8s:
   evidenceLogs: false
   # -- The network plugin also ends established connections on a new policy.
   networkPolicyEndsEstablished: false
+  # -- Confirm the plugin enforces an isolation before reporting it applied
+  # (heal-k8s --networkpolicy-check): "cilium" reads the pods'
+  # CiliumEndpoints (and grants get on them); "" reports applied once the
+  # policy is made. One not enforced within networkPolicyCheckTimeout is
+  # undone and fails.
+  networkPolicyCheck: ""
+  networkPolicyCheckTimeout: 90s
   # -- Egress every isolation keeps open, cidr:port[/protocol],...
   isolationKeepEgress: ""
   # -- Pods and deployments cached per patient and namespace.

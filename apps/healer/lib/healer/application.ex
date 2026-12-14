@@ -47,6 +47,12 @@ defmodule Healer.Application do
     :ok = check_otp(HealProtocol.Runtime.check(), System.get_env("HEALS_ALLOW_VULNERABLE_OTP"))
     :ok = Signer.load()
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
+
+    :ok =
+      check_step_timeout(
+        Application.fetch_env!(:healer, :healing)[:containment_step_timeout_ms] || 15_000
+      )
+
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
     # The policy file (HEALS_POLICY_FILE) first: its runbooks, rules and

@@ -67,6 +67,10 @@ spec:
             {{- if $k.networkPolicyEndsEstablished }}
             - --networkpolicy-ends-established
             {{- end }}
+            {{- with $k.networkPolicyCheck }}
+            - --networkpolicy-check={{ . }}
+            - --networkpolicy-check-timeout={{ $k.networkPolicyCheckTimeout }}
+            {{- end }}
             {{- with $k.isolationKeepEgress }}
             - --isolation-keep-egress={{ . }}
             {{- end }}

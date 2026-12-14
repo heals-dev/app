@@ -259,6 +259,10 @@ config :healer, :healing,
   # takes a moment, and the old pods can still report one more crash.
   grace_ms: 10_000,
   step_timeout_ms: 15_000,
+  # A containment step's deadline (containment_remedies below): heal-k8s with
+  # --networkpolicy-check answers only once the network plugin enforces the
+  # isolation: up to its --networkpolicy-check-timeout (90 s, at most 2 min), then the undo.
+  containment_step_timeout_ms: 180_000,
   # After a step got no answer, how long a late answer is still waited for
   # (the probe admits it until expiry plus 30 s of skew); none: interrupted.
   late_result_ms: 60_000,

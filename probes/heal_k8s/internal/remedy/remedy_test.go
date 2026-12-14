@@ -294,6 +294,78 @@ func TestRollbackNeedsARecentRollout(t *testing.T) {
 	}
 }
 
+// A template deployed before, deployed again, takes up its old ReplicaSet
+// (made back then, now with a revision-history): that rollout is when it was
+// taken up, from the deployment's Progressing condition once it completed
+// and from its oldest pod while it hasn't.
+func TestRollbackJudgesAReusedReplicaSetByItsNewRollout(t *testing.T) {
+	ctx, cs := context.Background(), cluster()
+	r := Catalogue(cs, testPatients)["rollback_rollout"]
+	params := map[string]any{"workload": "deployment/checkout"}
+	rsets := cs.AppsV1().ReplicaSets("shop")
+
+	// checkout-b (revision 2) was made five hours ago for revision 1... and
+	// is current again; checkout-a holds the revision before.
+	b, _ := rsets.Get(ctx, "checkout-b", metav1.GetOptions{})
+	b.CreationTimestamp = metav1.NewTime(time.Now().Add(-5 * time.Hour))
+	b.Annotations[historyAnnotation] = "1"
+	b.Spec.Selector = &metav1.LabelSelector{MatchLabels: b.Labels}
+	if _, err := rsets.Update(ctx, b, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := func(name string, made time.Time, owner *appsv1.ReplicaSet) {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "shop", Labels: owner.Labels, CreationTimestamp: metav1.NewTime(made),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))},
+		}}
+		if _, err := cs.CoreV1().Pods("shop").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No pod yet: only the ReplicaSet's age is known, and that is old.
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "no rollout within") {
+		t.Fatalf("want refused without a pod of the rollout, got %v", err)
+	}
+	// Crash-looping pods made five minutes ago: a rollout now.
+	pod("checkout-b-1", time.Now().Add(-5*time.Minute), b)
+	pod("checkout-b-2", time.Now().Add(-4*time.Minute), b)
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Fatalf("a bad template deployed again must be rolled back: %v", err)
+	}
+
+	// Once that rollout completed, its time is the condition's, whatever
+	// pods are made since: here it completed two hours ago.
+	d := get(t, cs, "checkout")
+	d.Status.Conditions = []appsv1.DeploymentCondition{{
+		Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable",
+		Message: `ReplicaSet "checkout-b" has successfully progressed.`, LastUpdateTime: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
+	}}
+	if _, err := cs.AppsV1().Deployments("shop").UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Validate(ctx, "checkout", params); err == nil || !strings.Contains(err.Error(), "no rollout within") {
+		t.Fatalf("a revision that completed long ago must not be rolled back for its new pods, got %v", err)
+	}
+	// Completed ten minutes ago: recent.
+	d = get(t, cs, "checkout")
+	d.Status.Conditions[0].LastUpdateTime = metav1.NewTime(time.Now().Add(-10 * time.Minute))
+	if _, err := cs.AppsV1().Deployments("shop").UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Fatal(err)
+	}
+	// A condition that names another ReplicaSet tells nothing of this one.
+	d = get(t, cs, "checkout")
+	d.Status.Conditions[0].Message = `ReplicaSet "checkout-a" has successfully progressed.`
+	if _, err := cs.AppsV1().Deployments("shop").UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Validate(ctx, "checkout", params); err == nil {
+		t.Fatal("want refused when the condition names another ReplicaSet")
+	}
+}
+
 // replace deletes the checkout deployment and makes another under the same
 // name and label, with a new UID.
 func replace(t *testing.T, cs *fake.Clientset) {

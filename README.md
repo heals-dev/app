@@ -476,7 +476,9 @@ is refused (`hello_budget_exceeded`).
 A probe also refuses a step (as `expired`) that expired more than 30 s ago,
 was issued more than 30 s in the future, is valid for more than 300 s, or was
 issued before the probe's nonce store started. Keep the healer's
-`step_timeout_ms` at 300 s or less (default 15 s). A step that gets no answer in time is
+`step_timeout_ms` at 300 s or less (default 15 s), and
+`containment_step_timeout_ms` too (default 180 s: a containment step's, which
+heal-k8s answers only once the network plugin enforces it). A step that gets no answer in time is
 recorded as `unknown`, not failed: a late `APPLIED` from the bound session
 within `late_result_ms` (60 s) is undone, and with no answer the treatment
 ends `interrupted` and the patient is frozen for that executor. The freeze,

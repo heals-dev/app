@@ -47,6 +47,10 @@ func main() {
 		"the cluster's network plugin enforces NetworkPolicy; without it isolate_workload refuses to run")
 	netpolEndsEstablished := flag.Bool("networkpolicy-ends-established", false,
 		"the network plugin also ends connections established before a new NetworkPolicy; without it an applied isolation says they may survive")
+	netpolCheck := flag.String("networkpolicy-check", "",
+		"confirm that the network plugin enforces an isolation before reporting it applied: cilium (reads the pods' CiliumEndpoints); without it applied means the policy is made")
+	netpolCheckTimeout := flag.Duration("networkpolicy-check-timeout", remedy.DefaultEnforcementTimeout,
+		"how long an isolation waits for --networkpolicy-check; one not enforced by then is undone and fails")
 	keepEgress := flag.String("isolation-keep-egress", "",
 		"egress every isolation keeps, comma-separated cidr:port[/protocol] (e.g. the healer's address for the patient's own probe)")
 	evidenceLogs := flag.Bool("evidence-logs", false,
@@ -127,7 +131,20 @@ func main() {
 		log.Error("healer keys", "err", err)
 		os.Exit(1)
 	}
-	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep}),
+	var check remedy.Enforcement
+	switch *netpolCheck {
+	case "":
+	case "cilium":
+		check = remedy.CiliumEndpoints{Client: cs.CoreV1().RESTClient()}
+	default:
+		log.Error("--networkpolicy-check: unknown network plugin (cilium)", "value", *netpolCheck)
+		os.Exit(2)
+	}
+	if *netpolCheckTimeout <= 0 || *netpolCheckTimeout > 2*time.Minute {
+		log.Error("--networkpolicy-check-timeout must be more than 0 and at most 2m", "value", *netpolCheckTimeout)
+		os.Exit(2)
+	}
+	catalogue := remedy.Catalogue(cs, ps, remedy.WithIsolation(remedy.Isolation{Enforced: *netpolEnforced, EndsEstablished: *netpolEndsEstablished, KeepEgress: keep, Check: check, CheckTimeout: *netpolCheckTimeout}),
 		remedy.WithEvidenceLogs(*evidenceLogs), remedy.WithSmoke(*offerSmoke, log))
 	exec := treat.New(treat.Config{Keys: keys, Remedies: catalogue, KillSwitch: *killSwitch, Log: log})
 

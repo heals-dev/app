@@ -146,11 +146,16 @@ from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
   person looks.
 - **`rollback_rollout` only after a recent rollout.** It fixes a crash loop
   after a bad deploy, so the revision the deployment runs must have been
-  rolled out (its ReplicaSet made) within `rollout_within_minutes` (default
-  60, at most 1440). A deployment that has run its revision for longer is not
-  rolled back, whoever can make its pods crash: the step fails with that
-  reason. A revision rolled back to keeps its old ReplicaSet, so it counts
-  from when that ReplicaSet was first made. A deployment that is paused,
+  rolled out within `rollout_within_minutes` (default 60, at most 1440). A
+  deployment that has run its revision for longer is not rolled back, whoever
+  can make its pods crash: the step fails with that reason. A rollout counts
+  from when its ReplicaSet was made. A template deployed before and deployed
+  again takes up its old ReplicaSet (the controller adds a
+  `revision-history`): that rollout counts from when it completed (the
+  deployment's Progressing condition names the ReplicaSet as available) or,
+  while it hasn't (a crash loop), from its oldest pod. So the same bad
+  version shipped twice is rolled back twice, and a revision that completed
+  long ago stays long ago, however its pods are replaced since. A deployment that is paused,
   that its controller hasn't synced yet, or whose template isn't the one its
   current ReplicaSet runs is refused too, so a change written to the spec but
   not rolled out yet is never overwritten.
@@ -234,6 +239,18 @@ inspection. In `assist` mode it waits for approval.
   enforces it (Calico, Cilium, kind's kindnet: checked on kind 0.30), and the API
   accepts one either way. heal-k8s can't tell, so every isolation is refused
   until it runs with `--networkpolicy-enforced`.
+- **Enforced before applied.** The plugin enforces a policy some time after
+  the API stores it, on a pod labelled for it only once it has taken the
+  label in: Cilium gives the pod a new identity, which took 19 s on an idle
+  k3s and over 30 s on a busy one, and the pod's traffic flows on until then.
+  With `--networkpolicy-check=cilium` an isolation waits until each pod it
+  selects has a ready CiliumEndpoint whose identity carries the labels the
+  policy selects, and is reported applied only then; one not enforced within
+  `--networkpolicy-check-timeout` (90 s) is undone and the step fails. It
+  needs `get` on `ciliumendpoints` (cilium.io) in the patient namespaces.
+  The step's deadline grows with the wait, and the healer gives containment
+  steps `containment_step_timeout_ms` (180 s). Without the flag, applied
+  means the policy and label are made.
 
 ## Security response
 
@@ -327,6 +344,8 @@ and captures the rest.
 | `--healer-key` | healer public keys to pin; without one, no treatment runs |
 | `--kill-switch` | refuse every treatment; signals still flow |
 | `--networkpolicy-enforced` | the network plugin enforces NetworkPolicy; without it `isolate_workload` and `deny_egress` refuse |
+| `--networkpolicy-check` | `cilium`: report an isolation applied only once each pod's CiliumEndpoint shows it enforced (needs `ciliumendpoints` get); without it, applied means the policy is made |
+| `--networkpolicy-check-timeout` | how long an isolation waits for that (default 90s, at most 2m); one not enforced by then is undone and fails |
 | `--networkpolicy-ends-established` | the network plugin also ends connections established before a new policy; without it an applied isolation says they may survive |
 | `--evidence-logs` | `capture_evidence` also captures the last log lines of containers, redacted best-effort (off: logs can hold secrets; needs `pods/log` get) |
 | `--offer-smoke` | offer `smoke_noop` (level 0, reversible, no params, changes nothing; the chart's `healK8s.offerSmoke`, on by default): `heals doctor --rpc --smoke --patient <patient>` heals a watched patient with it, end to end. Only the healer's own smoke signal leads to it |
