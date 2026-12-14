@@ -497,8 +497,10 @@ defmodule Healer.Approvals do
     with :ok <- still_open(r, t), do: may_answer(r, answer)
   end
 
+  @doc false
   # The request itself: pending, in time, and still for the same plan.
-  defp still_open(r, t) do
+  # :ok, :expired, {:void, why} or {:error, {:not_pending, state}}.
+  def still_open(r, t) do
     cond do
       r.state != "pending" -> {:error, {:not_pending, r.state}}
       DateTime.compare(DateTime.utc_now(), r.expires_at) != :lt -> :expired
@@ -624,7 +626,13 @@ defmodule Healer.Approvals do
   # starts the treatment.
   def record_final(%Request{} = r, answer) do
     log_and_insert(r, answer, "approval")
+    complete(r, answer.channel)
+  end
 
+  @doc false
+  # The request is approved: written before the caller starts the treatment.
+  # `channel` is the one the last approval came through.
+  def complete(%Request{} = r, channel) do
     ids = r |> approvals() |> Enum.map(& &1.approver_id)
 
     {:ok, _} =
@@ -632,7 +640,7 @@ defmodule Healer.Approvals do
         request: r.id,
         by: Enum.join(ids, ", "),
         approvers: ids,
-        channel: answer.channel,
+        channel: channel,
         steps_hash: r.steps_hash
       })
 
@@ -640,6 +648,67 @@ defmodule Healer.Approvals do
     Channel.notify(:updated, present(r))
     {:ok, %{state: "approved", remaining: 0}}
   end
+
+  # --- Queued approvals -----------------------------------------------------
+
+  @max_queued 3
+
+  @doc """
+  How many fully approved requests may wait at once per patient for its
+  executor to be free (`max_queued_per_patient`, default #{@max_queued}).
+  """
+  @spec max_queued() :: pos_integer()
+  def max_queued, do: max(cfg(:max_queued_per_patient, @max_queued), 1)
+
+  @doc false
+  # The approval that completes a request while the patient has another
+  # treatment in flight: the approval is recorded and the request waits,
+  # still pending, for `Healer.Healing` to start it once the executor is
+  # free (an `approval_queued` entry marks it). Past `max_queued/0` queued
+  # requests for the patient: `{:error, :queue_full}`, nothing recorded.
+  def record_queued(%Request{} = r, answer) do
+    if length(queued(r.patient)) >= max_queued() do
+      {:error, :queue_full}
+    else
+      log_and_insert(r, answer, "approval")
+
+      {:ok, _} =
+        IntentLog.append(r.treatment_id, "approval_queued", %{
+          request: r.id,
+          by: answer.approver.id,
+          channel: answer.channel,
+          reason: "busy"
+        })
+
+      Channel.notify(:updated, present(r))
+      {:ok, %{state: "queued", remaining: 0}}
+    end
+  end
+
+  @doc false
+  # Pending requests whose approval was queued, oldest first: for `patient`,
+  # or every patient (`:all`, at most 100). Each with the channel its last
+  # approval came through.
+  @spec queued(String.t() | :all) :: [{Request.t(), String.t() | nil}]
+  def queued(patient) do
+    from(r in Request,
+      join: e in IntentEntry,
+      on: e.treatment_id == r.treatment_id and e.event == "approval_queued",
+      where: r.state == "pending" and fragment("?->>'request' = ?::text", e.data, r.id),
+      order_by: [e.seq],
+      limit: 100,
+      select: {r, fragment("?->>'channel'", e.data)}
+    )
+    |> then(&if(patient == :all, do: &1, else: where(&1, [r], r.patient == ^patient)))
+    |> Repo.all()
+    |> Enum.uniq_by(fn {r, _} -> r.id end)
+  end
+
+  @doc false
+  def queued?(%Request{id: id, state: "pending", patient: p}),
+    do: Enum.any?(queued(p), fn {r, _} -> r.id == id end)
+
+  def queued?(_r), do: false
 
   @doc false
   def record_denial(%Request{} = r, %Treatment{} = t, answer) do

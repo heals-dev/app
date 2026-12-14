@@ -393,6 +393,9 @@ config :healer, :approvals,
   # on (a contract breach: the probe that will act).
   max_pending_per_principal: 200,
   max_pending_total: 1_000,
+  # Fully approved requests that wait, per patient, for its executor to be
+  # free of another treatment; past it an approval is refused (queue_full).
+  max_queued_per_patient: 3,
   # How often expired requests and changed plans are swept (nil: never; tests
   # sweep by hand).
   sweep_ms: if(config_env() == :test, do: nil, else: 5_000),

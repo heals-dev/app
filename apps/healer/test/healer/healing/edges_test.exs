@@ -2,6 +2,8 @@ defmodule Healer.Healing.EdgesTest do
   @moduledoc "The executor and orchestrator when things go wrong around them."
   use Healer.DataCase, async: false
 
+  import Ecto.Query
+
   alias Healer.Healing
   alias Healer.Healing.{Executor, IntentLog, Signer, Treatment}
   alias Healer.ProbeLink.Session
@@ -256,7 +258,8 @@ defmodule Healer.Healing.EdgesTest do
       )
       |> Repo.update!()
 
-    assert {:error, {:policy, :busy}} = Healing.approve(again.id, by: "operator")
+    # Its approval is recorded and queued until the executor is free.
+    assert :queued = Healing.approve(again.id, by: "operator")
   end
 
   test "approval runs the policy gate's checks again", %{patient: p} do
@@ -275,9 +278,11 @@ defmodule Healer.Healing.EdgesTest do
     assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
     degraded(p)
 
-    # Another treatment of the patient in flight.
+    # Another treatment of the patient in flight: queued (see below), not refused.
     other = treatment(p, steps, "applying")
-    assert {:error, {:policy, :busy}} = Healing.approve(t.id, by: "operator")
+    busy = waiting.()
+    assert :queued = Healing.approve(busy.id, by: "operator")
+    :ok = Healing.deny(busy.id, by: "operator", reason: "not this one")
     other |> Ecto.Changeset.change(state: "kept") |> Repo.update!()
 
     # Frozen by a failed rollback.
@@ -290,6 +295,99 @@ defmodule Healer.Healing.EdgesTest do
     assert {:error, {:policy, :budget}} = Healing.approve(t.id, by: "operator")
     assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
     refute "approved" in events(t.id)
+  end
+
+  describe "an approval while the executor is busy" do
+    setup %{patient: p} do
+      approvals = Application.get_env(:healer, :approvals, [])
+      on_exit(fn -> Application.put_env(:healer, :approvals, approvals) end)
+      approver!("bob")
+      {id, _} = register_session(p, TestRemedies.Bump)
+      steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+
+      waiting = fn ->
+        treatment(p, steps, "awaiting_approval")
+        |> Ecto.Changeset.change(session_id: id, fingerprint: "fp-#{System.unique_integer()}")
+        |> Repo.update!()
+      end
+
+      degraded(p)
+      %{waiting: waiting, other: treatment(p, steps, "verifying"), approvals: approvals}
+    end
+
+    defp request(t), do: Healer.Approvals.for_treatment(t.id)
+
+    test "is queued, and the treatment starts once the other one finishes", %{
+      waiting: waiting,
+      other: other
+    } do
+      t = waiting.()
+      assert :queued = Healing.approve(t.id, by: "operator")
+      assert "approval_queued" in events(t.id)
+      refute "approved" in events(t.id)
+      assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
+      assert %{state: "pending"} = request(t)
+
+      # Another approver is told it is queued; nothing more is recorded.
+      assert :queued = Healing.approve(t.id, by: "bob")
+      assert Enum.count(events(t.id), &(&1 == "approval")) == 1
+
+      # The other treatment ends: this one starts, approved by its approver.
+      Healing.set_state!(other, "kept")
+      eventually(fn -> "approved" in events(t.id) end, 3_000)
+      assert %{state: "approved"} = request(t)
+      assert Repo.get!(Treatment, t.id).state != "awaiting_approval"
+      [approved] = t.id |> IntentLog.for_treatment() |> Enum.filter(&(&1.event == "approved"))
+      assert approved.data["approvers"] == ["operator"]
+    end
+
+    test "the queue is bounded per patient", %{waiting: waiting, approvals: approvals} do
+      Application.put_env(:healer, :approvals, Keyword.put(approvals, :max_queued_per_patient, 1))
+      first = waiting.()
+      second = waiting.()
+      assert :queued = Healing.approve(first.id, by: "operator")
+      assert {:error, :queue_full} = Healing.approve(second.id, by: "operator")
+      refute "approval" in events(second.id)
+      assert %{state: "pending"} = request(second)
+    end
+
+    test "the gate's checks run again at start: a refusal voids it, an expiry expires it", %{
+      waiting: waiting,
+      other: other
+    } do
+      refused = waiting.()
+      late = waiting.()
+      assert :queued = Healing.approve(refused.id, by: "operator")
+      assert :queued = Healing.approve(late.id, by: "bob")
+
+      Repo.update_all(
+        from(r in Healer.Approvals.Request, where: r.treatment_id == ^late.id),
+        set: [expires_at: DateTime.add(DateTime.utc_now(), -1, :second)]
+      )
+
+      :ok = Healing.kill_switch(true, by: "operator")
+      on_exit(fn -> Healing.kill_switch(false, by: "operator") end)
+      Healing.set_state!(other, "kept")
+
+      eventually(fn -> Repo.get!(Treatment, refused.id).state == "void" end, 3_000)
+      assert Repo.get!(Treatment, refused.id).reason =~ "gate refused at start: kill_switch"
+      assert %{state: "void"} = request(refused)
+      refute "approved" in events(refused.id)
+
+      eventually(fn -> Repo.get!(Treatment, late.id).state == "expired" end, 3_000)
+      assert "approval_expired" in events(late.id)
+      :ok = Healing.kill_switch(false, by: "operator")
+    end
+
+    test "a queued request may still be denied", %{waiting: waiting, other: other} do
+      t = waiting.()
+      assert :queued = Healing.approve(t.id, by: "operator")
+      :ok = Healing.deny(t.id, by: "bob", reason: "changed my mind")
+      Healing.set_state!(other, "kept")
+      Healing.sync()
+      assert %{state: "denied"} = Repo.get!(Treatment, t.id)
+      refute "approved" in events(t.id)
+    end
   end
 
   test "the gate's verdict trusts the runbook's senders and executor only", %{patient: p} do

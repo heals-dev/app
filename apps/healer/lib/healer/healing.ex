@@ -77,6 +77,20 @@ defmodule Healer.Healing do
   still holds off every other, the app's own included, so two outside
   executors never act on a patient at once.
 
+  Queued approvals: the approval that completes a request while the
+  patient's executor is busy with another treatment (in flight, or in its
+  settle window) is recorded and queued, at most
+  `Healer.Approvals.max_queued/0` per patient. The request stays pending.
+  When a treatment of the patient finishes, and at every approvals sweep,
+  each queued request is taken in the order it was queued: still pending,
+  in time and for the same plan (`Healer.Approvals.still_open/2`), its
+  approvals still counting, then the gate's checks again. It starts if they
+  pass, and waits if the executor is still busy or the bound probe is gone.
+  A request that expired meanwhile expires as usual. If the gate refuses for
+  another reason (kill switch, frozen, budget, verdict), the request is void
+  with that reason: nothing runs on an approval the situation has moved past.
+  Anyone may still deny a queued request.
+
   Config: `config :healer, :healing` (window, settle and step timings,
   `mode`, per-patient `modes`, `kill_switch`, `limits`, `cooldown_ms`,
   `max_considering`).
@@ -128,17 +142,24 @@ defmodule Healer.Healing do
 
   When this approval completes the request, the policy gate's checks run
   again first (`Healer.Healing.Policy.recheck/2`): it is refused with
-  `{:policy, why}` when the patient has another treatment in flight that
-  holds this one off (`:busy`; one run by the patient's own app doesn't hold
-  off another executor's, see the moduledoc), is frozen, is past its budget, or its verdict is no longer
-  degraded, and nothing is recorded. Otherwise the treatment starts (`:ok`).
-  When more approvals are needed: `{:waiting, n}`.
+  `{:policy, why}` when the patient is frozen, is past its budget, or its
+  verdict is no longer degraded, and nothing is recorded. Otherwise the
+  treatment starts (`:ok`). When more approvals are needed: `{:waiting, n}`.
+
+  When the patient has another treatment in flight that holds this one off
+  (one run by the patient's own app doesn't hold off another executor's,
+  see the moduledoc), the approval is recorded and queued (`:queued`): the
+  treatment starts once the executor is free, after the gate's checks again
+  ("Queued approvals" in the moduledoc). Past the queue's bound
+  (`Healer.Approvals.max_queued/0`): `{:error, :queue_full}`, and nothing
+  is recorded.
   """
   @spec approve(Ecto.UUID.t(), keyword()) ::
-          :ok | {:waiting, pos_integer()} | {:error, term()}
+          :ok | :queued | {:waiting, pos_integer()} | {:error, term()}
   def approve(id, opts \\ []) do
     case GenServer.call(__MODULE__, {:iex, :approve, id, opts}) do
       {:ok, %{state: "approved"}} -> :ok
+      {:ok, %{state: "queued"}} -> :queued
       {:ok, %{state: "pending", remaining: n}} -> {:waiting, n}
       other -> other
     end
@@ -358,6 +379,16 @@ defmodule Healer.Healing do
       __MODULE__
     )
 
+    # A treatment that finishes frees its executor for a queued approval.
+    :telemetry.detach({__MODULE__, :finished})
+
+    :telemetry.attach(
+      {__MODULE__, :finished},
+      [:healer, :treatment, :finished],
+      &__MODULE__.handle_finished/4,
+      __MODULE__
+    )
+
     {:ok,
      schedule_sweep(%{
        sweep: nil,
@@ -398,6 +429,12 @@ defmodule Healer.Healing do
   end
 
   @doc false
+  def handle_finished(_event, _measurements, %{treatment: %Treatment{patient: patient}}, server),
+    do: GenServer.cast(server, {:drain, patient})
+
+  def handle_finished(_event, _measurements, _meta, _server), do: :ok
+
+  @doc false
   @spec pending() :: non_neg_integer()
   def pending, do: :ets.info(@pending, :size)
 
@@ -413,6 +450,11 @@ defmodule Healer.Healing do
     do: {:noreply, s |> enqueue(incident) |> pump()}
 
   def handle_cast({:incident, _closed}, s), do: {:noreply, s}
+
+  def handle_cast({:drain, patient}, s) do
+    guarded("could not start a queued approval", fn -> drain(patient) end)
+    {:noreply, s}
+  end
 
   # Incidents waiting to be considered: the newest state of each, in the
   # order they first came.
@@ -499,6 +541,7 @@ defmodule Healer.Healing do
 
   defp sweep(s) do
     safely(&Approvals.sweep/0)
+    guarded("could not start a queued approval", fn -> drain(:all) end)
     schedule_sweep(s)
   end
 
@@ -602,23 +645,88 @@ defmodule Healer.Healing do
   defp apply_answer(r, t, %{decision: :deny} = answer), do: Approvals.record_denial(r, t, answer)
 
   defp apply_answer(r, t, answer) do
-    if Approvals.remaining(r) > 1 do
-      Approvals.record_approval(r, answer)
-    else
-      with {:ok, t} <- rebind(t),
-           :ok <- recheck(t) do
-        {:ok, result} = Approvals.record_final(r, answer)
-        t = set_state!(t, "approved")
-        start(t)
-        {:ok, result}
-      else
-        :error ->
-          {:error, :probe_changed}
+    remaining = Approvals.remaining(r)
 
-        {:deny, why} ->
-          refused(r, t, answer.approver.id, to_string(why))
-          {:error, {:policy, why}}
-      end
+    cond do
+      remaining > 1 ->
+        Approvals.record_approval(r, answer)
+
+      # Complete and queued already: it starts when the executor is free.
+      remaining == 0 and Approvals.queued?(r) ->
+        {:ok, %{state: "queued", remaining: 0}}
+
+      true ->
+        final(r, t, answer)
+    end
+  end
+
+  defp final(r, t, answer) do
+    with {:ok, t} <- rebind(t),
+         :ok <- recheck(t) do
+      {:ok, result} = Approvals.record_final(r, answer)
+      t = set_state!(t, "approved")
+      start(t)
+      {:ok, result}
+    else
+      :error ->
+        {:error, :probe_changed}
+
+      # Another treatment holds the executor: the approval waits for it.
+      {:deny, :busy} ->
+        Approvals.record_queued(r, answer)
+
+      {:deny, why} ->
+        refused(r, t, answer.approver.id, to_string(why))
+        {:error, {:policy, why}}
+    end
+  end
+
+  # Queued approvals of the patient (or every patient's, `:all`), in the
+  # order they were queued: each starts if it may now (moduledoc, "Queued
+  # approvals").
+  defp drain(patient) do
+    for {r, channel} <- Approvals.queued(patient),
+        t = Repo.get(Treatment, r.treatment_id),
+        do: start_queued(r, t, channel)
+
+    :ok
+  end
+
+  defp start_queued(r, t, channel) do
+    case Approvals.still_open(r, t) do
+      :ok ->
+        if Approvals.remaining(r) == 0, do: start_now(r, t, channel), else: :waiting
+
+      :expired ->
+        Approvals.expire(r, t)
+        :expired
+
+      {:void, why} ->
+        Approvals.void(r, t, why)
+        :void
+
+      {:error, _not_pending} ->
+        :gone
+    end
+  end
+
+  defp start_now(r, t, channel) do
+    with {:ok, t} <- rebind(t),
+         :ok <- recheck(t) do
+      {:ok, _} = Approvals.complete(r, channel)
+      t |> set_state!("approved") |> start()
+      :started
+    else
+      # The bound probe is gone: it waits for it, within the expiry.
+      :error ->
+        :waiting
+
+      {:deny, :busy} ->
+        :busy
+
+      {:deny, why} ->
+        Approvals.void(r, t, "gate refused at start: #{why}")
+        :refused
     end
   end
 

@@ -9,7 +9,12 @@ defmodule Healer.Approvals.Router do
       `total` (how many it may see) and `truncated` (whether some were left out)
     * `GET /v1/approvals/<id>`: one request
     * `POST /v1/approvals/<id>/approve`: `{"steps_hash": "...", "reason": "..."}`.
-      `steps_hash` is required: the hash of the steps the approver was shown
+      `steps_hash` is required: the hash of the steps the approver was shown.
+      `200` with `state`: `approved` (the treatment starts), `pending` with
+      `remaining` (more approvals needed), or `queued` (approved; the
+      patient's executor is busy with another treatment, and this one starts
+      once it is free, after the gate's checks again). Past the queue's bound
+      per patient: `409` `queue_full`, and the approval is not recorded
     * `POST /v1/approvals/<id>/deny`: `{"reason": "...", "steps_hash": "..."}`;
       a reason is required
     * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch` role
@@ -584,6 +589,7 @@ defmodule Healer.Approvals.Router do
     already_decided: 409,
     void: 409,
     probe_changed: 409,
+    queue_full: 409,
     expired: 410,
     invalid: 400,
     too_large: 413,

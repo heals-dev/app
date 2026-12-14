@@ -345,6 +345,12 @@ defmodule Heals.CLITest do
 
     assert {:ok, text} = run(["approve", id], approved)
     assert text =~ "Approved: the treatment starts now."
+
+    queued =
+      Map.put(answers, {:post, "/v1/approvals/#{id}/approve"}, {200, %{"state" => "queued"}})
+
+    assert {:ok, text} = run(["approve", id], queued)
+    assert text =~ "Approved and queued: the patient's executor is busy"
   end
 
   test "approve shows the steps and their hash, and asks, before it sends anything" do

@@ -1006,6 +1006,23 @@ however many untreated ones came after it. A pending request is checked against 
 filled for the treatment's own namespace, so a signal from another
 namespace doesn't void it.
 
+An approval that completes a request while the patient's executor is busy
+with another treatment (applying it, or in its settle window) is recorded
+and queued. The API answers `200` with `state: "queued"`, `heals approve`
+says so, and the shell's `approve/2` returns `:queued`. The request stays
+pending, with an `approval_queued` entry in the intent log. When a
+treatment of the patient finishes, and at each approvals sweep, the healer
+takes the queued requests in order and checks each again: still pending,
+in time, the same plan, its approvals still counting, then the gate. It
+starts if they pass. It keeps waiting while the executor is busy or its
+probe is gone. It expires at its usual expiry. If the gate refuses for
+another reason (kill switch, frozen, budget, verdict), the request is void
+with why `gate refused at start: <reason>`. Anyone may still deny it. A
+patient has at most 3 queued requests (`:approvals`
+`max_queued_per_patient`); past that an approval is refused with `409
+queue_full` and nothing is recorded. The queue is the database's: a
+restart keeps it.
+
 Production (`MIX_ENV=prod`) settings the healer refuses to start without:
 `HEALS_SIGNING_KEY`, `HEALS_INTENT_LOG_KEY` (at least 32 bytes; keys the
 intent log's HMAC-SHA-384 chain; also needed in dev, where the dev scripts

@@ -592,6 +592,11 @@ defmodule Heals.CLI do
 
   defp outcome(%{"state" => "approved"}), do: "Approved: the treatment starts now."
 
+  defp outcome(%{"state" => "queued"}),
+    do:
+      "Approved and queued: the patient's executor is busy with another treatment. " <>
+        "This one starts when it is free, if the gate still allows it."
+
   defp outcome(%{"state" => "pending", "remaining" => n}),
     do: "Recorded: #{n} more approval(s) needed."
 
