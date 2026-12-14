@@ -588,7 +588,13 @@ defmodule Heals.CLITest do
     test "https needs a CA file and verifies against it" do
       assert {:error, "https needs" <> _} = HTTP.ssl_opts("https://h:1", nil)
       assert {:error, "CA file not found" <> _} = HTTP.ssl_opts("https://h:1", "/nope.pem")
-      ca = Path.join(System.tmp_dir!(), "heals-cli-ca-#{System.unique_integer([:positive])}.pem")
+
+      ca =
+        Path.join(
+          System.tmp_dir!(),
+          "heals-cli-ca-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}.pem"
+        )
+
       File.write!(ca, "")
       on_exit(fn -> File.rm(ca) end)
 
@@ -627,7 +633,11 @@ defmodule Heals.CLITest do
         Process.sleep(1_000)
       end)
 
-      ca = Path.join(System.tmp_dir!(), "heals-cli-ca-#{System.unique_integer([:positive])}.pem")
+      ca =
+        Path.join(
+          System.tmp_dir!(),
+          "heals-cli-ca-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}.pem"
+        )
 
       File.write!(
         ca,

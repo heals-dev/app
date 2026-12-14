@@ -8,7 +8,11 @@ defmodule Heals.DoctorTest do
   # One heals init folder for every test: a CA, the healer's certificate
   # (localhost, 127.0.0.1) and a patient's.
   setup_all do
-    dir = Path.join(System.tmp_dir!(), "heals-doctor-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "heals-doctor-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}"
+      )
 
     {:ok, _} =
       CLI.run(

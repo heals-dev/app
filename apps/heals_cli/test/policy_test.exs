@@ -4,7 +4,12 @@ defmodule Heals.PolicyTest do
   alias Heals.{CLI, Policy}
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "heals-policy-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "heals-policy-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}"
+      )
+
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
 

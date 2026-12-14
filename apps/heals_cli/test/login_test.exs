@@ -7,7 +7,12 @@ defmodule Heals.LoginTest do
   @client "heals-cli"
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "heals-login-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "heals-login-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}"
+      )
+
     on_exit(fn -> File.rm_rf!(dir) end)
     {:ok, agent} = Agent.start_link(fn -> %{now: 1_800_000_000, polls: 0} end)
     %{session_file: Path.join([dir, "cfg", "login.json"]), agent: agent}
@@ -383,7 +388,10 @@ defmodule Heals.LoginTest do
     # The environment instead of flags; a folder that can't be made, even as
     # root: its parent is a regular file.
     blocker =
-      Path.join(System.tmp_dir!(), "heals-login-blocker-#{System.unique_integer([:positive])}")
+      Path.join(
+        System.tmp_dir!(),
+        "heals-login-blocker-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}"
+      )
 
     File.write!(blocker, "")
     on_exit(fn -> File.rm(blocker) end)
@@ -464,7 +472,12 @@ defmodule Heals.LoginTest do
     assert opts[:verify] == :verify_peer and opts[:versions] == [:"tlsv1.3"]
     assert is_list(opts[:cacerts]) and opts[:server_name_indication] == ~c"idp.example"
 
-    ca = Path.join(System.tmp_dir!(), "heals-idp-ca-#{System.unique_integer([:positive])}.pem")
+    ca =
+      Path.join(
+        System.tmp_dir!(),
+        "heals-idp-ca-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}.pem"
+      )
+
     File.write!(ca, "x")
     on_exit(fn -> File.rm(ca) end)
     assert {:ok, opts} = HTTP.idp_ssl_opts("https://127.0.0.1:8443/x", ca)

@@ -9,7 +9,12 @@ defmodule Heals.InitTest do
   @deps %{terminal?: false}
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "heals-init-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "heals-init-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}"
+      )
+
     on_exit(fn -> File.rm_rf!(dir) end)
     %{out: Path.join(dir, "heals")}
   end
