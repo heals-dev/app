@@ -216,14 +216,25 @@ Then `--smoke --patient patient_zero` in the doctor line above.
   problem, or the signature check that failed. To change it, edit
   `heals/healer/policy.json`, sign it, run `heals init` again in the same
   folder (it rewrites `k8s/heals-healer-policy.yaml` from the file and its
-  signature, and keeps both), and restart:
+  signature, and keeps both), apply it, wait for the kubelet to update the
+  mounted files (the chart mounts them in a projected volume, never with
+  `subPath`; up to about a minute), and reload, with the `policy_reload`
+  role (the repository README, Reload):
 
   ```sh
   heals policy sign heals/healer/policy.json
   heals init --out heals --yes
   kubectl apply -f heals/k8s/heals-healer-policy.yaml
-  kubectl -n $ns rollout restart statefulset/heals-healer
+  sleep 90
+  kubectl -n $ns exec -i heals-healer-0 -c healer -- \
+    heals policy reload --token-file /dev/stdin --url https://localhost:7490 \
+    --ca /etc/heals/tls/ca.crt < heals/tokens/approvers/admin.token
   ```
+
+  A reload too early finds the old files and says `Unchanged`; one that is
+  refused keeps the policy in force and says why. `kubectl -n $ns rollout
+  restart statefulset/heals-healer` works too. A new policy key needs the
+  restart.
 
   Or, instead of `heals init`, `kubectl -n $ns create configmap
   heals-healer-policy --from-file=policy.json=heals/healer/policy.json

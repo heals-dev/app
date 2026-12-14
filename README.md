@@ -181,7 +181,7 @@ compose` line to run in the Compose folder.
 | `keys/intent_log.key` | 0600 | The intent log's chain key (32 random bytes). |
 | `db/password` | 0600 | With the bundled Postgres (the default, `--bundled-db`): its random password, also in `DATABASE_URL` (`127.0.0.1:5432`, database and user `heals`). `--database-url` (and `--db-ca`) name an external one instead. |
 | `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]` (without any, one named `default`, for any patient: ingest off loopback needs a token); `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
-| `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (default `admin` with every role). |
+| `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (roles `approve`, `deny`, `kill_switch` and `policy_reload`, the last two for scope `*` only; default `admin` with every role). |
 | `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, the policy file and its public key, and `DATABASE_URL` (and `HEALS_DB_CA`). |
 | `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-healer-policy`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. `heals-healer-policy` holds `healer/policy.json` and its `.sig` as they were when `heals init` last ran; `heals-healer-keys` holds `policy.pub.json`. |
 | `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
@@ -761,10 +761,10 @@ quiet period from a JSON file, so Compose and Helm installs set them
 without rebuilding the image (`heals init` sets `HEALS_POLICY_FILE` to
 `/etc/heals/policy.json` and writes a starter `healer/policy.json`). It
 takes the file only signed by the operator's policy key (Signed, below).
-The healer reads it once, when it starts: after editing it, sign it
-(`heals policy sign`), then restart the healer (Compose:
-`deploy/compose/README.md`, Day two; the chart:
-`deploy/helm/heals/README.md`). There is no reload.
+The healer reads it when it starts, and again on `heals policy reload`
+(Reload, below): after editing it, sign it (`heals policy sign`), then
+reload or restart the healer (Compose: `deploy/compose/README.md`, Day
+two; the chart: `deploy/helm/heals/README.md`).
 
 ```json
 {
@@ -880,7 +880,53 @@ access to its database is enough to change what heals may do.
   `healer/policy.pub.json` aside, run `heals init` again (it makes a new
   pair, and doesn't sign the existing policy), `heals policy sign` the
   policy with the new key, and restart the healer (on Kubernetes, `kubectl
-  apply` the new `k8s/` first). The old signature no longer verifies.
+  apply` the new `k8s/` first). The old signature no longer verifies. A
+  new key always needs a restart: a reload refuses it.
+
+Reload (`Healer.Healing.PolicyFile.reload/1`): `heals policy reload`
+(through the approvals API, `POST /v1/policy/reload`, with the token in
+`operator.env` as for `heals kill-switch`) has the healer read the policy
+file, its signature and the pinned public key again, as at start, and put
+the policy in force without a restart. It needs the `policy_reload` role
+(scope `*` only); `heals init`'s default admin has it. An approver
+imported before this role existed keeps its roles (`approvers.json` never
+changes an existing approver): grant it with the healer's own CLI, for
+example `bin/healer rpc 'IO.puts(elem(Healer.Approvals.CLI.run(["add",
+"admin", "--by", "<you>", "--role", "*=approve", "--role", "*=deny",
+"--role", "*=kill_switch", "--role", "*=policy_reload"]), 1))'`.
+
+- All four settings change at once, and a key the new file leaves out
+  goes back to the compiled-in value (not the previous file's). New
+  incidents and proposals use the new policy; treatments already proposed
+  or running keep their signed steps, an open incident keeps the quiet
+  period it started with, and a pending approval whose runbook changed is
+  void, as for any runbook change. Learned runbooks, `heals/smoke`, the
+  kill switch and ingest tokens are not touched.
+- Refused, with the policy in force kept, on anything that would stop the
+  healer at start (an unsigned or wrongly signed file, bad JSON, an invalid
+  runbook, a missing file or key), with too many security rules together
+  with the ingest tokens', without a policy file at start, and when the
+  public key is not the one pinned at start: a new policy key needs a
+  restart, so swapping the key and re-signing can't happen unseen. The
+  refusal says why (`refused (409): the healer kept the policy in force:
+  ...`).
+- The same bytes as the policy in force: `Unchanged`, nothing written.
+- Recorded: `policy_reloaded` in the intent log (the old and new SHA-256,
+  the signing key's SHA-256, the counts and runbook names, who asked),
+  written before the policy is applied; a refusal writes
+  `policy_reload_refused` (who asked and the reason, never the file's
+  contents), at most 5 at once and then one a minute per approver.
+  `heals doctor --rpc` shows the policy in force.
+- Where the files come from: on Kubernetes the chart mounts the
+  ConfigMap and Secret in a projected volume (no `subPath`), so after
+  `kubectl apply` the kubelet updates the files in place, within about a
+  minute: reload after that. On Compose each file is bind-mounted on its
+  own, and a bind mount keeps the file it was given: `heals policy sign`
+  and most editors replace the file, which the container then doesn't see
+  (checked with Docker Desktop: the file disappears from the container; on
+  Linux it keeps the old one). A reload there is refused or unchanged, and
+  the old policy stays in force; recreate the healer instead
+  (`deploy/compose/README.md`, Day two).
 
 Approvals (`Healer.Approvals`, the `heals` CLI and the approvals API): the
 API's rate limits and its failed-token lockout count an IPv6 client by its

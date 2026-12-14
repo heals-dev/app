@@ -212,8 +212,11 @@ CLI on this host can no longer reach `127.0.0.1:7490`.
   `heals/healer/policy.pub.json` names; `heals policy verify
   heals/healer/policy.json` checks it first. Compose gives the three files
   to the healer as secrets under `/etc/heals` when it creates the
-  container, and the healer reads them once, at start: recreate it, as for
-  any file in `heals/healer/`. A bad or unsigned file stops the healer;
+  container, each bound to the file as it was then: recreate the healer,
+  as for any file in `heals/healer/`. `heals policy reload` (the repository
+  README, Reload) doesn't help here: signing replaces `policy.json.sig`,
+  which a running container doesn't see, so the reload is refused or
+  unchanged and the old policy stays in force. A bad or unsigned file stops the healer;
   `docker compose logs healer` says why (the JSON path of a problem, or
   which signature check failed). `heals doctor --rpc` (step 4) shows the
   SHA-256 of the file loaded and the key that signed it (`policy` line).
