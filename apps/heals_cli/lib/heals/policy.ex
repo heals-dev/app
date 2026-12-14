@@ -11,7 +11,9 @@ defmodule Heals.Policy do
   `heals/ca/policy.key.json` (kept with the CA key, never given to the
   healer), its public half in `heals/healer/policy.pub.json`
   (`HEALS_POLICY_PUBKEY`). Signing is a deliberate act: after editing the
-  policy, sign it, then restart the healer.
+  policy, sign it, then have the healer read it again: `heals policy
+  reload` (through the approvals API, with the `policy_reload` role, as
+  `heals kill-switch` is; `Heals.CLI`), or a restart.
 
     * `sign` signs the file's exact bytes (after the context
       `"heals-policy-v1\\n"`, so no other heals signature passes for it)
@@ -192,7 +194,7 @@ defmodule Heals.Policy do
          :ok <- write(out, signature(bytes, key)) do
       {:ok,
        "signed #{file} (sha256 #{sha(bytes)}) with policy key #{short(key.sha256)} " <>
-         "(#{key_path}): #{out}\nRestart the healer for it to take the policy."}
+         "(#{key_path}): #{out}\nThen: heals policy reload (or restart the healer)."}
     end
   end
 

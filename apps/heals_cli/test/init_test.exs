@@ -779,6 +779,23 @@ defmodule Heals.InitTest do
     assert text =~ "policy.pub.json: only one of them exists"
   end
 
+  test "the default admin may reload the policy; kill_switch and policy_reload are scope * only",
+       %{out: out} do
+    assert {:ok, _} = init(["--out", out, "--yes"])
+
+    %{"approvers" => [admin]} =
+      JSON.decode!(File.read!(Path.join(out, "healer/approvers.json")))
+
+    assert "*=policy_reload" in admin["roles"] and "*=kill_switch" in admin["roles"]
+
+    for bad <- ["ops:shop=policy_reload", "ops:shop=kill_switch"] do
+      assert {:error, "--approver ops: roles are" <> _} =
+               init(["--out", out, "--yes", "--approver", bad])
+    end
+
+    assert {:ok, _} = init(["--out", out, "--yes", "--approver", "ops:*=policy_reload"])
+  end
+
   test "--k8s-namespace: the policy's signature in its ConfigMap, the key in heals-healer-keys",
        %{out: out} do
     assert {:ok, _} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])

@@ -525,6 +525,51 @@ defmodule Heals.CLITest do
     assert {:error, "usage" <> _} = run(["kill-switch", "maybe"], answers)
   end
 
+  test "policy reload: reloaded, unchanged, refused with the healer's reason" do
+    fp = String.duplicate("ab", 32)
+
+    reloaded = %{
+      "reloaded" => true,
+      "file" => "/etc/heals/policy.json",
+      "sha256" => String.duplicate("c", 64),
+      "signed_by" => fp
+    }
+
+    answers = %{{:post, "/v1/policy/reload"} => {200, reloaded}}
+    assert {:ok, text} = run(["policy", "reload"], answers)
+
+    assert text ==
+             "Policy reloaded: /etc/heals/policy.json sha256 #{String.duplicate("c", 64)}, signed by abababababababab."
+
+    assert_received {:sent, :post, "http://127.0.0.1:7490/v1/policy/reload", _, %{}, _}
+    assert {:ok, json} = run(["policy", "reload", "--json"], answers)
+    assert JSON.decode!(json)["signed_by"] == fp
+
+    unchanged = %{{:post, "/v1/policy/reload"} => {200, %{reloaded | "reloaded" => false}}}
+
+    assert {:ok, "Unchanged: /etc/heals/policy.json is the policy in force" <> _} =
+             run(["policy", "reload"], unchanged)
+
+    refused = %{
+      {:post, "/v1/policy/reload"} =>
+        {409,
+         %{
+           "error" => "policy_refused",
+           "reason" => "policy file /etc/heals/policy.json: the signature doesn't verify\e[2J"
+         }}
+    }
+
+    assert {:error, text} = run(["policy", "reload"], refused)
+
+    assert text ==
+             "refused (409): the healer kept the policy in force: policy file /etc/heals/policy.json: the signature doesn't verify?[2J"
+
+    forbidden = %{{:post, "/v1/policy/reload"} => {403, %{"error" => "forbidden"}}}
+
+    assert {:error, "refused (403): you don't have the role for this"} =
+             run(["policy", "reload"], forbidden)
+  end
+
   test "the CA and URL travel to the HTTP function" do
     env = Map.merge(@env, %{"HEALS_CA" => "/ca.pem", "HEALS_URL" => "https://h:1/"})
     _ = CLI.run(["whoami"], env, http(%{}))

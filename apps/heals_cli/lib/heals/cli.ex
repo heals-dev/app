@@ -13,6 +13,7 @@ defmodule Heals.CLI do
       heals init [--plan --json] ...        a CA, certificates, keys and tokens (Heals.Init)
       heals doctor [--rpc <cmd>] [--smoke]   check a running healer (Heals.Doctor)
       heals policy sign|verify <policy.json> sign the healer's policy file (Heals.Policy)
+      heals policy reload                    have the healer read its signed policy file again
 
   Configuration, from the environment or flags:
 
@@ -79,6 +80,8 @@ defmodule Heals.CLI do
     policy verify [--pub <file>] [--sig <file>] <policy.json>
                                           check its signature (default pub
                                           heals/healer/policy.pub.json)
+    policy reload                         the healer reads its signed policy file again
+                                          (the policy_reload role)
 
   options: --url <url> (HEALS_URL, default #{@default_url})
            --ca <file> (HEALS_CA, required for https)
@@ -142,6 +145,7 @@ defmodule Heals.CLI do
     case argv do
       ["init" | rest] -> init(rest, deps)
       ["doctor" | rest] -> doctor(rest, env, deps)
+      ["policy", "reload" | _] -> command_line(argv, env, deps)
       ["policy" | rest] -> policy(rest)
       _ -> command_line(argv, env, deps)
     end
@@ -347,6 +351,23 @@ defmodule Heals.CLI do
     end
   end
 
+  defp command(["policy", "reload"], _opts, ctx) do
+    with {:ok, r} <- call(ctx, :post, "/v1/policy/reload", %{}) do
+      {:ok,
+       cond do
+         ctx.json ->
+           encode(r)
+
+         r["reloaded"] ->
+           "Policy reloaded: #{r["file"]} sha256 #{r["sha256"]}, signed by " <>
+             "#{Heals.Policy.short(r["signed_by"])}."
+
+         true ->
+           "Unchanged: #{r["file"]} is the policy in force (sha256 #{r["sha256"]})."
+       end}
+    end
+  end
+
   defp command(_args, _opts, _ctx), do: {:error, @usage}
 
   defp auth(%{"method" => "oidc", "issuer" => iss, "subject" => sub}), do: "oidc #{sub} at #{iss}"
@@ -472,19 +493,25 @@ defmodule Heals.CLI do
     "reason_required" => "a reason is required",
     "expired" => "the request expired: nothing was applied",
     "void" => "the plan changed, so this request is void; a new one will be made if needed",
-    "needs_direct_approver" => "one approval must come from someone signed in to the healer"
+    "needs_direct_approver" => "one approval must come from someone signed in to the healer",
+    "policy_refused" => "the healer kept the policy in force"
   }
 
   defp refusal(429, _resp), do: "refused (429): too many requests, try again shortly"
 
   defp refusal(status, resp) do
-    code =
+    {code, reason} =
       case JSON.decode(resp) do
-        {:ok, %{"error" => e}} when is_binary(e) -> Heals.Text.clean(e, 128)
-        _ -> "http_#{status}"
+        {:ok, %{"error" => e} = body} when is_binary(e) ->
+          {Heals.Text.clean(e, 128), body["reason"]}
+
+        _ ->
+          {"http_#{status}", nil}
       end
 
-    "refused (#{status}): " <> Map.get(@reasons, code, code)
+    "refused (#{status}): " <>
+      Map.get(@reasons, code, code) <>
+      if(is_binary(reason), do: ": " <> Heals.Text.clean(reason, 1_024), else: "")
   end
 
   # --- Text -----------------------------------------------------------------

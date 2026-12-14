@@ -48,7 +48,7 @@ defmodule Heals.Init do
       `--sender`, one named `default`: the healer needs a token to serve
       ingest off loopback); both go into `healer.env`.
     * `tokens/approvers/<id>.token`: a personal token per `--approver`
-      (default `admin`, with `*=approve,*=deny,*=kill_switch`).
+      (default `admin`, with `*=approve,*=deny,*=kill_switch,*=policy_reload`).
     * `healer.env`: the healer's environment (`docker run --env-file`, or a
       systemd `EnvironmentFile`; not shell syntax).
     * `operator.env`: `HEALS_URL`, `HEALS_CA` and `HEALS_TOKEN_FILE` for the
@@ -89,7 +89,7 @@ defmodule Heals.Init do
   @default_names ["localhost", "127.0.0.1", "healer"]
   @operator_url "https://localhost:7490"
   @gitignore "# heals init: keys, tokens and passwords. Never commit.\n*\n"
-  @default_approver_roles ["*=approve", "*=deny", "*=kill_switch"]
+  @default_approver_roles ["*=approve", "*=deny", "*=kill_switch", "*=policy_reload"]
   @iterations 210_000
   # The starter healer/policy.json (Healer.Healing.PolicyFile): no
   # runbooks (so the image's sample ones don't apply), no security rules,
@@ -105,7 +105,7 @@ defmodule Heals.Init do
   @sender_re ~r/\A[a-z0-9][a-z0-9._-]{0,31}\z/
   @approver_re ~r/\A[a-z0-9][a-z0-9._@-]{0,63}\z/
   @scope_re ~r/\A[A-Za-z0-9._:\/@*-]{1,128}\z/
-  @roles ~w(approve deny kill_switch)
+  @roles ~w(approve deny kill_switch policy_reload)
 
   @switches [
     out: :string,
@@ -497,8 +497,12 @@ defmodule Heals.Init do
 
   defp role?(text) do
     case String.split(text, "=") do
-      [scope, role] -> Regex.match?(@scope_re, scope) and role in @roles
-      _ -> false
+      [scope, role] ->
+        Regex.match?(@scope_re, scope) and role in @roles and
+          (scope == "*" or role not in ["kill_switch", "policy_reload"])
+
+      _ ->
+        false
     end
   end
 
