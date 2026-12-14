@@ -113,7 +113,21 @@ To accept any release rather than one tag, use
 Then run the image by the digest `cosign verify` printed
 (`docker.io/milsiz/heals-healer@sha256:...`), not by tag.
 
-Air-gapped, or to sign a local registry's copy, sign with a key instead:
+Air-gapped: each release attaches one bundle per architecture to its
+GitHub release, `heals-<tag>-airgap-<arch>.tar` (amd64, arm64), with the
+images as OCI layouts, their SBOMs and provenance, the chart and the
+Compose files. The release workflow builds it only from images and a chart
+that verify, signs it keyless with the same identity, and verifies that
+signature before attaching it. Verify it on the connected side, then load
+it into your registry (`deploy/airgap/README.md`,
+`tools/release/airgap-bundle.sh`):
+
+```sh
+cosign verify-blob heals-$tag-airgap-amd64.tar --bundle heals-$tag-airgap-amd64.tar.sigstore.json \
+  --certificate-identity "$id" --certificate-oidc-issuer "$issuer"
+```
+
+To sign your own registry's copy with your key instead:
 `tools/release/sign-and-sbom.sh` writes an SPDX SBOM (syft) to `dist/sbom/`,
 signs the image's digest and attests the SBOM with `COSIGN_KEY`, records
 nothing in public logs unless `HEALS_TLOG=1`, and verifies both with the

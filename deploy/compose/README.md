@@ -158,7 +158,7 @@ reads the link from its environment (`patients/patient_zero/config/runtime.exs`)
 the probe link is published:
 
 ```sh
-heals init --patient patient_zero ...   # then recreate the healer
+heals init --patient patient_zero ...   # then recreate the healer, if it is already running
 docker run -d --name patient-zero --user "$(id -u):$(id -g)" --add-host healer.example.com:host-gateway \
   -v "$PWD/heals/probes:/etc/heals-probe:ro" \
   -e HEALS_HEALER=healer.example.com:7443 -e HEALS_PATIENT=patient_zero \

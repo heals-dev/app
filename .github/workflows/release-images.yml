@@ -19,6 +19,11 @@ name: release-images
 # by digest, signed keyless, verified, then tagged with the chart version
 # (the tag without its v): helm install heals oci://docker.io/milsiz/heals-chart --version X.Y.Z
 #
+# The air-gapped bundles (job `airgap`, deploy/airgap/README.md), one per
+# architecture, are built from those verified images and chart, signed
+# keyless with this same identity, verified, and only then attached to the
+# GitHub release.
+#
 # Any failure stops the job before step 4: no version tag ever points at an
 # unsigned or unverified image.
 #
@@ -313,3 +318,77 @@ jobs:
         run: |
           set -euo pipefail
           for ref in $REFS; do tools/release/push-chart.sh tag "$ref" "$CHART_VERSION"; done
+
+  # The air-gapped bundle, one per architecture (deploy/airgap/README.md):
+  # built from the images and chart above only after they verify, signed
+  # keyless with this workflow's identity, verified, and only then attached
+  # to the GitHub release with its signature.
+  airgap:
+    name: airgap-${{ matrix.arch }}
+    needs: [release, chart]
+    runs-on: ubuntu-24.04
+    permissions:
+      # The GitHub release and its assets.
+      contents: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # The bundle reads the public images: the first docker.io namespace.
+      - id: plan
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a release tag: $VERSION"; exit 1; }
+          ns=""
+          for n in $IMAGE_NAMESPACES; do case "$n" in docker.io/*) ns="$n"; break ;; esac; done
+          [ -n "$ns" ] || { echo "no docker.io namespace in $IMAGE_NAMESPACES"; exit 1; }
+          echo "namespace=$ns" >>"$GITHUB_OUTPUT"
+
+      - name: build
+        env:
+          VERSION: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          HEALS_NAMESPACE: ${{ steps.plan.outputs.namespace }}
+          HEALS_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-images.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+          tools/release/airgap-bundle.sh "$VERSION" "$ARCH" dist
+
+      - name: sign and verify
+        env:
+          FILE: dist/heals-${{ github.ref_name }}-airgap-${{ matrix.arch }}.tar
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-images.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle "$FILE.sigstore.json" "$FILE" >/dev/null
+          cosign verify-blob "$FILE" --bundle "$FILE.sigstore.json" --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          (cd dist && sha256sum "$(basename "$FILE")")
+
+      # Only now attached. The two architectures race to make the release:
+      # the loser finds it made.
+      - name: attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+          FILE: dist/heals-${{ github.ref_name }}-airgap-${{ matrix.arch }}.tar
+        run: |
+          set -euo pipefail
+          pre=()
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || pre=(--prerelease)
+          notes="Signed images, chart and air-gapped bundles: see the README's Install section and deploy/airgap/README.md."
+          gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION" --notes "$notes" "${pre[@]}" \
+            || gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" --clobber "$FILE" "$FILE.sigstore.json"
