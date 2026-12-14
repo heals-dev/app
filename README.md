@@ -172,15 +172,16 @@ compose` line to run in the Compose folder.
 | Path | Mode | What it is |
 |------|------|------------|
 | `ca/ca.crt`, `ca/ca.key` | 0644, 0600 | The CA. Its key stays here: nothing else needs it but a later `heals init`. |
-| `healer/` | 0700 | What the healer reads at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, the `--operator-url` host, default `localhost`, and with `--k8s-namespace` the Service's `heals-healer.<ns>.svc` names; and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key) and `approvers.json`. |
+| `healer/` | 0700 | What the healer reads at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, the `--operator-url` host, default `localhost`, and with `--k8s-namespace` the Service's `heals-healer.<ns>.svc` names; and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key), `approvers.json` and `policy.json`. |
 | `healer/approvers.json` | 0600 | The approvers and their personal tokens as the healer stores them: PBKDF2-HMAC-SHA-384 (210,000 iterations, a 16-byte salt), never the token. The image imports the approvers it doesn't have yet at each start (`HEALS_APPROVERS_FILE`); one that exists is left as it is, so a token revoked since never comes back. |
+| `healer/policy.json` | 0644 | The healing policy (the Policy file paragraph, under Getting started): runbooks, security signal rules, per-patient modes and the quiet period, read at start (`HEALS_POLICY_FILE`). Written once, valid and empty (`{"runbooks": [], "security_signals": [], "modes": {}}`: none of the image's sample runbooks), and never again: it is yours to edit. |
 | `probes/` | 0700 | A certificate and key per `--patient` (`spiffe://heals.dev/patient/<name>`), heal-k8s's with `--k8s` (`spiffe://heals.dev/probe/k8s`), `ca.crt`, and `healer.pub.json`, the public key probes pin. |
 | `keys/intent_log.key` | 0600 | The intent log's chain key (32 random bytes). |
 | `db/password` | 0600 | With the bundled Postgres (the default, `--bundled-db`): its random password, also in `DATABASE_URL` (`127.0.0.1:5432`, database and user `heals`). `--database-url` (and `--db-ca`) name an external one instead. |
 | `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]` (without any, one named `default`, for any patient: ingest off loopback needs a token); `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
 | `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (default `admin` with every role). |
-| `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, and `DATABASE_URL` (and `HEALS_DB_CA`). |
-| `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. |
+| `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, the policy file, and `DATABASE_URL` (and `HEALS_DB_CA`). |
+| `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-healer-policy`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. `heals-healer-policy` holds `healer/policy.json` as it was when `heals init` last ran. |
 | `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
 | `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json`, `k8s/` and the CA copies are written again. |
 
@@ -221,6 +222,7 @@ as `deploy/compose/README.md` and `deploy/helm/heals/README.md` show.
 | token, database | `/v1/whoami` signs in, which also shows the database answers (the healer reads the token's credential from it) |
 | kill switch | from `/v1/whoami`; on is a warning |
 | intent log, signing key, probes, listeners, database | with `--rpc` only: the healer itself (`Healer.Release.doctor/0`) verifies the intent log's chain and prints its head (keep it elsewhere, `HEALS_INTENT_LOG_ANCHOR`), says whether the signing key is loaded, lists the linked probes, and each listener's address and TLS (plaintext off loopback fails) |
+| policy | with `--rpc` only: the policy file the healer loaded at start, the first 12 hex digits of its SHA-256 (the intent log's `policy_loaded` entry holds it whole) and what it sets, such as `pass  policy        /etc/heals/policy.json sha256:5f1c0e9a2b7d: 3 runbooks, 2 security rules, 1 mode; compiled-in quiet period`; `skip` without a policy file |
 | smoke | with `--rpc --smoke`: a real heal of `--patient` (default `patient_zero`) that changes nothing, each stage timed: the healer's own smoke signal (source `heals/smoke`, principal `operator:smoke`, which no probe or ingest token can send), an incident, the built-in `heals/smoke` runbook, one signed `smoke_noop` step applied by a linked probe that offers it, verified through the settle window, kept (`Healer.Release.smoke_heal/3`, `Healer.Healing.Smoke`). That is the patient's own probe if it offers `HealProbe.Remedy.SmokeNoop` (opt-in on its allow-list; patient_zero does), else a multi-patient probe the healer allows for the patient that offers it (heal-k8s, `--offer-smoke`); the pre-check and the runbook pick it by the same rule. At most one per patient every 10 minutes (`:healing`, `smoke_interval_ms`): another within that time is a `skip` that says when the last ran; it counts toward the patient's treatment budget; `smoke_started` and `smoke_finished` go to the intent log |
 
 The approvals API exposes no intent log, probe list or signing key state,
@@ -631,7 +633,8 @@ an operator asks for (`mix healer.learning report`) is outside that budget,
 and on start the healer writes every treated incident's missing report
 before any untreated one's.
 
-Runbooks (`config :healer, :runbooks`, see `Healer.Healing.Runbooks`) say
+Runbooks (`config :healer, :runbooks`, or a released healer's policy file,
+below; see `Healer.Healing.Runbooks`) say
 which kind of probe runs their treatment, by its certificate, not by the
 remedies its `Hello` lists: `executor: :patient` (the default; the patient's
 own in-app or SDK probe), `:probe` (a multi-patient probe such as heal-k8s),
@@ -749,6 +752,78 @@ or deployment's egress with a plain NetworkPolicy (reversible); see
 `probes/heal_k8s/README.md`. heal-k8s opens a session for every patient it
 watches at start, so these are offered when the incident came from ingest
 alone (Falco, Hubble, Kyverno).
+
+Policy file (`HEALS_POLICY_FILE`, `Healer.Healing.PolicyFile`): a released
+healer takes its runbooks, security signal rules, per-patient modes and
+quiet period from a JSON file, so Compose and Helm installs set them
+without rebuilding the image (`heals init` sets `HEALS_POLICY_FILE` to
+`/etc/heals/policy.json` and writes a starter `healer/policy.json`).
+The healer reads it once, when it starts: after editing it, restart the
+healer (Compose: `deploy/compose/README.md`, Day two; the chart:
+`deploy/helm/heals/README.md`). There is no reload.
+
+```json
+{
+  "runbooks": [
+    {
+      "name": "checkout/crash_loop_after_deploy",
+      "patient": "checkout",
+      "kind": "crash",
+      "source": "deployment/checkout",
+      "executor": "probe:k8s",
+      "senders": ["probe:k8s"],
+      "reason": "checkout is crash-looping: return the deployment to its previous revision.",
+      "steps": [{"remedy": "rollback_rollout", "params": {"workload": "{{source}}"}}]
+    }
+  ],
+  "security_signals": [
+    {"sender": "ingest:falco"},
+    {"sender": "ingest:alertmanager", "sources": ["KyvernoPrivilegedContainer"]}
+  ],
+  "modes": {"checkout": "assist", "notifications": "autopilot"},
+  "quiet_after_ms": 300000
+}
+```
+
+The keys are those of the compiled-in config, with the same meaning (see
+the runbooks and security response paragraphs above):
+
+| Key | Replaces | What it holds |
+|-----|----------|---------------|
+| `runbooks` | `config :healer, :runbooks` | A list of runbooks: `name` (unique; not `heals/smoke`), `patient` (`"*"` for any patient), `kind` with optional `source` and `subject`, or `contract` alone; optional `namespace`, `reason`, `executor` (`"patient"`, `"probe"`, `"patient:<name>"` or `"probe:<id>"`; default `"patient"`) and `senders` (1 to 16 of `"patient"`, `"probe"`, `"ingest"`, or `patient:`, `probe:` and `ingest:` principals; default `[executor]`); `steps`, 1 to 8 of `{"remedy": ..., "params": {...}}`, params at most 4,096 bytes of JSON using only the placeholders `{{patient}}`, `{{kind}}`, `{{source}}`, `{{subject}}` and `{{namespace}}`. |
+| `security_signals` | `:healing` `security_signals` | At most 64 rules: `sender` (an exact principal) and optional `sources` and `kinds` (lists of 1 to 64 strings). |
+| `modes` | `:healing` `modes` | Patient name to `observe`, `assist` or `autopilot`. |
+| `quiet_after_ms` | `:triage` `quiet_after_ms` | An incident with no new signal for this long is closed: 1,000 to 86,400,000 (default 300,000, 5 minutes). |
+
+Merge: every key is optional. A key the file has replaces the compiled-in
+value whole, so `"runbooks": []` leaves no config runbooks and the image's
+sample ones (`checkout/crash_loop_after_deploy`, `patient_zero/...`) apply
+only if the file lists them; a key it leaves out keeps the compiled-in
+value. Always kept, whatever the file says: the built-in `heals/smoke`
+runbook (first), learned runbooks in the database (one whose name a file
+runbook has is ignored, as for config runbooks), ingest tokens with
+`security: true`, the default mode (`HEALS_AUTONOMY`) for patients `modes`
+doesn't name, and the kill switch over every mode.
+
+The file is checked at start as the compiled-in config is, and more
+strictly; the first problem stops the healer with a log line that names
+the file and the JSON path, never a value from it, such as `policy file
+/etc/heals/policy.json: runbooks[2].executor: must be "patient", "probe",
+"patient:<name>" or "probe:<id>"`. It must be a regular file (a link to
+one is followed, as a ConfigMap mount is) of at most 1 MiB, UTF-8 JSON
+with no key twice in one object and no key besides those above; each
+runbook then goes through the start check of the compiled-in ones (a
+`contract` runbook with a namespace is refused), and each rule through
+`Healer.Healing.Security`'s. Values map through fixed lists; nothing in
+the file becomes an atom.
+
+The policy in force is on record: once it is checked and applied, the
+healer writes one `policy_loaded` entry to the intent log at each start,
+with the file's path, its SHA-256 (hex), how many runbooks, security rules
+and modes it holds (for the keys it has) and the runbooks' names; nothing
+else of the file. `heals doctor --rpc` shows the start of the same SHA-256,
+so `sha256sum /etc/heals/policy.json` and the intent log can be matched to
+what runs.
 
 Approvals (`Healer.Approvals`, the `heals` CLI and the approvals API): the
 API's rate limits and its failed-token lockout count an IPv6 client by its
