@@ -67,6 +67,18 @@ defmodule Healer.Healing.PolicyFileTest do
     {:ok, dir: dir}
   end
 
+  # The log at info level (the tests' is warning).
+  defp info_log(fun) do
+    level = Logger.level()
+    Logger.configure(level: :info)
+
+    try do
+      ExUnit.CaptureLog.capture_log([level: :info], fun)
+    after
+      Logger.configure(level: level)
+    end
+  end
+
   defp parse(map), do: PolicyFile.parse(JSON.encode!(map))
 
   defp error(map) do
@@ -387,7 +399,9 @@ defmodule Healer.Healing.PolicyFileTest do
       Application.put_env(:healer, :policy_file, path)
       compiled_mode = Application.fetch_env!(:healer, :healing)[:mode]
 
-      assert :ok = PolicyFile.load()
+      log = info_log(fn -> assert :ok = PolicyFile.load() end)
+      assert log =~ "policy file #{path} (sha256 "
+      assert log =~ "3 runbooks, 2 security rules, 1 modes, quiet after 45000 ms"
 
       assert Enum.map(Application.get_env(:healer, :runbooks), & &1.name) ==
                ["checkout/crash_loop_after_deploy", "any/flush", "shop/slow"]
@@ -518,6 +532,53 @@ defmodule Healer.Healing.PolicyFileTest do
                "modes" => 1,
                "quiet_after_ms" => 45_000
              }
+    end
+  end
+
+  describe "the rest of the edges" do
+    test "an empty file, a policy_file that isn't a path, and a file that sets nothing", %{
+      dir: dir
+    } do
+      empty = Path.join(dir, "empty.json")
+      File.write!(empty, "")
+      assert {:error, "not JSON"} = PolicyFile.read(empty)
+
+      Application.put_env(:healer, :policy_file, 42)
+      assert_raise ArgumentError, "policy_file must be a path", fn -> PolicyFile.load() end
+
+      none = Path.join(dir, "none.json")
+      File.write!(none, "{}")
+      Application.put_env(:healer, :policy_file, none)
+
+      assert info_log(fn -> assert :ok = PolicyFile.load() end) =~
+               "nothing set; compiled-in values kept"
+
+      assert %{runbooks: nil, security_signals: nil, modes: nil, quiet_after_ms: nil} =
+               PolicyFile.loaded()
+    end
+
+    test "more bounds, by path" do
+      assert error(%{"runbooks" => [runbook(%{"patient" => 1})]}) =~
+               "runbooks[0].patient: required"
+
+      assert error(%{
+               "runbooks" => [
+                 %{
+                   "name" => "c",
+                   "patient" => "p",
+                   "contract" => 7,
+                   "steps" => [%{"remedy" => "x"}]
+                 }
+               ]
+             }) =~ "runbooks[0].contract: must be a rule name"
+
+      assert error(%{"runbooks" => List.duplicate(runbook(), 1_001)}) =~ "runbooks: at most 1000"
+
+      modes = Map.new(1..10_001, &{"p#{&1}", "assist"})
+      assert error(%{"modes" => modes}) =~ "modes: at most 10000"
+
+      assert error(%{"runbooks" => [runbook(%{"reason" => String.duplicate("r", 256)})]}) =~
+               "runbooks[0].reason"
     end
   end
 end
