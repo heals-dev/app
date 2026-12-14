@@ -3,11 +3,15 @@ defmodule Healer.Incident.Case do
   One process per open incident. It is the only writer for its incident, so
   updates to one incident never race.
 
-  On start it resumes the open incident from the database, or creates it, so
-  a crash or a healer restart loses nothing. It closes itself after
-  `quiet_after_ms` without new signals: the timer is armed when the process
-  starts, whether it opened the incident or resumed it, so one whose first
-  signal could not be stored still closes. A close the database refuses is
+  On start it resumes the open incident from the database, so a crash or a
+  healer restart loses nothing. With none open, it creates the incident only
+  with the first signal it admits, in one transaction: a signal that is a
+  duplicate (an alert sent again after its incident closed) opens nothing,
+  and its answer is the incident that holds it already. So no incident is
+  ever opened with no signal. It closes itself after `quiet_after_ms`
+  without new signals: the timer is armed when the process starts, whether
+  it resumed an incident or has none yet, so one whose first signal could
+  not be stored still ends. A close the database refuses is
   tried again after another quiet period, three attempts in all; then the
   process ends and leaves the incident open in the database, for the next
   signal (or the startup sweep) to resume or close.
@@ -59,10 +63,22 @@ defmodule Healer.Incident.Case do
   def init({{patient, fingerprint}, first_signal, principal}) do
     quiet = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
 
-    case safe_resume_or_open(patient, fingerprint, first_signal, principal) do
-      {:ok, incident, opened?} ->
-        if opened?, do: emit(:opened, incident)
-        {:ok, rearm(%{incident: incident, quiet_after: quiet, timer: nil, close_failures: 0})}
+    case safe_resume(patient, fingerprint) do
+      {:ok, incident} ->
+        state = %{
+          incident: incident,
+          opening: %{
+            patient: patient,
+            fingerprint: fingerprint,
+            signal: first_signal,
+            principal: principal
+          },
+          quiet_after: quiet,
+          timer: nil,
+          close_failures: 0
+        }
+
+        {:ok, rearm(state)}
 
       {:error, reason} ->
         {:stop, reason}
@@ -71,17 +87,37 @@ defmodule Healer.Incident.Case do
 
   # A database error while starting is a failed start (Healer.Triage gets
   # the error), not a crash.
-  defp safe_resume_or_open(patient, fingerprint, first_signal, principal) do
-    resume_or_open(patient, fingerprint, first_signal, principal)
+  defp safe_resume(patient, fingerprint) do
+    {:ok, resume(patient, fingerprint)}
   rescue
     e -> {:error, {:store_failed, e.__struct__}}
   end
 
   @impl true
   def handle_call({:record, signal, sender}, _from, state) do
-    if collides?(state.incident, signal),
+    if collides?(state, signal),
       do: {:reply, {:error, :fingerprint_collision}, state},
       else: record_new(signal, sender, state)
+  end
+
+  # No incident yet: the first signal admitted opens it.
+  defp record_new(signal, sender, %{incident: nil} = state) do
+    case safe_open(state.opening, signal, sender) do
+      {:ok, incident} ->
+        emit(:opened, incident)
+        {:reply, {:ok, incident.id}, rearm(%{state | incident: incident})}
+
+      # Already stored, in an incident that closed: nothing to open, and
+      # nothing for this process to hold a place in the caps for.
+      {:duplicate, nil} ->
+        {:stop, :normal, {:error, :duplicate}, state}
+
+      {:duplicate, held_by} ->
+        {:stop, :normal, {:ok, held_by}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   defp record_new(signal, sender, state) do
@@ -101,16 +137,29 @@ defmodule Healer.Incident.Case do
   # A signal of another problem (kind, source, subject) whose 64-bit
   # fingerprint is the same: it never joins this incident (Healer.Triage).
   # An overflow incident takes signals of any problem.
-  defp collides?(%Incident{fingerprint: "heals-overflow" <> _}, _signal), do: false
+  # Before the incident exists, its problem is the signal that opens it.
+  defp collides?(%{opening: %{fingerprint: "heals-overflow" <> _}}, _signal), do: false
 
-  defp collides?(incident, signal) do
+  defp collides?(%{incident: %Incident{} = incident}, signal) do
     incident.kind != Atom.to_string(signal.kind) or incident.source != to_string(signal.source) or
       incident.subject != (signal.subject && to_string(signal.subject))
   end
 
+  defp collides?(%{opening: %{signal: %Signal{} = opener}}, signal) do
+    opener.kind != signal.kind or to_string(opener.source) != to_string(signal.source) or
+      (opener.subject && to_string(opener.subject)) !=
+        (signal.subject && to_string(signal.subject))
+  end
+
+  defp collides?(_state, _signal), do: false
+
   @close_attempts 3
 
   @impl true
+  # Nothing was opened: nothing to close.
+  def handle_info({:quiet, ref}, %{timer: ref, incident: nil} = state),
+    do: {:stop, :normal, state}
+
   def handle_info({:quiet, ref}, %{timer: ref} = state) do
     case close(state.incident) do
       {:ok, closed} ->
@@ -157,22 +206,26 @@ defmodule Healer.Incident.Case do
     %{state | timer: ref, close_failures: if(reset?, do: 0, else: state.close_failures)}
   end
 
-  defp resume_or_open(patient, fingerprint, s, principal) do
-    open =
+  defp resume(patient, fingerprint) do
+    Repo.one(
       from(i in Incident,
         where: i.patient == ^patient and i.fingerprint == ^fingerprint and i.status == "open"
       )
+    )
+  end
 
-    case Repo.one(open) do
-      %Incident{} = incident ->
-        {:ok, incident, false}
+  # The incident and its first signal, together or not at all. The incident
+  # takes its problem from the signal triage routed here (`opening.signal`:
+  # an overflow's, when it overflowed), or else from the signal itself.
+  defp safe_open(opening, signal, sender) do
+    Repo.transaction(fn ->
+      s = opening.signal || signal
+      seen = occurred_at(s.at, DateTime.utc_now())
 
-      nil ->
-        seen = occurred_at(s.at, DateTime.utc_now())
-
-        %Incident{
-          patient: patient,
-          fingerprint: fingerprint,
+      incident =
+        Repo.insert!(%Incident{
+          patient: opening.patient,
+          fingerprint: opening.fingerprint,
           kind: Atom.to_string(s.kind),
           source: to_string(s.source),
           subject: s.subject && to_string(s.subject),
@@ -181,14 +234,32 @@ defmodule Healer.Incident.Case do
           signal_count: 0,
           first_seen_at: seen,
           last_seen_at: seen,
-          opener: principal
-        }
-        |> Repo.insert()
-        |> case do
-          {:ok, incident} -> {:ok, incident, true}
-          {:error, changeset} -> {:error, changeset}
-        end
+          opener: opening.principal
+        })
+
+      case store(incident, signal, sender) do
+        {:ok, :new, incident} -> incident
+        {:ok, :duplicate, _incident} -> Repo.rollback(:duplicate)
+        {:error, reason} -> Repo.rollback({:error, reason})
+      end
+    end)
+    |> case do
+      {:ok, incident} -> {:ok, incident}
+      {:error, :duplicate} -> {:duplicate, held_by(signal, sender)}
+      {:error, {:error, reason}} -> {:error, reason}
     end
+  rescue
+    e -> {:error, {:store_failed, e.__struct__}}
+  end
+
+  # The incident a duplicate signal was stored in.
+  defp held_by(s, sender) do
+    Repo.one(
+      from e in SignalEvent,
+        where:
+          e.patient == ^to_string(s.patient) and e.sender == ^sender and e.signal_id == ^s.id,
+        select: e.incident_id
+    )
   end
 
   # One signal the database refuses is that signal's error, never the end of

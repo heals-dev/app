@@ -601,7 +601,11 @@ rule (`Healer.FairShare`) shares the approval queue, the webhook queue and
 the proposal cap (below). A signal whose time isn't a date-time or is
 before 1970, or whose kind or severity isn't one of the protocol's, is
 rejected (`{:invalid_signal, :at | :kind | :severity}`) before it reaches
-the incident lock; times are stored in UTC. An incident process that can't
+the incident lock; times are stored in UTC. An incident is opened only
+together with the first signal it admits. A duplicate (the same patient,
+sender and signal id, such as an alert sent again after its incident
+closed) opens none: its answer is the incident that holds it already.
+An incident process that can't
 close its incident in the database tries twice more, then ends and leaves
 the row open until its next signal or the next start; incident processes
 aren't restarted, so one that fails can't stop the others.

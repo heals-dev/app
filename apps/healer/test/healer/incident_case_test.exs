@@ -19,22 +19,70 @@ defmodule Healer.Incident.CaseTest do
 
   defp key(p), do: {p, HealCore.Signal.fingerprint(signal(p))}
 
-  test "a process that never stored a signal still closes when it goes quiet", %{
+  test "a process that never stored a signal opens nothing, and ends when it goes quiet", %{
     patient: p,
     triage: triage
   } do
     quiet(triage, 50)
-    ref = :telemetry_test.attach_event_handlers(self(), [[:healer, :incident, :closed]])
 
-    # Started (as after a crash, or a first store that failed) with no signal
-    # recorded through it.
+    ref =
+      :telemetry_test.attach_event_handlers(self(), [
+        [:healer, :incident, :opened],
+        [:healer, :incident, :closed]
+      ])
+
+    # Started (as when a first store failed) with no signal recorded through it.
     {:ok, pid} =
       DynamicSupervisor.start_child(Healer.IncidentSupervisor, {Case, {key(p), signal(p), "x"}})
 
     mon = Process.monitor(pid)
-    assert_receive {[:healer, :incident, :closed], ^ref, _, %{incident: %{patient: ^p}}}, 5_000
     assert_receive {:DOWN, ^mon, _, _, :normal}, 5_000
+    refute_received {[:healer, :incident, _], ^ref, _, _}
+    assert Incidents.for_patient(p) == []
+  end
+
+  test "a resumed incident that gets no signal still closes when it goes quiet", %{
+    patient: p,
+    triage: triage
+  } do
+    {:ok, id} = Triage.ingest(signal(p))
+    [{pid, _}] = Registry.lookup(Healer.IncidentRegistry, key(p))
+    mon = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^mon, _, _, :killed}
+
+    quiet(triage, 50)
+    ref = :telemetry_test.attach_event_handlers(self(), [[:healer, :incident, :closed]])
+    assert Triage.resume_open() >= 1
+    assert_receive {[:healer, :incident, :closed], ^ref, _, %{incident: %{id: ^id}}}, 5_000
     assert Incidents.list_open() |> Enum.filter(&(&1.patient == p)) == []
+  end
+
+  test "a duplicate of a signal whose incident closed opens no incident", %{
+    patient: p,
+    triage: triage
+  } do
+    quiet(triage, 50)
+    s = signal(p)
+    {:ok, id} = Triage.ingest(s, "ingest:am")
+    [{pid, _}] = Registry.lookup(Healer.IncidentRegistry, key(p))
+    mon = Process.monitor(pid)
+    assert_receive {:DOWN, ^mon, _, _, :normal}, 5_000
+    assert %{status: "closed", signal_count: 1} = Incidents.get(id)
+
+    ref = :telemetry_test.attach_event_handlers(self(), [[:healer, :incident, :opened]])
+
+    # The same alert sent again: its answer is the incident that holds it.
+    assert {:ok, ^id} = Triage.ingest(s, "ingest:am")
+    refute_received {[:healer, :incident, :opened], ^ref, _, _}
+    assert [%{id: ^id}] = Incidents.for_patient(p)
+    eventually(fn -> Registry.lookup(Healer.IncidentRegistry, key(p)) == [] end)
+
+    # A new signal of the same problem opens a new incident, with that signal.
+    assert {:ok, new} = Triage.ingest(signal(p), "ingest:am")
+    assert new != id
+    assert_received {[:healer, :incident, :opened], ^ref, %{signal_count: 1}, _}
+    assert %{status: "open", signal_count: 1} = Incidents.get(new)
   end
 
   test "a close the database refuses is retried, then the process ends without a crash", %{
