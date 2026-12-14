@@ -290,6 +290,46 @@ defmodule Heals.InitTest do
              ~r/HEALS_INGEST_TOKENS=\*=[0-9a-f]{64};p1=[0-9a-f]{64}\n/
   end
 
+  test "run again with nothing new, it leaves the CA copies and approvers.json untouched",
+       %{out: out} do
+    args = ["--out", out, "--yes", "--patient", "p1", "--approver", "alice", "--approver", "bob"]
+    assert {:ok, _} = init(args)
+
+    kept = ~w(healer/tls/ca.crt probes/ca.crt healer/approvers.json healer.env operator.env)
+    before = Map.new(kept, &{&1, File.stat!(Path.join(out, &1), time: :posix)})
+    bytes = Map.new(kept, &{&1, File.read!(Path.join(out, &1))})
+    # Make an mtime change visible, whatever the file system's resolution.
+    for f <- kept, do: File.touch!(Path.join(out, f), before[f].mtime - 10)
+    before = Map.new(kept, &{&1, File.stat!(Path.join(out, &1), time: :posix)})
+
+    assert {:ok, _} = init(args)
+
+    for f <- kept do
+      after_ = File.stat!(Path.join(out, f), time: :posix)
+      assert File.read!(Path.join(out, f)) == bytes[f], f
+      assert {after_.inode, after_.mtime} == {before[f].inode, before[f].mtime}, f
+    end
+
+    # A real change is written: a new approver, and a changed role.
+    assert {:ok, _} = init(args ++ ["--approver", "carol"])
+    approvers = Path.join(out, "healer/approvers.json")
+    assert File.stat!(approvers, time: :posix).inode != before["healer/approvers.json"].inode
+
+    stored = JSON.decode!(File.read!(approvers))["approvers"]
+    assert Enum.map(stored, & &1["id"]) == ["alice", "bob", "carol"]
+    # The ones that were there keep their salt.
+    old = JSON.decode!(bytes["healer/approvers.json"])["approvers"]
+    assert Enum.take(stored, 2) == old
+
+    # A token replaced by hand gets a fresh salt and hash.
+    token = Path.join(out, "tokens/approvers/bob.token")
+    File.write!(token, "heals_#{String.duplicate("a", 24)}_#{String.duplicate("b", 43)}\n")
+    assert {:ok, _} = init(args)
+    bob = Enum.find(JSON.decode!(File.read!(approvers))["approvers"], &(&1["id"] == "bob"))
+    assert bob["credential"] == String.duplicate("a", 24)
+    refute bob["salt"] == Enum.find(old, &(&1["id"] == "bob"))["salt"]
+  end
+
   test "ML-DSA-87 certificates (OpenSSL 3.5 and later)", %{out: out} do
     assert {:ok, _} = init(["--out", out, "--yes", "--alg", "mldsa87", "--patient", "p"])
     text = openssl(["x509", "-in", Path.join(out, "healer/tls/healer.crt"), "-noout", "-text"])

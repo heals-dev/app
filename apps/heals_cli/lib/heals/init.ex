@@ -65,7 +65,12 @@ defmodule Heals.Init do
   folder before it is renamed into place, so no one else can open it, even
   for a moment. A file that exists is kept, never overwritten:
   `healer.env`, `operator.env`, `approvers.json` and the CA certificate's
-  copies are written again from what the folder holds.
+  copies are made again from what the folder holds, and written only if
+  they changed. A file whose bytes and mode would stay the same is left as
+  it is (same inode, same mtime), so a container that bind-mounts it keeps
+  seeing it. `approvers.json` keeps an approver's salt and hash while they
+  still match its token, its roles and its name: run again with the same
+  approvers and tokens, it is not written.
 
   Its `Next:` lines say how to start the healer. With `--k8s-namespace`:
   `kubectl apply` of `k8s/`, a `kubectl create namespace` per patient
@@ -747,7 +752,7 @@ defmodule Heals.Init do
          :ok <- tokens(out, m, create, deps),
          :ok <- db_password(out, m, create, deps),
          {:ok, seed} <- seed(out, m, deps),
-         :ok <- replace(out, "healer/approvers.json", JSON.encode!(seed), 0o600),
+         :ok <- approvers_file(out, seed),
          :ok <- copy_ca(out),
          {:ok, env} <- healer_env(out, m),
          :ok <- replace(out, "healer.env", env, 0o600),
@@ -1072,30 +1077,60 @@ defmodule Heals.Init do
       else: :ok
   end
 
+  # approvers.json: written only when what it says changed. The same
+  # approvers with the same tokens (seed/3 keeps their salts) leave the
+  # file as it is, whatever its formatting.
+  defp approvers_file(out, seed) do
+    path = Path.join(out, "healer/approvers.json")
+
+    if current_approvers(out) == seed and mode?(path, 0o600),
+      do: :ok,
+      else: replace(out, "healer/approvers.json", JSON.encode!(seed), 0o600)
+  end
+
+  defp current_approvers(out) do
+    with {:ok, text} <- File.read(Path.join(out, "healer/approvers.json")),
+         {:ok, %{} = seed} <- JSON.decode(text) do
+      seed
+    else
+      _ -> nil
+    end
+  end
+
+  # An approver of the existing approvers.json, by id.
+  defp stored_approvers(out) do
+    case current_approvers(out) do
+      %{"approvers" => list} when is_list(list) ->
+        for %{"id" => id} = a <- list, into: %{}, do: {id, a}
+
+      _ ->
+        %{}
+    end
+  end
+
   # The approvers' tokens as the healer stores them: the credential id,
-  # a fresh salt, and PBKDF2-HMAC-SHA-384 of the secret (as
-  # Healer.Approvals.Approvers derives it).
+  # a salt, and PBKDF2-HMAC-SHA-384 of the secret (as
+  # Healer.Approvals.Approvers derives it). An approver already in
+  # approvers.json whose salt and hash still hold for its token, with the
+  # same name, roles and iterations, keeps them; any other gets a fresh salt.
   defp seed(out, m, deps) do
+    stored = stored_approvers(out)
+
     Enum.reduce_while(Enum.sort(m["approvers"]), {:ok, []}, fn {id, roles}, {:ok, acc} ->
       path = Path.join(out, "tokens/approvers/#{id}.token")
 
       with {:ok, text} <- File.read(path),
            [_, cred, secret] <-
              Regex.run(~r/\Aheals_([0-9a-f]{24})_([A-Za-z0-9_-]{43})\z/, String.trim(text)) do
-        salt = deps.rand.(16)
-        hash = :crypto.pbkdf2_hmac(:sha384, secret, salt, @iterations, 48)
-
         entry = %{
           "id" => id,
           "name" => id,
           "roles" => roles,
           "credential" => cred,
-          "salt" => Base.encode64(salt),
-          "hash" => Base.encode64(hash),
           "iterations" => @iterations
         }
 
-        {:cont, {:ok, [entry | acc]}}
+        {:cont, {:ok, [salted(entry, stored[id], secret, deps) | acc]}}
       else
         _ -> {:halt, {:error, "#{path} is not a heals personal token"}}
       end
@@ -1105,6 +1140,37 @@ defmodule Heals.Init do
       error -> error
     end
   end
+
+  defp salted(entry, stored, secret, deps) do
+    if holds?(stored, entry, secret),
+      do: Map.merge(entry, Map.take(stored, ["salt", "hash"])),
+      else: Map.merge(entry, hashed(secret, deps.rand.(16)))
+  end
+
+  defp hashed(secret, salt),
+    do: %{
+      "salt" => Base.encode64(salt),
+      "hash" => Base.encode64(:crypto.pbkdf2_hmac(:sha384, secret, salt, @iterations, 48))
+    }
+
+  # A stored entry that says the same as `entry` and whose hash is the
+  # secret's under its own salt.
+  defp holds?(%{"salt" => salt, "hash" => hash} = stored, entry, secret)
+       when is_binary(salt) and is_binary(hash) do
+    Map.drop(stored, ["salt", "hash"]) == entry and
+      case {Base.decode64(salt), Base.decode64(hash)} do
+        {{:ok, raw_salt}, {:ok, raw_hash}} when byte_size(raw_salt) == 16 ->
+          :crypto.hash_equals(
+            :crypto.pbkdf2_hmac(:sha384, secret, raw_salt, @iterations, 48),
+            raw_hash
+          )
+
+        _ ->
+          false
+      end
+  end
+
+  defp holds?(_stored, _entry, _secret), do: false
 
   defp read_token(out, rel) do
     path = Path.join(out, rel)
@@ -1383,12 +1449,28 @@ defmodule Heals.Init do
     end
   end
 
-  defp replace(out, rel, body, 0o600),
-    do: private_write(Path.join(out, rel), &File.write(&1, body, [:exclusive]))
-
+  # A file of these bytes and this mode already is left as it is: same
+  # inode, same mtime (a running container that bind-mounts it keeps it).
   defp replace(out, rel, body, mode) do
     path = Path.join(out, rel)
+    if same?(path, body, mode), do: :ok, else: rewrite(path, body, mode)
+  end
 
+  defp same?(path, body, mode),
+    do: mode?(path, mode) and File.read(path) == {:ok, IO.iodata_to_binary(body)}
+
+  # A regular file (not a link) of this mode.
+  defp mode?(path, mode) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular, mode: m}} -> Bitwise.band(m, 0o777) == mode
+      _ -> false
+    end
+  end
+
+  defp rewrite(path, body, 0o600),
+    do: private_write(path, &File.write(&1, body, [:exclusive]))
+
+  defp rewrite(path, body, mode) do
     private_write(path, fn tmp ->
       with :ok <- File.write(tmp, body, [:exclusive]), do: File.chmod(tmp, mode)
     end)
