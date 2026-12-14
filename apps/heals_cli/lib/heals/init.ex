@@ -25,7 +25,12 @@ defmodule Heals.Init do
       personal tokens as the healer stores them (PBKDF2-HMAC-SHA-384,
       210,000 iterations, a 16-byte salt), which the healer's container
       imports at start for approvers it doesn't have yet
-      (`HEALS_APPROVERS_FILE`). No token itself is in it.
+      (`HEALS_APPROVERS_FILE`). No token itself is in it. And
+      `policy.json`, the healing policy the healer reads at start
+      (`HEALS_POLICY_FILE`, `Healer.Healing.PolicyFile`): written once,
+      valid and empty (no runbooks, security rules or per-patient modes),
+      and never again, so the operator's edits stay; 0644, it holds no
+      secret.
     * `probes/`: a certificate and key per `--patient`
       (`spiffe://heals.dev/patient/<name>`) and, with `--k8s`, heal-k8s's
       (`spiffe://heals.dev/probe/k8s`), with `ca.crt` and `healer.pub.json`,
@@ -79,6 +84,10 @@ defmodule Heals.Init do
   @gitignore "# heals init: keys, tokens and passwords. Never commit.\n*\n"
   @default_approver_roles ["*=approve", "*=deny", "*=kill_switch"]
   @iterations 210_000
+  # The starter healer/policy.json (Healer.Healing.PolicyFile): no
+  # runbooks (so the image's sample ones don't apply), no security rules,
+  # no per-patient modes; the quiet period stays the healer's default.
+  @starter_policy ~s({\n  "runbooks": [],\n  "security_signals": [],\n  "modes": {}\n}\n)
   @version 1
   # This CLI's release (HEALS_VERSION when it was built, mix.exs): the
   # chart and image version its Next: lines name.
@@ -529,7 +538,9 @@ defmodule Heals.Init do
         [
           {"healer/keys/healer.key.json", true, "the healer's step-signing key (ML-DSA-87)"},
           {"probes/healer.pub.json", false, "its public half, for probes to pin"},
-          {"keys/intent_log.key", true, "the intent log's chain key (in healer.env)"}
+          {"keys/intent_log.key", true, "the intent log's chain key (in healer.env)"},
+          {"healer/policy.json", false,
+           "the healing policy: runbooks, security rules, modes (yours to edit)"}
         ] ++
         Enum.map(m["senders"], fn {s, p} ->
           {"tokens/ingest/#{s}.token", true,
@@ -654,6 +665,7 @@ defmodule Heals.Init do
          :ok <- leaves(out, m, create, deps),
          :ok <- signing_key(out, m, create),
          :ok <- secret(out, "keys/intent_log.key", create, fn -> hex(deps.rand.(32)) end),
+         :ok <- policy(out, create),
          :ok <- tokens(out, m, create, deps),
          :ok <- db_password(out, m, create, deps),
          {:ok, seed} <- seed(out, m, deps),
@@ -673,6 +685,14 @@ defmodule Heals.Init do
     ~w(ca healer healer/tls healer/keys probes keys tokens tokens/ingest tokens/approvers) ++
       if(m["database"] == "bundled", do: ["db"], else: []) ++
       if(m["k8s_namespace"], do: ["k8s"], else: [])
+  end
+
+  # A starter policy, valid and empty, only if there is none: it is the
+  # operator's file from then on, never written again.
+  defp policy(out, create) do
+    if "healer/policy.json" in create,
+      do: replace(out, "healer/policy.json", @starter_policy, 0o644),
+      else: :ok
   end
 
   defp db_password(out, %{"database" => "bundled"}, create, deps),
@@ -1010,7 +1030,8 @@ defmodule Heals.Init do
           "HEALS_APPROVALS_IP=#{m["listen"]}",
           "HEALS_SIGNING_KEY=#{dir}/keys/healer.key.json",
           "HEALS_INTENT_LOG_KEY=#{intent}",
-          "HEALS_APPROVERS_FILE=#{dir}/approvers.json"
+          "HEALS_APPROVERS_FILE=#{dir}/approvers.json",
+          "HEALS_POLICY_FILE=#{dir}/policy.json"
         ] ++
           if(ingest != "", do: ["HEALS_INGEST_TOKENS=#{ingest}"], else: []) ++
           if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES=k8s:*"], else: []) ++
@@ -1059,7 +1080,7 @@ defmodule Heals.Init do
   defp env_names(m) do
     ~w(HEALS_TLS_CERT HEALS_TLS_KEY HEALS_TLS_CA HEALS_INGEST_TLS_CERT HEALS_INGEST_TLS_KEY
        HEALS_PROBE_LINK_IP HEALS_INGEST_IP HEALS_APPROVALS_IP HEALS_SIGNING_KEY
-       HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE) ++
+       HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE HEALS_POLICY_FILE) ++
       if(m["senders"] != %{}, do: ["HEALS_INGEST_TOKENS"], else: []) ++
       if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES"], else: []) ++
       if(m["database"] == "bundled" or m["database_url"], do: ["DATABASE_URL"], else: []) ++
@@ -1107,11 +1128,21 @@ defmodule Heals.Init do
        "\n\n" <>
        senders <>
        """
+         healer/policy.json is the healing policy (runbooks, security_signals, modes,
+         quiet_after_ms), read when the healer starts: edit it, then restart the
+         healer#{policy_hint(m)}. README.md: Policy file.
+
        Next:
          #{next(out, m)}
          #{doctor(out, m)}
        """}
   end
+
+  defp policy_hint(%{"k8s_namespace" => ns}) when is_binary(ns),
+    do:
+      " (Kubernetes: run heals init again to write k8s/heals-healer-policy.yaml,\n  kubectl apply it, and change healer.restartToken)"
+
+  defp policy_hint(_m), do: ""
 
   # heals doctor where it reaches the healer: in the healer's pod on
   # Kubernetes (the approvals API is not published outside the cluster;
@@ -1161,6 +1192,7 @@ defmodule Heals.Init do
       helm install heals oci://docker.io/milsiz/heals-chart --version #{@cli_version} -n #{ns} \\
         --set images.healer.tag=#{tag} --set images.k8s.tag=#{tag} \\
         --set-json 'healK8s.patients=#{patients_json}' \\
+        --set healer.policy.configMap=heals-healer-policy \\
         #{chart_database(m)}\
     """
   end

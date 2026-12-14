@@ -63,6 +63,14 @@ defmodule Heals.DoctorTest do
       %{"patient" => "p", "kind" => "beam", "connected_at" => "t"},
       %{"patient" => "p", "kind" => "beam", "connected_at" => "t"}
     ],
+    "policy" => %{
+      "file" => "/etc/heals/policy.json",
+      "sha256" => "0123456789abcdef" <> String.duplicate("0", 48),
+      "runbooks" => 3,
+      "security_signals" => 1,
+      "modes" => 2,
+      "quiet_after_ms" => 45_000
+    },
     "listeners" => %{
       "approvals_api" => %{"ip" => "0.0.0.0", "port" => 7490, "tls" => true},
       "probe_link" => %{"ip" => "127.0.0.1", "port" => 7443, "tls" => false}
@@ -144,6 +152,7 @@ defmodule Heals.DoctorTest do
     assert l["ingest"] =~ "pass  ingest        https://localhost:7480 answers"
     assert l["intent log"] =~ "skip  intent log    not on the approvals API: pass --rpc"
     assert l["probes"] =~ "skip"
+    assert l["policy"] =~ "skip  policy        not on the approvals API: pass --rpc"
 
     token = String.trim(File.read!(ctx.env["HEALS_TOKEN_FILE"]))
 
@@ -173,6 +182,9 @@ defmodule Heals.DoctorTest do
     assert l["intent log"] =~ "pass  intent log    the chain verifies; head seq=7 hash=abab"
     assert l["signing key"] =~ "pass  signing key   loaded"
     assert l["probes"] =~ "pass  probes        2 linked: p (beam)"
+
+    assert l["policy"] ==
+             "pass  policy        /etc/heals/policy.json sha256:0123456789ab: 3 runbooks, 1 security rule, 2 modes, quiet after 45.0 s"
 
     assert l["listeners"] =~
              "pass  listeners     approvals_api 0.0.0.0:7490 tls, probe_link 127.0.0.1:7443 plaintext"
@@ -216,12 +228,44 @@ defmodule Heals.DoctorTest do
     assert l["intent log"] =~ "fail  intent log    the chain doesn't verify: \"{:broken_at, 3}\""
     assert l["signing key"] =~ "fail  signing key   none"
     assert l["probes"] =~ "warn  probes        none linked"
+    assert l["policy"] =~ "skip  policy        this healer doesn't report its policy file"
 
     assert l["listeners"] =~
              "fail  listeners     http_ingest 0.0.0.0:7480 plaintext (plaintext off loopback)"
 
     assert l["smoke"] =~
              "fail  smoke         checkout: ended rolled_back: not healthy; signal 0 ms, rolled_back ?"
+  end
+
+  test "the policy line: none set, and keys the file leaves out", ctx do
+    answer = fn policy ->
+      %{
+        cmd: fn
+          "Healer.Release.doctor()" -> {JSON.encode!(Map.put(@report, "policy", policy)), 0}
+          other -> rpc(other)
+        end
+      }
+    end
+
+    assert {:ok, text} = doctor(ctx, ["--rpc", "x"], answer.(nil))
+
+    assert lines(text)["policy"] ==
+             "skip  policy        no policy file (HEALS_POLICY_FILE unset): the image's compiled-in runbooks, rules and modes"
+
+    partial = %{"file" => "/etc/heals/policy.json", "sha256" => "abcdef0123456789", "modes" => 1}
+    assert {:ok, text} = doctor(ctx, ["--rpc", "x"], answer.(partial))
+
+    assert lines(text)["policy"] ==
+             "pass  policy        /etc/heals/policy.json sha256:abcdef012345: 1 mode; compiled-in runbooks, security rules, quiet period"
+
+    empty = %{"file" => "/p.json", "sha256" => "ab"}
+    assert {:ok, text} = doctor(ctx, ["--rpc", "x", "--json"], answer.(empty))
+
+    assert %{"name" => "policy", "status" => "pass", "detail" => detail} =
+             Enum.find(JSON.decode!(text)["checks"], &(&1["name"] == "policy"))
+
+    assert detail ==
+             "/p.json sha256:ab: compiled-in runbooks, security rules, modes, quiet period"
   end
 
   test "rpc that fails, prints no JSON, or isn't given", ctx do

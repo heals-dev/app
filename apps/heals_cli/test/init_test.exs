@@ -76,6 +76,7 @@ defmodule Heals.InitTest do
              "healer.env",
              "healer/approvers.json",
              "healer/keys/healer.key.json",
+             "healer/policy.json",
              "healer/tls/ca.crt",
              "healer/tls/healer.crt",
              "healer/tls/healer.key",
@@ -182,6 +183,7 @@ defmodule Heals.InitTest do
     assert env =~ "HEALS_SIGNING_KEY=/etc/heals/keys/healer.key.json\n"
     assert env =~ "HEALS_INTENT_LOG_KEY=#{intent}\n"
     assert env =~ "HEALS_APPROVERS_FILE=/etc/heals/approvers.json\n"
+    assert env =~ "HEALS_POLICY_FILE=/etc/heals/policy.json\n"
     assert env =~ "HEALS_INGEST_TOKENS=checkout,patient_zero=#{am};*=#{otel}\n"
     assert env =~ "HEALS_MULTI_PATIENT_PROBES=k8s:*\n"
     assert env =~ "HEALS_PROBE_LINK_IP=0.0.0.0\n"
@@ -211,6 +213,11 @@ defmodule Heals.InitTest do
 
     assert files["probes/patient-patient_zero.crt"]["mode"] == "0644"
     assert files["tokens/approvers/admin.token"]["action"] == "create"
+
+    assert %{"action" => "create", "mode" => "0644", "secret" => false} =
+             files["healer/policy.json"]
+
+    assert "HEALS_POLICY_FILE" in plan["env"]
     assert "HEALS_INTENT_LOG_KEY" in plan["env"] and "DATABASE_URL" in plan["env"]
     refute json =~ "BEGIN"
 
@@ -231,6 +238,7 @@ defmodule Heals.InitTest do
     files = Map.new(plan["files"], &{&1["path"], &1["action"]})
     assert files["ca/ca.key"] == "keep" and files["probes/patient-patient_zero.crt"] == "keep"
     assert files["probes/patient-checkout.crt"] == "create" and files["healer.env"] == "update"
+    assert files["healer/policy.json"] == "keep"
     assert plan["manifest"]["database_url"] == "(set)"
     refute json =~ "pw-xyz123"
 
@@ -529,6 +537,7 @@ defmodule Heals.InitTest do
              {"heals-healer-keys.yaml", "0600"},
              {"heals-healer-env.yaml", "0600"},
              {"heals-healer-pub.yaml", "0600"},
+             {"heals-healer-policy.yaml", "0600"},
              {"heals-k8s-tls.yaml", "0600"},
              {"heals-db.yaml", "0600"}
            ]
@@ -572,6 +581,21 @@ defmodule Heals.InitTest do
     assert pub =~ "kind: ConfigMap\nmetadata:\n  name: heals-healer-pub\n"
     [_, json] = Regex.run(~r/^  healer.pub.json: (.+)$/m, pub)
     assert JSON.decode!(json) == File.read!(Path.join(out, "probes/healer.pub.json"))
+
+    policy = read.("heals-healer-policy.yaml")
+
+    assert policy =~
+             "kind: ConfigMap\nmetadata:\n  name: heals-healer-policy\n  namespace: heals\n"
+
+    [_, json] = Regex.run(~r/^  policy.json: (.+)$/m, policy)
+    assert JSON.decode!(json) == File.read!(Path.join(out, "healer/policy.json"))
+
+    # The operator's edit of policy.json reaches the ConfigMap on the next run.
+    edited = ~s({"modes": {"p": "observe"}}\n)
+    File.write!(Path.join(out, "healer/policy.json"), edited)
+    assert {:ok, _} = init(argv ++ ["--yes"])
+    [_, json] = Regex.run(~r/^  policy.json: (.+)$/m, read.("heals-healer-policy.yaml"))
+    assert JSON.decode!(json) == edited
 
     k8s_tls = read.("heals-k8s-tls.yaml")
     assert data(k8s_tls, "tls.crt") == File.read!(Path.join(out, "probes/probe-k8s.crt"))
@@ -642,6 +666,7 @@ defmodule Heals.InitTest do
                helm install heals oci://docker.io/milsiz/heals-chart --version #{vsn} -n heals \\
                  --set images.healer.tag=v#{vsn} --set images.k8s.tag=v#{vsn} \\
                  --set-json 'healK8s.patients={"checkout":["shop"],"payments":["pay","billing","heals"]}' \\
+                 --set healer.policy.configMap=heals-healer-policy \\
                  --set database.bundled.enabled=true
                kubectl -n heals exec -i heals-healer-0 -c healer -- \\
                  heals doctor --token-file /dev/stdin --url https://localhost:7490 --ca /etc/heals/tls/ca.crt \\
@@ -672,5 +697,28 @@ defmodule Heals.InitTest do
     refute text =~ "kubectl create namespace"
     assert text =~ "  # heal-k8s's patients: heals init --k8s-patient <patient>:<namespace>\n"
     assert text =~ ~s(--set-json 'healK8s.patients={"<patient>":["<namespace>"]}' \\\n)
+  end
+
+  test "healer/policy.json: a valid empty starter, written once, never overwritten", %{out: out} do
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    path = Path.join(out, "healer/policy.json")
+
+    assert JSON.decode!(File.read!(path)) == %{
+             "runbooks" => [],
+             "security_signals" => [],
+             "modes" => %{}
+           }
+
+    assert mode(path) == 0o644
+    assert mode(Path.join(out, "healer")) == 0o700
+    assert text =~ "create healer/policy.json"
+    assert text =~ "healer/policy.json is the healing policy"
+    assert text =~ "README.md: Policy file"
+
+    edited = ~s({"quiet_after_ms": 45000}\n)
+    File.write!(path, edited)
+    assert {:ok, text} = init(["--out", out, "--yes", "--patient", "p"])
+    assert text =~ "keep   healer/policy.json"
+    assert File.read!(path) == edited
   end
 end

@@ -11,13 +11,16 @@ defmodule Heals.Init.K8s do
   | `heals-healer-keys.yaml` | Secret | `healer.key.json`, `approvers.json` |
   | `heals-healer-env.yaml` | Secret | every variable of `healer.env` |
   | `heals-healer-pub.yaml` | ConfigMap | `healer.pub.json` |
+  | `heals-healer-policy.yaml` | ConfigMap | `policy.json` (`healer/policy.json`, as it is now) |
   | `heals-k8s-tls.yaml` | Secret (kubernetes.io/tls), with `--k8s` | `tls.crt`, `tls.key`, `ca.crt` |
   | `heals-db.yaml` | Secret, with the bundled database | `password` |
   | `heals-db-ca.yaml` | Secret, with `--db-ca` (a file here) | `ca.crt` |
 
   The names are the chart's defaults (`values.yaml`: `healer.secrets`,
   `healK8s.secrets`, `healK8s.healerKeyConfigMap`,
-  `database.bundled.passwordSecret`, `database.external.caSecret`). The
+  `database.bundled.passwordSecret`, `database.external.caSecret`), but
+  for the policy's, which the chart mounts only when `healer.policy.configMap`
+  names it (the `helm install` line of `heals init` sets it). The
   chart sets every path and listen address itself, so `healer.env`'s paths
   don't matter in the cluster. Every file is 0600: they hold the healer's
   keys and tokens.
@@ -33,7 +36,8 @@ defmodule Heals.Init.K8s do
       {"heals-healer-tls.yaml", "Secret heals-healer-tls: the healer's certificate"},
       {"heals-healer-keys.yaml", "Secret heals-healer-keys: signing key, approvers"},
       {"heals-healer-env.yaml", "Secret heals-healer-env: healer.env"},
-      {"heals-healer-pub.yaml", "ConfigMap heals-healer-pub: the public key probes pin"}
+      {"heals-healer-pub.yaml", "ConfigMap heals-healer-pub: the public key probes pin"},
+      {"heals-healer-policy.yaml", "ConfigMap heals-healer-policy: healer/policy.json"}
     ] ++
       if(m["k8s"],
         do: [{"heals-k8s-tls.yaml", "Secret heals-k8s-tls: heal-k8s's certificate"}],
@@ -66,6 +70,7 @@ defmodule Heals.Init.K8s do
          {:ok, signing} <- read.("healer/keys/healer.key.json"),
          {:ok, approvers} <- read.("healer/approvers.json"),
          {:ok, pub} <- read.("probes/healer.pub.json"),
+         {:ok, policy} <- read.("healer/policy.json"),
          {:ok, k8s} <- k8s_tls(out, m, ns),
          {:ok, db} <- db(out, m, ns) do
       {:ok,
@@ -84,7 +89,10 @@ defmodule Heals.Init.K8s do
             {"approvers.json", approvers}
           ])},
          {"heals-healer-env.yaml", secret(ns, "heals-healer-env", "Opaque", env_pairs(env))},
-         {"heals-healer-pub.yaml", config_map(ns, "heals-healer-pub", [{"healer.pub.json", pub}])}
+         {"heals-healer-pub.yaml",
+          config_map(ns, "heals-healer-pub", [{"healer.pub.json", pub}])},
+         {"heals-healer-policy.yaml",
+          config_map(ns, "heals-healer-policy", [{"policy.json", policy}])}
        ] ++ k8s ++ db}
     end
   end

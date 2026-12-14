@@ -25,8 +25,10 @@ defmodule Heals.Doctor do
   `/opt/heals/bin/healer rpc` on its host; distributed Erlang listens on
   loopback only), doctor asks the healer itself
   (`Healer.Release.doctor/0`): the database, the intent log's chain (and
-  its head, to keep elsewhere), the signing key, the probes linked, and
-  each listener's TLS. Without `--rpc` those are skipped, saying so.
+  its head, to keep elsewhere), the signing key, the probes linked, the
+  policy file loaded at start (`HEALS_POLICY_FILE`: its path, the start of
+  its SHA-256, as in the intent log's `policy_loaded` entry, and what it
+  sets; `skip` without one), and each listener's TLS. Without `--rpc` those are skipped, saying so.
   `--smoke` (with `--rpc`) runs a real heal of `--patient` (default
   `patient_zero`) that changes nothing (`Healer.Release.smoke_heal/3`,
   `Healer.Healing.Smoke`): the healer's own smoke signal, an incident, the
@@ -288,7 +290,7 @@ defmodule Heals.Doctor do
   defp report(nil, _ctx) do
     why = "not on the approvals API: pass --rpc 'docker exec <container> /app/bin/healer rpc'"
 
-    for name <- ["intent log", "signing key", "probes", "listeners"],
+    for name <- ["intent log", "signing key", "probes", "policy", "listeners"],
         do: check(name, :skip, why)
   end
 
@@ -316,6 +318,7 @@ defmodule Heals.Doctor do
               )
           ),
           probes(r["probes"] || []),
+          policy(r),
           listeners(r["listeners"] || %{})
         ]
 
@@ -348,6 +351,59 @@ defmodule Heals.Doctor do
 
     check("probes", :pass, "#{length(list)} linked: #{Enum.join(linked, ", ")}")
   end
+
+  # The policy file the healer loaded at start (HEALS_POLICY_FILE): its
+  # path, the start of its SHA-256 (the intent log's policy_loaded entry
+  # has it whole), and what it sets.
+  defp policy(%{"policy" => %{} = p}) do
+    sha = p["sha256"] |> to_string() |> Heals.Text.clean(64) |> String.slice(0, 12)
+
+    sets =
+      [
+        count(p["runbooks"], "runbook"),
+        count(p["security_signals"], "security rule"),
+        count(p["modes"], "mode"),
+        is_integer(p["quiet_after_ms"]) && "quiet after #{duration(p["quiet_after_ms"])}"
+      ]
+      |> Enum.filter(&is_binary/1)
+
+    kept =
+      [
+        {"runbooks", "runbooks"},
+        {"security_signals", "security rules"},
+        {"modes", "modes"},
+        {"quiet_after_ms", "quiet period"}
+      ]
+      |> Enum.filter(fn {k, _} -> p[k] == nil end)
+      |> Enum.map(&elem(&1, 1))
+
+    text =
+      Enum.join(sets, ", ") <>
+        if(kept == [],
+          do: "",
+          else: "#{if sets == [], do: "", else: "; "}compiled-in " <> Enum.join(kept, ", ")
+        )
+
+    check(
+      "policy",
+      :pass,
+      "#{Heals.Text.clean(to_string(p["file"]), 200)} sha256:#{sha}: #{text}"
+    )
+  end
+
+  defp policy(%{"policy" => nil}),
+    do:
+      check(
+        "policy",
+        :skip,
+        "no policy file (HEALS_POLICY_FILE unset): the image's compiled-in runbooks, rules and modes"
+      )
+
+  defp policy(_r),
+    do: check("policy", :skip, "this healer doesn't report its policy file (older than this CLI)")
+
+  defp count(n, one) when is_integer(n), do: "#{n} #{one}#{if n == 1, do: "", else: "s"}"
+  defp count(_n, _one), do: nil
 
   defp listeners(map) do
     text =
