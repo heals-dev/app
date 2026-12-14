@@ -66,7 +66,10 @@ It writes everything into `heals/` (every folder 0700, every secret 0600,
 and a `.gitignore` that keeps it out of git), including `heals/db/password`,
 a random password for this Postgres, and the matching `DATABASE_URL`
 (`127.0.0.1:5432`: the healer reaches Postgres over loopback, so no
-`--db-ca`). `--plan --json` shows what it would write first.
+`--db-ca`). `--plan --json` shows what it would write first. It also
+writes `heals/healer/policy.json`, the healing policy, valid and empty (no
+runbooks, security rules or per-patient modes), only if there is none:
+edit it for your patients (Day two).
 
 `--name` must include every name probes and senders use for this host;
 `localhost` is added for `heals doctor` here (`--operator-url` changes that).
@@ -104,8 +107,8 @@ docker compose exec -T healer \
 ```
 
 Every line should be `pass` (or `skip`, saying why). `--rpc` lets the healer
-check its intent log, signing key, linked probes and listeners from inside
-its container. `--smoke` runs a real heal of `--patient` that changes
+check its intent log, signing key, linked probes, policy file and listeners
+from inside its container. `--smoke` runs a real heal of `--patient` that changes
 nothing (one `smoke_noop` step, applied, verified, kept, each stage timed):
 it needs a probe of that patient linked (its certificate is in
 `heals/probes/`) that offers `HealProbe.Remedy.SmokeNoop`, and runs at most
@@ -193,6 +196,18 @@ CLI on this host can no longer reach `127.0.0.1:7490`.
 - **Rotate the healer's certificate:** remove `heals/healer/tls/healer.*`,
   run `heals init` again, and recreate the healer: it reads its files at
   start.
+- **Change the healing policy:** edit `heals/healer/policy.json` (runbooks,
+  security signal rules, per-patient modes, the quiet period; the repository
+  README, Policy file), then
+  `docker compose -f compose.yaml -f compose.operator.yaml up -d --force-recreate healer`.
+  Compose gives it to the healer as a secret at `/etc/heals/policy.json`
+  when it creates the container, and the healer reads it once, at start:
+  recreate it, as for any file in `heals/healer/`. A bad file stops the
+  healer; `docker compose logs healer` names the file and the JSON path of
+  the problem. `heals doctor --rpc` (step 4) shows the SHA-256 of the file
+  loaded (`policy` line), to match `sha256sum heals/healer/policy.json`.
+  A folder made by an older `heals init` has no `policy.json`, and Compose
+  refuses to start without it: run `heals init` again in the folder first.
 - **Stop healing at once:** `HEALS_KILL_SWITCH=1` in `heals/healer.env` and
   recreate the healer, or `heals kill-switch on` through the API.
 - **Uninstall:** `docker compose down` keeps the data;

@@ -3,7 +3,8 @@
 # It reads what `heals init` wrote, in $HEALS_DIR (default ./heals, next to
 # this file):
 #   healer.env    the healer's environment (env_file), DATABASE_URL included
-#   healer/       its certificate, CA, signing key and approvers.json, given
+#   healer/       its certificate, CA, signing key, approvers.json and
+#                 policy.json (the healing policy, HEALS_POLICY_FILE), given
 #                 to the healer as Compose secrets at /etc/heals
 #   db/password   Postgres' password (the same as in DATABASE_URL), a secret
 # Compose copies each secret into the container owned by the user that reads
@@ -82,6 +83,8 @@ services:
       - {source: healer_ca, target: /etc/heals/tls/ca.crt, uid: "10001", gid: "10001", mode: 0400}
       - {source: signing_key, target: /etc/heals/keys/healer.key.json, uid: "10001", gid: "10001", mode: 0400}
       - {source: approvers, target: /etc/heals/approvers.json, uid: "10001", gid: "10001", mode: 0400}
+      # Read at start: after editing it, recreate the healer (README.md).
+      - {source: policy, target: /etc/heals/policy.json, uid: "10001", gid: "10001", mode: 0400}
     # The release writes only its cookie and temporary files (RELEASE_TMP).
     tmpfs:
       - /run/heals:uid=10001,gid=10001,mode=0700
@@ -113,6 +116,8 @@ secrets:
     file: ${HEALS_DIR:-./heals}/healer/keys/healer.key.json
   approvers:
     file: ${HEALS_DIR:-./heals}/healer/approvers.json
+  policy:
+    file: ${HEALS_DIR:-./heals}/healer/policy.json
 
 volumes:
   pgdata:

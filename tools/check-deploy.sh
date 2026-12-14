@@ -45,7 +45,14 @@ for db in "" "--set database.bundled.enabled=true --set database.external.enable
   grep -q "database.bundled.enabled=true" <<<"$out" ||
     { echo "no hint at database.bundled.enabled=true: $out" >&2; exit 1; }
 done
-echo "values: offerSmoke, the headless Service, the database choice"
+# healer.policy.configMap: mounted at /etc/heals/policy.json and named by
+# HEALS_POLICY_FILE; without it, HEALS_POLICY_FILE is empty (none).
+env_policy() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "HEALS_POLICY_FILE") | .value'; }
+policy_source() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "config") | .projected.sources[] | select(.configMap) | .configMap.name'; }
+[ "$(env_policy full)" = /etc/heals/policy.json ] && [ "$(policy_source full)" = heals-healer-policy ] &&
+  [ "$(env_policy external-db)" = "" ] && [ -z "$(policy_source external-db)" ] ||
+  { echo "healer.policy.configMap must mount the policy and set HEALS_POLICY_FILE (empty without it)" >&2; exit 1; }
+echo "values: offerSmoke, the headless Service, the database choice, the policy file"
 
 # The same rules, role by role, as the reference manifest.
 rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }
@@ -60,7 +67,7 @@ echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml"
 # compose.yaml with a stand-in heals init folder.
 mkdir -p "$tmp/heals/healer/tls" "$tmp/heals/healer/keys" "$tmp/heals/db"
 for f in healer.env db/password healer/tls/healer.crt healer/tls/healer.key healer/tls/ca.crt \
-  healer/keys/healer.key.json healer/approvers.json; do : >"$tmp/heals/$f"; done
+  healer/keys/healer.key.json healer/approvers.json healer/policy.json; do : >"$tmp/heals/$f"; done
 HEALS_DIR="$tmp/heals" HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:0000000000000000000000000000000000000000000000000000000000000001 \
   docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml config --quiet
 echo "compose: ok"
