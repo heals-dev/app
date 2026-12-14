@@ -172,16 +172,18 @@ compose` line to run in the Compose folder.
 | Path | Mode | What it is |
 |------|------|------------|
 | `ca/ca.crt`, `ca/ca.key` | 0644, 0600 | The CA. Its key stays here: nothing else needs it but a later `heals init`. |
-| `healer/` | 0700 | What the healer reads at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, the `--operator-url` host, default `localhost`, and with `--k8s-namespace` the Service's `heals-healer.<ns>.svc` names; and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key), `approvers.json` and `policy.json`. |
+| `healer/` | 0700 | What the healer reads at `--config-dir` (default `/etc/heals`): `tls/healer.crt` and `.key` (the `--name`s as DNS and IP names, the `--operator-url` host, default `localhost`, and with `--k8s-namespace` the Service's `heals-healer.<ns>.svc` names; and `spiffe://heals.dev/healer`), `tls/ca.crt`, `keys/healer.key.json` (the ML-DSA-87 step-signing key), `approvers.json`, `policy.json`, its signature `policy.json.sig` and the policy public key `policy.pub.json`. |
 | `healer/approvers.json` | 0600 | The approvers and their personal tokens as the healer stores them: PBKDF2-HMAC-SHA-384 (210,000 iterations, a 16-byte salt), never the token. The image imports the approvers it doesn't have yet at each start (`HEALS_APPROVERS_FILE`); one that exists is left as it is, so a token revoked since never comes back. |
-| `healer/policy.json` | 0644 | The healing policy (the Policy file paragraph, under Getting started): runbooks, security signal rules, per-patient modes and the quiet period, read at start (`HEALS_POLICY_FILE`). Written once, valid and empty (`{"runbooks": [], "security_signals": [], "modes": {}}`: none of the image's sample runbooks), and never again: it is yours to edit. |
+| `healer/policy.json` | 0644 | The healing policy (the Policy file paragraph, under Getting started): runbooks, security signal rules, per-patient modes and the quiet period, read at start (`HEALS_POLICY_FILE`). Written once, valid and empty (`{"runbooks": [], "security_signals": [], "modes": {}}`: none of the image's sample runbooks), and never again: it is yours to edit, and to sign (`heals policy sign`). |
+| `healer/policy.json.sig`, `healer/policy.pub.json` | 0644 | The policy's signature (made for the starter only; after an edit, `heals policy sign` makes it) and the policy public key the healer pins (`HEALS_POLICY_PUBKEY`). |
+| `ca/policy.key.json` | 0600 | The operator's policy key (ML-DSA-87): it signs `healer/policy.json`. Made once, kept with the CA key, never given to the healer. |
 | `probes/` | 0700 | A certificate and key per `--patient` (`spiffe://heals.dev/patient/<name>`), heal-k8s's with `--k8s` (`spiffe://heals.dev/probe/k8s`), `ca.crt`, and `healer.pub.json`, the public key probes pin. |
 | `keys/intent_log.key` | 0600 | The intent log's chain key (32 random bytes). |
 | `db/password` | 0600 | With the bundled Postgres (the default, `--bundled-db`): its random password, also in `DATABASE_URL` (`127.0.0.1:5432`, database and user `heals`). `--database-url` (and `--db-ca`) name an external one instead. |
 | `tokens/ingest/<sender>.token` | 0600 | An HTTP ingest token per `--sender name[:patients]` (without any, one named `default`, for any patient: ingest off loopback needs a token); `heals init` prints the principal (`ingest:<12 hex>`) runbooks name it by. |
 | `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (default `admin` with every role). |
-| `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, the policy file, and `DATABASE_URL` (and `HEALS_DB_CA`). |
-| `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-healer-policy`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. `heals-healer-policy` holds `healer/policy.json` as it was when `heals init` last ran. |
+| `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, the policy file and its public key, and `DATABASE_URL` (and `HEALS_DB_CA`). |
+| `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-healer-policy`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. `heals-healer-policy` holds `healer/policy.json` and its `.sig` as they were when `heals init` last ran; `heals-healer-keys` holds `policy.pub.json`. |
 | `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
 | `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json`, `k8s/` and the CA copies are written again. |
 
@@ -222,7 +224,7 @@ as `deploy/compose/README.md` and `deploy/helm/heals/README.md` show.
 | token, database | `/v1/whoami` signs in, which also shows the database answers (the healer reads the token's credential from it) |
 | kill switch | from `/v1/whoami`; on is a warning |
 | intent log, signing key, probes, listeners, database | with `--rpc` only: the healer itself (`Healer.Release.doctor/0`) verifies the intent log's chain and prints its head (keep it elsewhere, `HEALS_INTENT_LOG_ANCHOR`), says whether the signing key is loaded, lists the linked probes, and each listener's address and TLS (plaintext off loopback fails) |
-| policy | with `--rpc` only: the policy file the healer loaded at start, the first 12 hex digits of its SHA-256 (the intent log's `policy_loaded` entry holds it whole) and what it sets, such as `pass  policy        /etc/heals/policy.json sha256:5f1c0e9a2b7d: 3 runbooks, 2 security rules, 1 mode; compiled-in quiet period`; `skip` without a policy file |
+| policy | with `--rpc` only: the policy file the healer loaded at start, the first 12 hex digits of its SHA-256 (the intent log's `policy_loaded` entry holds it whole), the first 16 of the policy key that signed it, and what it sets, such as `pass  policy        /etc/heals/policy.json sha256:5f1c0e9a2b7d signed by 6ce85ebd8d9d5a31: 3 runbooks, 2 security rules, 1 mode; compiled-in quiet period`; `skip` without a policy file |
 | smoke | with `--rpc --smoke`: a real heal of `--patient` (default `patient_zero`) that changes nothing, each stage timed: the healer's own smoke signal (source `heals/smoke`, principal `operator:smoke`, which no probe or ingest token can send), an incident, the built-in `heals/smoke` runbook, one signed `smoke_noop` step applied by a linked probe that offers it, verified through the settle window, kept (`Healer.Release.smoke_heal/3`, `Healer.Healing.Smoke`). That is the patient's own probe if it offers `HealProbe.Remedy.SmokeNoop` (opt-in on its allow-list; patient_zero does), else a multi-patient probe the healer allows for the patient that offers it (heal-k8s, `--offer-smoke`); the pre-check and the runbook pick it by the same rule. At most one per patient every 10 minutes (`:healing`, `smoke_interval_ms`): another within that time is a `skip` that says when the last ran; it counts toward the patient's treatment budget; `smoke_started` and `smoke_finished` go to the intent log |
 
 The approvals API exposes no intent log, probe list or signing key state,
@@ -757,9 +759,11 @@ Policy file (`HEALS_POLICY_FILE`, `Healer.Healing.PolicyFile`): a released
 healer takes its runbooks, security signal rules, per-patient modes and
 quiet period from a JSON file, so Compose and Helm installs set them
 without rebuilding the image (`heals init` sets `HEALS_POLICY_FILE` to
-`/etc/heals/policy.json` and writes a starter `healer/policy.json`).
-The healer reads it once, when it starts: after editing it, restart the
-healer (Compose: `deploy/compose/README.md`, Day two; the chart:
+`/etc/heals/policy.json` and writes a starter `healer/policy.json`). It
+takes the file only signed by the operator's policy key (Signed, below).
+The healer reads it once, when it starts: after editing it, sign it
+(`heals policy sign`), then restart the healer (Compose:
+`deploy/compose/README.md`, Day two; the chart:
 `deploy/helm/heals/README.md`). There is no reload.
 
 ```json
@@ -821,9 +825,62 @@ The policy in force is on record: once it is checked and applied, the
 healer writes one `policy_loaded` entry to the intent log at each start,
 with the file's path, its SHA-256 (hex), how many runbooks, security rules
 and modes it holds (for the keys it has) and the runbooks' names; nothing
-else of the file. `heals doctor --rpc` shows the start of the same SHA-256,
-so `sha256sum /etc/heals/policy.json` and the intent log can be matched to
-what runs.
+else of the file, and the SHA-256 of the key that signed it (`signed_by`)
+with its `key_id`. `heals doctor --rpc` shows the start of both, so
+`sha256sum /etc/heals/policy.json` and the intent log can be matched to
+what runs and who signed it.
+
+Signed (`Healer.Healing.PolicySignature`, `Heals.Policy`): the healer takes
+a policy file only with a valid signature by the operator's policy key,
+so neither a write to the healer's config folder or its ConfigMap nor
+access to its database is enough to change what heals may do.
+
+- The policy key is ML-DSA-87, in the same key files as the step-signing
+  key, and a key of its own: `heals init` makes it once (never again: a
+  rerun keeps it), the private half in `heals/ca/policy.key.json` (0600,
+  next to the CA key, never given to a container), the public half in
+  `heals/healer/policy.pub.json`, which the healer pins
+  (`HEALS_POLICY_PUBKEY`, `/etc/heals/policy.pub.json`). The healer refuses
+  its own step-signing key as the policy key.
+- The signature is detached, in `policy.json.sig` next to the file, over
+  the file's exact bytes after the context `heals-policy-v1\n` (so a
+  treatment step's signature, over a serialized step by another key, can't
+  pass for a policy's, nor the other way round):
+
+  ```json
+  {"format": "heals-policy-signature-v1", "algorithm": "ml-dsa-87", "key_id": "policy",
+   "key_sha256": "<SHA-256 of the raw public key, hex>", "signature": "<base64>"}
+  ```
+
+- Sign after every edit, where the policy key is:
+  `heals policy sign heals/healer/policy.json` (default key
+  `heals/ca/policy.key.json`, `--key`; default output
+  `<file>.sig`, `--out`), and check with `heals policy verify
+  heals/healer/policy.json` (default `--pub heals/healer/policy.pub.json`).
+  With only the image: `docker run --rm --user "$(id -u):$(id -g)" -v
+  "$PWD:$PWD" -w "$PWD" docker.io/milsiz/heals-healer@sha256:... heals
+  policy sign heals/healer/policy.json`.
+- `heals init` signs the starter policy it writes, and never an existing
+  one: after an edit, signing is the operator's act. Its plan and output
+  say whether `healer/policy.json.sig` verifies, is missing or doesn't
+  verify, with the line to run.
+- At start, `HEALS_POLICY_FILE` without `HEALS_POLICY_PUBKEY`, a missing,
+  malformed or oversized (64 KiB) signature, a signature by another key or
+  `key_id`, or one that doesn't verify (the file changed since it was
+  signed) stops the healer, with a log line that says which. There is no
+  setting that takes an unsigned file.
+- Key custody: keep `ca/policy.key.json` with the operator, like the CA
+  key, and off the healer's host if you can (sign on a workstation, copy
+  `policy.json` and its `.sig` over). On Kubernetes the public key is in
+  the `heals-healer-keys` Secret, apart from the policy's ConfigMap, so
+  whoever may change the ConfigMap can't pin a key of their own; on a
+  single host the healer's files are one folder, so the protection there
+  is as good as who can write `heals/healer/`.
+- Rotating the key: move the old `ca/policy.key.json` and
+  `healer/policy.pub.json` aside, run `heals init` again (it makes a new
+  pair, and doesn't sign the existing policy), `heals policy sign` the
+  policy with the new key, and restart the healer (on Kubernetes, `kubectl
+  apply` the new `k8s/` first). The old signature no longer verifies.
 
 Approvals (`Healer.Approvals`, the `heals` CLI and the approvals API): the
 API's rate limits and its failed-token lockout count an IPv6 client by its
