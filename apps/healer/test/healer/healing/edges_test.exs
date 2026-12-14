@@ -379,6 +379,37 @@ defmodule Healer.Healing.EdgesTest do
       :ok = Healing.kill_switch(false, by: "operator")
     end
 
+    test "a drain while the executor is still busy leaves it queued", %{
+      waiting: waiting,
+      other: other
+    } do
+      t = waiting.()
+      assert :queued = Healing.approve(t.id, by: "operator")
+
+      # Some treatment finished, but the other one still holds the executor.
+      :telemetry.execute([:healer, :treatment, :finished], %{}, %{treatment: other})
+      Healing.sync()
+      assert %{state: "pending"} = request(t)
+      assert %{state: "awaiting_approval"} = Repo.get!(Treatment, t.id)
+      refute "approved" in events(t.id)
+    end
+
+    test "a queued request whose steps changed is void", %{waiting: waiting, other: other} do
+      t = waiting.()
+      assert :queued = Healing.approve(t.id, by: "operator")
+
+      t
+      |> Ecto.Changeset.change(
+        steps: [%{"remedy" => "bump", "params" => %{"n" => 2}, "reversibility" => "reversible"}]
+      )
+      |> Repo.update!()
+
+      Healing.set_state!(other, "kept")
+      eventually(fn -> Repo.get!(Treatment, t.id).state == "void" end, 3_000)
+      assert %{state: "void"} = request(t)
+      refute "approved" in events(t.id)
+    end
+
     test "a queued request may still be denied", %{waiting: waiting, other: other} do
       t = waiting.()
       assert :queued = Healing.approve(t.id, by: "operator")
