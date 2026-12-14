@@ -27,8 +27,8 @@ defmodule Heals.Doctor do
   (`Healer.Release.doctor/0`): the database, the intent log's chain (and
   its head, to keep elsewhere), the signing key, the probes linked, the
   policy file loaded at start (`HEALS_POLICY_FILE`: its path, the start of
-  its SHA-256, as in the intent log's `policy_loaded` entry, and what it
-  sets; `skip` without one), and each listener's TLS. Without `--rpc` those are skipped, saying so.
+  its SHA-256, as in the intent log's `policy_loaded` entry, the policy
+  key that signed it, and what it sets; `skip` without one), and each listener's TLS. Without `--rpc` those are skipped, saying so.
   `--smoke` (with `--rpc`) runs a real heal of `--patient` (default
   `patient_zero`) that changes nothing (`Healer.Release.smoke_heal/3`,
   `Healer.Healing.Smoke`): the healer's own smoke signal, an incident, the
@@ -387,7 +387,8 @@ defmodule Heals.Doctor do
     check(
       "policy",
       :pass,
-      "#{Heals.Text.clean(to_string(p["file"]), 200)} sha256:#{sha}: #{text}"
+      "#{Heals.Text.clean(to_string(p["file"]), 200)} sha256:#{sha} signed by " <>
+        "#{Heals.Policy.short(p["signed_by"])}: #{text}"
     )
   end
 

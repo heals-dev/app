@@ -12,6 +12,7 @@ defmodule Heals.CLI do
       heals logout
       heals init [--plan --json] ...        a CA, certificates, keys and tokens (Heals.Init)
       heals doctor [--rpc <cmd>] [--smoke]   check a running healer (Heals.Doctor)
+      heals policy sign|verify <policy.json> sign the healer's policy file (Heals.Policy)
 
   Configuration, from the environment or flags:
 
@@ -72,6 +73,12 @@ defmodule Heals.CLI do
          [--yes] [--plan] [--json]       a CA, certificates, keys and tokens for a healer
     doctor [--ingest-url <url>] [--rpc <command>] [--smoke [--patient <name>]] [--json]
                                           check a running healer
+    policy sign [--key <file>] [--out <file>] <policy.json>
+                                          sign the healer's policy file (default key
+                                          heals/ca/policy.key.json, out <policy.json>.sig)
+    policy verify [--pub <file>] [--sig <file>] <policy.json>
+                                          check its signature (default pub
+                                          heals/healer/policy.pub.json)
 
   options: --url <url> (HEALS_URL, default #{@default_url})
            --ca <file> (HEALS_CA, required for https)
@@ -135,6 +142,7 @@ defmodule Heals.CLI do
     case argv do
       ["init" | rest] -> init(rest, deps)
       ["doctor" | rest] -> doctor(rest, env, deps)
+      ["policy" | rest] -> policy(rest)
       _ -> command_line(argv, env, deps)
     end
   end
@@ -149,6 +157,13 @@ defmodule Heals.CLI do
 
       {_opts, _args, bad} ->
         {:error, "unknown option #{bad |> hd() |> elem(0)}\n\n" <> @usage}
+    end
+  end
+
+  defp policy(argv) do
+    case OptionParser.parse(argv, strict: Heals.Policy.switches()) do
+      {opts, args, []} -> Heals.Policy.run(args, opts)
+      {_opts, _args, bad} -> {:error, "unknown option #{bad |> hd() |> elem(0)}\n\n" <> @usage}
     end
   end
 

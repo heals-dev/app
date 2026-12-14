@@ -8,10 +8,10 @@ defmodule Heals.Init.K8s do
   |------|--------|------|
   | `00-namespace.yaml` | Namespace `<ns>` | |
   | `heals-healer-tls.yaml` | Secret (kubernetes.io/tls) | `tls.crt`, `tls.key`, `ca.crt` |
-  | `heals-healer-keys.yaml` | Secret | `healer.key.json`, `approvers.json` |
+  | `heals-healer-keys.yaml` | Secret | `healer.key.json`, `approvers.json`, `policy.pub.json` |
   | `heals-healer-env.yaml` | Secret | every variable of `healer.env` |
   | `heals-healer-pub.yaml` | ConfigMap | `healer.pub.json` |
-  | `heals-healer-policy.yaml` | ConfigMap | `policy.json` (`healer/policy.json`, as it is now) |
+  | `heals-healer-policy.yaml` | ConfigMap | `policy.json` and `policy.json.sig` (`healer/`, as they are now) |
   | `heals-k8s-tls.yaml` | Secret (kubernetes.io/tls), with `--k8s` | `tls.crt`, `tls.key`, `ca.crt` |
   | `heals-db.yaml` | Secret, with the bundled database | `password` |
   | `heals-db-ca.yaml` | Secret, with `--db-ca` (a file here) | `ca.crt` |
@@ -71,6 +71,7 @@ defmodule Heals.Init.K8s do
          {:ok, approvers} <- read.("healer/approvers.json"),
          {:ok, pub} <- read.("probes/healer.pub.json"),
          {:ok, policy} <- read.("healer/policy.json"),
+         {:ok, policy_pub} <- read.("healer/policy.pub.json"),
          {:ok, k8s} <- k8s_tls(out, m, ns),
          {:ok, db} <- db(out, m, ns) do
       {:ok,
@@ -86,14 +87,24 @@ defmodule Heals.Init.K8s do
          {"heals-healer-keys.yaml",
           secret(ns, "heals-healer-keys", "Opaque", [
             {"healer.key.json", signing},
-            {"approvers.json", approvers}
+            {"approvers.json", approvers},
+            {"policy.pub.json", policy_pub}
           ])},
          {"heals-healer-env.yaml", secret(ns, "heals-healer-env", "Opaque", env_pairs(env))},
          {"heals-healer-pub.yaml",
           config_map(ns, "heals-healer-pub", [{"healer.pub.json", pub}])},
          {"heals-healer-policy.yaml",
-          config_map(ns, "heals-healer-policy", [{"policy.json", policy}])}
+          config_map(ns, "heals-healer-policy", [{"policy.json", policy} | sig(out)])}
        ] ++ k8s ++ db}
+    end
+  end
+
+  # The policy's signature if there is one (heals init never signs an
+  # edited policy): without it the healer says so at start.
+  defp sig(out) do
+    case File.read(Path.join(out, "healer/policy.json.sig")) do
+      {:ok, body} -> [{"policy.json.sig", body}]
+      _ -> []
     end
   end
 

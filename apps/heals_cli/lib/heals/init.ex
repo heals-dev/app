@@ -539,6 +539,9 @@ defmodule Heals.Init do
           {"healer/keys/healer.key.json", true, "the healer's step-signing key (ML-DSA-87)"},
           {"probes/healer.pub.json", false, "its public half, for probes to pin"},
           {"keys/intent_log.key", true, "the intent log's chain key (in healer.env)"},
+          {"ca/policy.key.json", true,
+           "the policy signing key (ML-DSA-87): signs healer/policy.json, never given to the healer"},
+          {"healer/policy.pub.json", false, "its public half, which the healer pins"},
           {"healer/policy.json", false,
            "the healing policy: runbooks, security rules, modes (yours to edit)"}
         ] ++
@@ -572,14 +575,18 @@ defmodule Heals.Init do
         {"heals-init.json", true, "what heals init was asked for"}
       ] ++ k8s
 
-    Enum.map(files, fn {path, secret, about} ->
-      %{
-        path: path,
-        secret: secret,
-        about: about,
-        action: if(File.exists?(Path.join(out, path)), do: "keep", else: "create")
-      }
-    end) ++
+    files =
+      Enum.map(files, fn {path, secret, about} ->
+        %{
+          path: path,
+          secret: secret,
+          about: about,
+          action: if(File.exists?(Path.join(out, path)), do: "keep", else: "create")
+        }
+      end)
+
+    files ++
+      [sig_plan(out, Enum.find(files, &(&1.path == "healer/policy.json")).action)] ++
       Enum.map(derived, fn {path, secret, about} ->
         %{
           path: path,
@@ -588,6 +595,57 @@ defmodule Heals.Init do
           action: if(File.exists?(Path.join(out, path)), do: "update", else: "create")
         }
       end)
+  end
+
+  # healer/policy.json.sig: made only with a policy made now; an existing
+  # policy is never signed here (signing is the operator's act: heals
+  # policy sign), only its state shown.
+  defp sig_plan(_out, "create"),
+    do: %{
+      path: "healer/policy.json.sig",
+      secret: false,
+      about: "the starter policy's signature, by ca/policy.key.json",
+      action: "create"
+    }
+
+  defp sig_plan(out, "keep") do
+    {action, about} =
+      case policy_signature(out) do
+        :verifies ->
+          {"keep", "the policy's signature: verifies"}
+
+        :missing ->
+          {"none", "MISSING: the healer refuses the policy: " <> sign_hint(out)}
+
+        {:invalid, why} ->
+          {"keep", "DOESN'T VERIFY (#{why}): the healer refuses the policy: " <> sign_hint(out)}
+      end
+
+    %{path: "healer/policy.json.sig", secret: false, about: about, action: action}
+  end
+
+  defp sign_hint(out),
+    do:
+      "heals policy sign --key #{Path.join(out, "ca/policy.key.json")} " <>
+        Path.join(out, "healer/policy.json")
+
+  # Whether healer/policy.json.sig is a valid signature of healer/policy.json
+  # by healer/policy.pub.json, as the healer will decide.
+  defp policy_signature(out) do
+    dir = Path.join(out, "healer")
+    sig = Path.join(dir, "policy.json.sig")
+
+    with true <- File.exists?(sig) || :missing,
+         {:ok, key} <- Heals.Policy.read_key(Path.join(dir, "policy.pub.json"), :public),
+         {:ok, bytes} <- File.read(Path.join(dir, "policy.json")),
+         {:ok, sig} <- File.read(sig),
+         :ok <- Heals.Policy.check(bytes, sig, key) do
+      :verifies
+    else
+      :missing -> :missing
+      {:error, why} when is_binary(why) -> {:invalid, why}
+      {:error, why} -> {:invalid, :file.format_error(why) |> to_string()}
+    end
   end
 
   # A certificate without its key (or the other way round) can't be kept
@@ -601,11 +659,19 @@ defmodule Heals.Init do
         String.ends_with?(p, ".crt") and Map.has_key?(by_path, key) and by_path[p] != by_path[key]
       end)
 
+    policy_half? = by_path["ca/policy.key.json"] != by_path["healer/policy.pub.json"]
+
     ca_missing? =
       by_path["ca/ca.key"] == "create" and
         Enum.any?(plan, &(&1.action == "keep" and String.ends_with?(&1.path, ".crt")))
 
     cond do
+      policy_half? ->
+        {:error,
+         "#{Path.join(out, "ca/policy.key.json")} and #{Path.join(out, "healer/policy.pub.json")}: " <>
+           "only one of them exists; restore the other, or remove it to make a new policy key " <>
+           "(then sign the policy again)"}
+
       half ->
         base = String.replace_suffix(half.path, ".crt", "")
 
@@ -665,6 +731,7 @@ defmodule Heals.Init do
          :ok <- leaves(out, m, create, deps),
          :ok <- signing_key(out, m, create),
          :ok <- secret(out, "keys/intent_log.key", create, fn -> hex(deps.rand.(32)) end),
+         :ok <- policy_key(out, create),
          :ok <- policy(out, create),
          :ok <- tokens(out, m, create, deps),
          :ok <- db_password(out, m, create, deps),
@@ -689,10 +756,39 @@ defmodule Heals.Init do
 
   # A starter policy, valid and empty, only if there is none: it is the
   # operator's file from then on, never written again.
+  # and signs it with the policy key; one that exists is never signed here.
   defp policy(out, create) do
-    if "healer/policy.json" in create,
-      do: replace(out, "healer/policy.json", @starter_policy, 0o644),
-      else: :ok
+    if "healer/policy.json" in create do
+      with :ok <- replace(out, "healer/policy.json", @starter_policy, 0o644),
+           {:ok, key} <-
+             Heals.Policy.read_key(Path.join(out, "ca/policy.key.json"), :private) do
+        replace(
+          out,
+          "healer/policy.json.sig",
+          Heals.Policy.signature(@starter_policy, key),
+          0o644
+        )
+      end
+    else
+      :ok
+    end
+  end
+
+  # The operator's policy key, made once: the private half with the CA key
+  # (ca/, never mounted), the public half for the healer to pin.
+  defp policy_key(out, create) do
+    if "ca/policy.key.json" in create do
+      {private, public} = Heals.Policy.new_key()
+
+      with :ok <-
+             private_write(
+               Path.join(out, "ca/policy.key.json"),
+               &File.write(&1, private, [:exclusive])
+             ),
+           do: replace(out, "healer/policy.pub.json", public, 0o644)
+    else
+      :ok
+    end
   end
 
   defp db_password(out, %{"database" => "bundled"}, create, deps),
@@ -1031,7 +1127,8 @@ defmodule Heals.Init do
           "HEALS_SIGNING_KEY=#{dir}/keys/healer.key.json",
           "HEALS_INTENT_LOG_KEY=#{intent}",
           "HEALS_APPROVERS_FILE=#{dir}/approvers.json",
-          "HEALS_POLICY_FILE=#{dir}/policy.json"
+          "HEALS_POLICY_FILE=#{dir}/policy.json",
+          "HEALS_POLICY_PUBKEY=#{dir}/policy.pub.json"
         ] ++
           if(ingest != "", do: ["HEALS_INGEST_TOKENS=#{ingest}"], else: []) ++
           if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES=k8s:*"], else: []) ++
@@ -1080,7 +1177,7 @@ defmodule Heals.Init do
   defp env_names(m) do
     ~w(HEALS_TLS_CERT HEALS_TLS_KEY HEALS_TLS_CA HEALS_INGEST_TLS_CERT HEALS_INGEST_TLS_KEY
        HEALS_PROBE_LINK_IP HEALS_INGEST_IP HEALS_APPROVALS_IP HEALS_SIGNING_KEY
-       HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE HEALS_POLICY_FILE) ++
+       HEALS_INTENT_LOG_KEY HEALS_APPROVERS_FILE HEALS_POLICY_FILE HEALS_POLICY_PUBKEY) ++
       if(m["senders"] != %{}, do: ["HEALS_INGEST_TOKENS"], else: []) ++
       if(m["k8s"], do: ["HEALS_MULTI_PATIENT_PROBES"], else: []) ++
       if(m["database"] == "bundled" or m["database_url"], do: ["DATABASE_URL"], else: []) ++
@@ -1113,6 +1210,7 @@ defmodule Heals.Init do
      JSON.encode!(
        plan_json(out, m, plan)
        |> Map.put("writes", true)
+       |> Map.put("policy_signature", signature_state(policy_signature(out)))
        |> Map.put("senders", Map.new(m["senders"], fn {s, _} -> {s, principal(out, s)} end))
      )}
   end
@@ -1129,13 +1227,34 @@ defmodule Heals.Init do
        senders <>
        """
          healer/policy.json is the healing policy (runbooks, security_signals, modes,
-         quiet_after_ms), read when the healer starts: edit it, then restart the
-         healer#{policy_hint(m)}. README.md: Policy file.
+         quiet_after_ms), read when the healer starts, only signed by the policy key
+         (ca/policy.key.json: keep it with the CA key). Edit it, sign it
+         (heals policy sign --key #{Path.join(out, "ca/policy.key.json")} #{Path.join(out, "healer/policy.json")}),
+         then restart the healer#{policy_hint(m)}. README.md: Policy file.
+         #{signature_line(out)}
 
        Next:
          #{next(out, m)}
          #{doctor(out, m)}
        """}
+  end
+
+  defp signature_state(:verifies), do: "verifies"
+  defp signature_state(:missing), do: "missing"
+  defp signature_state({:invalid, _why}), do: "invalid"
+
+  defp signature_line(out) do
+    case policy_signature(out) do
+      :verifies ->
+        "healer/policy.json.sig: verifies."
+
+      :missing ->
+        "WARNING: healer/policy.json.sig is missing: the healer will refuse to start. Sign it."
+
+      {:invalid, why} ->
+        "WARNING: healer/policy.json.sig doesn't verify (#{why}): the healer will refuse " <>
+          "to start. heals init never signs an edited policy: sign it."
+    end
   end
 
   defp policy_hint(%{"k8s_namespace" => ns}) when is_binary(ns),

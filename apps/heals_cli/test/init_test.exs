@@ -73,10 +73,13 @@ defmodule Heals.InitTest do
              ".gitignore",
              "ca/ca.crt",
              "ca/ca.key",
+             "ca/policy.key.json",
              "healer.env",
              "healer/approvers.json",
              "healer/keys/healer.key.json",
              "healer/policy.json",
+             "healer/policy.json.sig",
+             "healer/policy.pub.json",
              "healer/tls/ca.crt",
              "healer/tls/healer.crt",
              "healer/tls/healer.key",
@@ -184,6 +187,7 @@ defmodule Heals.InitTest do
     assert env =~ "HEALS_INTENT_LOG_KEY=#{intent}\n"
     assert env =~ "HEALS_APPROVERS_FILE=/etc/heals/approvers.json\n"
     assert env =~ "HEALS_POLICY_FILE=/etc/heals/policy.json\n"
+    assert env =~ "HEALS_POLICY_PUBKEY=/etc/heals/policy.pub.json\n"
     assert env =~ "HEALS_INGEST_TOKENS=checkout,patient_zero=#{am};*=#{otel}\n"
     assert env =~ "HEALS_MULTI_PATIENT_PROBES=k8s:*\n"
     assert env =~ "HEALS_PROBE_LINK_IP=0.0.0.0\n"
@@ -383,6 +387,7 @@ defmodule Heals.InitTest do
     File.rm!(Path.join(out, "heals-init.json"))
     File.rm_rf!(Path.join(out, "probes"))
     File.rm_rf!(Path.join(out, "healer"))
+    File.rm!(Path.join(out, "ca/policy.key.json"))
     assert {:error, text} = init(["--out", out, "--yes"])
     assert text =~ "can be read by others: chmod 700 it"
   end
@@ -720,5 +725,74 @@ defmodule Heals.InitTest do
     assert {:ok, text} = init(["--out", out, "--yes", "--patient", "p"])
     assert text =~ "keep   healer/policy.json"
     assert File.read!(path) == edited
+  end
+
+  test "the policy key: made once, kept; the starter signed; an edited policy never re-signed",
+       %{out: out} do
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    key_path = Path.join(out, "ca/policy.key.json")
+    pub_path = Path.join(out, "healer/policy.pub.json")
+    policy = Path.join(out, "healer/policy.json")
+    assert mode(key_path) == 0o600 and mode(pub_path) == 0o644
+    assert mode(policy <> ".sig") == 0o644
+    assert text =~ "healer/policy.json.sig: verifies."
+
+    {:ok, key} = Heals.Policy.read_key(key_path, :private)
+    {:ok, pub} = Heals.Policy.read_key(pub_path, :public)
+    assert key.public == pub.public and key.key_id == "policy"
+    assert :ok = Heals.Policy.check(File.read!(policy), File.read!(policy <> ".sig"), pub)
+
+    # Run again: the key, the policy and its signature are kept.
+    files = Map.new([key_path, pub_path, policy, policy <> ".sig"], &{&1, File.read!(&1)})
+    assert {:ok, json} = init(["--out", out, "--yes", "--json", "--patient", "p"])
+    assert Map.new(Map.keys(files), &{&1, File.read!(&1)}) == files
+    assert JSON.decode!(json)["policy_signature"] == "verifies"
+
+    # Edited and not signed: init says so, and doesn't sign it.
+    File.write!(policy, ~s({"modes": {"p": "observe"}}\n))
+    assert {:ok, plan} = init(["--out", out, "--plan"])
+    assert plan =~ ~r/keep   healer\/policy.json.sig .*DOESN'T VERIFY/
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    assert text =~ "WARNING: healer/policy.json.sig doesn't verify"
+    assert text =~ "heals init never signs an edited policy"
+    assert File.read!(policy <> ".sig") == files[policy <> ".sig"]
+    assert {:ok, json} = init(["--out", out, "--yes", "--json"])
+    assert JSON.decode!(json)["policy_signature"] == "invalid"
+
+    # Signed by the operator: verifies again.
+    assert {:ok, _} = CLI.run(["policy", "sign", "--key", key_path, policy], %{}, nil, @deps)
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    assert text =~ "healer/policy.json.sig: verifies."
+
+    # No signature at all.
+    File.rm!(policy <> ".sig")
+    assert {:ok, json} = init(["--out", out, "--plan", "--json"])
+    sig = Enum.find(JSON.decode!(json)["files"], &(&1["path"] == "healer/policy.json.sig"))
+    assert sig["action"] == "none" and sig["about"] =~ "MISSING"
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    assert text =~ "WARNING: healer/policy.json.sig is missing"
+    refute File.exists?(policy <> ".sig")
+
+    # Half a key pair: the person decides.
+    File.rm!(pub_path)
+    assert {:error, text} = init(["--out", out, "--yes"])
+    assert text =~ "policy.pub.json: only one of them exists"
+  end
+
+  test "--k8s-namespace: the policy's signature in its ConfigMap, the key in heals-healer-keys",
+       %{out: out} do
+    assert {:ok, _} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])
+    dir = Path.join(out, "k8s")
+    cm = File.read!(Path.join(dir, "heals-healer-policy.yaml"))
+    [_, sig] = Regex.run(~r/^  policy.json.sig: (.+)$/m, cm)
+    assert JSON.decode!(sig) == File.read!(Path.join(out, "healer/policy.json.sig"))
+
+    keys = File.read!(Path.join(dir, "heals-healer-keys.yaml"))
+    [_, pub] = Regex.run(~r/^  policy.pub.json: (.+)$/m, keys)
+    assert Base.decode64!(pub) == File.read!(Path.join(out, "healer/policy.pub.json"))
+
+    File.rm!(Path.join(out, "healer/policy.json.sig"))
+    assert {:ok, _} = init(["--out", out, "--yes"])
+    refute File.read!(Path.join(dir, "heals-healer-policy.yaml")) =~ "policy.json.sig"
   end
 end

@@ -66,6 +66,8 @@ defmodule Heals.DoctorTest do
     "policy" => %{
       "file" => "/etc/heals/policy.json",
       "sha256" => "0123456789abcdef" <> String.duplicate("0", 48),
+      "signed_by" => "fedcba9876543210" <> String.duplicate("1", 48),
+      "key_id" => "policy",
       "runbooks" => 3,
       "security_signals" => 1,
       "modes" => 2,
@@ -184,7 +186,7 @@ defmodule Heals.DoctorTest do
     assert l["probes"] =~ "pass  probes        2 linked: p (beam)"
 
     assert l["policy"] ==
-             "pass  policy        /etc/heals/policy.json sha256:0123456789ab: 3 runbooks, 1 security rule, 2 modes, quiet after 45.0 s"
+             "pass  policy        /etc/heals/policy.json sha256:0123456789ab signed by fedcba9876543210: 3 runbooks, 1 security rule, 2 modes, quiet after 45.0 s"
 
     assert l["listeners"] =~
              "pass  listeners     approvals_api 0.0.0.0:7490 tls, probe_link 127.0.0.1:7443 plaintext"
@@ -252,11 +254,17 @@ defmodule Heals.DoctorTest do
     assert lines(text)["policy"] ==
              "skip  policy        no policy file (HEALS_POLICY_FILE unset): the image's compiled-in runbooks, rules and modes"
 
-    partial = %{"file" => "/etc/heals/policy.json", "sha256" => "abcdef0123456789", "modes" => 1}
+    partial = %{
+      "file" => "/etc/heals/policy.json",
+      "sha256" => "abcdef0123456789",
+      "signed_by" => String.duplicate("a", 64),
+      "modes" => 1
+    }
+
     assert {:ok, text} = doctor(ctx, ["--rpc", "x"], answer.(partial))
 
     assert lines(text)["policy"] ==
-             "pass  policy        /etc/heals/policy.json sha256:abcdef012345: 1 mode; compiled-in runbooks, security rules, quiet period"
+             "pass  policy        /etc/heals/policy.json sha256:abcdef012345 signed by aaaaaaaaaaaaaaaa: 1 mode; compiled-in runbooks, security rules, quiet period"
 
     empty = %{"file" => "/p.json", "sha256" => "ab"}
     assert {:ok, text} = doctor(ctx, ["--rpc", "x", "--json"], answer.(empty))
@@ -265,7 +273,7 @@ defmodule Heals.DoctorTest do
              Enum.find(JSON.decode!(text)["checks"], &(&1["name"] == "policy"))
 
     assert detail ==
-             "/p.json sha256:ab: compiled-in runbooks, security rules, modes, quiet period"
+             "/p.json sha256:ab signed by ?: compiled-in runbooks, security rules, modes, quiet period"
   end
 
   test "rpc that fails, prints no JSON, or isn't given", ctx do
