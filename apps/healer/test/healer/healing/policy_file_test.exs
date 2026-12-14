@@ -4,7 +4,8 @@ defmodule Healer.Healing.PolicyFileTest do
 
   import Ecto.Query
 
-  alias Healer.Healing.{IntentEntry, PolicyFile, Runbooks, Security}
+  alias Healer.Healing.{IntentEntry, PolicyFile, PolicySignature, Runbooks, Security, Signer}
+  alias HealProtocol.Keys
 
   @moduletag :capture_log
 
@@ -48,8 +49,15 @@ defmodule Healer.Healing.PolicyFileTest do
     triage = Application.fetch_env!(:healer, :triage)
     runbooks = Application.get_env(:healer, :runbooks)
     file = Application.get_env(:healer, :policy_file)
+    pubkey = Application.get_env(:healer, :policy_pubkey)
     dir = Path.join(System.tmp_dir!(), "heals-policy-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
+
+    # The operator's policy key, pinned; signed!/2 signs with it.
+    pub = Path.join(dir, "policy.pub.json")
+    key = new_key(pub)
+    Process.put(:policy_key, key)
+    Application.put_env(:healer, :policy_pubkey, pub)
 
     on_exit(fn ->
       Application.put_env(:healer, :healing, healing)
@@ -60,11 +68,48 @@ defmodule Healer.Healing.PolicyFileTest do
         do: Application.put_env(:healer, :policy_file, file),
         else: Application.delete_env(:healer, :policy_file)
 
+      if pubkey,
+        do: Application.put_env(:healer, :policy_pubkey, pubkey),
+        else: Application.delete_env(:healer, :policy_pubkey)
+
       :persistent_term.erase({PolicyFile, :loaded})
       File.rm_rf!(dir)
     end)
 
-    {:ok, dir: dir}
+    {:ok, dir: dir, pub: pub, key: key}
+  end
+
+  # A policy key pair as heals init makes it: the public file at `pub`.
+  defp new_key(pub) do
+    {public, private} = :crypto.generate_key(:mldsa87, [])
+
+    File.write!(
+      pub,
+      JSON.encode!(%{
+        "key_id" => "policy",
+        "algorithm" => "ml-dsa-87",
+        "public" => Base.encode64(public)
+      })
+    )
+
+    %{public: public, private: private, key_id: "policy"}
+  end
+
+  # A signature file as heals policy sign writes it.
+  defp sig_of(body, key, message \\ &PolicySignature.message/1) do
+    JSON.encode!(%{
+      "format" => "heals-policy-signature-v1",
+      "algorithm" => "ml-dsa-87",
+      "key_id" => key.key_id,
+      "key_sha256" => PolicySignature.fingerprint(key.public),
+      "signature" => Base.encode64(:crypto.sign(:mldsa87, :none, message.(body), key.private))
+    })
+  end
+
+  # Writes the policy and its signature by the test's policy key.
+  defp signed!(path, body) do
+    File.write!(path, body)
+    File.write!(path <> ".sig", sig_of(body, Process.get(:policy_key)))
   end
 
   # The log at info level (the tests' is warning).
@@ -371,23 +416,29 @@ defmodule Healer.Healing.PolicyFileTest do
   end
 
   describe "read/1" do
-    test "reads a regular file, or a link to one", %{dir: dir} do
+    test "reads a regular file, or a link to one", %{dir: dir, pub: pub} do
       path = Path.join(dir, "policy.json")
-      File.write!(path, JSON.encode!(@example))
-      assert {:ok, %{runbooks: [_, _, _]}} = PolicyFile.read(path)
+      signed!(path, JSON.encode!(@example))
+      assert {:ok, %{runbooks: [_, _, _]}} = PolicyFile.read(path, pub)
 
       link = Path.join(dir, "link.json")
       File.ln_s!(path, link)
-      assert {:ok, _} = PolicyFile.read(link)
+      File.ln_s!(path <> ".sig", link <> ".sig")
+      assert {:ok, _} = PolicyFile.read(link, pub)
     end
 
-    test "refuses what isn't a regular file, a missing one, and one over 1 MiB", %{dir: dir} do
-      assert {:error, "not a regular file (directory)"} = PolicyFile.read(dir)
-      assert {:error, "no such file or directory"} = PolicyFile.read(Path.join(dir, "none.json"))
+    test "refuses what isn't a regular file, a missing one, and one over 1 MiB", %{
+      dir: dir,
+      pub: pub
+    } do
+      assert {:error, "not a regular file (directory)"} = PolicyFile.read(dir, pub)
+
+      assert {:error, "no such file or directory"} =
+               PolicyFile.read(Path.join(dir, "none.json"), pub)
 
       big = Path.join(dir, "big.json")
-      File.write!(big, ~s({"modes":{}}) <> String.duplicate(" ", PolicyFile.max_file_bytes()))
-      assert {:error, "larger than 1048576 bytes"} = PolicyFile.read(big)
+      signed!(big, ~s({"modes":{}}) <> String.duplicate(" ", PolicyFile.max_file_bytes()))
+      assert {:error, "larger than 1048576 bytes"} = PolicyFile.read(big, pub)
     end
   end
 
@@ -395,7 +446,7 @@ defmodule Healer.Healing.PolicyFileTest do
     test "the file's keys replace the compiled-in ones; the built-in smoke runbook stays first",
          %{dir: dir} do
       path = Path.join(dir, "policy.json")
-      File.write!(path, JSON.encode!(@example))
+      signed!(path, JSON.encode!(@example))
       Application.put_env(:healer, :policy_file, path)
       compiled_mode = Application.fetch_env!(:healer, :healing)[:mode]
 
@@ -428,7 +479,7 @@ defmodule Healer.Healing.PolicyFileTest do
 
     test "keys the file leaves out keep their compiled-in values", %{dir: dir} do
       path = Path.join(dir, "policy.json")
-      File.write!(path, ~s({"modes": {"shop": "observe"}}))
+      signed!(path, ~s({"modes": {"shop": "observe"}}))
       Application.put_env(:healer, :policy_file, path)
       runbooks = Application.get_env(:healer, :runbooks)
       quiet = Application.fetch_env!(:healer, :triage)[:quiet_after_ms]
@@ -446,7 +497,7 @@ defmodule Healer.Healing.PolicyFileTest do
 
     test "an empty runbooks list leaves only the smoke runbook and the database's", %{dir: dir} do
       path = Path.join(dir, "policy.json")
-      File.write!(path, ~s({"runbooks": []}))
+      signed!(path, ~s({"runbooks": []}))
       Application.put_env(:healer, :policy_file, path)
       assert :ok = PolicyFile.load()
       assert ["heals/smoke"] = Enum.map(Runbooks.all(), & &1.name)
@@ -455,7 +506,7 @@ defmodule Healer.Healing.PolicyFileTest do
     test "a bad file raises, naming the file and the path, not the value", %{dir: dir} do
       path = Path.join(dir, "policy.json")
 
-      File.write!(
+      signed!(
         path,
         JSON.encode!(%{
           "runbooks" => [runbook(), runbook(%{"name" => "b", "executor" => "SECRET"})]
@@ -486,7 +537,7 @@ defmodule Healer.Healing.PolicyFileTest do
     } do
       path = Path.join(dir, "policy.json")
       body = JSON.encode!(@example)
-      File.write!(path, body)
+      signed!(path, body)
       Application.put_env(:healer, :policy_file, path)
       :ok = PolicyFile.load()
 
@@ -497,6 +548,8 @@ defmodule Healer.Healing.PolicyFileTest do
       assert entry.data == %{
                "file" => path,
                "sha256" => Base.encode16(:crypto.hash(:sha256, body), case: :lower),
+               "signed_by" => PolicySignature.fingerprint(Process.get(:policy_key).public),
+               "key_id" => "policy",
                "runbooks" => 3,
                "security_signals" => 2,
                "modes" => 1,
@@ -508,25 +561,27 @@ defmodule Healer.Healing.PolicyFileTest do
 
     test "leaves out the counts of keys the file doesn't have", %{dir: dir} do
       path = Path.join(dir, "policy.json")
-      File.write!(path, ~s({"quiet_after_ms": 60000}))
+      signed!(path, ~s({"quiet_after_ms": 60000}))
       Application.put_env(:healer, :policy_file, path)
       :ok = PolicyFile.load()
       assert :ignore = PolicyFile.record()
       [entry] = Repo.all(from e in IntentEntry, where: e.event == "policy_loaded")
-      assert Map.keys(entry.data) |> Enum.sort() == ["file", "sha256"]
+      assert Map.keys(entry.data) |> Enum.sort() == ["file", "key_id", "sha256", "signed_by"]
     end
 
     test "Release.doctor reports it for heals doctor (null without one)", %{dir: dir} do
       assert Healer.Release.doctor(fn _ -> :ok end)["policy"] == nil
 
       path = Path.join(dir, "policy.json")
-      File.write!(path, JSON.encode!(@example))
+      signed!(path, JSON.encode!(@example))
       Application.put_env(:healer, :policy_file, path)
       :ok = PolicyFile.load()
 
       assert Healer.Release.doctor(fn _ -> :ok end)["policy"] == %{
                "file" => path,
                "sha256" => PolicyFile.loaded().sha256,
+               "signed_by" => PolicyFile.loaded().signed_by,
+               "key_id" => "policy",
                "runbooks" => 3,
                "security_signals" => 2,
                "modes" => 1,
@@ -537,17 +592,18 @@ defmodule Healer.Healing.PolicyFileTest do
 
   describe "the rest of the edges" do
     test "an empty file, a policy_file that isn't a path, and a file that sets nothing", %{
-      dir: dir
+      dir: dir,
+      pub: pub
     } do
       empty = Path.join(dir, "empty.json")
-      File.write!(empty, "")
-      assert {:error, "not JSON"} = PolicyFile.read(empty)
+      signed!(empty, "")
+      assert {:error, "not JSON"} = PolicyFile.read(empty, pub)
 
       Application.put_env(:healer, :policy_file, 42)
       assert_raise ArgumentError, "policy_file must be a path", fn -> PolicyFile.load() end
 
       none = Path.join(dir, "none.json")
-      File.write!(none, "{}")
+      signed!(none, "{}")
       Application.put_env(:healer, :policy_file, none)
 
       assert info_log(fn -> assert :ok = PolicyFile.load() end) =~
@@ -579,6 +635,149 @@ defmodule Healer.Healing.PolicyFileTest do
 
       assert error(%{"runbooks" => [runbook(%{"reason" => String.duplicate("r", 256)})]}) =~
                "runbooks[0].reason"
+    end
+  end
+
+  describe "signed" do
+    setup %{dir: dir} do
+      path = Path.join(dir, "policy.json")
+      body = JSON.encode!(@example)
+      signed!(path, body)
+      Application.put_env(:healer, :policy_file, path)
+      %{path: path, body: body}
+    end
+
+    defp load_error do
+      e = assert_raise ArgumentError, fn -> PolicyFile.load() end
+      e.message
+    end
+
+    test "a valid signature by the pinned key: loaded, signer recorded", %{path: path, pub: pub} do
+      assert {:ok, p} = PolicyFile.read(path, pub)
+      assert p.signed_by == PolicySignature.fingerprint(Process.get(:policy_key).public)
+      assert p.key_id == "policy"
+    end
+
+    test "one changed byte doesn't verify", %{path: path, body: body} do
+      File.write!(path, String.replace(body, "45000", "45001"))
+      assert load_error() =~ "policy file #{path}: the signature doesn't verify"
+      assert PolicyFile.loaded() == nil
+    end
+
+    test "a signature by another key", %{path: path, body: body, dir: dir} do
+      other = new_key(Path.join(dir, "other.pub.json"))
+      File.write!(path <> ".sig", sig_of(body, other))
+      assert load_error() =~ "signed by another key"
+
+      # Pinned the other key instead: the original signature is the stranger.
+      signed!(path, body)
+      Application.put_env(:healer, :policy_pubkey, Path.join(dir, "other.pub.json"))
+      assert load_error() =~ "signed by another key"
+    end
+
+    test "the pinned key's fingerprint with another key_id", %{path: path, body: body} do
+      key = Process.get(:policy_key)
+      File.write!(path <> ".sig", sig_of(body, %{key | key_id: "other"}))
+      assert load_error() =~ "key_id is not the pinned key's"
+    end
+
+    test "no signature, no public key, or a broken one", %{path: path, pub: pub, dir: dir} do
+      File.rm!(path <> ".sig")
+      assert load_error() =~ "#{path}.sig: no signature: sign the policy with heals policy sign"
+
+      File.mkdir!(path <> ".sig")
+      assert load_error() =~ "#{path}.sig: not a regular file"
+      File.rmdir!(path <> ".sig")
+
+      File.write!(path <> ".sig", String.duplicate(" ", 65_537))
+      assert load_error() =~ "larger than 65536 bytes"
+
+      for {bad, why} <- [
+            {"nope", "not JSON"},
+            {~s({"format": "x"}), "must hold exactly"},
+            {JSON.encode!(%{
+               "format" => "other",
+               "algorithm" => "ml-dsa-87",
+               "key_id" => "policy",
+               "key_sha256" => "x",
+               "signature" => "x"
+             }), "is not heals-policy-signature-v1"},
+            {JSON.encode!(%{
+               "format" => "heals-policy-signature-v1",
+               "algorithm" => "ed25519",
+               "key_id" => "policy",
+               "key_sha256" => "x",
+               "signature" => "x"
+             }), "must be ml-dsa-87"},
+            {JSON.encode!(%{
+               "format" => "heals-policy-signature-v1",
+               "algorithm" => "ml-dsa-87",
+               "key_id" => 1,
+               "key_sha256" => "x",
+               "signature" => "x"
+             }), "values must be strings"}
+          ] do
+        File.write!(path <> ".sig", bad)
+        assert load_error() =~ why
+      end
+
+      Application.delete_env(:healer, :policy_pubkey)
+      assert load_error() =~ "HEALS_POLICY_PUBKEY is not set"
+
+      Application.put_env(:healer, :policy_pubkey, Path.join(dir, "none.pub.json"))
+      assert load_error() =~ "policy public key #{dir}/none.pub.json: no such file"
+
+      File.write!(pub, "{}")
+      Application.put_env(:healer, :policy_pubkey, pub)
+      assert load_error() =~ "policy public key #{pub}: not a heals public key file"
+
+      File.write!(
+        pub,
+        JSON.encode!(%{"key_id" => "p", "algorithm" => "ed25519", "public" => "AA=="})
+      )
+
+      assert load_error() =~ "must be ml-dsa-87"
+
+      Application.put_env(:healer, :policy_pubkey, 7)
+      assert load_error() =~ "policy_pubkey must be a path"
+    end
+
+    test "a step-style signature (no policy context) is refused", %{path: path, body: body} do
+      File.write!(path <> ".sig", sig_of(body, Process.get(:policy_key), & &1))
+      assert load_error() =~ "the signature doesn't verify"
+
+      # Nor one that isn't base64, or isn't a signature at all.
+      sig = JSON.decode!(File.read!(path <> ".sig"))
+      File.write!(path <> ".sig", JSON.encode!(%{sig | "signature" => "!!"}))
+      assert load_error() =~ "the signature doesn't verify"
+      File.write!(path <> ".sig", JSON.encode!(%{sig | "signature" => "AAAA"}))
+      assert load_error() =~ "the signature doesn't verify"
+      assert PolicySignature.short("xyz") == "?"
+      assert PolicySignature.short(String.duplicate("Z", 16)) == "?"
+    end
+
+    test "the healer's own step-signing key can't be the policy key", %{path: path, body: body} do
+      key_file = Application.fetch_env!(:healer, :signing)[:key_file]
+      own = Signer.public_file(key_file)
+      {:ok, {_id, pair}} = Keys.read_private(key_file)
+
+      Application.put_env(:healer, :policy_pubkey, own)
+
+      File.write!(
+        path <> ".sig",
+        sig_of(body, %{public: pair.public, private: pair.private, key_id: "healer-test"})
+      )
+
+      assert load_error() =~ "is the healer's own step-signing key"
+    end
+
+    test "a signature written by heals policy sign verifies (the CLI's fixture)" do
+      dir = Path.expand("../../fixtures/policy", __DIR__)
+      Application.put_env(:healer, :policy_file, Path.join(dir, "policy.json"))
+      Application.put_env(:healer, :policy_pubkey, Path.join(dir, "policy.pub.json"))
+      assert :ok = PolicyFile.load()
+      assert %{modes: 1, quiet_after_ms: 60_000, signed_by: fp} = PolicyFile.loaded()
+      assert String.starts_with?(fp, "6ce85ebd8d9d5a31")
     end
   end
 end

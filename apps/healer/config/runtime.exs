@@ -167,13 +167,22 @@ if file = System.get_env("HEALS_CONTRACTS_FILE") do
 end
 
 # The healing policy (runbooks, security signal rules, modes, the quiet
-# period) from a JSON file, read once at start (Healer.Healing.PolicyFile).
-# A bad file stops the healer. Empty: none (the chart sets it so to
+# period) from a JSON file, read once at start (Healer.Healing.PolicyFile),
+# signed by the operator's policy key. A bad or unsigned file stops the
+# healer. Empty: none (the chart sets it so to
 # override the env Secret when it mounts no policy).
 case System.get_env("HEALS_POLICY_FILE") do
   nil -> :ok
   "" -> :ok
   file -> config :healer, :policy_file, file
+end
+
+# The operator's policy public key the policy file must be signed by
+# (Healer.Healing.PolicySignature): required with HEALS_POLICY_FILE.
+case System.get_env("HEALS_POLICY_PUBKEY") do
+  nil -> :ok
+  "" -> :ok
+  file -> config :healer, :policy_pubkey, file
 end
 
 # One OIDC provider for approvers (Healer.Approvals.OIDC); setting the issuer

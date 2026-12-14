@@ -63,19 +63,30 @@ defmodule Healer.Healing.PolicyFile do
   (`runbooks[2].executor`) and never a value from it. Nothing creates an
   atom: values map through fixed tables.
 
+  ## Signed
+
+  The healer takes the file only signed by the operator's policy key
+  (`Healer.Healing.PolicySignature`): `HEALS_POLICY_PUBKEY` names the
+  public key it pins, and `<file>.sig` must hold a valid signature of the
+  file's exact bytes by that key. A missing key, a missing or malformed
+  signature, a signature by another key, or one that doesn't verify stops
+  the healer, as a bad file does. There is no way to take an unsigned
+  file. The signature is checked on the bytes read once, before they are
+  parsed; `verified/3` (bytes, signature, pinned key to the checked
+  policy) is all a reload would need.
+
   Once the policy is in force, `record/0` writes one `policy_loaded`
-  entry to the intent log: the file's path and SHA-256 (hex), how many
+  entry to the intent log: the file's path and SHA-256 (hex), the SHA-256
+  of the key that signed it (`signed_by`) and its `key_id`, how many
   runbooks, security rules and modes it holds (for the keys it has), and
   the runbooks' names; nothing else of its contents.
 
-  `parse/1` (the file's bytes to the checked policy) is apart from
-  `apply/1` (putting it in force), so a signed policy or a reload can use
-  it as it is.
+  `verified/3` is apart from `apply/1` (putting it in force).
   """
 
   require Logger
 
-  alias Healer.Healing.{IntentLog, Runbooks, Security, Smoke}
+  alias Healer.Healing.{IntentLog, PolicySignature, Runbooks, Security, Signer, Smoke}
   alias Healer.Ingest.Limits
   alias Healer.LogText
 
@@ -105,6 +116,8 @@ defmodule Healer.Healing.PolicyFile do
   """
   @type t :: %{
           sha256: String.t(),
+          signed_by: String.t(),
+          key_id: String.t(),
           runbooks: [map()] | nil,
           security_signals: [map()] | nil,
           modes: %{String.t() => :observe | :assist | :autopilot} | nil,
@@ -128,12 +141,18 @@ defmodule Healer.Healing.PolicyFile do
         :ok
 
       path when is_binary(path) ->
-        case read(path) do
+        pub = Application.get_env(:healer, :policy_pubkey)
+
+        case read(path, pub) do
           {:ok, policy} ->
             apply(policy)
             summary = summary(path, policy)
             :persistent_term.put(@key, summary)
-            Logger.info("healer: policy file #{path} (sha256 #{policy.sha256}): #{text(summary)}")
+
+            Logger.info(
+              "healer: policy file #{path} (sha256 #{policy.sha256}, signed by " <>
+                "#{PolicySignature.short(policy.signed_by)}): #{text(summary)}"
+            )
 
           {:error, why} ->
             raise ArgumentError, "policy file #{path}: #{why}"
@@ -144,10 +163,34 @@ defmodule Healer.Healing.PolicyFile do
     end
   end
 
-  @doc "Reads the file at `path` and checks it (`parse/1`)."
-  @spec read(Path.t()) :: {:ok, t()} | {:error, String.t()}
-  def read(path) do
-    with {:ok, bytes} <- read_bytes(path), do: parse(bytes)
+  @doc """
+  Reads the file at `path`, its signature (`<path>.sig`) and the policy
+  public key at `pub` (`HEALS_POLICY_PUBKEY`), and checks them
+  (`verified/3`).
+  """
+  @spec read(Path.t(), Path.t() | nil) :: {:ok, t()} | {:error, String.t()}
+  def read(path, pub) do
+    with {:ok, public} <- PolicySignature.read_public(pub, Signer.public()),
+         {:ok, bytes} <- read_bytes(path),
+         {:ok, sig} <- PolicySignature.read_sig(path) do
+      verified(bytes, sig, public)
+    end
+  end
+
+  @doc """
+  The policy in the file's `bytes`, if `sig` (its `.sig` file's bytes) is a
+  valid signature of them by the pinned key `public`
+  (`PolicySignature.read_public/2`): verified first, then checked
+  (`parse/1`). `{:ok, policy}` with `signed_by` (the key's SHA-256) and
+  `key_id`, or `{:error, why}`.
+  """
+  @spec verified(binary(), binary(), PolicySignature.public()) ::
+          {:ok, t()} | {:error, String.t()}
+  def verified(bytes, sig, public) do
+    with :ok <- PolicySignature.verify(bytes, sig, public),
+         {:ok, policy} <- parse(bytes) do
+      {:ok, Map.merge(policy, %{signed_by: public.sha256, key_id: public.key_id})}
+    end
   end
 
   # A regular file (after links), read to at most one byte past the bound,
@@ -188,8 +231,9 @@ defmodule Healer.Healing.PolicyFile do
   end
 
   @doc """
-  Checks the file's bytes: `{:ok, policy}`, or `{:error, why}` naming the
-  JSON path of the first problem and never a value of the file.
+  Checks the file's bytes, unsigned (`verified/3` is how the healer reads
+  them): `{:ok, policy}`, or `{:error, why}` naming the JSON path of the
+  first problem and never a value of the file.
   """
   @spec parse(binary()) :: {:ok, t()} | {:error, String.t()}
   def parse(bytes) when is_binary(bytes) do
@@ -250,7 +294,7 @@ defmodule Healer.Healing.PolicyFile do
 
       s ->
         data =
-          %{file: s.file, sha256: s.sha256}
+          %{file: s.file, sha256: s.sha256, signed_by: s.signed_by, key_id: s.key_id}
           |> put_count(:runbooks, s.runbooks)
           |> put_count(:security_signals, s.security_signals)
           |> put_count(:modes, s.modes)
@@ -273,6 +317,8 @@ defmodule Healer.Healing.PolicyFile do
     %{
       file: path,
       sha256: policy.sha256,
+      signed_by: policy.signed_by,
+      key_id: policy.key_id,
       runbooks: count(policy.runbooks),
       runbook_names: Enum.map(policy.runbooks || [], & &1.name),
       security_signals: count(policy.security_signals),

@@ -163,6 +163,8 @@ defmodule Healer.Release do
         %{
           "file" => s.file,
           "sha256" => s.sha256,
+          "signed_by" => s.signed_by,
+          "key_id" => s.key_id,
           "runbooks" => s.runbooks,
           "security_signals" => s.security_signals,
           "modes" => s.modes,

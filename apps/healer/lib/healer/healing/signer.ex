@@ -37,6 +37,15 @@ defmodule Healer.Healing.Signer do
   @spec ready?() :: boolean()
   def ready?, do: :persistent_term.get(@key, nil) != nil
 
+  @doc "The raw public half of the step-signing key, or nil without one."
+  @spec public() :: binary() | nil
+  def public do
+    case :persistent_term.get(@key, nil) do
+      {_key_id, %{public: pub}} -> pub
+      _ -> nil
+    end
+  end
+
   @doc "The public key file probes pin, next to the private one."
   @spec public_file(Path.t()) :: Path.t()
   def public_file(private), do: String.replace_suffix(private, ".key.json", "") <> ".pub.json"
