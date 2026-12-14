@@ -226,7 +226,8 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 // was rolled out: when rs was made, unless rs was made for an earlier
 // revision and taken up again (a template deployed before, deployed again).
 // Then it is when that rollout completed, if it did (the Progressing
-// condition names rs as available); while it hasn't (a crash loop), when the
+// condition names rs as available); while it hasn't (a crash loop; the
+// condition still names the ReplicaSet before), when the
 // oldest pod rs runs now was made, the start of this rollout. A revision
 // that completed long ago stays long ago, however its pods were replaced
 // since.
@@ -234,13 +235,12 @@ func rolledOutAt(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deploym
 	if rs.Annotations[historyAnnotation] == "" {
 		return rs.CreationTimestamp.Time, nil
 	}
+	// A condition that names another ReplicaSet is an earlier rollout's:
+	// the controller leaves it so while this one hasn't completed.
 	for _, c := range d.Status.Conditions {
-		if c.Type == appsv1.DeploymentProgressing && c.Reason == "NewReplicaSetAvailable" {
-			if strings.Contains(c.Message, `"`+rs.Name+`"`) && !c.LastUpdateTime.IsZero() {
-				return c.LastUpdateTime.Time, nil
-			}
-			// Available, but the message names another: can't tell when.
-			return rs.CreationTimestamp.Time, nil
+		if c.Type == appsv1.DeploymentProgressing && c.Reason == "NewReplicaSetAvailable" &&
+			strings.Contains(c.Message, `"`+rs.Name+`"`) && !c.LastUpdateTime.IsZero() {
+			return c.LastUpdateTime.Time, nil
 		}
 	}
 	selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)

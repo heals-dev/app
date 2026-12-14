@@ -355,14 +355,17 @@ func TestRollbackJudgesAReusedReplicaSetByItsNewRollout(t *testing.T) {
 	if _, err := r.Validate(ctx, "checkout", params); err != nil {
 		t.Fatal(err)
 	}
-	// A condition that names another ReplicaSet tells nothing of this one.
+	// While the reused ReplicaSet rolls out, the controller leaves the
+	// condition naming the one before (as seen on k3s 1.37): its rollout
+	// hasn't completed, so its pods tell. Here they are five minutes old.
 	d = get(t, cs, "checkout")
 	d.Status.Conditions[0].Message = `ReplicaSet "checkout-a" has successfully progressed.`
+	d.Status.Conditions[0].LastUpdateTime = metav1.NewTime(time.Now().Add(-3 * time.Hour))
 	if _, err := cs.AppsV1().Deployments("shop").UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Validate(ctx, "checkout", params); err == nil {
-		t.Fatal("want refused when the condition names another ReplicaSet")
+	if _, err := r.Validate(ctx, "checkout", params); err != nil {
+		t.Fatalf("a reused ReplicaSet still rolling out must be judged by its pods: %v", err)
 	}
 }
 
