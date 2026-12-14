@@ -13,6 +13,11 @@ defmodule Healer.Healing.Security do
           %{sender: "ingest:hubble", kinds: ["vital"]}
         ]
 
+  A released healer's policy file (`HEALS_POLICY_FILE`,
+  `Healer.Healing.PolicyFile`) replaces `security_signals` with its own
+  list, in JSON (`{"sender": "ingest:falco", "sources": [...]}`), each rule
+  checked by `check_rule/1`.
+
   An HTTP ingest token entry with `security: true` (`config :healer,
   :http_ingest, tokens:`) is a rule for its sender too, as `%{sender:
   "ingest:<id>"}`. A rule names an exact sender (a principal, as a
@@ -90,6 +95,10 @@ defmodule Healer.Healing.Security do
     configured ++ tokens
   end
 
+  @doc "The most rules, configured and from ingest tokens together."
+  @spec max_rules() :: pos_integer()
+  def max_rules, do: @max_rules
+
   @doc "Checks the rules at start: `:ok` or `{:error, reason}`."
   @spec check() :: :ok | {:error, String.t()}
   def check do
@@ -102,7 +111,7 @@ defmodule Healer.Healing.Security do
       length(rules()) > @max_rules ->
         {:error, "healing security_signals: at most #{@max_rules} rules"}
 
-      bad = Enum.find(raw, &(not rule?(&1))) ->
+      bad = Enum.find(raw, &(check_rule(&1) != :ok)) ->
         {:error,
          "healing security_signals: #{inspect(bad)} must be %{sender: \"<kind>:<id>\"} " <>
            "with optional sources: and kinds: (lists of 1 to #{@max_values} strings of at most #{@max_bytes} bytes)"}
@@ -112,12 +121,37 @@ defmodule Healer.Healing.Security do
     end
   end
 
-  defp rule?(%{sender: sender} = r) do
-    Map.keys(r) -- [:sender, :sources, :kinds] == [] and principal?(sender) and
-      values?(Map.get(r, :sources)) and values?(Map.get(r, :kinds))
+  @doc """
+  Checks one rule as `check/0` does: `:ok`, or `{:error, {field, why}}`
+  naming the field (`:sender`, `:sources`, `:kinds`, or `nil` for the rule
+  itself) without its value. The policy file (`Healer.Healing.PolicyFile`)
+  names the field in its error.
+  """
+  @spec check_rule(term()) :: :ok | {:error, {atom() | nil, String.t()}}
+  def check_rule(%{sender: sender} = r) do
+    cond do
+      Map.keys(r) -- [:sender, :sources, :kinds] != [] ->
+        {:error, {nil, "only sender, sources and kinds"}}
+
+      not principal?(sender) ->
+        {:error,
+         {:sender, "must be an exact principal, \"<kind>:<id>\", of at most #{@max_bytes} bytes"}}
+
+      not values?(Map.get(r, :sources)) ->
+        {:error, {:sources, values_rule()}}
+
+      not values?(Map.get(r, :kinds)) ->
+        {:error, {:kinds, values_rule()}}
+
+      true ->
+        :ok
+    end
   end
 
-  defp rule?(_r), do: false
+  def check_rule(_r), do: {:error, {nil, "must be a rule with a sender"}}
+
+  defp values_rule,
+    do: "must be a list of 1 to #{@max_values} non-empty strings of at most #{@max_bytes} bytes"
 
   defp principal?(p),
     do:

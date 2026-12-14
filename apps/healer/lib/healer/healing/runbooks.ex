@@ -1,7 +1,9 @@
 defmodule Healer.Healing.Runbooks do
   @moduledoc """
   Runbooks turn an incident into a treatment, deterministically: no model,
-  no guessing. Each is data (`config :healer, :runbooks`):
+  no guessing. Each is data (`config :healer, :runbooks`, or a released
+  healer's policy file, `HEALS_POLICY_FILE`, whose `runbooks` replace that
+  list: `Healer.Healing.PolicyFile`):
 
       %{
         name: "patient_zero/orders_gave_up",

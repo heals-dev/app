@@ -501,6 +501,10 @@ cond do
     :ok
 end
 
+# A released healer takes its runbooks, security_signals, modes and
+# quiet_after_ms from a JSON file instead (HEALS_POLICY_FILE,
+# Healer.Healing.PolicyFile): each key the file has replaces the value here.
+#
 # Runbooks: incident -> treatment, as data (Healer.Healing.Runbooks). Each
 # names the probe that runs it (`executor:`, default :patient: the patient's
 # own in-app or SDK probe; :probe: any multi-patient probe allowed for the

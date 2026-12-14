@@ -24,7 +24,7 @@ defmodule Healer.Release do
 
   alias Ecto.Adapters.SQL
   alias Healer.Approvals.Approvers
-  alias Healer.Healing.{IntentLog, Signer, Smoke, Treatment}
+  alias Healer.Healing.{IntentLog, PolicyFile, Signer, Smoke, Treatment}
   alias Healer.{Repo, Triage}
 
   @app :healer
@@ -129,8 +129,10 @@ defmodule Healer.Release do
   @doc """
   What `heals doctor` checks inside the healer, printed as one line of JSON
   (and returned as a map): the database, the intent log's chain and head,
-  the kill switch, the signing key, the connected probes, and the
-  listeners' addresses and whether each has TLS. Nothing secret.
+  the kill switch, the signing key, the connected probes, the policy file
+  loaded at start (its path, SHA-256 and counts, null without one:
+  `Healer.Healing.PolicyFile`), and the listeners' addresses and whether
+  each has TLS. Nothing secret.
   """
   @spec doctor((String.t() -> any())) :: map()
   def doctor(print \\ &IO.puts/1) do
@@ -140,6 +142,7 @@ defmodule Healer.Release do
       "kill_switch" => Application.fetch_env!(@app, :healing)[:kill_switch] == true,
       "signing_key" => Signer.ready?(),
       "probes" => probes(),
+      "policy" => policy(),
       "listeners" => %{
         "probe_link" => listener(:probe_link),
         "http_ingest" => listener(:http_ingest),
@@ -149,6 +152,23 @@ defmodule Healer.Release do
 
     print.(JSON.encode!(report))
     report
+  end
+
+  defp policy do
+    case PolicyFile.loaded() do
+      nil ->
+        nil
+
+      s ->
+        %{
+          "file" => s.file,
+          "sha256" => s.sha256,
+          "runbooks" => s.runbooks,
+          "security_signals" => s.security_signals,
+          "modes" => s.modes,
+          "quiet_after_ms" => s.quiet_after_ms
+        }
+    end
   end
 
   @doc """

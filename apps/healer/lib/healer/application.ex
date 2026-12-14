@@ -16,6 +16,7 @@ defmodule Healer.Application do
       ├── Healer.QueryRegistry        callers waiting for a probe to answer a query
       ├── Healer.IncidentSupervisor   one Healer.Incident.Case per open incident
       ├── Healer.Healing.IntentLog    the hash-chained intent log, one writer
+      │                               (then policy_loaded: Healer.Healing.PolicyFile)
       ├── Healer.ExecutorSupervisor   one Healer.Healing.Executor per running treatment
       ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
@@ -37,7 +38,7 @@ defmodule Healer.Application do
   import Bitwise, only: [<<<: 2]
 
   alias Healer.Approvals.{OIDC, Webhook}
-  alias Healer.Healing.{Contracts, Runbooks, Security, Signer}
+  alias Healer.Healing.{Contracts, PolicyFile, Runbooks, Security, Signer}
   alias Healer.Ingest.Transport
   alias Healer.ProbeLink.TLS
 
@@ -48,6 +49,9 @@ defmodule Healer.Application do
     :ok = check_step_timeout(Application.fetch_env!(:healer, :healing)[:step_timeout_ms])
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
+    # The policy file (HEALS_POLICY_FILE) first: its runbooks, rules and
+    # modes replace the compiled-in ones, and are checked below as they are.
+    :ok = PolicyFile.load()
     :ok = check(Runbooks.check())
     :ok = check(Security.check())
     # A bad health contract stops the healer here, with the reason.
@@ -76,6 +80,8 @@ defmodule Healer.Application do
         {Registry, keys: :unique, name: Healer.QueryRegistry},
         {DynamicSupervisor, name: Healer.IncidentSupervisor, strategy: :one_for_one},
         Healer.Healing.IntentLog,
+        # The policy file in force, written to the intent log once a start.
+        %{id: :policy_loaded, start: {PolicyFile, :record, []}, restart: :temporary},
         {Registry, keys: :unique, name: Healer.TreatmentRegistry},
         {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
         Healer.Learning.Server,

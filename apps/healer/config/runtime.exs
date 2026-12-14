@@ -166,6 +166,16 @@ if file = System.get_env("HEALS_CONTRACTS_FILE") do
   config :healer, :contracts_file, file
 end
 
+# The healing policy (runbooks, security signal rules, modes, the quiet
+# period) from a JSON file, read once at start (Healer.Healing.PolicyFile).
+# A bad file stops the healer. Empty: none (the chart sets it so to
+# override the env Secret when it mounts no policy).
+case System.get_env("HEALS_POLICY_FILE") do
+  nil -> :ok
+  "" -> :ok
+  file -> config :healer, :policy_file, file
+end
+
 # One OIDC provider for approvers (Healer.Approvals.OIDC); setting the issuer
 # turns the method on next to personal tokens.
 if issuer = System.get_env("HEALS_OIDC_ISSUER") do
