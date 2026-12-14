@@ -77,6 +77,11 @@ copy() { # <repo> <platform digest> <name> <tag>
   local got
   got="$(jq -r --arg t "$4" '.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == $t) | .digest' "$b/images/$3/index.json")"
   [ "$got" = "$2" ] || { echo "$3: copied as $got, not $2" >&2; return 1; }
+  # The layout's index.json in one form whatever skopeo wrote (versions
+  # differ in its fields), so the tarball is the same wherever it is built.
+  jq -c '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: .manifests}' \
+    "$b/images/$3/index.json" >"$work/index.json"
+  mv "$work/index.json" "$b/images/$3/index.json"
 }
 
 : >"$b/DIGESTS"
