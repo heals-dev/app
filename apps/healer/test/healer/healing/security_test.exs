@@ -447,6 +447,46 @@ defmodule Healer.Healing.SecurityTest do
       assert again.decision == "auto"
     end
 
+    test "past the treatment budget, a security incident's treatment waits for a person; nothing else changes",
+         %{patient: p} do
+      approver!("alice")
+      put_healing(step_timeout_ms: 300, settle_ms: 100, grace_ms: 0)
+
+      # Three treatments of the patient by its own executor in the window.
+      for _ <- 1..3 do
+        Repo.insert!(%Treatment{
+          patient: p,
+          runbook: "earlier",
+          level: 2,
+          decision: "auto",
+          steps: [],
+          state: "kept",
+          executor: "patient",
+          started_at: DateTime.utc_now()
+        })
+      end
+
+      _ = incident(p, "ingest:falco", %{source: "shell", subject: "pod/web-1"})
+      t = treatment(p, "sec/contain")
+
+      assert {t.state, t.decision} == {"awaiting_approval", "approve"}, t.reason
+      assert t.reason =~ "(budget)"
+      [proposed | _] = IntentLog.for_treatment(t.id)
+      assert proposed.data["decision"] == "approve" and proposed.data["why"] == "budget"
+      eventually(fn -> Approvals.for_treatment(t.id) != nil end)
+
+      # A person's approval is not held back by the budget either.
+      assert :ok = Healing.approve(t.id, by: "alice")
+      eventually(fn -> Repo.get!(Treatment, t.id).state in ~w(kept rolled_back) end, 5_000)
+
+      # A treatment of no security incident past the budget is still denied.
+      :ok = Security.lift(p, by: "alice")
+      _ = incident(p, "patient:" <> p, %{kind: :crash, source: "slow", subject: "other"})
+      other = treatment(p, "sec/restart")
+      assert {other.state, other.decision} == {"denied", "deny"}, other.reason
+      assert other.reason =~ "(budget)"
+    end
+
     test "a report shows the evidence, every string of it as data", %{patient: p} do
       t =
         Repo.insert!(%Treatment{

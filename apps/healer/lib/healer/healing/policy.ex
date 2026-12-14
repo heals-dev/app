@@ -17,7 +17,9 @@ defmodule Healer.Healing.Policy do
      treatment of it was interrupted) → `deny :frozen`.
   6. Budgets: too many treatments of the patient by this executor in the
      window → `deny :budget`; the same fingerprint treated again →
-     `deny :flapping`.
+     `deny :flapping`. A security incident's treatment (`security?`) is
+     never dropped by the first: past it, a decision that would run or wait
+     for approval becomes `approve :budget`, so a person still sees it.
   7. Probes on a plaintext link (`insecure_loopback`, nothing proves who they
      are) and acting not allowed there → `suggest :plaintext_link`: a human
      decides, whatever the level.
@@ -43,18 +45,33 @@ defmodule Healer.Healing.Policy do
     descriptors = Enum.map(steps, &Map.get(ctx.descriptors, &1.remedy))
 
     with :ok <- guards(steps, descriptors, ctx) do
-      if Map.get(ctx, :plaintext_link?, false),
-        do: {:suggest, :plaintext_link},
-        else: autonomy(mode, level(descriptors), reversible?(descriptors))
+      decision =
+        if Map.get(ctx, :plaintext_link?, false),
+          do: {:suggest, :plaintext_link},
+          else: autonomy(mode, level(descriptors), reversible?(descriptors))
+
+      if security?(ctx) and over_budget?(ctx), do: to_people(decision), else: decision
     end
   end
+
+  # A security treatment past the budget waits for a person, with the
+  # budget as the reason: never on its own, never dropped.
+  defp to_people({d, _why}) when d in [:auto, :approve], do: {:approve, :budget}
+  defp to_people(decision), do: decision
+
+  defp security?(ctx), do: Map.get(ctx, :security?, false) == true
+  defp over_budget?(ctx), do: ctx.recent_for_patient >= ctx.limits.per_patient
+
+  # The budget never drops a security treatment (rule 6).
+  defp denied_by_budget?(ctx), do: over_budget?(ctx) and not security?(ctx)
 
   @doc """
   The kill switch and rules 2 to 6 again, for a treatment a human is about
   to approve: what the gate checked when it was proposed may no longer hold
   (the kill switch went on, the patient was frozen, its budget used up, it
   got healthy). While the kill switch is on nothing approved starts
-  (`deny :kill_switch`). `:ok`, or the denial.
+  (`deny :kill_switch`). A security treatment a person approves is not
+  held to the treatment budget (rule 6). `:ok`, or the denial.
   """
   @spec recheck([map()], map()) :: :ok | {:deny, atom() | String.t()}
   def recheck(_steps, %{kill_switch?: true}), do: {:deny, :kill_switch}
@@ -68,7 +85,7 @@ defmodule Healer.Healing.Policy do
       not ctx.signer_ready? ->
         {:deny, :no_signing_key}
 
-      ctx.verdict != :degraded and not Map.get(ctx, :security?, false) ->
+      ctx.verdict != :degraded and not security?(ctx) ->
         {:deny, :"verdict_#{ctx.verdict}"}
 
       nil in descriptors ->
@@ -77,7 +94,7 @@ defmodule Healer.Healing.Policy do
       ctx.frozen? ->
         {:deny, :frozen}
 
-      ctx.recent_for_patient >= ctx.limits.per_patient ->
+      denied_by_budget?(ctx) ->
         {:deny, :budget}
 
       ctx.recent_for_fingerprint >= ctx.limits.per_fingerprint ->

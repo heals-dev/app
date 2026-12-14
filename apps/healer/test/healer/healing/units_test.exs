@@ -94,6 +94,36 @@ defmodule Healer.Healing.UnitsTest do
                )
     end
 
+    test "a security treatment past the budget waits for a person, with the budget as the reason" do
+      over = %{security?: true, recent_for_patient: 3}
+
+      for {mode, names} <- [{:assist, ["quarantine"]}, {:assist, ["failover"]}] do
+        assert {:approve, :budget} = Policy.decide(steps(names), ctx(Map.put(over, :mode, mode)))
+      end
+
+      # What already waits for people, or is refused for another reason, stays.
+      assert {:suggest, :observe_mode} =
+               Policy.decide(steps(["quarantine"]), ctx(Map.put(over, :mode, :observe)))
+
+      assert {:deny, :frozen} =
+               Policy.decide(steps(["quarantine"]), ctx(Map.put(over, :frozen?, true)))
+
+      assert {:deny, :flapping} =
+               Policy.decide(
+                 steps(["quarantine"]),
+                 ctx(Map.put(over, :recent_for_fingerprint, 2))
+               )
+
+      # Under the budget a security treatment goes on to secure/2 as before.
+      assert {:auto, _} = Policy.decide(steps(["quarantine"]), ctx(%{security?: true}))
+
+      # At approval the budget doesn't hold it back; the rest still does.
+      assert :ok = Policy.recheck(steps(["quarantine"]), ctx(over))
+
+      assert {:deny, :kill_switch} =
+               Policy.recheck(steps(["quarantine"]), ctx(Map.put(over, :kill_switch?, true)))
+    end
+
     test "the kill switch drops a patient to observe" do
       assert {:suggest, _} =
                Policy.decide(steps(["quarantine"]), ctx(%{kill_switch?: true, mode: :autopilot}))

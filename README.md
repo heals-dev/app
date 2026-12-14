@@ -726,6 +726,11 @@ incident:
   heal mode (the gate's `:auto` becomes `:approve`, why `security`), and
   its approval request goes out through the approval channels as any other,
   with `"security": true` in its view;
+- the treatment budget (3 treatments of the patient per executor in 10
+  minutes) never drops it: past the budget it waits for a person's
+  approval with why `budget` (in the treatment's reason and its `proposed`
+  intent log entry), and the approval that completes it is not held back by
+  the budget either. Other treatments past the budget are still denied;
 - the patient is frozen for auto-heal: every treatment of it, by any
   executor and for any incident, waits for approval (why
   `security_freeze`) until a person lifts it with
