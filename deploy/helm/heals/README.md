@@ -77,10 +77,10 @@ kubectl apply -f heals/k8s/
 |---|---|---|
 | Namespace `$ns` | | |
 | Secret `heals-healer-tls` (kubernetes.io/tls) | `tls.crt`, `tls.key`, `ca.crt` | `heals/healer/tls/` |
-| Secret `heals-healer-keys` | `healer.key.json`, `approvers.json` | `heals/healer/` |
+| Secret `heals-healer-keys` | `healer.key.json`, `approvers.json`, `policy.pub.json` | `heals/healer/` |
 | Secret `heals-healer-env` | every variable of `healer.env` | the intent log key, ingest tokens, `DATABASE_URL` |
 | ConfigMap `heals-healer-pub` | `healer.pub.json` | `heals/probes/` |
-| ConfigMap `heals-healer-policy` | `policy.json` | `heals/healer/policy.json`, as it was when `heals init` last ran |
+| ConfigMap `heals-healer-policy` | `policy.json`, `policy.json.sig` | `heals/healer/`, as they were when `heals init` last ran |
 | Secret `heals-k8s-tls` (with `--k8s`) | `tls.crt`, `tls.key`, `ca.crt` | `heals/probes/probe-k8s.*` |
 | Secret `heals-db` (bundled Postgres) | `password` | `heals/db/password` |
 | Secret `heals-db-ca` (external, with `--db-ca`) | `ca.crt` | the file given |
@@ -120,8 +120,13 @@ helm install heals oci://docker.io/milsiz/heals-chart --version ${tag#v} -n $ns 
 
 `healer.policy.configMap` mounts the healing policy (runbooks, security
 signal rules, per-patient modes, the quiet period; the repository README,
-Policy file) at `/etc/heals/policy.json` and sets `HEALS_POLICY_FILE`. Left
-empty (the default), the healer runs without a policy file, on the image's
+Policy file) and its signature at `/etc/heals/policy.json` and `.sig`, and
+the policy public key from `heals-healer-keys` (`healer.policy.pubKeySecret`)
+at `/etc/heals/policy.pub.json`, and sets `HEALS_POLICY_FILE` and
+`HEALS_POLICY_PUBKEY`. The healer takes the policy only signed by that key.
+The key is in a Secret apart from the policy's ConfigMap, so the right to
+change the ConfigMap is not enough to change the policy. Left empty (the
+default), the healer runs without a policy file, on the image's
 compiled-in values, whatever `heals-healer-env` says; the ConfigMap need
 not exist then.
 
@@ -204,23 +209,30 @@ Then `--smoke --patient patient_zero` in the doctor line above.
 - **Secrets change, pods don't.** The healer reads its files at start. After
   rotating a Secret, `kubectl rollout restart statefulset/heals-healer`, or
   set `healer.restartToken` to a value that changes with them.
-- **The policy file** is read at start too; a bad one stops the healer,
-  and its log (`kubectl -n $ns logs heals-healer-0 -c healer`) names the
-  file and the JSON path of the problem. To change it, edit
-  `heals/healer/policy.json`, then run `heals init` again in the same folder
-  (it rewrites `k8s/heals-healer-policy.yaml` from it and keeps the file),
-  and:
+- **The policy file** is read at start too, only signed by the policy key
+  (`heals/ca/policy.key.json`, kept with the CA key, off the cluster); a
+  bad or unsigned one stops the healer, and its log (`kubectl -n $ns logs
+  heals-healer-0 -c healer`) names the file and the JSON path of the
+  problem, or the signature check that failed. To change it, edit
+  `heals/healer/policy.json`, sign it, run `heals init` again in the same
+  folder (it rewrites `k8s/heals-healer-policy.yaml` from the file and its
+  signature, and keeps both), and restart:
 
   ```sh
+  heals policy sign heals/healer/policy.json
+  heals init --out heals --yes
   kubectl apply -f heals/k8s/heals-healer-policy.yaml
   kubectl -n $ns rollout restart statefulset/heals-healer
   ```
 
-  Or `kubectl -n $ns create configmap heals-healer-policy
-  --from-file=policy.json=heals/healer/policy.json --dry-run=client -o yaml
-  | kubectl apply -f -`. `heals doctor --rpc` shows the file's SHA-256 the
-  healer loaded (`policy` line); the intent log records it at each start
-  (`policy_loaded`).
+  Or, instead of `heals init`, `kubectl -n $ns create configmap
+  heals-healer-policy --from-file=policy.json=heals/healer/policy.json
+  --from-file=policy.json.sig=heals/healer/policy.json.sig
+  --dry-run=client -o yaml | kubectl apply -f -`. Rotating the policy key
+  changes `heals-healer-keys` too: apply `heals/k8s/heals-healer-keys.yaml`
+  as well. `heals doctor --rpc` shows the file's SHA-256 the healer loaded
+  and the key that signed it (`policy` line); the intent log records both
+  at each start (`policy_loaded`).
 - **Approvers** in `approvers.json` are imported at each start, only those
   the healer doesn't have yet: a token revoked since never comes back.
 - **NetworkPolicies** do nothing without a network plugin that enforces

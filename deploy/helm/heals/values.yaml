@@ -66,15 +66,24 @@ healer:
     env: heals-healer-env
 
   policy:
-    # -- ConfigMap with the healing policy (heals init's healer/policy.json,
-    # as k8s/heals-healer-policy.yaml: heals-healer-policy), mounted at
-    # <configDir>/policy.json and named by HEALS_POLICY_FILE: its runbooks,
-    # security_signals, modes and quiet_after_ms replace the image's. Read
-    # at start: after changing it, change restartToken. Empty: no policy
-    # file (the image's compiled-in values), whatever the env Secret says.
+    # -- ConfigMap with the healing policy and its signature (heals init's
+    # healer/policy.json and policy.json.sig, as
+    # k8s/heals-healer-policy.yaml: heals-healer-policy), mounted at
+    # <configDir>/policy.json and .sig and named by HEALS_POLICY_FILE: its
+    # runbooks, security_signals, modes and quiet_after_ms replace the
+    # image's. The healer takes it only signed by the policy key (heals
+    # policy sign). Read at start: after changing it, change restartToken.
+    # Empty: no policy file (the image's compiled-in values), whatever the
+    # env Secret says.
     configMap: ""
-    # -- The ConfigMap's key that holds the file.
+    # -- The ConfigMap's keys that hold the file and its signature.
     key: policy.json
+    sigKey: policy.json.sig
+    # -- Secret with the policy public key the healer pins
+    # (policy.pub.json, HEALS_POLICY_PUBKEY), apart from the policy itself.
+    # Empty: healer.secrets.keys (heals init puts it there).
+    pubKeySecret: ""
+    pubKeyKey: policy.pub.json
 
   # -- More environment (HEALS_OIDC_*, HEALS_INTENT_LOG_ANCHOR, ...).
   # Values here override the env Secret.

@@ -68,8 +68,9 @@ a random password for this Postgres, and the matching `DATABASE_URL`
 (`127.0.0.1:5432`: the healer reaches Postgres over loopback, so no
 `--db-ca`). `--plan --json` shows what it would write first. It also
 writes `heals/healer/policy.json`, the healing policy, valid and empty (no
-runbooks, security rules or per-patient modes), only if there is none:
-edit it for your patients (Day two).
+runbooks, security rules or per-patient modes), only if there is none,
+signed with the policy key it makes once, `heals/ca/policy.key.json` (keep
+it with the CA key): edit it for your patients, and sign it (Day two).
 
 `--name` must include every name probes and senders use for this host;
 `localhost` is added for `heals doctor` here (`--operator-url` changes that).
@@ -198,16 +199,30 @@ CLI on this host can no longer reach `127.0.0.1:7490`.
   start.
 - **Change the healing policy:** edit `heals/healer/policy.json` (runbooks,
   security signal rules, per-patient modes, the quiet period; the repository
-  README, Policy file), then
-  `docker compose -f compose.yaml -f compose.operator.yaml up -d --force-recreate healer`.
-  Compose gives it to the healer as a secret at `/etc/heals/policy.json`
-  when it creates the container, and the healer reads it once, at start:
-  recreate it, as for any file in `heals/healer/`. A bad file stops the
-  healer; `docker compose logs healer` names the file and the JSON path of
-  the problem. `heals doctor --rpc` (step 4) shows the SHA-256 of the file
-  loaded (`policy` line), to match `sha256sum heals/healer/policy.json`.
-  A folder made by an older `heals init` has no `policy.json`, and Compose
-  refuses to start without it: run `heals init` again in the folder first.
+  README, Policy file), sign it with the policy key, and recreate the
+  healer:
+
+  ```sh
+  docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" "$HEALS_HEALER_IMAGE" \
+    heals policy sign heals/healer/policy.json
+  docker compose -f compose.yaml -f compose.operator.yaml up -d --force-recreate healer
+  ```
+
+  The healer takes the policy only with a valid `policy.json.sig` by the key
+  `heals/healer/policy.pub.json` names; `heals policy verify
+  heals/healer/policy.json` checks it first. Compose gives the three files
+  to the healer as secrets under `/etc/heals` when it creates the
+  container, and the healer reads them once, at start: recreate it, as for
+  any file in `heals/healer/`. A bad or unsigned file stops the healer;
+  `docker compose logs healer` says why (the JSON path of a problem, or
+  which signature check failed). `heals doctor --rpc` (step 4) shows the
+  SHA-256 of the file loaded and the key that signed it (`policy` line).
+  Better: keep `heals/ca/` off this host, sign where it is, and copy
+  `policy.json` and `policy.json.sig` here.
+  A folder made by an older `heals init` has no `policy.json`, signature or
+  policy key, and Compose refuses to start without them: run `heals init`
+  again in the folder first (it makes the key and signs only a policy it
+  writes; sign one you already had).
 - **Stop healing at once:** `HEALS_KILL_SWITCH=1` in `heals/healer.env` and
   recreate the healer, or `heals kill-switch on` through the API.
 - **Uninstall:** `docker compose down` keeps the data;

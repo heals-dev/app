@@ -183,10 +183,13 @@ spec:
               value: {{ $h.configDir }}/keys/healer.key.json
             - name: HEALS_APPROVERS_FILE
               value: {{ $h.configDir }}/approvers.json
-            # The policy file when its ConfigMap is mounted; else empty,
-            # which the healer reads as none (over the env Secret's path).
+            # The policy file and the key it must be signed by, when its
+            # ConfigMap is mounted; else empty, which the healer reads as
+            # none (over the env Secret's paths).
             - name: HEALS_POLICY_FILE
               value: {{ if $h.policy.configMap }}{{ $h.configDir }}/policy.json{{ else }}""{{ end }}
+            - name: HEALS_POLICY_PUBKEY
+              value: {{ if $h.policy.configMap }}{{ $h.configDir }}/policy.pub.json{{ else }}""{{ end }}
             - name: HEALS_PROBE_LINK_IP
               value: {{ $h.listen | quote }}
             - name: HEALS_INGEST_IP
@@ -299,11 +302,20 @@ spec:
                   items:
                     - {key: healer.key.json, path: keys/healer.key.json}
                     - {key: approvers.json, path: approvers.json}
-              {{- with $h.policy.configMap }}
+              {{- if $h.policy.configMap }}
+              # Optional: a missing ConfigMap, signature or key is the
+              # healer's to report at start, naming the file.
               - configMap:
-                  name: {{ . }}
+                  name: {{ $h.policy.configMap }}
+                  optional: true
                   items:
                     - {key: {{ $h.policy.key }}, path: policy.json}
+                    - {key: {{ $h.policy.sigKey }}, path: policy.json.sig}
+              - secret:
+                  name: {{ $h.policy.pubKeySecret | default $h.secrets.keys }}
+                  optional: true
+                  items:
+                    - {key: {{ $h.policy.pubKeyKey }}, path: policy.pub.json}
               {{- end }}
         - name: run
           emptyDir: {medium: Memory, sizeLimit: 16Mi}

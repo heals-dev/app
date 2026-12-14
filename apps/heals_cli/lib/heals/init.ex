@@ -30,7 +30,14 @@ defmodule Heals.Init do
       (`HEALS_POLICY_FILE`, `Healer.Healing.PolicyFile`): written once,
       valid and empty (no runbooks, security rules or per-patient modes),
       and never again, so the operator's edits stay; 0644, it holds no
-      secret.
+      secret. With it `policy.pub.json`, the policy public key the healer
+      pins (`HEALS_POLICY_PUBKEY`), and `policy.json.sig`, the starter's
+      signature: `heals init` signs only a policy it writes, never one
+      that exists (`heals policy sign` is the operator's act), and says
+      whether the signature verifies.
+    * `ca/policy.key.json`: the operator's policy key (ML-DSA-87,
+      `Heals.Policy`), made once, kept with the CA key, never given to the
+      healer.
     * `probes/`: a certificate and key per `--patient`
       (`spiffe://heals.dev/patient/<name>`) and, with `--k8s`, heal-k8s's
       (`spiffe://heals.dev/probe/k8s`), with `ca.crt` and `healer.pub.json`,

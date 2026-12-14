@@ -47,11 +47,16 @@ for db in "" "--set database.bundled.enabled=true --set database.external.enable
 done
 # healer.policy.configMap: mounted at /etc/heals/policy.json and named by
 # HEALS_POLICY_FILE; without it, HEALS_POLICY_FILE is empty (none).
-env_policy() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].env[] | select(.name == "HEALS_POLICY_FILE") | .value'; }
-policy_source() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "config") | .projected.sources[] | select(.configMap) | .configMap.name'; }
-[ "$(env_policy full)" = /etc/heals/policy.json ] && [ "$(policy_source full)" = heals-healer-policy ] &&
-  [ "$(env_policy external-db)" = "" ] && [ -z "$(policy_source external-db)" ] ||
-  { echo "healer.policy.configMap must mount the policy and set HEALS_POLICY_FILE (empty without it)" >&2; exit 1; }
+# The policy public key comes from the keys Secret, apart from the policy.
+env_of() { y "$1" "select(.kind == \"StatefulSet\") | .spec.template.spec.containers[0].env[] | select(.name == \"$2\") | .value"; }
+sources() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "config") | .projected.sources[] | (.configMap // .secret) as $s | $s.name + ":" + ([$s.items[].path] | join(","))' | tr '\n' ' '; }
+[ "$(env_of full HEALS_POLICY_FILE)" = /etc/heals/policy.json ] &&
+  [ "$(env_of full HEALS_POLICY_PUBKEY)" = /etc/heals/policy.pub.json ] &&
+  grep -q "heals-healer-policy:policy.json,policy.json.sig " <<<"$(sources full)" &&
+  grep -q "heals-healer-keys:policy.pub.json " <<<"$(sources full)" &&
+  [ "$(env_of external-db HEALS_POLICY_FILE)" = "" ] && [ "$(env_of external-db HEALS_POLICY_PUBKEY)" = "" ] &&
+  ! grep -q "policy" <<<"$(sources external-db)" ||
+  { echo "healer.policy.configMap must mount the policy, its signature and key and set HEALS_POLICY_FILE and HEALS_POLICY_PUBKEY (empty without it)" >&2; exit 1; }
 echo "values: offerSmoke, the headless Service, the database choice, the policy file"
 
 # The same rules, role by role, as the reference manifest.
@@ -67,7 +72,8 @@ echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml"
 # compose.yaml with a stand-in heals init folder.
 mkdir -p "$tmp/heals/healer/tls" "$tmp/heals/healer/keys" "$tmp/heals/db"
 for f in healer.env db/password healer/tls/healer.crt healer/tls/healer.key healer/tls/ca.crt \
-  healer/keys/healer.key.json healer/approvers.json healer/policy.json; do : >"$tmp/heals/$f"; done
+  healer/keys/healer.key.json healer/approvers.json healer/policy.json \
+  healer/policy.json.sig healer/policy.pub.json; do : >"$tmp/heals/$f"; done
 HEALS_DIR="$tmp/heals" HEALS_HEALER_IMAGE=docker.io/milsiz/heals-healer@sha256:0000000000000000000000000000000000000000000000000000000000000001 \
   docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.operator.yaml config --quiet
 echo "compose: ok"
