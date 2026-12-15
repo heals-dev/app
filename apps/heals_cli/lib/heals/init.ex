@@ -158,7 +158,8 @@ defmodule Heals.Init do
     interactive? =
       deps.terminal? and opts[:yes] != true and opts[:plan] != true and opts[:json] != true
 
-    with {:ok, saved} <- read_manifest(out),
+    with :ok <- access(out, opts[:plan] != true),
+         {:ok, saved} <- read_manifest(out),
          saved = saved || %{},
          {:ok, wanted} <- if(interactive?, do: ask(opts, saved, deps), else: {:ok, opts}),
          {:ok, m} <- manifest(wanted, saved),
@@ -208,10 +209,44 @@ defmodule Heals.Init do
       {:error, :enoent} ->
         {:ok, nil}
 
+      {:error, :eacces} ->
+        {:error, denied(path, "read")}
+
       {:error, why} ->
         {:error, "can't read #{path}: #{:file.format_error(why)}"}
     end
   end
+
+  # Before anything else: the folder (or the nearest folder above it that
+  # exists, where it would be made) must be ours to read and, unless only
+  # the plan is asked for, to write. In the healer image run as its own
+  # user (10001) on a folder the operator owns, it isn't: say so once,
+  # with the fix, before any file is touched.
+  defp access(out, write?) do
+    dir = existing(out)
+
+    case File.stat(dir) do
+      {:ok, %{access: :read_write}} -> :ok
+      {:ok, %{access: :read}} when not write? -> :ok
+      {:ok, _} -> {:error, denied(dir, if(write?, do: "read and write", else: "read"))}
+      {:error, :eacces} -> {:error, denied(dir, "read")}
+      {:error, _} -> :ok
+    end
+  end
+
+  defp existing(dir) do
+    parent = Path.dirname(dir)
+
+    case File.lstat(dir) do
+      {:error, :enoent} when parent != dir -> existing(parent)
+      _ -> dir
+    end
+  end
+
+  defp denied(path, what),
+    do:
+      "heals init can't #{what} #{path}: permission denied. In the healer image, " <>
+        "run the container as your own user: docker run --user \"$(id -u):$(id -g)\" ..."
 
   # Prompts for what the flags left out, on a terminal. An empty answer
   # keeps the value shown in brackets.

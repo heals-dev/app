@@ -474,6 +474,45 @@ defmodule Heals.InitTest do
     assert {:error, "can't read " <> _} = init(["--out", out, "--yes"])
   end
 
+  test "a folder it may not write (or read): one line that says so, and how to run it",
+       %{out: out} do
+    parent = Path.dirname(out)
+    File.mkdir_p!(parent)
+    File.chmod!(parent, 0o500)
+    on_exit(fn -> File.chmod(parent, 0o700) end)
+
+    # Not there yet: the folder above, where it would be made, must be writable.
+    assert {:error, text} = init(["--out", Path.join(out, "sub"), "--yes"])
+
+    assert text ==
+             "heals init can't read and write #{parent}: permission denied. " <>
+               ~s{In the healer image, run the container as your own user: docker run --user "$(id -u):$(id -g)" ...}
+
+    refute File.exists?(out)
+    # --plan writes nothing: reading is enough.
+    assert {:ok, _} = init(["--out", out, "--plan"])
+
+    # There, but someone else's (the image's user on a folder made by root).
+    File.chmod!(parent, 0o700)
+    assert {:ok, _} = init(["--out", out, "--yes"])
+    File.chmod!(out, 0o000)
+    on_exit(fn -> File.chmod(out, 0o700) end)
+
+    assert {:error, text} = init(["--out", out, "--yes"])
+    assert text =~ "heals init can't read and write #{out}: permission denied."
+    assert {:error, text} = init(["--out", out, "--plan"])
+    assert text =~ "heals init can't read #{out}: permission denied."
+
+    # A manifest it may not read says the same.
+    File.chmod!(out, 0o700)
+    File.chmod!(Path.join(out, "heals-init.json"), 0o000)
+
+    assert {:error, text} = init(["--out", out, "--yes"])
+
+    assert text =~
+             "heals init can't read #{Path.join(out, "heals-init.json")}: permission denied."
+  end
+
   test "openssl failing, or missing, is reported", %{out: out} do
     failing = Map.put(@deps, :openssl, fn args -> {"no such algorithm #{hd(args)}", 1} end)
 

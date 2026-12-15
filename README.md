@@ -157,7 +157,9 @@ heals init --yes --name healer.example.com --name 10.0.0.5 --patient checkout --
   --sender alertmanager:checkout --sender otel --approver 'alice:*=approve,*=deny,*=kill_switch'
 ```
 
-(Or build it: `mix escript.build` in `apps/heals_cli`; it needs only
+Without `--user`, the image runs as its own user (10001), which can't
+write your folder: `heals init` then stops before it writes anything and
+says so in one line. (Or build it: `mix escript.build` in `apps/heals_cli`; it needs only
 Erlang/OTP and `openssl`.) Without `--yes`, on a terminal, it asks for what
 the flags left out and shows the plan before writing; `--plan` only prints
 the plan (`--plan --json` for agents and review) and writes nothing.

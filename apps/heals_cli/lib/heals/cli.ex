@@ -130,6 +130,11 @@ defmodule Heals.CLI do
   @doc "The escript's entry point."
   @spec main([String.t()], (non_neg_integer() -> no_return())) :: :ok | no_return()
   def main(argv, halt \\ &System.halt/1) do
+    # Modules come from the escript and OTP only: never look for one in
+    # the current folder, which may be one this user can't read (the image's
+    # user on a mounted folder), each miss a code loader error.
+    :code.del_path(~c".")
+
     case run(argv, System.get_env(), &Heals.HTTP.request/5, %{}) do
       {:ok, text} ->
         IO.puts(text)
