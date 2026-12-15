@@ -173,8 +173,11 @@ defmodule Heals.CLITest do
     File.write!(file, "  \n")
     assert {:error, "the token file is empty" <> _} = run(["whoami", "--token-file", file], me)
 
-    assert {:error, "can't read the token file" <> _} =
+    assert {:error, "can't read the token file " <> why} =
              run(["whoami", "--token-file", dir <> "/no"], me)
+
+    # operator.env's paths are absolute: a moved folder is told how to mend.
+    assert why =~ "no such file (moved the heals folder? Run heals init"
   end
 
   test "approvals lists, filtered by patient" do
@@ -616,7 +619,9 @@ defmodule Heals.CLITest do
   describe "HTTP" do
     test "https needs a CA file and verifies against it" do
       assert {:error, "https needs" <> _} = HTTP.ssl_opts("https://h:1", nil)
-      assert {:error, "CA file not found" <> _} = HTTP.ssl_opts("https://h:1", "/nope.pem")
+
+      assert {:error, "CA file not found: /nope.pem (moved the heals folder?" <> _} =
+               HTTP.ssl_opts("https://h:1", "/nope.pem")
 
       ca =
         Path.join(

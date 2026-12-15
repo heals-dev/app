@@ -281,6 +281,9 @@ defmodule Heals.CLI do
           do: {:error, "the token file is empty: #{path}"},
           else: {:ok, token, perms(path)}
 
+      {:error, :enoent} ->
+        {:error, "can't read the token file #{path}: no such file" <> Heals.Init.moved_hint()}
+
       {:error, why} ->
         {:error, "can't read the token file #{path}: #{:file.format_error(why)}"}
     end

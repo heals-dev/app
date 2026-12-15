@@ -87,6 +87,9 @@ kubectl apply -f heals/k8s/
 
 The files are 0600 in a 0700 folder that `heals/.gitignore` keeps out of
 git; `ca/`, `tokens/` and `operator.env` stay on the operator's machine.
+`operator.env` holds absolute paths. Made the folder on another machine,
+or moved it? Run `heals init --out heals --yes` again in its new place:
+it rewrites `operator.env` for that place and changes nothing else.
 The chart sets every path and listen address over what `heals-healer-env`
 holds. Running `heals init` again rewrites `k8s/` (and drops a manifest that
 no longer applies): apply it again, then restart the healer (Notes).

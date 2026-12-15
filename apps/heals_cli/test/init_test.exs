@@ -335,6 +335,26 @@ defmodule Heals.InitTest do
     refute bob["salt"] == Enum.find(old, &(&1["id"] == "bob"))["salt"]
   end
 
+  test "a moved folder: run again in its new place, operator.env names it, nothing else changes",
+       %{out: out} do
+    args = ["--yes", "--patient", "p1", "--approver", "alice", "--k8s-namespace", "heals"]
+    assert {:ok, _} = init(["--out", out | args])
+    moved = Path.join(Path.dirname(out), "elsewhere/heals")
+    File.mkdir_p!(Path.dirname(moved))
+    File.rename!(out, moved)
+    files = all_files(moved) -- ["operator.env"]
+    bytes = Map.new(files, &{&1, File.read!(Path.join(moved, &1))})
+
+    assert {:ok, _} = init(["--out", moved, "--yes"])
+    operator = File.read!(Path.join(moved, "operator.env"))
+    assert operator =~ "HEALS_CA=#{Path.join(moved, "ca/ca.crt")}\n"
+    assert operator =~ "HEALS_TOKEN_FILE=#{Path.join(moved, "tokens/approvers/alice.token")}\n"
+    assert operator =~ "Moved or copied this folder? Run heals init"
+    refute operator =~ out <> "/"
+    assert all_files(moved) -- ["operator.env"] == files
+    for f <- files, do: assert(File.read!(Path.join(moved, f)) == bytes[f], f)
+  end
+
   test "ML-DSA-87 certificates (OpenSSL 3.5 and later)", %{out: out} do
     assert {:ok, _} = init(["--out", out, "--yes", "--alg", "mldsa87", "--patient", "p"])
     text = openssl(["x509", "-in", Path.join(out, "healer/tls/healer.crt"), "-noout", "-text"])

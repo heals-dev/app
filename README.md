@@ -184,7 +184,7 @@ compose` line to run in the Compose folder.
 | `tokens/approvers/<id>.token` | 0600 | A personal token per `--approver id[:scope=role,...]` (roles `approve`, `deny`, `kill_switch` and `policy_reload`, the last two for scope `*` only; default `admin` with every role). |
 | `healer.env` | 0600 | The healer's environment, for `docker run --env-file`, Compose's `env_file` or a systemd `EnvironmentFile`: TLS on every listener (on `--listen`, default `0.0.0.0`), the signing key, the intent log key, the ingest tokens, heal-k8s as a multi-patient probe, the approvers file, the policy file and its public key, and `DATABASE_URL` (and `HEALS_DB_CA`). |
 | `k8s/` | 0600 | With `--k8s-namespace <ns>`: the Namespace, Secrets and ConfigMap the Helm chart reads, by its names (`heals-healer-tls`, `heals-healer-keys`, `heals-healer-env`, `heals-healer-pub`, `heals-healer-policy`, `heals-k8s-tls`, `heals-db` or `heals-db-ca`): `kubectl apply -f heals/k8s/`. `heals-healer-policy` holds `healer/policy.json` and its `.sig` as they were when `heals init` last ran; `heals-healer-keys` holds `policy.pub.json`. |
-| `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. |
+| `operator.env` | 0644 | `HEALS_URL` (`--operator-url`, default `https://localhost:7490`: Compose and the chart publish the approvals API to no one else), `HEALS_CA` and `HEALS_TOKEN_FILE` for the `heals` CLI on this machine. Its paths are absolute. Moved or copied the folder (made on a server, used on a laptop)? Run `heals init --out <folder> --yes` in its new place: it writes them anew and changes nothing else. |
 | `heals-init.json` | 0600 | What was asked for: run `heals init` again in the folder to add patients, senders and approvers. Files that exist are kept; `healer.env`, `operator.env`, `approvers.json`, `k8s/` and the CA copies are made again and written only if they changed. One that would stay the same keeps its bytes, inode and mtime, so a running container that bind-mounts it (Docker Desktop) keeps seeing it. An approver in `approvers.json` keeps its salt and hash while they still hold for its token, name and roles. |
 
 Certificates are P-384/SHA-384 by default, or ML-DSA-87 (`--alg mldsa87`,
@@ -208,7 +208,7 @@ host).
 or `skip` line per check; any `fail` exits non-zero (`--json` for agents).
 
 ```sh
-set -a; . heals/operator.env; set +a
+set -a; . heals/operator.env; set +a          # moved the folder? run heals init in it again first
 heals doctor                                   # through the approvals API only
 heals doctor --rpc 'docker exec heals-healer-1 /app/bin/healer rpc' --smoke
 ```

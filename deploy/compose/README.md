@@ -118,7 +118,8 @@ prints somewhere else, and set it as `HEALS_INTENT_LOG_ANCHOR` in
 `heals/healer.env`.
 
 With `compose.operator.yaml`, the `heals` CLI on the host works too:
-`set -a; . heals/operator.env; set +a; heals doctor`. That needs the CLI
+`set -a; . heals/operator.env; set +a; heals doctor` (`operator.env` holds
+absolute paths: after moving the folder, run `heals init` in it again). That needs the CLI
 installed (`mix escript.build` in `apps/heals_cli`), or the image's, given
 the environment and the host's network:
 `docker run --rm -i --network host --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -e HEALS_URL -e HEALS_CA -e HEALS_TOKEN_FILE "$HEALS_HEALER_IMAGE" heals doctor`

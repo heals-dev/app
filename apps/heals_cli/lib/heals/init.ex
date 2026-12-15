@@ -52,7 +52,10 @@ defmodule Heals.Init do
     * `healer.env`: the healer's environment (`docker run --env-file`, or a
       systemd `EnvironmentFile`; not shell syntax).
     * `operator.env`: `HEALS_URL`, `HEALS_CA` and `HEALS_TOKEN_FILE` for the
-      `heals` CLI on this machine (`heals doctor`).
+      `heals` CLI on this machine (`heals doctor`). Its paths are absolute,
+      and every run writes them for the folder's current place: after
+      moving or copying the folder, run `heals init` again in it. The CLI
+      says so when the CA or token file it names is missing.
     * `heals-init.json`: what was asked for, so running `heals init` again
       in the same folder adds patients, senders and approvers.
 
@@ -1192,7 +1195,7 @@ defmodule Heals.Init do
         [
           "# The healer's environment, written by heals init. Secret: mode 0600.",
           "# For docker run --env-file or a systemd EnvironmentFile (not shell",
-          "# syntax). Paths are where #{Path.join(out, "healer")} is mounted: #{dir}.",
+          "# syntax). Paths are where healer/, next to this file, is mounted: #{dir}.",
           "HEALS_TLS_CERT=#{tls.("healer.crt")}",
           "HEALS_TLS_KEY=#{tls.("healer.key")}",
           "HEALS_TLS_CA=#{tls.("ca.crt")}",
@@ -1261,12 +1264,25 @@ defmodule Heals.Init do
       if(m["db_ca"], do: ["HEALS_DB_CA"], else: [])
   end
 
+  @doc """
+  What the CLI adds when the CA or token file `operator.env` names is
+  missing: its paths are absolute, so a moved folder needs `heals init`
+  again in it, which writes them anew.
+  """
+  @spec moved_hint() :: String.t()
+  def moved_hint,
+    do:
+      " (moved the heals folder? Run heals init --out <folder> --yes in its new place: " <>
+        "it rewrites operator.env)"
+
   defp operator_env(out, m) do
     admin = m["approvers"] |> Map.keys() |> Enum.sort() |> hd()
 
     """
     # The heals CLI's environment on this machine, written by heals init:
     #   set -a; . #{Path.join(out, "operator.env")}; set +a; heals whoami
+    # Its paths are absolute. Moved or copied this folder? Run heals init
+    # again in it (heals init --out <folder> --yes): it writes them anew.
     HEALS_URL=#{m["operator_url"]}
     HEALS_CA=#{Path.join(out, "ca/ca.crt")}
     HEALS_TOKEN_FILE=#{Path.join(out, "tokens/approvers/#{admin}.token")}

@@ -163,7 +163,7 @@ defmodule Heals.HTTP do
             {:error, "https needs the healer's CA file: set HEALS_CA or --ca"}
 
           not File.regular?(ca) ->
-            {:error, "CA file not found: #{ca}"}
+            {:error, "CA file not found: #{ca}" <> Heals.Init.moved_hint()}
 
           true ->
             {:ok, tls(ca, host)}
