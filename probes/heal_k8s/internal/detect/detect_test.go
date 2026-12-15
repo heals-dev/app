@@ -477,6 +477,17 @@ func TestStuckRollout(t *testing.T) {
 	one(t, DeploymentSymptoms(nil, d, now))
 }
 
+func TestAStuckRolloutIsReportedAgainWhileStuck(t *testing.T) {
+	ok, stuck := deployment(false), deployment(true)
+	got := StillStuck([]*appsv1.Deployment{ok, stuck}, now)
+	if len(got) != 1 || got[0].Source != "deployment/checkout" || got[0].Subject != "rollout" {
+		t.Fatalf("got %v", got)
+	}
+	if got := StillStuck(nil, now); got != nil {
+		t.Errorf("none: got %v", got)
+	}
+}
+
 func TestSymptomString(t *testing.T) {
 	s := Symptom{Patient: "p", Namespace: "n", Source: "deployment/x", Subject: "container/a", Kind: "crash", Reason: "Error"}
 	if got := s.String(); got != "p n/deployment/x container/a crash Error" {

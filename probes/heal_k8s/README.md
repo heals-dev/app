@@ -66,7 +66,10 @@ namespace can set `heals.dev/patient` to any value. So:
   readiness lost while it drains is no symptom, and anything else it reports
   speaks only for the pod. A rollout that stalls on crashing pods is
   also reported from the Deployment's own status (`ProgressDeadlineExceeded`),
-  which pods can't forge.
+  which pods can't forge: when it starts and again every 30 s while it
+  lasts. The healer counts a stuck rollout as degraded (its built-in
+  `stuck_rollout` rule), so a rollback runbook can treat a release stuck on
+  a version that never runs, even while the old pods still serve.
 
 ### Who can create pods is part of the patient
 

@@ -768,3 +768,52 @@ func TestSlimObjectsBoundEveryStringTheyKeep(t *testing.T) {
 		t.Error("an owner's oversized revision kept")
 	}
 }
+
+func TestAStuckRolloutIsReportedEveryTick(t *testing.T) {
+	stuck := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "shop", Labels: map[string]string{detect.PatientLabel: "checkout"}},
+		Status: appsv1.DeploymentStatus{Conditions: []appsv1.DeploymentCondition{
+			{Type: appsv1.DeploymentProgressing, Reason: "ProgressDeadlineExceeded"},
+		}},
+	}
+	fine := stuck.DeepCopy()
+	fine.Name, fine.Status.Conditions = "cart", nil
+	st := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	for _, d := range []*appsv1.Deployment{stuck, fine} {
+		if err := st.Add(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var got []detect.Symptom
+	done := make(chan struct{})
+	go func() {
+		stillStuck(ctx, []cache.Store{st}, time.Millisecond, time.Now, func(s []detect.Symptom) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, s...)
+		})
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	if len(got) < 2 {
+		t.Fatalf("want a report every tick, got %d", len(got))
+	}
+	for _, s := range got {
+		if s.Source != "deployment/checkout" || s.Subject != "rollout" {
+			t.Errorf("only the stuck deployment: got %v", s)
+		}
+	}
+}

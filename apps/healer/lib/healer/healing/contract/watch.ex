@@ -30,8 +30,8 @@ defmodule Healer.Healing.Contract.Watch do
   (`contract: "<rule>"`, `Healer.Healing.Runbooks`). While the rule stays
   breached the signal is repeated every `repeat_ms` (default 30 s), which
   keeps the incident open and lets the healer try again once its cooldown
-  and budgets allow. The built-in rule raises nothing: its crashes are
-  incidents already.
+  and budgets allow. The built-in rules raise nothing: their crashes and
+  stuck rollouts are incidents already.
 
   Bounded and fair: at most `max_patients` patients a round, taken in name
   order from where the last round stopped (a cursor), so a sender with many

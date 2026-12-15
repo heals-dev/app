@@ -65,8 +65,14 @@ defmodule Healer.Healing.ContractHealthTest do
       contract!(p, [%{name: "lat", vital: "charge", agg: :p95, above: 800}])
       connected(p)
 
-      assert %{verdict: :healthy, rules: [%{rule: "failures"}, %{rule: "lat", missing: true}]} =
-               Health.evaluate(p)
+      assert %{
+               verdict: :healthy,
+               rules: [
+                 %{rule: "failures"},
+                 %{rule: "stuck_rollout"},
+                 %{rule: "lat", missing: true}
+               ]
+             } = Health.evaluate(p)
 
       for v <- [100, 200, 900], do: vital(p, "charge", %{"value" => v})
 
@@ -80,6 +86,41 @@ defmodule Healer.Healing.ContractHealthTest do
       assert Health.verdict(p) == :degraded
       # Another vital or another patient's readings don't count.
       assert Health.verdict(p, only: ["failures"]) == :healthy
+    end
+
+    test "a stuck rollout is degraded while it is reported, healthy once it no longer is",
+         %{patient: p} do
+      connected(p)
+      assert Health.verdict(p) == :healthy
+
+      stuck = fn at ->
+        s =
+          signal(p, %{
+            kind: :vital,
+            source: "deployment/checkout",
+            subject: "rollout",
+            severity: :error,
+            at: at
+          })
+
+        {:ok, _} = Healer.Triage.ingest(s, "probe:heal-k8s")
+      end
+
+      stuck.(DateTime.utc_now())
+      e = Health.evaluate(p)
+      assert e.verdict == :degraded
+      assert %{verdict: :degraded, value: 1} = rules(e)["stuck_rollout"]
+      assert %{verdict: :healthy} = rules(e)["failures"]
+
+      # After a fix, only a new report counts: the rollout that completed is healthy.
+      fixed = DateTime.utc_now()
+      assert Health.verdict(p, since: fixed) == :healthy
+      # Another vital about another subject is no stuck rollout.
+      vital(p, "deployment/checkout", %{"value" => 1})
+      assert Health.verdict(p, since: fixed) == :healthy
+      # A contract that turns the built-in rules off turns this one off too.
+      contract!(p, [%{name: "lat", vital: "charge", above: 1}], %{builtin: false})
+      assert Health.verdict(p) == :healthy
     end
 
     test "since: and the window; absent looks at its whole window", %{patient: p} do

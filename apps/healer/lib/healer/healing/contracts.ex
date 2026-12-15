@@ -25,9 +25,16 @@ defmodule Healer.Healing.Contracts do
       ]
 
   The first contract whose glob covers a patient is its contract. Every
-  contract also holds the built-in rule (version 0: a `crash` or
-  `supervisor_gave_up` in the healing window, `failures`) unless it says
-  `builtin: false`; a patient no contract covers has the built-in rule only.
+  contract also holds the built-in rules unless it says `builtin: false`;
+  a patient no contract covers has the built-in rules only:
+
+    * `failures` (version 0): a `crash` or `supervisor_gave_up` in the
+      healing window;
+    * `stuck_rollout`: a `vital` signal about `rollout` in the healing
+      window, which heal-k8s sends, and sends again every 30 s, while one
+      of the patient's deployments has stopped making progress
+      (ProgressDeadlineExceeded). A release stuck on a version that never
+      runs is degraded even while the old pods still serve.
 
   ## Rules
 
@@ -88,6 +95,7 @@ defmodule Healer.Healing.Contracts do
   @key {__MODULE__, :contracts}
 
   @builtin "failures"
+  @stuck "stuck_rollout"
 
   defmodule Contract do
     @moduledoc "One validated contract: a patient glob and its rules."
@@ -169,9 +177,25 @@ defmodule Healer.Healing.Contracts do
     Enum.find(contracts, &glob_matches?(&1.patient, patient)) || default()
   end
 
-  @doc "The contract of a patient no contract covers: the built-in rule."
+  @doc "The contract of a patient no contract covers: the built-in rules."
   @spec default() :: Contract.t()
-  def default, do: %Contract{patient: "*", rules: [builtin()], source: :default}
+  def default, do: %Contract{patient: "*", rules: builtins(), source: :default}
+
+  @doc "The built-in rules: `failures` (`builtin/0`) and `stuck_rollout`."
+  @spec builtins() :: [Rule.t()]
+  def builtins,
+    do: [
+      builtin(),
+      %Rule{
+        name: @stuck,
+        type: :count,
+        kinds: ["vital"],
+        subject: "rollout",
+        op: :>=,
+        threshold: 1,
+        builtin: true
+      }
+    ]
 
   @doc "The built-in rule, version 0."
   @spec builtin() :: Rule.t()
@@ -289,7 +313,7 @@ defmodule Healer.Healing.Contracts do
          {:ok, patient} <- patient_glob(get(c, "patient")),
          {:ok, builtin?} <- bool(get(c, "builtin"), true, "builtin"),
          {:ok, rules} <- rules(get(c, "rules"), origin) do
-      rules = if builtin?, do: [builtin() | rules], else: rules
+      rules = if builtin?, do: builtins() ++ rules, else: rules
 
       cond do
         rules == [] ->
@@ -306,7 +330,9 @@ defmodule Healer.Healing.Contracts do
 
   defp contract(_c, _origin), do: {:error, "must be a map"}
 
-  defp builtin_hint(@builtin), do: " (#{@builtin} is the built-in rule's name)"
+  defp builtin_hint(name) when name in [@builtin, @stuck],
+    do: " (#{name} is a built-in rule's name)"
+
   defp builtin_hint(_), do: ""
 
   defp duplicate(names) do

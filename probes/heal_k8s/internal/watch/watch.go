@@ -104,6 +104,7 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 	}
 
 	var synced []cache.InformerSynced
+	var stores []cache.Store
 	for _, ns := range namespaces {
 		pods := cache.NewSharedIndexInformer(podListWatch(cs, ns, podCap, stubPod(allow)), &corev1.Pod{}, 0, cache.Indexers{})
 		if err := pods.SetTransform(stubPod(allow)); err != nil {
@@ -122,10 +123,34 @@ func Run(ctx context.Context, cs, lookups kubernetes.Interface, namespaces []str
 		go pods.Run(ctx.Done())
 		go deps.Run(ctx.Done())
 		synced = append(synced, pods.HasSynced, deps.HasSynced)
+		stores = append(stores, deps.GetStore())
 	}
 	cache.WaitForCacheSync(ctx.Done(), synced...)
-	<-ctx.Done()
+	stillStuck(ctx, stores, detect.StuckEvery, now, send)
 	return nil
+}
+
+// stillStuck reports, every `every` until ctx ends, each cached deployment
+// whose rollout is still stuck (detect.StillStuck).
+func stillStuck(ctx context.Context, stores []cache.Store, every time.Duration, now func() time.Time, send func([]detect.Symptom)) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, st := range stores {
+				var ds []*appsv1.Deployment
+				for _, obj := range st.List() {
+					if d, ok := obj.(*appsv1.Deployment); ok {
+						ds = append(ds, d)
+					}
+				}
+				send(detect.StillStuck(ds, now()))
+			}
+		}
+	}
 }
 
 // Bounds on what the caches keep of an object, whatever its size: past

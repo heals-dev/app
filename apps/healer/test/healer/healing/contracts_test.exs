@@ -43,7 +43,12 @@ defmodule Healer.Healing.ContractsTest do
         ])
 
       assert c.patient == "checkout"
-      assert [%Rule{name: "failures", builtin: true} | rules] = c.rules
+
+      assert [
+               %Rule{name: "failures", builtin: true},
+               %Rule{name: "stuck_rollout", builtin: true} | rules
+             ] = c.rules
+
       by = Map.new(rules, &{&1.name, &1})
 
       assert %Rule{type: :vital, agg: :p95, op: :>, threshold: 800, window_ms: 120_000} =
@@ -85,6 +90,9 @@ defmodule Healer.Healing.ContractsTest do
       assert error([%{patient: "p", builtin: false, rules: []}]) =~ "no rules"
 
       assert error([%{patient: "p", rules: [%{name: "failures", count: ["crash"]}]}]) =~
+               "built-in rule's name"
+
+      assert error([%{patient: "p", rules: [%{name: "stuck_rollout", count: ["crash"]}]}]) =~
                "built-in rule's name"
 
       assert error([%{patient: "p", rules: [:x]}]) =~ "rule 0: must be a map"
@@ -228,12 +236,12 @@ defmodule Healer.Healing.ContractsTest do
         ])
 
       names = fn p -> Enum.map(Contracts.for_patient(p, cs).rules, & &1.name) end
-      assert names.("shop-eu") == ["failures", "a"]
-      assert names.("payments") == ["failures", "b"]
-      assert names.("payments/eu") == ["failures", "b"]
+      assert names.("shop-eu") == ["failures", "stuck_rollout", "a"]
+      assert names.("payments") == ["failures", "stuck_rollout", "b"]
+      assert names.("payments/eu") == ["failures", "stuck_rollout", "b"]
       assert names.("other") == ["c"]
       assert Contracts.for_patient("x", []) == Contracts.default()
-      assert [%Rule{name: "failures"}] = Contracts.default().rules
+      assert [%Rule{name: "failures"}, %Rule{name: "stuck_rollout"}] = Contracts.default().rules
     end
 
     test "globs without regular expressions" do

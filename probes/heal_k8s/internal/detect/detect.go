@@ -555,6 +555,21 @@ func ready(pod *corev1.Pod) bool {
 	return false
 }
 
+// StuckEvery is how often a rollout that stays stuck is reported again
+// (StillStuck): the healer reads a stuck rollout as degraded only from
+// signals in its healing window, and an approval may come long after the
+// first report.
+const StuckEvery = 30 * time.Second
+
+// StillStuck reports again each deployment whose rollout is still stuck.
+func StillStuck(ds []*appsv1.Deployment, now time.Time) []Symptom {
+	var out []Symptom
+	for _, d := range ds {
+		out = append(out, DeploymentSymptoms(nil, d, now)...)
+	}
+	return out
+}
+
 // DeploymentSymptoms reports a rollout that has stopped making progress.
 func DeploymentSymptoms(old, d *appsv1.Deployment, now time.Time) []Symptom {
 	patient, ok := Patient(d.Labels)
