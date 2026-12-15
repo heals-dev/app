@@ -29,6 +29,9 @@ defmodule Heals.PolicyTest do
     assert {:ok, text} = heals(["sign", "--key", ctx.key, ctx.policy])
     assert text =~ "signed #{ctx.policy} (sha256 "
     assert text =~ ": #{ctx.policy}.sig"
+    # How to load it, as heals init says it.
+    assert text =~ "up -d --force-recreate healer). Kubernetes: update its ConfigMap"
+    assert text =~ "then heals policy reload."
     sig = JSON.decode!(File.read!(ctx.policy <> ".sig"))
     {:ok, k} = Policy.read_key(ctx.pub, :public)
 

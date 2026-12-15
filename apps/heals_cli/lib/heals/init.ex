@@ -1366,7 +1366,7 @@ defmodule Heals.Init do
          quiet_after_ms), read when the healer starts, only signed by the policy key
          (ca/policy.key.json: keep it with the CA key). Edit it, sign it
          (heals policy sign --key #{Path.join(out, "ca/policy.key.json")} #{Path.join(out, "healer/policy.json")}),
-         then restart the healer#{policy_hint(m)}. README.md: Policy file.
+         #{policy_hint(out, m)} README.md: Policy file.
          #{signature_line(out)}
        #{runbook_text(m)}
        Next:
@@ -1463,11 +1463,24 @@ defmodule Heals.Init do
     end
   end
 
-  defp policy_hint(%{"k8s_namespace" => ns}) when is_binary(ns),
-    do:
-      " (Kubernetes: run heals init again to write k8s/heals-healer-policy.yaml,\n  kubectl apply it, and change healer.restartToken)"
+  # How a signed policy is put in force: on Kubernetes the ConfigMap, then
+  # heals policy reload (the policy_reload role) once the kubelet updated
+  # the mounted files; with Compose a restart, since it mounts each file as
+  # it was when the container was made, so a replaced file isn't seen.
+  defp policy_hint(out, %{"k8s_namespace" => ns}) when is_binary(ns),
+    do: """
+    then update its ConfigMap (heals init --out #{out} --yes, then
+      kubectl apply -f #{Path.join(out, "k8s/heals-healer-policy.yaml")}), wait about a minute
+      for the kubelet to update the mounted files, and run heals policy reload (the
+      policy_reload role; deploy/helm/heals/README.md, Notes).\
+    """
 
-  defp policy_hint(_m), do: ""
+  defp policy_hint(_out, _m),
+    do: """
+    then recreate the healer (Compose: docker compose -f compose.yaml
+      -f compose.operator.yaml up -d --force-recreate healer). Compose mounts each file as it
+      was when the container was made, so heals policy reload doesn't see a replaced file.\
+    """
 
   # heals doctor where it reaches the healer: in the healer's pod on
   # Kubernetes (the approvals API is not published outside the cluster;

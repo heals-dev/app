@@ -866,6 +866,19 @@ defmodule Heals.InitTest do
     refute text =~ "heal-k8s treats nothing"
   end
 
+  test "how to load an edited policy: Compose recreates, Kubernetes reloads", %{out: out} do
+    assert {:ok, text} = init(["--out", out, "--yes"])
+    assert text =~ "then recreate the healer (Compose: docker compose -f compose.yaml\n"
+    assert text =~ "up -d --force-recreate healer). Compose mounts each file"
+    refute text =~ "restartToken"
+
+    assert {:ok, text} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])
+    assert text =~ "then update its ConfigMap (heals init --out #{out} --yes, then\n"
+    assert text =~ "kubectl apply -f #{out}/k8s/heals-healer-policy.yaml), wait about a minute"
+    assert text =~ "and run heals policy reload (the\n  policy_reload role;"
+    refute text =~ "restartToken"
+  end
+
   test "--k8s-namespace without --k8s-patient: says how to name heal-k8s's patients", %{out: out} do
     assert {:ok, text} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])
     refute text =~ "kubectl create namespace"

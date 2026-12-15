@@ -194,7 +194,10 @@ defmodule Heals.Policy do
          :ok <- write(out, signature(bytes, key)) do
       {:ok,
        "signed #{file} (sha256 #{sha(bytes)}) with policy key #{short(key.sha256)} " <>
-         "(#{key_path}): #{out}\nThen restart the healer (Compose: docker compose up -d --force-recreate healer), or on Kubernetes update its ConfigMap and run heals policy reload."}
+         "(#{key_path}): #{out}\nThen load it. Compose: recreate the healer (docker compose -f compose.yaml " <>
+         "-f compose.operator.yaml up -d --force-recreate healer). Kubernetes: update its " <>
+         "ConfigMap (heals init again, kubectl apply k8s/heals-healer-policy.yaml), then " <>
+         "heals policy reload."}
     end
   end
 
