@@ -396,9 +396,15 @@ defmodule Healer.Healing.SecurityTest do
       :ok
     end
 
+    # A treatment is inserted void and gets its state once its proposed
+    # entry is written: wait for that, not only for the row.
     defp treatment(p, runbook) do
-      eventually(fn -> Enum.any?(Healing.treatments(p), &(&1.runbook == runbook)) end, 5_000)
-      Enum.find(Healing.treatments(p), &(&1.runbook == runbook))
+      found = fn ->
+        Enum.find(Healing.treatments(p), &(&1.runbook == runbook and &1.state != "void"))
+      end
+
+      eventually(fn -> found.() != nil end, 5_000)
+      found.()
     end
 
     test "a security incident's treatment waits for people, captures evidence first, and freezes the patient",
