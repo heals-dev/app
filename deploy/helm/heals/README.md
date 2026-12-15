@@ -212,6 +212,19 @@ Then `--smoke --patient patient_zero` in the doctor line above.
 - **Secrets change, pods don't.** The healer reads its files at start. After
   rotating a Secret, `kubectl rollout restart statefulset/heals-healer`, or
   set `healer.restartToken` to a value that changes with them.
+- **Runbooks to start from.** `heals init`'s starter policy has no
+  runbooks, so heal-k8s reports and the healer treats nothing. A runbook's
+  `source` is exact, or left out to match every source, `pod/<name>`
+  included (a pod speaks for itself until its deployment's quorum), so
+  there is no starter that covers every deployment of a patient. With
+  `--k8s-patient`, `heals init` prints one runbook per patient to fill in:
+  a crash of `deployment/<deployment>` reported by heal-k8s, treated with
+  `rollback_rollout` (`--json`: `k8s_runbook_examples`). Add one per
+  deployment to `heals/healer/policy.json`, then sign and reload it (next
+  note). `rollback_rollout` returns only to a revision heal-k8s marked
+  `heals.dev/known-good`, and refuses when the running revision is marked,
+  so a crash of a stable revision is never rolled back
+  (`probes/heal_k8s/README.md`).
 - **The policy file** is read at start too, only signed by the policy key
   (`heals/ca/policy.key.json`, kept with the CA key, off the cluster); a
   bad or unsigned one stops the healer, and its log (`kubectl -n $ns logs

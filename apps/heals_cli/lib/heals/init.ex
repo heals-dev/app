@@ -85,6 +85,13 @@ defmodule Heals.Init do
   each; it implies `--k8s`). Otherwise the `docker compose` line to run in
   the Compose folder (`deploy/compose`, or a copy of it).
 
+  The starter policy has no runbooks. A runbook's source is exact, or left
+  out to match every source (`pod/<name>` too), so none can cover every
+  deployment of a patient: per `--k8s-patient`, the output prints a
+  runbook to fill in with a deployment name (a heal-k8s crash, treated with
+  `rollback_rollout`, which returns only to a revision heal-k8s marked
+  known-good), and `--json` gives it as `k8s_runbook_examples`.
+
   Without `--yes`, on a terminal, it asks for what the flags didn't say and
   shows the plan before writing. `--plan` only prints what it would create,
   keep and update (`--json` as JSON, for agents and review), and writes
@@ -1340,6 +1347,7 @@ defmodule Heals.Init do
        |> Map.put("writes", true)
        |> Map.put("policy_signature", signature_state(policy_signature(out)))
        |> Map.put("senders", Map.new(m["senders"], fn {s, _} -> {s, principal(out, s)} end))
+       |> Map.put("k8s_runbook_examples", Enum.map(runbook_examples(m), &to_map/1))
      )}
   end
 
@@ -1360,12 +1368,82 @@ defmodule Heals.Init do
          (heals policy sign --key #{Path.join(out, "ca/policy.key.json")} #{Path.join(out, "healer/policy.json")}),
          then restart the healer#{policy_hint(m)}. README.md: Policy file.
          #{signature_line(out)}
-
+       #{runbook_text(m)}
        Next:
          #{next(out, m)}
          #{doctor(out, m)}
        """}
   end
+
+  # A runbook per heal-k8s patient to start from. A runbook's source is
+  # exact or left out, and left out it matches every source, pod/<name>
+  # included (a pod speaks for itself until its deployment's quorum), so a
+  # starter can't cover "any deployment" of a patient: it names one, for the
+  # operator to fill in. rollback_rollout returns only to a revision
+  # heal-k8s marked known-good, and refuses when the running one is.
+  defp runbook_examples(m) do
+    for {patient, nss} <- Enum.sort(m["k8s_patients"] || %{}) do
+      many? = length(nss) > 1
+
+      params =
+        [{"workload", "{{source}}"}] ++ if(many?, do: [{"namespace", "{{namespace}}"}], else: [])
+
+      [
+        {"name", "#{patient}/<deployment>/crash_after_deploy"},
+        {"patient", patient},
+        {"kind", "crash"},
+        {"source", "deployment/<deployment>"}
+      ] ++
+        if(many?, do: [{"namespace", "<#{Enum.join(nss, " or ")}>"}], else: []) ++
+        [
+          {"executor", "probe:k8s"},
+          {"senders", ["probe:k8s"]},
+          {"reason",
+           "<deployment> crash-loops after a deploy: return it to its last known-good revision."},
+          {"steps", [[{"remedy", "rollback_rollout"}, {"params", params}]]}
+        ]
+    end
+  end
+
+  defp runbook_text(m) do
+    case runbook_examples(m) do
+      [] ->
+        ""
+
+      examples ->
+        """
+
+          heal-k8s treats nothing yet: the starter policy has no runbooks, and a runbook
+          names one deployment (its source is exact). Per deployment to heal, add one to
+          "runbooks" in healer/policy.json, with <deployment> filled in, then sign and load it:
+        #{Enum.map_join(examples, ",\n", &runbook_lines/1)}
+        """
+    end
+  end
+
+  # One key a line, indented under the paragraph.
+  defp runbook_lines(pairs) do
+    body =
+      Enum.map_join(pairs, ",\n     ", fn {k, v} -> JSON.encode!(k) <> ": " <> ordered_json(v) end)
+
+    "    {" <> body <> "}"
+  end
+
+  defp to_map([{_k, _v} | _] = pairs), do: Map.new(pairs, fn {k, v} -> {k, to_map(v)} end)
+  defp to_map(list) when is_list(list), do: Enum.map(list, &to_map/1)
+  defp to_map(v), do: v
+
+  # JSON with the keys in the order given ([{key, value}] for an object).
+  defp ordered_json([{_k, _v} | _] = pairs),
+    do:
+      "{" <>
+        Enum.map_join(pairs, ", ", fn {k, v} -> JSON.encode!(k) <> ": " <> ordered_json(v) end) <>
+        "}"
+
+  defp ordered_json(list) when is_list(list),
+    do: "[" <> Enum.map_join(list, ", ", &ordered_json/1) <> "]"
+
+  defp ordered_json(v), do: JSON.encode!(v)
 
   defp signature_state(:verifies), do: "verifies"
   defp signature_state(:missing), do: "missing"

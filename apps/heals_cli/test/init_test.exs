@@ -801,6 +801,71 @@ defmodule Heals.InitTest do
     end
   end
 
+  test "--k8s-patient: a runbook to start from per patient, printed; the starter policy unchanged",
+       %{out: out} do
+    argv = [
+      "--out",
+      out,
+      "--yes",
+      "--k8s-patient",
+      "checkout:shop",
+      "--k8s-patient",
+      "pay:pay,billing"
+    ]
+
+    assert {:ok, text} = init(argv)
+
+    # A runbook's source is exact or matches everything (pod/<name> too):
+    # nothing to write for "any deployment", so the policy keeps no runbooks.
+    assert JSON.decode!(File.read!(Path.join(out, "healer/policy.json")))["runbooks"] == []
+    assert text =~ "heal-k8s treats nothing yet: the starter policy has no runbooks"
+
+    [_, block] = String.split(text, "with <deployment> filled in, then sign and load it:\n")
+    [block | _] = String.split(block, "\n\n")
+
+    filled =
+      block
+      |> String.replace("<deployment>", "web")
+      |> String.replace("<pay or billing>", "billing")
+
+    assert [checkout, pay] = JSON.decode!("[" <> filled <> "]")
+
+    assert checkout == %{
+             "name" => "checkout/web/crash_after_deploy",
+             "patient" => "checkout",
+             "kind" => "crash",
+             "source" => "deployment/web",
+             "executor" => "probe:k8s",
+             "senders" => ["probe:k8s"],
+             "reason" =>
+               "web crash-loops after a deploy: return it to its last known-good revision.",
+             "steps" => [
+               %{"remedy" => "rollback_rollout", "params" => %{"workload" => "{{source}}"}}
+             ]
+           }
+
+    # A patient in more than one namespace: the runbook names one, and the
+    # step acts in the namespace the signal came from.
+    assert pay["namespace"] == "billing"
+
+    assert pay["steps"] == [
+             %{
+               "remedy" => "rollback_rollout",
+               "params" => %{"workload" => "{{source}}", "namespace" => "{{namespace}}"}
+             }
+           ]
+
+    # The same for agents, with --json.
+    assert {:ok, json} = init(["--out", out, "--yes", "--json"])
+
+    assert [%{"patient" => "checkout"}, %{"patient" => "pay"}] =
+             JSON.decode!(json)["k8s_runbook_examples"]
+
+    # Without heal-k8s patients, nothing is said.
+    assert {:ok, text} = init(["--out", Path.join(Path.dirname(out), "other"), "--yes"])
+    refute text =~ "heal-k8s treats nothing"
+  end
+
   test "--k8s-namespace without --k8s-patient: says how to name heal-k8s's patients", %{out: out} do
     assert {:ok, text} = init(["--out", out, "--yes", "--k8s-namespace", "heals"])
     refute text =~ "kubectl create namespace"

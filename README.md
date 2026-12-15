@@ -169,7 +169,13 @@ release candidate resolves), images by that tag (pin digests instead:
 `deploy/helm/heals/README.md` step 1), and heal-k8s's patients from
 `--k8s-patient <patient>:<namespace>[,<namespace>...]`, after a `kubectl
 create namespace` for each of their namespaces; otherwise the `docker
-compose` line to run in the Compose folder.
+compose` line to run in the Compose folder. The starter policy has no
+runbooks, so a fresh healer treats nothing. A runbook's `source` is exact
+(left out, it matches every source, `pod/<name>` included), so no starter
+covers every deployment of a patient. For each `--k8s-patient`, `heals
+init` prints a runbook to fill in with a deployment name: a crash reported
+by heal-k8s, treated with `rollback_rollout` to the last revision heal-k8s
+marked known-good (`--json`: `k8s_runbook_examples`).
 
 | Path | Mode | What it is |
 |------|------|------------|
