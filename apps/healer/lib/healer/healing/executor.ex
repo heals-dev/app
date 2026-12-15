@@ -512,12 +512,15 @@ defmodule Healer.Healing.Executor do
 
     cond do
       o == :OUTCOME_REJECTED ->
-        base <>
-          ":" <>
-          (rr
-           |> Atom.to_string()
-           |> String.replace_prefix("REJECT_REASON_", "")
-           |> String.downcase())
+        reason =
+          rr
+          |> Atom.to_string()
+          |> String.replace_prefix("REJECT_REASON_", "")
+          |> String.downcase()
+
+        # The probe may say why its remedy refused (heal-k8s: no revision
+        # known to work, or the current one ran stable): kept, capped.
+        if d in [nil, ""], do: base <> ":" <> reason, else: base <> ":" <> reason <> ": " <> d
 
       d not in [nil, ""] ->
         base <> ":" <> d

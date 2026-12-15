@@ -1297,6 +1297,10 @@ defmodule Healer.Healing do
   defp context(incident, descriptors, scope) do
     limits = cfg(:limits)
     since = DateTime.add(DateTime.utc_now(), -limits.window_ms, :millisecond)
+    # A treatment whose every step the probe refused at admission
+    # (`rejected:*`) changed nothing: it counts toward neither budget (seen on
+    # a pilot: rollbacks refused during an outage held off the right one
+    # minutes later as flapping).
     acted = ~w(approved applying verifying kept rolling_back rolled_back rollback_failed)
     executor = Runbooks.dump_executor(scope.executor)
 
@@ -1327,7 +1331,13 @@ defmodule Healer.Healing do
             where:
               t.patient == ^incident.patient and
                 fragment("coalesce(?, 'patient')", t.executor) == ^executor and t.state in ^acted and
-                fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
+                fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since and
+                not (t.state == "rolled_back" and
+                       fragment(
+                         "EXISTS (SELECT 1 FROM unnest(?) s WHERE s->>'outcome' LIKE 'rejected%') AND NOT EXISTS (SELECT 1 FROM unnest(?) s WHERE s->>'outcome' IS NOT NULL AND s->>'outcome' NOT LIKE 'rejected%')",
+                         t.steps,
+                         t.steps
+                       ))
         ),
       recent_for_fingerprint:
         recent_for_fingerprint(incident.patient, {incident.fingerprint, executor}, acted, since),
@@ -1349,7 +1359,13 @@ defmodule Healer.Healing do
           where:
             t.patient == ^patient and t.fingerprint == ^fingerprint and
               fragment("coalesce(?, 'patient')", t.executor) == ^executor and t.state in ^acted and
-              fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since
+              fragment("coalesce(?, ?)", t.started_at, t.inserted_at) > ^since and
+              not (t.state == "rolled_back" and
+                     fragment(
+                       "EXISTS (SELECT 1 FROM unnest(?) s WHERE s->>'outcome' LIKE 'rejected%') AND NOT EXISTS (SELECT 1 FROM unnest(?) s WHERE s->>'outcome' IS NOT NULL AND s->>'outcome' NOT LIKE 'rejected%')",
+                       t.steps,
+                       t.steps
+                     ))
       )
 
   # The patient's connected sessions, oldest first.

@@ -138,6 +138,28 @@ defmodule Healer.Healing.LateResultTest do
     assert applied.data["detail"] == kept
   end
 
+  test "a step its remedy refused keeps the probe's reason", %{patient: p} do
+    {t, pid} = start(p)
+    assert_receive {:sent, _apply}, 1_000
+    why = "deployment shop/checkout: its current revision 8 ran stable; not rolled back"
+
+    send(
+      pid,
+      {:treatment_result, "bound",
+       %V1.TreatmentResult{
+         treatment_id: t.id,
+         step_index: 0,
+         outcome: :OUTCOME_REJECTED,
+         reject_reason: :REJECT_REASON_INVALID_PARAMS,
+         detail: why
+       }}
+    )
+
+    t = wait_state(t.id, "rolled_back")
+    assert [%{"outcome" => "rejected:invalid_params: " <> ^why}] = t.steps
+    assert t.reason =~ "ran stable"
+  end
+
   test "a containment step applied after its timeout is kept, not undone", %{patient: p} do
     healing = Application.fetch_env!(:healer, :healing)
     Application.put_env(:healer, :healing, Keyword.put(healing, :containment_remedies, ["bump"]))

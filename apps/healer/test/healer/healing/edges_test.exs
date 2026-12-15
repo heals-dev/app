@@ -464,6 +464,34 @@ defmodule Healer.Healing.EdgesTest do
     assert :ok = Healing.approve(t.id, by: "operator")
   end
 
+  # Seen on a pilot: rollbacks heal-k8s refused during an outage (nothing
+  # changed) held off the right rollback minutes later as flapping.
+  test "a treatment whose every step the probe refused uses no budget", %{patient: p} do
+    steps = [%{"remedy" => "bump", "params" => %{}, "reversibility" => "reversible"}]
+    refused = [Map.put(hd(steps), "outcome", "rejected:invalid_params: not rolled back")]
+    {id, _} = register_session(p, TestRemedies.Bump)
+    fp = "fp-#{System.unique_integer()}"
+
+    with_fp = fn steps, state ->
+      treatment(p, steps, state)
+      |> Ecto.Changeset.change(session_id: id, fingerprint: fp)
+      |> Repo.update!()
+    end
+
+    t = with_fp.(steps, "awaiting_approval")
+    degraded(p)
+
+    # A step that was applied, then undone, counts (per_fingerprint is 2).
+    applied = [Map.put(hd(steps), "outcome", "rolled_back")]
+    undone = for _ <- 1..2, do: with_fp.(applied, "rolled_back")
+    assert {:error, {:policy, :flapping}} = Healing.approve(t.id, by: "operator")
+    Enum.each(undone, &Repo.delete!/1)
+
+    # Refused at admission: nothing changed, no budget used.
+    for _ <- 1..3, do: with_fp.(refused, "rolled_back")
+    assert :ok = Healing.approve(t.id, by: "operator")
+  end
+
   test "an executor that crashes leaves the treatment interrupted", %{patient: p} do
     # A remedy name that isn't a string can't be put on the wire: the executor crashes mid-step.
     t = treatment(p, [%{"remedy" => 42, "params" => %{}, "reversibility" => "reversible"}])
