@@ -474,6 +474,11 @@ defmodule Heals.InitTest do
     assert {:error, "can't read " <> _} = init(["--out", out, "--yes"])
   end
 
+  # Root reads and writes whatever the mode bits say: CI runs the tests in a
+  # container as root (tools/ci-container.sh), where this can't be shown.
+  @root match?({"0\n", 0}, System.cmd("id", ["-u"]))
+  if @root, do: @tag(skip: "root ignores the mode bits")
+
   test "a folder it may not write (or read): one line that says so, and how to run it",
        %{out: out} do
     parent = Path.dirname(out)
