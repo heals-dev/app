@@ -159,6 +159,20 @@ from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
   that its controller hasn't synced yet, or whose template isn't the one its
   current ReplicaSet runs is refused too, so a change written to the spec but
   not rolled out yet is never overwritten.
+- **`rollback_rollout` only to a revision known to work.** heal-k8s marks a
+  deployment's current ReplicaSet `heals.dev/known-good: <time>` once the
+  rollout is complete and every one of its pods has been Ready for 5
+  minutes (it patches the annotation: `patch` on `replicasets`). A rollback
+  returns to the newest earlier revision with that mark, skipping any that
+  never ran stable, and refuses when there is none. It also refuses when the
+  revision running now is marked: a revision that ran stable and crashes now
+  crashes for another reason (a dependency down, load, data), and going back
+  to an older one doesn't treat that. Seen on a pilot: during a Mongo outage
+  the pods of a stable revision crash-looped within an hour of a rollout, and
+  the rollback went back to the revision before, which had itself been
+  rolled away from as broken. A revision deployed before heal-k8s ran is
+  marked once heal-k8s sees it running stable; one older than that is never
+  a target until it runs again.
 - **`heals.dev/no-rollback: "true"`** on a deployment, or on its pod template
   (which marks that revision only), refuses `rollback_rollout`. Mark a
   security fix this way: a crash that a client can provoke in the new

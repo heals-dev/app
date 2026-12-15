@@ -209,6 +209,7 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 	}
 
 	var target remedy.Target
+	var invalid error
 	step, reason := admission.Admit(env, admission.Context{
 		Keys:           e.cfg.Keys,
 		Patient:        patient,
@@ -224,6 +225,7 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 			defer cancel()
 			var err error
 			target, err = e.validate(vctx, patient, s)
+			invalid = err
 			return err
 		},
 	})
@@ -244,7 +246,13 @@ func (e *Executor) Handle(ctx context.Context, patient, session string, env *hea
 	}
 	if reason != "" {
 		e.logRefusal(patient, reason)
-		return rejected(env, step, reason)
+		res := rejected(env, step, reason)
+		// Why the remedy refused (rollback_rollout: no revision known to
+		// work, or the current one ran stable): the healer records it.
+		if reason == admission.InvalidParams && invalid != nil {
+			res.Detail = cutDetail(fmt.Sprint(invalid), maxNoteBytes)
+		}
+		return res
 	}
 
 	// Validation may have taken a while: the switch is read again right

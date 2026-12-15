@@ -39,7 +39,9 @@ rules:
     verbs: [get, list, update]
   - apiGroups: [apps]
     resources: [replicasets]
-    verbs: [list]
+    # patch: the heals.dev/known-good annotation on a revision whose pods
+    # ran Ready for 5 minutes; rollback_rollout returns only to one.
+    verbs: [list, patch]
   # set_flag
   - apiGroups: [""]
     resources: [configmaps]

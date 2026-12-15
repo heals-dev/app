@@ -160,6 +160,9 @@ func main() {
 	podCap := watch.NewPodCap(*maxPods, watch.Shares(watched, ps), ps.Allows, log)
 	depCap := watch.NewDeploymentCap(*maxDeployments, watch.Shares(watched, ps), ps.Allows, log)
 	go report(ctx, links, podCap, depCap, log)
+	// Revisions that ran stable are marked known good: rollback_rollout
+	// returns only to one, and never rolls back from one.
+	go remedy.KnownGood{CS: cs, Namespaces: watched, Log: log}.Run(ctx)
 
 	log.Info("heal-k8s watching", "label", detect.PatientLabel, "namespaces", watched, "healer", *healer, "patients", ps)
 	// links.Emit logs a symptom only once admitted, within its namespace's

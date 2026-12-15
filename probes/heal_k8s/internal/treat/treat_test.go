@@ -153,6 +153,12 @@ func TestRefusalsAndNothingRuns(t *testing.T) {
 			t.Errorf("want %v, got %v", want, got)
 		}
 	}
+	// Only the remedy's own refusal says why: the healer records it.
+	for reason, got := range cases {
+		if (got.GetDetail() != "") != (reason == healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS) {
+			t.Errorf("%v: detail %q", reason, got.GetDetail())
+		}
+	}
 
 	replayed := f.step(t, nil)
 	f.e.Handle(context.Background(), "checkout", "s1", replayed)

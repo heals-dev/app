@@ -63,7 +63,7 @@ const (
 
 func (r *RollbackRollout) Describe() *healsv1.RemedyDescriptor {
 	return descriptor("rollback_rollout", 2, healsv1.Reversibility_REVERSIBILITY_REVERSIBLE,
-		"Return a deployment to its previous revision, after a recent rollout.")
+		"Return a deployment to its last revision known to work, after a recent rollout of one that never ran stable.")
 }
 
 func (r *RollbackRollout) Validate(ctx context.Context, patient string, params map[string]any) (Target, error) {
@@ -210,9 +210,26 @@ func previous(ctx context.Context, cs kubernetes.Interface, d *appsv1.Deployment
 	if !sameTemplate(d.Spec.Template, now.Spec.Template) {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has a template not rolled out yet; not rolled back", d.Namespace, d.Name)
 	}
+	// A revision that ran stable and fails now fails for another reason.
+	if knownGoodSince(now) != "" {
+		return corev1.PodTemplateSpec{}, refuseKnownGood(d, now)
+	}
 	if len(older) == 0 {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no previous revision", d.Namespace, d.Name)
 	}
+	// Only back to a revision known to work: never to one rolled away
+	// from before it ever ran stable.
+	var good []rev
+	for _, o := range older {
+		if knownGoodSince(&o.set) != "" {
+			good = append(good, o)
+		}
+	}
+	if len(good) == 0 {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("deployment %s/%s has no earlier revision known to work (heal-k8s marks a revision %s once all its pods ran Ready for %s); not rolled back",
+			d.Namespace, d.Name, KnownGoodAnnotation, DefaultStableFor)
+	}
+	older = good
 	sort.Slice(older, func(i, j int) bool { return older[i].n > older[j].n })
 	tmpl := *older[0].set.Spec.Template.DeepCopy()
 	delete(tmpl.Labels, appsv1.DefaultDeploymentUniqueLabelKey)

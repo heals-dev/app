@@ -31,7 +31,7 @@ func image(img string) corev1.PodTemplateSpec {
 }
 
 // cluster: deployment checkout (patient checkout) at revision 2 running v2,
-// with its revision-1 ReplicaSet running v1; and payments, another patient.
+// with its revision-1 ReplicaSet running v1, known good; and payments, another patient.
 func cluster() *fake.Clientset {
 	replicas := int32(2)
 	d := &appsv1.Deployment{
@@ -49,8 +49,13 @@ func cluster() *fake.Clientset {
 	rs := func(name, rev, img string, made time.Time) *appsv1.ReplicaSet {
 		t := image(img)
 		t.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = name
+		ann := map[string]string{revisionAnnotation: rev}
+		// Revision 1 ran stable before revision 2 was rolled out.
+		if rev == "1" {
+			ann[KnownGoodAnnotation] = made.Add(time.Hour).UTC().Format(time.RFC3339)
+		}
 		return &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Labels: t.Labels, Annotations: map[string]string{revisionAnnotation: rev}, CreationTimestamp: metav1.NewTime(made)},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop", OwnerReferences: owner, Labels: t.Labels, Annotations: ann, CreationTimestamp: metav1.NewTime(made)},
 			Spec:       appsv1.ReplicaSetSpec{Template: t},
 		}
 	}
