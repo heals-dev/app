@@ -57,17 +57,30 @@ sources() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.volumes
   [ "$(env_of external-db HEALS_POLICY_FILE)" = "" ] && [ "$(env_of external-db HEALS_POLICY_PUBKEY)" = "" ] &&
   ! grep -q "policy" <<<"$(sources external-db)" ||
   { echo "healer.policy.configMap must mount the policy, its signature and key and set HEALS_POLICY_FILE and HEALS_POLICY_PUBKEY (empty without it)" >&2; exit 1; }
-echo "values: offerSmoke, the headless Service, the database choice, the policy file"
+# networkPolicy.cilium: a CiliumNetworkPolicy for heal-k8s to the API
+# server; database.bundled.securityContext reaches Postgres only.
+cnp() { y "$1" 'select(.kind == "CiliumNetworkPolicy") | .spec.egress[0].toEntities[0]'; }
+aa() { y "$1" "select(.kind == \"StatefulSet\") | .spec.template.spec.$2.securityContext.appArmorProfile.type"; }
+[ "$(cnp full)" = kube-apiserver ] && [ "$(cnp external-db)" = "" ] ||
+  { echo "networkPolicy.cilium must make the heal-k8s CiliumNetworkPolicy (and only it)" >&2; exit 1; }
+[ "$(aa full 'initContainers[0]')" = Unconfined ] && [ "$(aa full 'containers[0]')" = null ] ||
+  { echo "database.bundled.securityContext must reach the Postgres container only" >&2; exit 1; }
+echo "values: offerSmoke, the headless Service, the database choice, the policy file, cilium, the Postgres securityContext"
 
-# The same rules, role by role, as the reference manifest.
-rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules" "$1"; }
+# The same rules, role by role, as the reference manifest. Its optional
+# ciliumendpoints rule is commented out there; the full values turn it on
+# (healK8s.networkPolicyCheck: cilium), so it is checked on its own.
+rules() { yq -o=json -I=0 "select(.kind == \"ClusterRole\" and (.metadata.name | test(\"$2\$\"))) | .rules | map(select(.apiGroups[0] != \"cilium.io\"))" "$1"; }
 for role in watch remedies; do
   if [ "$(rules "$tmp/full.yaml" "-$role")" != "$(rules probes/heal_k8s/deploy/rbac.yaml "-$role")" ]; then
     echo "heal-k8s-$role: the chart's rules differ from probes/heal_k8s/deploy/rbac.yaml" >&2
     exit 1
   fi
 done
-echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml"
+ceps() { yq -o=json -I=0 'select(.kind == "ClusterRole" and (.metadata.name | test("-remedies$"))) | .rules[] | select(.apiGroups[0] == "cilium.io")' "$tmp/$1.yaml"; }
+[ "$(ceps full)" = '{"apiGroups":["cilium.io"],"resources":["ciliumendpoints"],"verbs":["get"]}' ] && [ "$(ceps external-db)" = "" ] ||
+  { echo "healK8s.networkPolicyCheck=cilium must grant get on ciliumendpoints (and only it)" >&2; exit 1; }
+echo "rbac: same rules as probes/heal_k8s/deploy/rbac.yaml, plus ciliumendpoints with networkPolicyCheck=cilium"
 
 # compose.yaml with a stand-in heals init folder.
 mkdir -p "$tmp/heals/healer/tls" "$tmp/heals/healer/keys" "$tmp/heals/db"

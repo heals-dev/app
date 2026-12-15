@@ -251,6 +251,29 @@ Then `--smoke --patient patient_zero` in the doctor line above.
   `networkPolicy.ingestFrom` and `approvalsFrom` name peers;
   `kubectl port-forward` still works. Narrow `networkPolicy.apiServer` to
   your API server's addresses.
+- **Cilium.** Cilium matches the `networkPolicy.apiServer` ipBlock only to
+  the `world` entity. The API server is on the node's host network, so
+  heal-k8s times out listing pods and never links; `heals doctor` says
+  "probes: none linked". Set `networkPolicy.cilium=true`: the chart then
+  also makes a CiliumNetworkPolicy that lets heal-k8s reach the
+  `kube-apiserver` entity on `networkPolicy.apiServer.ports`. It needs
+  Cilium's CRDs.
+- **Ubuntu 26.04 / AppArmor 5.** AppArmor 5 makes containerd's default
+  profile deny signals between processes of the same container. The bundled
+  Postgres can't stop its first temporary server, or later hangs at "the
+  database system is starting up" until its startup probe restarts it, in a
+  loop. `sudo dmesg | grep DENIED` shows lines like
+  `apparmor="DENIED" operation="signal" ... peer="cri-containerd.apparmor.d//&unconfined"`.
+  Run the Postgres container unconfined by AppArmor:
+  `--set database.bundled.securityContext.appArmorProfile.type=Unconfined`.
+  This touches only the Postgres container. Seccomp `RuntimeDefault`, the
+  dropped capabilities, the read-only root and the non-root user stay. If
+  the healer container shows the same denials, set
+  `healer.securityContext.appArmorProfile.type=Unconfined` as well.
+  Before `database.bundled.securityContext` existed, the Postgres container
+  took `healer.securityContext`. It still takes the healer's
+  `appArmorProfile` when its own sets none, so that older workaround keeps
+  working. Other keys of `healer.securityContext` no longer reach Postgres.
 - **heal-k8s** treats the right to create pods in a patient namespace as
   authority over that patient: don't list shared namespaces.
 - **Cluster-scoped names.** The ClusterRoles are named after the release

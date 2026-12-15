@@ -126,8 +126,12 @@ spec:
               value: /run/secrets/db/{{ $db.bundled.passwordKey }}
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          {{- $pgsc := omit $db.bundled.securityContext "runAsUser" "runAsGroup" }}
+          {{- if and (not (hasKey $pgsc "appArmorProfile")) (hasKey $h.securityContext "appArmorProfile") }}
+          {{- $_ := set $pgsc "appArmorProfile" $h.securityContext.appArmorProfile }}
+          {{- end }}
           securityContext:
-            {{- toYaml $h.securityContext | nindent 12 }}
+            {{- toYaml $pgsc | nindent 12 }}
             # The image's postgres user (Alpine); the pod's fsGroup makes the
             # volume writable for it.
             runAsUser: 70

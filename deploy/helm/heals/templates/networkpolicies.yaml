@@ -113,5 +113,28 @@ spec:
         {{- range $np.apiServer.ports }}
         - {port: {{ . }}, protocol: TCP}
         {{- end }}
+{{- if $np.cilium }}
+---
+# Cilium matches the ipBlock above only to the world entity; the API server
+# is on the node's host network (the kube-apiserver entity).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "heals.k8s.name" . }}-apiserver
+  labels:
+    {{- include "heals.labels" . | nindent 4 }}
+    app.kubernetes.io/component: heal-k8s
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "heals.k8s.selector" . | nindent 6 }}
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            {{- range $np.apiServer.ports }}
+            - {port: {{ . | quote }}, protocol: TCP}
+            {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

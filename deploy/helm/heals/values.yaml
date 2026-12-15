@@ -153,6 +153,16 @@ database:
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 1Gi}
+    # -- The Postgres container's securityContext. The chart always sets
+    # runAsUser and runAsGroup 70 (the image's postgres user). On Ubuntu
+    # 26.04 (AppArmor 5) set appArmorProfile: {type: Unconfined} here
+    # (README.md, Notes). When this sets no appArmorProfile, the one in
+    # healer.securityContext applies, as it did before this value existed.
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: [ALL]}
+      # appArmorProfile: {type: Unconfined}
 
 healK8s:
   # -- Run heal-k8s, the Kubernetes probe.
@@ -272,3 +282,9 @@ networkPolicy:
   apiServer:
     cidr: 0.0.0.0/0
     ports: [443, 6443]
+  # -- Also make a CiliumNetworkPolicy that lets heal-k8s reach the API
+  # server (the kube-apiserver entity, on apiServer.ports). Cilium matches
+  # the ipBlock above only to the world entity. The API server is on the
+  # node's host network, so without this heal-k8s can't reach it. Needs
+  # Cilium's CRDs.
+  cilium: false

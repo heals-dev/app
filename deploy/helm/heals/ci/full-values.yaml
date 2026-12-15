@@ -11,6 +11,11 @@ healer:
 database:
   bundled:
     enabled: true
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: [ALL]}
+      appArmorProfile: {type: Unconfined}
 healK8s:
   patients:
     checkout: [shop]
@@ -22,6 +27,7 @@ certManager:
   enabled: true
   extraDnsNames: [healer.example.com]
 networkPolicy:
+  cilium: true
   ingestFrom:
     - namespaceSelector:
         matchLabels: {kubernetes.io/metadata.name: monitoring}
