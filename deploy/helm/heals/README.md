@@ -225,6 +225,34 @@ Then `--smoke --patient patient_zero` in the doctor line above.
   `heals.dev/known-good`, and refuses when the running revision is marked,
   so a crash of a stable revision is never rolled back
   (`probes/heal_k8s/README.md`).
+- **Notifications.** Approval requests otherwise only wait in
+  `heals approvals`, and a security freeze waits for someone to look: on a
+  pilot, one waited two hours. Post them to chat with a `format: "chat"`
+  webhook (Slack, Mattermost or Rocket.Chat incoming webhook; the
+  repository's docs, 18-approvals-and-heal-modes.md, Webhooks), from a
+  Secret, and let the healer reach the chat service:
+
+  ```sh
+  cat > webhooks.json <<'JSON'
+  [{"id": "oncall-chat", "format": "chat", "url": "https://hooks.slack.com/services/...", "patients": ["*"]}]
+  JSON
+  kubectl -n $ns create secret generic heals-approval-webhooks --from-file=webhooks.json
+  rm webhooks.json
+  ```
+
+  ```yaml
+  healer:
+    approvalWebhooks: {secret: heals-approval-webhooks}
+  networkPolicy:
+    healerExtraEgress:
+      - to: [{ipBlock: {cidr: 0.0.0.0/0}}]   # narrow it to the chat service where you can
+        ports: [{port: 443, protocol: TCP}]
+  ```
+
+  A message names the patient, the steps and the command to answer
+  (`heals approve <id>`); a freeze message names the command to lift it
+  (`heals lift <patient> --reason "..."`, role `lift_freeze`). Read at
+  start: change `healer.restartToken` after changing the Secret.
 - **The policy file** is read at start too, only signed by the policy key
   (`heals/ca/policy.key.json`, kept with the CA key, off the cluster); a
   bad or unsigned one stops the healer, and its log (`kubectl -n $ns logs

@@ -31,6 +31,35 @@ defmodule Healer.Approvals.Webhook do
   verified (TLS 1.3, `ca_file` or the system's CAs); `http` only to a
   loopback address.
 
+  ## Chat
+
+  A webhook with `format: "chat"` posts a message people read instead:
+  `{"text": "..."}` to an incoming-webhook URL (Slack, Mattermost,
+  Rocket.Chat and others take that body). No `secret` or
+  `callback_secret`: the URL is the secret (keep it in `webhooks_file`, mode
+  0600), and answers come through the approvals API (`heals approve`,
+  `heals deny`), never through chat.
+
+      %{id: "oncall-chat", format: "chat", url: "https://hooks.slack.com/services/...",
+        patients: ["*"]}
+
+  It posts when a request is made (what, why, the steps, how many
+  approvals, until when, and the commands to answer), and once more when
+  the request is answered or ends (approved, queued, denied, expired,
+  void); not for each approval in between. Text that came from detectors or
+  probes (incident source, subject, step parameters) is quoted as code,
+  with `&`, `<` and `>` escaped and backticks replaced, so it can't mention
+  people, link anywhere or break out of the quote.
+
+  ## Freezes
+
+  Every webhook whose `patients` cover the patient also hears when a
+  security incident freezes a patient and when a person lifts the freeze
+  (`notice/2`): a chat webhook as a message, any other as a signed delivery
+  of type `dev.heals.patient.frozen` or `dev.heals.patient.lifted` with
+  `patient`, `incident` (`id`, `kind`, `source`, `subject`) or `by` and
+  `reason`. Receivers should ignore types they don't know.
+
   ## Callbacks
 
   `POST /v1/webhooks/<id>/callback` on the approvals API, JSON:
@@ -60,6 +89,8 @@ defmodule Healer.Approvals.Webhook do
   alias Healer.Approvals.{Approvers, Channel, Nonce}
   alias Healer.Ingest.Router
   alias Healer.Repo
+
+  require Logger
 
   @key {__MODULE__, :webhooks}
   @min_secret 32
@@ -114,7 +145,7 @@ defmodule Healer.Approvals.Webhook do
     end
   end
 
-  @fields ~w(id url secret callback_secret patients ca_file)
+  @fields ~w(id url secret callback_secret patients ca_file format)
   defp atomize(%{} = m),
     do: for({k, v} <- m, k in @fields, into: %{}, do: {String.to_existing_atom(k), v})
 
@@ -143,8 +174,27 @@ defmodule Healer.Approvals.Webhook do
     end
   end
 
+  defp check(%{format: "chat", id: id, url: url} = h) do
+    h = Map.merge(%{patients: ["*"], ca_file: nil}, h)
+
+    with :ok <- valid(is_binary(id) and Regex.match?(@id_re, id), "id must be [a-z0-9-]{1,32}"),
+         :ok <-
+           valid(
+             h[:secret] == nil and h[:callback_secret] == nil,
+             "a chat webhook takes no secret or callback_secret (the URL is the secret)"
+           ),
+         :ok <- valid(url?(url), "url must be https, or http to a loopback address"),
+         :ok <- valid(globs?(h.patients), "patients must be a list of patient globs"),
+         :ok <- valid(h.ca_file == nil or File.regular?(h.ca_file), "ca_file not found") do
+      {:ok, Map.merge(h, %{secret: nil, callback_secret: nil})}
+    end
+  end
+
+  defp check(%{format: f}) when f not in ["heals", "chat"],
+    do: {:error, ~s(format must be "heals" or "chat")}
+
   defp check(%{id: id, url: url, secret: secret} = h) do
-    h = Map.merge(%{patients: ["*"], callback_secret: nil, ca_file: nil}, h)
+    h = Map.merge(%{patients: ["*"], callback_secret: nil, ca_file: nil, format: "heals"}, h)
 
     with :ok <- valid(is_binary(id) and Regex.match?(@id_re, id), "id must be [a-z0-9-]{1,32}"),
          :ok <- secrets(secret, h.callback_secret),
@@ -155,7 +205,7 @@ defmodule Healer.Approvals.Webhook do
     end
   end
 
-  defp check(_h), do: {:error, "needs id, url and secret"}
+  defp check(_h), do: {:error, "needs id, url and secret (or format: \"chat\")"}
 
   defp valid(true, _why), do: :ok
   defp valid(false, why), do: {:error, why}
@@ -191,7 +241,9 @@ defmodule Healer.Approvals.Webhook do
 
   @impl true
   def deliver(event, %{"patient" => patient} = request) do
-    for h <- webhooks(), Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)) do
+    for h <- webhooks(),
+        Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)),
+        tells?(h, event, request) do
       __MODULE__.Sender.enqueue(h, payload(h, event, request), %{
         patient: patient,
         principal: principal(request["id"]),
@@ -210,6 +262,64 @@ defmodule Healer.Approvals.Webhook do
     do: Repo.one(from r in Healer.Approvals.Request, where: r.id == ^id, select: r.principal)
 
   defp principal(_id), do: nil
+
+  # A chat webhook hears a request once when made and once when it ends;
+  # the others hear every change.
+  defp tells?(%{format: "chat"}, :updated, %{"state" => "pending"}), do: false
+  defp tells?(_h, _event, _request), do: true
+
+  @doc """
+  Announces a freeze (`:frozen`, with `patient`, `incident` and `at`) or a
+  lift (`:lifted`, with `patient`, `by` and `reason`) to every webhook
+  whose `patients` cover the patient, while the webhook channel is on.
+  Never blocks.
+  """
+  @spec notice(:frozen | :lifted, map()) :: :ok
+  def notice(event, %{patient: patient} = info) do
+    if Channel.on?(__MODULE__) do
+      for h <- webhooks(), Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)) do
+        __MODULE__.Sender.enqueue(h, notice_payload(h, event, info), %{patient: patient})
+      end
+    end
+
+    :ok
+  rescue
+    e ->
+      Logger.warning("approvals: freeze notice not sent: #{Exception.message(e)}")
+      :ok
+  end
+
+  defp notice_payload(%{format: "chat"}, event, info),
+    do: %{"text" => __MODULE__.Chat.notice(event, info)}
+
+  defp notice_payload(h, :frozen, %{incident: i} = info) do
+    %{
+      "type" => "dev.heals.patient.frozen",
+      "webhook" => h.id,
+      "time" => info[:at] || DateTime.utc_now(),
+      "patient" => info.patient,
+      "incident" => %{
+        "id" => i.id,
+        "kind" => i.kind,
+        "source" => i.source,
+        "subject" => i.subject
+      }
+    }
+  end
+
+  defp notice_payload(h, :lifted, info) do
+    %{
+      "type" => "dev.heals.patient.lifted",
+      "webhook" => h.id,
+      "time" => DateTime.utc_now(),
+      "patient" => info.patient,
+      "by" => info.by,
+      "reason" => info[:reason]
+    }
+  end
+
+  defp payload(%{format: "chat"}, event, request),
+    do: %{"text" => __MODULE__.Chat.request(event, request)}
 
   defp payload(h, event, request) do
     %{

@@ -8,6 +8,8 @@ defmodule Heals.CLI do
       heals deny <id> --reason <text>
       heals whoami
       heals kill-switch on|off
+      heals freezes                          patients a security incident froze
+      heals lift <patient> --reason <text>   lift a patient's security freeze
       heals login --issuer <url> --client-id <id>   sign in with OIDC (device flow)
       heals logout
       heals init [--plan --json] ...        a CA, certificates, keys and tokens (Heals.Init)
@@ -64,6 +66,9 @@ defmodule Heals.CLI do
     deny <id> --reason <text>
     whoami
     kill-switch on|off
+    freezes                               patients a security incident froze (you may see)
+    lift <patient> --reason <text>        lift a patient's security freeze (role lift_freeze):
+                                          its treatments may run without people again
     login --issuer <url> --client-id <id> [--idp-ca <file>] [--scope <scopes>]
           [--send id_token|access_token]  sign in with your OpenID provider (device flow)
     logout                                forget the saved sign-in
@@ -384,6 +389,43 @@ defmodule Heals.CLI do
   defp command(["kill-switch", state], _opts, ctx) when state in ["on", "off"] do
     with {:ok, result} <- call(ctx, :post, "/v1/kill-switch", %{on: state == "on"}) do
       {:ok, "Kill switch #{onoff(result["kill_switch"])}."}
+    end
+  end
+
+  defp command(["freezes"], _opts, ctx) do
+    with {:ok, %{"freezes" => list} = body} <- call(ctx, :get, "/v1/freezes") do
+      cond do
+        ctx.json ->
+          {:ok, encode(body)}
+
+        list == [] ->
+          {:ok, "No patient is frozen."}
+
+        true ->
+          {:ok,
+           "Frozen for auto-heal (every treatment waits for a person):\n" <>
+             Enum.map_join(list, "\n", fn f ->
+               "  #{f["patient"]}  since #{f["frozen_at"]}  incident #{f["incident"] || "-"}"
+             end) <> "\nLift one: heals lift <patient> --reason <text>"}
+      end
+    end
+  end
+
+  defp command(["lift", patient], opts, ctx) do
+    case opts[:reason] do
+      reason when is_binary(reason) and reason != "" ->
+        with {:ok, result} <-
+               call(ctx, :post, "/v1/freezes/#{seg(patient)}/lift", %{reason: reason}) do
+          {:ok,
+           if(ctx.json,
+             do: encode(result),
+             else:
+               "Lifted: #{Heals.Text.clean(patient, @peer_chars)} may be healed without people again."
+           )}
+        end
+
+      _ ->
+        {:error, "lift needs --reason"}
     end
   end
 

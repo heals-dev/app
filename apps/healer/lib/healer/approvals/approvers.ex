@@ -11,6 +11,10 @@ defmodule Healer.Approvals.Approvers do
     * `approve`: may see, approve and deny the patient's requests;
     * `deny`: may see and deny them (an on-call engineer who can stop a
       treatment but not start one);
+    * `lift_freeze`: may see the patient's security freeze and lift it
+      (`Healer.Healing.Security.lift/2`), so its treatments may run without
+      people again. Apart from `approve`: who answers one request needn't
+      be who ends the freeze;
     * `kill_switch`: may turn the healer's kill switch on or off (scope `*`);
     * `policy_reload`: may have the healer read its signed policy file
       again (`Healer.Healing.PolicyFile.reload/1`, scope `*`). It can't
@@ -67,7 +71,7 @@ defmodule Healer.Approvals.Approvers do
   alias Healer.LogText
   alias Healer.Repo
 
-  @roles ~w(approve deny kill_switch policy_reload)
+  @roles ~w(approve deny lift_freeze kill_switch policy_reload)
   @max_approvers 1_000
   @max_roles 32
   @max_relays 16
@@ -722,9 +726,20 @@ defmodule Healer.Approvals.Approvers do
     |> MapSet.new(& &1["role"])
   end
 
-  @doc "Whether an approver may `:view`, `:approve` or `:deny` the patient's requests."
-  @spec may?(Approver.t(), :view | :approve | :deny, String.t()) :: boolean()
+  @doc """
+  Whether an approver may `:view`, `:approve` or `:deny` the patient's
+  requests, see its security freeze (`:see_freeze`: any of `approve`,
+  `deny`, `lift_freeze`) or lift it (`:lift_freeze`).
+  """
+  @spec may?(Approver.t(), :view | :approve | :deny | :see_freeze | :lift_freeze, String.t()) ::
+          boolean()
   def may?(a, :approve, patient), do: "approve" in roles_for(a, patient)
+  def may?(a, :lift_freeze, patient), do: "lift_freeze" in roles_for(a, patient)
+
+  def may?(a, :see_freeze, patient) do
+    roles = roles_for(a, patient)
+    "approve" in roles or "deny" in roles or "lift_freeze" in roles
+  end
 
   def may?(a, action, patient) when action in [:view, :deny] do
     roles = roles_for(a, patient)

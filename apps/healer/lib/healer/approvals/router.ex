@@ -17,6 +17,14 @@ defmodule Healer.Approvals.Router do
       per patient: `409` `queue_full`, and the approval is not recorded
     * `POST /v1/approvals/<id>/deny`: `{"reason": "...", "steps_hash": "..."}`;
       a reason is required
+    * `GET /v1/freezes`: the security freezes in force (`freezes`: `patient`,
+      `incident`, `frozen_at`) of the patients the approver may see one of
+      (a role `approve`, `deny` or `lift_freeze` for it)
+    * `POST /v1/freezes/<patient>/lift`: `{"reason": "..."}` (required), for
+      the `lift_freeze` role on the patient: its treatments may run without
+      people again (`Healer.Healing.Security.lift/2`). `200` with
+      `lifted: true`; `404` if the patient isn't frozen or the approver may
+      not see it
     * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch` role
     * `POST /v1/policy/reload`: `{}`, for the `policy_reload` role: the
       healer reads its signed policy file again
@@ -57,7 +65,7 @@ defmodule Healer.Approvals.Router do
   alias Healer.Approvals
   alias Healer.Approvals.{ActiveTokens, Approvers, Channel, OIDC, Webhook}
   alias Healer.Healing
-  alias Healer.Healing.PolicyFile
+  alias Healer.Healing.{PolicyFile, Security}
   alias Healer.HTTP.{Close, Deadline, Forwarded, Listener, Watchdog}
   alias Healer.Ingest.Throttle
 
@@ -129,6 +137,41 @@ defmodule Healer.Approvals.Router do
   post "/v1/approvals/:id/deny" do
     answer(conn, id, :deny)
   end
+
+  get "/v1/freezes" do
+    authed(conn, fn conn, a, _auth ->
+      freezes =
+        for f <- Security.frozen(), Approvers.may?(a, :see_freeze, f.patient) do
+          %{patient: f.patient, incident: f.incident_id, frozen_at: f.frozen_at}
+        end
+
+      json(conn, 200, %{freezes: freezes})
+    end)
+  end
+
+  post "/v1/freezes/:patient/lift" do
+    authed(conn, fn conn, a, auth ->
+      with {:ok, %{} = params, conn} <- body(conn),
+           {:ok, reason} <- lift_reason(params["reason"]),
+           # Read again once the body is in (see the kill switch).
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
+           true <- Approvers.may?(a, :see_freeze, patient) || {:error, :not_found},
+           true <- Approvers.may?(a, :lift_freeze, patient) || {:error, :forbidden},
+           :ok <- Security.lift(patient, by: a.id, reason: reason) do
+        json(conn, 200, %{patient: patient, lifted: true})
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, :not_frozen} -> error(conn, :not_found)
+        {:error, :invalid_by} -> error(conn, :forbidden)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  defp lift_reason(r) when is_binary(r) and r != "" and byte_size(r) <= 1_000, do: {:ok, r}
+  defp lift_reason(_r), do: {:error, :reason_required}
 
   post "/v1/kill-switch" do
     authed(conn, fn conn, a, auth ->

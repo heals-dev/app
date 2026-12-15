@@ -4,11 +4,12 @@ defmodule Healer.Approvals.RouterTest do
 
   import Plug.Test
   import Plug.Conn
+  import Ecto.Query, only: [from: 2]
   import Healer.ApprovalFixtures
 
   alias Healer.Approvals.{Approvers, Router, Transport}
   alias Healer.Healing
-  alias Healer.Healing.Treatment
+  alias Healer.Healing.{IntentEntry, Security, Treatment}
   alias Healer.Ingest.Throttle
   alias Healer.TestRemedies
 
@@ -507,6 +508,50 @@ defmodule Healer.Approvals.RouterTest do
 
     # ...but alice still gets through.
     assert %{status: 200} = call(:get, "/v1/whoami", alice)
+  end
+
+  test "freezes: seen by the patient's people, lifted only by lift_freeze, with a reason" do
+    now = DateTime.utc_now()
+
+    Repo.insert_all(Security.Freeze, [
+      %{patient: "shop/a", frozen_at: now},
+      %{patient: "other", frozen_at: now}
+    ])
+
+    viewer = token("viewer", ["shop/*=deny"])
+    lifter = token("lifter", ["shop/*=lift_freeze"])
+    approver = token("approver", ["shop/*=approve"])
+
+    assert %{"freezes" => [%{"patient" => "shop/a", "frozen_at" => _}]} =
+             call(:get, "/v1/freezes", viewer) |> json()
+
+    assert %{"freezes" => [%{"patient" => "shop/a"}]} =
+             call(:get, "/v1/freezes", lifter) |> json()
+
+    # Approving requests isn't lifting the freeze; another patient's freeze
+    # isn't there for them at all.
+    assert %{status: 403} = call(:post, "/v1/freezes/shop%2Fa/lift", approver, %{reason: "x"})
+    assert %{status: 404} = call(:post, "/v1/freezes/other/lift", lifter, %{reason: "x"})
+    assert %{status: 422} = call(:post, "/v1/freezes/shop%2Fa/lift", lifter, %{})
+    assert %{status: 422} = call(:post, "/v1/freezes/shop%2Fa/lift", lifter, %{reason: ""})
+
+    assert %{status: 200} =
+             conn = call(:post, "/v1/freezes/shop%2Fa/lift", lifter, %{reason: "false alarm"})
+
+    assert %{"patient" => "shop/a", "lifted" => true} = json(conn)
+    refute Security.frozen?("shop/a")
+    assert Security.frozen?("other")
+    assert %{status: 404} = call(:post, "/v1/freezes/shop%2Fa/lift", lifter, %{reason: "again"})
+    assert %{"freezes" => []} = call(:get, "/v1/freezes", lifter) |> json()
+
+    [entry] =
+      Repo.all(
+        from e in IntentEntry,
+          where:
+            e.event == "security_freeze_lifted" and fragment("?->>'patient'", e.data) == "shop/a"
+      )
+
+    assert entry.data == %{"patient" => "shop/a", "by" => "lifter", "reason" => "false alarm"}
   end
 
   test "the kill switch needs its role" do

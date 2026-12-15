@@ -563,6 +563,38 @@ defmodule Heals.CLITest do
     assert {:error, "usage" <> _} = run(["kill-switch", "maybe"], answers)
   end
 
+  test "freezes and lift: listed cleaned, lifted with a reason, the patient's name encoded" do
+    answers = %{
+      {:get, "/v1/freezes"} =>
+        {200,
+         %{
+           "freezes" => [
+             %{
+               "patient" => "shop/a\e[31m",
+               "frozen_at" => "2026-12-16T09:00:00Z",
+               "incident" => "i1"
+             }
+           ]
+         }},
+      {:post, "/v1/freezes/shop%2Fa/lift"} => {200, %{"patient" => "shop/a", "lifted" => true}}
+    }
+
+    assert {:ok, text} = run(["freezes"], answers)
+    assert text =~ "shop/a?[31m  since 2026-12-16T09:00:00Z  incident i1"
+    refute text =~ "\e"
+    assert text =~ "heals lift <patient> --reason"
+
+    assert {:ok, "No patient is frozen."} =
+             run(["freezes"], %{{:get, "/v1/freezes"} => {200, %{"freezes" => []}}})
+
+    assert {:error, "lift needs --reason"} = run(["lift", "shop/a"], answers)
+
+    assert {:ok, "Lifted: shop/a may be healed" <> _} =
+             run(["lift", "shop/a", "--reason", "false alarm"], answers)
+
+    assert_received {:sent, :post, _, _, %{"reason" => "false alarm"}, _}
+  end
+
   test "policy reload: reloaded, unchanged, refused with the healer's reason" do
     fp = String.duplicate("ab", 32)
 

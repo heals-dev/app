@@ -57,6 +57,14 @@ sources() { y "$1" 'select(.kind == "StatefulSet") | .spec.template.spec.volumes
   [ "$(env_of external-db HEALS_POLICY_FILE)" = "" ] && [ "$(env_of external-db HEALS_POLICY_PUBKEY)" = "" ] &&
   ! grep -q "policy" <<<"$(sources external-db)" ||
   { echo "healer.policy.configMap must mount the policy, its signature and key and set HEALS_POLICY_FILE and HEALS_POLICY_PUBKEY (empty without it)" >&2; exit 1; }
+# healer.approvalWebhooks.secret: its key mounted at
+# /etc/heals/approval-webhooks.json and named by HEALS_APPROVAL_WEBHOOKS_FILE;
+# without it, neither.
+[ "$(env_of full HEALS_APPROVAL_WEBHOOKS_FILE)" = /etc/heals/approval-webhooks.json ] &&
+  grep -q "heals-approval-webhooks:approval-webhooks.json " <<<"$(sources full)" &&
+  [ "$(env_of external-db HEALS_APPROVAL_WEBHOOKS_FILE)" = "" ] &&
+  ! grep -q "approval-webhooks" <<<"$(sources external-db)" ||
+  { echo "healer.approvalWebhooks.secret must mount the webhooks file and set HEALS_APPROVAL_WEBHOOKS_FILE (neither without it)" >&2; exit 1; }
 # networkPolicy.cilium: a CiliumNetworkPolicy for heal-k8s to the API
 # server; database.bundled.securityContext reaches Postgres only.
 cnp() { y "$1" 'select(.kind == "CiliumNetworkPolicy") | .spec.egress[0].toEntities[0]'; }
@@ -65,7 +73,7 @@ aa() { y "$1" "select(.kind == \"StatefulSet\") | .spec.template.spec.$2.securit
   { echo "networkPolicy.cilium must make the heal-k8s CiliumNetworkPolicy (and only it)" >&2; exit 1; }
 [ "$(aa full 'initContainers[0]')" = Unconfined ] && [ "$(aa full 'containers[0]')" = null ] ||
   { echo "database.bundled.securityContext must reach the Postgres container only" >&2; exit 1; }
-echo "values: offerSmoke, the headless Service, the database choice, the policy file, cilium, the Postgres securityContext"
+echo "values: offerSmoke, the headless Service, the database choice, the policy file, the approval webhooks, cilium, the Postgres securityContext"
 
 # The same rules, role by role, as the reference manifest. Its optional
 # ciliumendpoints rule is commented out there; the full values turn it on

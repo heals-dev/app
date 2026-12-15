@@ -8,6 +8,8 @@ images:
 healer:
   policy:
     configMap: heals-healer-policy
+  approvalWebhooks:
+    secret: heals-approval-webhooks
 database:
   bundled:
     enabled: true

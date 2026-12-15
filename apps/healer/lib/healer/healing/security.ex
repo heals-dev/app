@@ -41,13 +41,17 @@ defmodule Healer.Healing.Security do
       and each freeze and lift is written to the intent log
       (`security_freeze`, `security_freeze_lifted`). A security signal that
       arrives after a lift freezes the patient again; the ones before it
-      don't.
+      don't. Each freeze and lift is also announced on the approval
+      webhooks (`Healer.Approvals.Webhook.notice/2`), so the people on call
+      learn of it without looking. A person with the `lift_freeze` role
+      lifts it through the approvals API (`heals lift <patient>`).
   """
 
   import Ecto.Query
 
   require Logger
 
+  alias Healer.Approvals.Webhook
   alias Healer.Healing.IntentLog
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Ingest.Access
@@ -252,6 +256,8 @@ defmodule Healer.Healing.Security do
         "healer: #{LogText.quoted(incident.patient)} frozen for auto-heal by security incident " <>
           "#{incident.id}: every treatment waits for approval until a person lifts it"
       )
+
+      Webhook.notice(:frozen, %{patient: incident.patient, incident: incident, at: now})
     end
 
     :ok
@@ -263,8 +269,24 @@ defmodule Healer.Healing.Security do
     do: Repo.exists?(from f in Freeze, where: f.patient == ^patient and is_nil(f.lifted_at))
 
   @doc """
-  A person lifts the patient's freeze, as `by:` (who, recorded). Written to
-  the intent log first: if that fails, the freeze stays. `:ok`, or
+  The patients frozen now: `[%{patient, incident_id, frozen_at}]`, oldest
+  first, at most `limit` (default 500).
+  """
+  @spec frozen(pos_integer()) :: [map()]
+  def frozen(limit \\ 500) do
+    from(f in Freeze,
+      where: is_nil(f.lifted_at),
+      order_by: f.frozen_at,
+      limit: ^limit,
+      select: %{patient: f.patient, incident_id: f.incident_id, frozen_at: f.frozen_at}
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  A person lifts the patient's freeze, as `by:` (who, recorded), with an
+  optional `reason:` (recorded, at most #{1_000} bytes). Written to the
+  intent log first: if that fails, the freeze stays. `:ok`, or
   `{:error, :not_frozen | :invalid_by | :not_recorded}`.
   """
   @spec lift(String.t(), keyword()) :: :ok | {:error, :not_frozen | :invalid_by | :not_recorded}
@@ -280,8 +302,9 @@ defmodule Healer.Healing.Security do
 
       true ->
         by = LogText.cap(by, @who_bytes)
+        reason = opts[:reason] && LogText.cap(opts[:reason], 1_000)
 
-        case logged(patient, by) do
+        case logged(patient, by, reason) do
           :ok ->
             Repo.update_all(
               from(f in Freeze, where: f.patient == ^patient and is_nil(f.lifted_at)),
@@ -292,6 +315,7 @@ defmodule Healer.Healing.Security do
               "healer: #{LogText.quoted(patient)} security freeze lifted by #{LogText.quoted(by)}"
             )
 
+            Webhook.notice(:lifted, %{patient: patient, by: by, reason: reason})
             :ok
 
           :error ->
@@ -300,8 +324,13 @@ defmodule Healer.Healing.Security do
     end
   end
 
-  defp logged(patient, by) do
-    case IntentLog.append(nil, "security_freeze_lifted", %{patient: patient, by: by}) do
+  defp logged(patient, by, reason) do
+    data =
+      if reason,
+        do: %{patient: patient, by: by, reason: reason},
+        else: %{patient: patient, by: by}
+
+    case IntentLog.append(nil, "security_freeze_lifted", data) do
       {:ok, _} -> :ok
       _ -> :error
     end

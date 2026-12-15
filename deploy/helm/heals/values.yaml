@@ -85,6 +85,18 @@ healer:
     pubKeySecret: ""
     pubKeyKey: policy.pub.json
 
+  approvalWebhooks:
+    # -- Secret with the approval webhooks (a JSON list; README.md,
+    # Notifications): signed ones for your own receivers, and `format:
+    # "chat"` ones that post approval requests, security freezes and lifts
+    # to Slack, Mattermost or Rocket.Chat. Mounted at
+    # <configDir>/approval-webhooks.json and named by
+    # HEALS_APPROVAL_WEBHOOKS_FILE. Read at start: after changing it, change
+    # restartToken. The healer reaches the URLs only where
+    # networkPolicy.healerExtraEgress allows (port 443). Empty: none.
+    secret: ""
+    key: webhooks.json
+
   # -- More environment (HEALS_OIDC_*, HEALS_INTENT_LOG_ANCHOR, ...).
   # Values here override the env Secret.
   extraEnv: []

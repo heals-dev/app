@@ -230,13 +230,8 @@ defmodule Healer.Approvals.Webhook.Sender do
     ts = System.os_time(:second)
     timeout = cfg(:timeout_ms)
 
-    headers = [
-      {"content-type", "application/json"},
-      {"user-agent", "heals-healer"},
-      {"heals-delivery", d.id},
-      {"heals-timestamp", Integer.to_string(ts)},
-      {"heals-signature", "v1=" <> Webhook.sign(d.webhook.secret, ts, d.id, d.body)}
-    ]
+    headers =
+      [{"content-type", "application/json"}, {"user-agent", "heals-healer"}] ++ signed(d, ts)
 
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
 
@@ -253,6 +248,17 @@ defmodule Healer.Approvals.Webhook.Sender do
       {:error, _conn, reason} -> {:error, reason}
     end
   end
+
+  # A chat webhook has no secret: its URL is the secret, and chat services
+  # take no signature.
+  defp signed(%{webhook: %{secret: secret}} = d, ts) when is_binary(secret),
+    do: [
+      {"heals-delivery", d.id},
+      {"heals-timestamp", Integer.to_string(ts)},
+      {"heals-signature", "v1=" <> Webhook.sign(secret, ts, d.id, d.body)}
+    ]
+
+  defp signed(_d, _ts), do: []
 
   defp transport_opts("https", %{ca_file: ca}) do
     cas = if ca, do: [cacertfile: ca], else: [cacerts: :public_key.cacerts_get()]
