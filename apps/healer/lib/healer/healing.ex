@@ -1123,6 +1123,49 @@ defmodule Healer.Healing do
 
     {security?, steps, evidence} = secure_steps(incident, steps, descriptors)
 
+    case security? && same_response(incident.patient, steps) do
+      %Treatment{} = t -> corroborate(t, incident, plan)
+      _ -> propose(incident, plan, {steps, session, descriptors}, {security?, evidence})
+    end
+  end
+
+  # A security response with the same steps (remedies and targets) already
+  # waiting or running for the patient: two detectors saw the same thing
+  # (seen on a pilot: Falco and Tetragon, one shell, two requests for the
+  # same pod). The second incident is recorded on the first treatment; the
+  # approvers get one request.
+  @corroborates ~w(awaiting_approval approved applying verifying)
+  defp same_response(patient, steps) do
+    want = Enum.map(steps, &step_key/1)
+
+    from(t in Treatment,
+      where: t.patient == ^patient and t.security == true and t.state in @corroborates,
+      order_by: [desc: t.inserted_at],
+      limit: 20
+    )
+    |> Repo.all()
+    |> Enum.find(fn t -> Enum.map(t.steps, &step_key/1) == want end)
+  end
+
+  defp step_key(st) do
+    remedy = st[:remedy] || st["remedy"]
+    params = st[:params] || st["params"] || %{}
+    {to_string(remedy), params |> Jason.encode!() |> Jason.decode!()}
+  end
+
+  defp corroborate(t, incident, plan) do
+    _ =
+      append(t.id, "corroborated", %{
+        incident: incident.id,
+        runbook: plan.name,
+        kind: incident.kind,
+        source: incident.source
+      })
+
+    nil
+  end
+
+  defp propose(incident, plan, {steps, session, descriptors}, {security?, evidence}) do
     known = Enum.map(steps, &descriptors[&1.remedy]) |> Enum.reject(&is_nil/1)
 
     ctx = context(incident, descriptors, Map.put(plan, :security?, security?))

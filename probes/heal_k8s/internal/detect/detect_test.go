@@ -664,3 +664,28 @@ func TestATerminatingPodNeverSpeaksForItsDeployment(t *testing.T) {
 		t.Fatalf("a terminating pod's symptom spoke for its owner: %+v", s)
 	}
 }
+
+// Seen on a pilot: a bad deploy right after a dependency outage crashed with
+// the same fingerprint as the outage's crashes and joined its incident,
+// already treated. Confirmed for the Deployment, a symptom names the version
+// of the pods (the pod-template-hash) in its subject.
+func TestADeploymentSymptomNamesTheVersionOfItsPods(t *testing.T) {
+	q := NewQuorum(QuorumWindow)
+	vote := func(name, uid, template string) Symptom {
+		s := crashOf(t, name, uid, 2, now)
+		s.Vote.Template = template
+		return q.Count(s)
+	}
+	if s := vote("checkout-7f9c-bbbbb", "a", "aaaa"); s.Source != "pod/checkout-7f9c-bbbbb" || s.Subject != "container/app" {
+		t.Fatalf("one pod: %+v", s)
+	}
+	if s := vote("checkout-7f9c-ccccc", "b", "aaaa"); s.Source != "deployment/checkout" || s.Subject != "container/app@aaaa" {
+		t.Fatalf("quorum: %+v", s)
+	}
+	// Another version of the pods: another subject, so another fingerprint.
+	q = NewQuorum(QuorumWindow)
+	vote("checkout-7f9c-ddddd", "c", "bbbb")
+	if s := vote("checkout-7f9c-fffff", "d", "bbbb"); s.Subject != "container/app@bbbb" {
+		t.Fatalf("new version: %+v", s)
+	}
+}

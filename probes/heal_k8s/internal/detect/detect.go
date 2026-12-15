@@ -49,6 +49,7 @@ type Vote struct {
 	Pod        string // the pod's name, the source when there is no quorum
 	PodUID     string
 	ReplicaSet string // the UID of the current ReplicaSet
+	Template   string // its pod-template-hash: which version of the pods
 	Needed     int    // distinct pods needed: min(2, desired replicas)
 }
 
@@ -143,7 +144,8 @@ func workload(pod *corev1.Pod, owners Owners) owner {
 				return self
 			}
 			o.source = "deployment/" + d.Name
-			o.vote = &Vote{Pod: pod.Name, PodUID: string(pod.UID), ReplicaSet: string(rs.UID), Needed: needed(d)}
+			o.vote = &Vote{Pod: pod.Name, PodUID: string(pod.UID), ReplicaSet: string(rs.UID),
+				Template: rs.Labels[appsv1.DefaultDeploymentUniqueLabelKey], Needed: needed(d)}
 		}
 	case "StatefulSet":
 		ss, ok := owners.StatefulSet(ns, ref.Name)
@@ -464,6 +466,12 @@ func (q *Quorum) Count(s Symptom) Symptom {
 
 	if len(ballots) < v.Needed {
 		s.Source = "pod/" + v.Pod
+	} else if v.Template != "" {
+		// The version of the pods is part of the problem: a crash of a new
+		// rollout is a new incident (seen on a pilot: a bad deploy right
+		// after an outage joined the outage's incident, already treated),
+		// and the same bad version deployed again is the same problem.
+		s.Subject += "@" + v.Template
 	}
 	return s
 }

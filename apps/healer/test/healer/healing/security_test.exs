@@ -447,6 +447,43 @@ defmodule Healer.Healing.SecurityTest do
       assert again.decision == "auto"
     end
 
+    # Seen on a pilot: Falco and Tetragon saw one shell, and the approvers
+    # got two requests for the same pod.
+    test "a second detector's incident with the same response corroborates the first request",
+         %{patient: p} do
+      runbooks = Application.get_env(:healer, :runbooks)
+
+      Application.put_env(:healer, :runbooks, [
+        %{
+          name: "sec/contain_tetragon",
+          patient: p,
+          kind: "log",
+          source: "shell_exec",
+          senders: ["ingest:falco"],
+          steps: [%{remedy: "deny_egress", params: %{"workload" => "{{subject}}"}}]
+        }
+        | runbooks
+      ])
+
+      _ = incident(p, "ingest:falco", %{source: "shell", subject: "pod/web-1"})
+      first = treatment(p, "sec/contain")
+      second = incident(p, "ingest:falco", %{source: "shell_exec", subject: "pod/web-1"})
+
+      eventually(fn ->
+        "corroborated" in Enum.map(IntentLog.for_treatment(first.id), & &1.event)
+      end)
+
+      refute Enum.any?(Healing.treatments(p), &(&1.runbook == "sec/contain_tetragon"))
+
+      [c] = Enum.filter(IntentLog.for_treatment(first.id), &(&1.event == "corroborated"))
+      assert c.data["runbook"] == "sec/contain_tetragon" and c.data["incident"] == second.id
+
+      # Another pod: another response, its own request.
+      _ = incident(p, "ingest:falco", %{source: "shell_exec", subject: "pod/web-2"})
+      other = treatment(p, "sec/contain_tetragon")
+      assert other.state == "awaiting_approval"
+    end
+
     test "past the treatment budget, a security incident's treatment waits for a person; nothing else changes",
          %{patient: p} do
       approver!("alice")

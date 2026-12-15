@@ -57,7 +57,12 @@ namespace can set `heals.dev/patient` to any value. So:
   distinct verified pods of its current ReplicaSet must report it (same kind
   and subject) within 10 minutes. Until then each pod's symptom is reported as
   `pod/<name>`, for that pod only. A one-replica Deployment has one pod, so
-  one verified pod is enough there. A pod being deleted never counts: its
+  one verified pod is enough there. Once it counts for the Deployment, its
+  subject names the version of the pods: `container/app@<pod-template-hash>`.
+  So a crash of a new rollout is a new incident, with its own fingerprint,
+  and the same bad version deployed again is the same problem (seen on a
+  pilot: a bad deploy right after a database outage joined the outage's
+  incident, already treated). A pod being deleted never counts: its
   readiness lost while it drains is no symptom, and anything else it reports
   speaks only for the pod. A rollout that stalls on crashing pods is
   also reported from the Deployment's own status (`ProgressDeadlineExceeded`),
