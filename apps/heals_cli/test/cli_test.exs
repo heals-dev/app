@@ -123,6 +123,35 @@ defmodule Heals.CLITest do
     assert {:error, "usage" <> _} = run(["bogus"], %{})
   end
 
+  test "--help and -h print the usage for every command, and send nothing" do
+    for argv <- [
+          ["init", "--help"],
+          ["init", "-h"],
+          ["init", "--out", "x", "--help"],
+          ["doctor", "--help"],
+          ["policy", "sign", "-h"],
+          ["policy", "reload", "--help"],
+          ["approve", "r1", "--help"],
+          ["login", "-h"],
+          ["-h"]
+        ] do
+      assert {:ok, "usage" <> _} = CLI.run(argv, %{}, fn _, _, _, _, _ -> flunk("sent") end)
+    end
+
+    # After --, it is an argument.
+    assert {:error, "init takes no argument" <> _} = CLI.run(["init", "--", "-h"], %{}, nil)
+  end
+
+  test "the usage names every flag init, doctor and policy take" do
+    {:ok, usage} = CLI.run(["--help"], %{}, nil)
+
+    for {flag, _type} <-
+          Heals.Init.switches() ++ Heals.Doctor.switches() ++ Heals.Policy.switches() do
+      name = "--" <> String.replace(Atom.to_string(flag), "_", "-")
+      assert usage =~ ~r/#{name}\b/, "#{name} is not in the usage"
+    end
+  end
+
   test "the token comes from a file or the environment, never argv" do
     assert {:error, "no token" <> _} = run(["whoami"], %{}, %{})
     dir = System.tmp_dir!() |> Path.join("heals-cli-#{System.unique_integer([:positive])}")

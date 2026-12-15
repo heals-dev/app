@@ -67,11 +67,30 @@ defmodule Heals.CLI do
     login --issuer <url> --client-id <id> [--idp-ca <file>] [--scope <scopes>]
           [--send id_token|access_token]  sign in with your OpenID provider (device flow)
     logout                                forget the saved sign-in
-    init [--out <dir>] [--name <dns-or-ip> ...] [--patient <name> ...] [--k8s]
-         [--sender <name>[:<patients>] ...] [--approver <id>[:<scope>=<role>,...] ...]
-         [--alg p384|mldsa87] [--listen <ip>] [--config-dir <path>]
-         [--database-url <url>] [--db-ca <path>] [--days <n>] [--ca-days <n>]
-         [--yes] [--plan] [--json]       a CA, certificates, keys and tokens for a healer
+    init [options]                        a CA, certificates, keys and tokens for a healer
+         --out <dir>                      the folder (default ./heals)
+         --name <dns-or-ip> ...           the healer's names (default localhost,
+                                          127.0.0.1, healer)
+         --patient <name> ...             a probe certificate per patient
+         --k8s                            heal-k8s's certificate
+         --sender <name>[:<patients>] ... an HTTP ingest token per sender
+         --approver <id>[:<scope>=<role>,...] ...
+                                          a personal token per approver (default admin)
+         --alg p384|mldsa87               the certificates' algorithm (default p384)
+         --listen <ip>                    the healer's listeners (default 0.0.0.0)
+         --config-dir <path>              where the healer mounts healer/ (default /etc/heals)
+         --bundled-db                     the bundled Postgres (the default)
+         --database-url <url> [--db-ca <path>]
+                                          an external Postgres
+         --operator-url <url>             heals doctor's address (default #{@default_url})
+         --k8s-namespace <ns>             the healer's namespace: writes k8s/ for the chart
+         --k8s-service <name>             its Service (default heals-healer)
+         --k8s-patient <name>:<namespace>[,<namespace>...] ...
+                                          heal-k8s's patients and their namespaces
+         --days <n>, --ca-days <n>        certificate lifetimes (default 365, 3650)
+         --key-id <id>                    the step-signing key's id (default healer)
+         --yes                            don't ask on a terminal
+         --plan [--json]                  print the plan and write nothing
     doctor [--ingest-url <url>] [--rpc <command>] [--smoke [--patient <name>]] [--json]
                                           check a running healer
     policy sign [--key <file>] [--out <file>] <policy.json>
@@ -130,6 +149,15 @@ defmodule Heals.CLI do
   """
   @spec run([String.t()], map(), function(), map()) :: {:ok, String.t()} | {:error, String.t()}
   def run(argv, env, http, deps \\ %{}) do
+    if help?(argv), do: {:ok, @usage}, else: dispatch(argv, env, http, deps)
+  end
+
+  # --help or -h anywhere before a "--" prints the usage, whatever the
+  # command: heals init --help, heals policy sign -h.
+  defp help?(argv),
+    do: argv |> Enum.take_while(&(&1 != "--")) |> Enum.any?(&(&1 in ["--help", "-h"]))
+
+  defp dispatch(argv, env, http, deps) do
     deps =
       Map.merge(
         %{
