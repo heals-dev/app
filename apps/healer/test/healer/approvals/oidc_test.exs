@@ -191,13 +191,15 @@ defmodule Healer.Approvals.OIDCTest do
       configure(idp)
       :ok = linked(idp, "alice", "u-alice")
 
-      assert {:ok, %{id: "alice"}, auth} = OIDC.verify(FakeIdP.id_token(idp, "u-alice"))
+      # One token for both: two minted a second apart differ in iat, exp
+      # and credential.
+      token = FakeIdP.id_token(idp, "u-alice")
+      assert {:ok, %{id: "alice"}, auth} = OIDC.verify(token)
 
       assert %{method: "oidc", issuer: issuer, subject: "u-alice", via: "subject"} = auth
       assert issuer == idp.issuer
 
-      assert {:ok, %{id: "alice"}, ^auth} =
-               Approvers.authenticate(FakeIdP.id_token(idp, "u-alice"))
+      assert {:ok, %{id: "alice"}, ^auth} = Approvers.authenticate(token)
 
       # Keys are cached: one JWKS fetch for both.
       assert FakeIdP.get(idp, :jwks_fetches) == 1
