@@ -58,9 +58,23 @@ sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 # A command's stderr only when it fails (cosign lists its checks there).
 quiet() { "$@" 2>"$work/err" || { cat "$work/err" >&2; return 1; }; }
 
+# A registry read, tried up to 5 times (a registry's rate limit or a passing
+# error), 10 s, 20 s, 40 s, 80 s apart. Its output is passed on only from the
+# attempt that succeeded, byte for byte (digests are taken of it).
+retry() {
+  local n=1 wait=10 out
+  out="$(mktemp)"
+  until "$@" >"$out"; do
+    [ "$n" -ge 5 ] && { rm -f "$out"; return 1; }
+    echo "retrying in ${wait}s: $1 $2" >&2
+    sleep "$wait"; n=$((n + 1)); wait=$((wait * 2))
+  done
+  cat "$out"; rm -f "$out"
+}
+
 # The image index behind a reference, saved byte for byte; prints its digest.
 index_of() { # <ref> <file>
-  skopeo inspect --raw "docker://$1" >"$2"
+  retry skopeo inspect --raw "docker://$1" >"$2"
   jq -e '.manifests | length > 0' "$2" >/dev/null || { echo "$1: not an image index" >&2; return 1; }
   echo "sha256:$(sha "$2")"
 }
@@ -73,7 +87,7 @@ platform_of() { # <index file>
 
 # Copies the platform image into an OCI layout and checks its digest held.
 copy() { # <repo> <platform digest> <name> <tag>
-  skopeo copy --quiet --preserve-digests "docker://$1@$2" "oci:$b/images/$3:$4"
+  retry skopeo copy --quiet --preserve-digests "docker://$1@$2" "oci:$b/images/$3:$4"
   local got
   got="$(jq -r --arg t "$4" '.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == $t) | .digest' "$b/images/$3/index.json")"
   [ "$got" = "$2" ] || { echo "$3: copied as $got, not $2" >&2; return 1; }
@@ -87,9 +101,9 @@ copy() { # <repo> <platform digest> <name> <tag>
 : >"$b/DIGESTS"
 for img in heals-healer heals-k8s heals-patient-zero; do
   idx="$(index_of "$ns/$img:$version" "$b/index/$img.json")"
-  quiet cosign verify "${check[@]}" "$ns/$img@$idx" >/dev/null
-  quiet cosign verify-attestation --type spdxjson "${check[@]}" "$ns/$img@$idx" >"$b/attestations/$img.spdx.intoto.jsonl"
-  quiet cosign verify-attestation --type slsaprovenance1 "${check[@]}" "$ns/$img@$idx" >"$b/attestations/$img.slsa.intoto.jsonl"
+  retry quiet cosign verify "${check[@]}" "$ns/$img@$idx" >/dev/null
+  retry quiet cosign verify-attestation --type spdxjson "${check[@]}" "$ns/$img@$idx" >"$b/attestations/$img.spdx.intoto.jsonl"
+  retry quiet cosign verify-attestation --type slsaprovenance1 "${check[@]}" "$ns/$img@$idx" >"$b/attestations/$img.slsa.intoto.jsonl"
   plat="$(platform_of "$b/index/$img.json")"
   [ -n "$plat" ] || { echo "$img: no linux/$arch image" >&2; exit 1; }
   copy "$ns/$img" "$plat" "$img" "$version"
@@ -113,12 +127,12 @@ echo "packed postgres: index $pg_idx (the pinned digest), linux/$arch $pg_plat"
 
 # The chart: its manifest's digest is what the release signed.
 cv="${version#v}"
-chart_digest="$(skopeo inspect --raw "docker://$ns/heals-chart:$cv" | shasum -a 256 | cut -d' ' -f1)"
-quiet cosign verify --new-bundle-format=false "${check[@]}" "$ns/heals-chart@sha256:$chart_digest" >/dev/null
+chart_digest="$(retry skopeo inspect --raw "docker://$ns/heals-chart:$cv" | shasum -a 256 | cut -d' ' -f1)"
+retry quiet cosign verify --new-bundle-format=false "${check[@]}" "$ns/heals-chart@sha256:$chart_digest" >/dev/null
 # Its one layer is the .tgz (oras checks the blob against its digest).
-layer="$(oras manifest fetch "$ns/heals-chart@sha256:$chart_digest" \
+layer="$(retry oras manifest fetch "$ns/heals-chart@sha256:$chart_digest" \
   | jq -er '[.layers[] | select(.mediaType == "application/vnd.cncf.helm.chart.content.v1.tar+gzip")] | if length == 1 then .[0].digest else error("not one chart layer") end')"
-oras blob fetch --output "$b/chart/heals-chart-$cv.tgz" "$ns/heals-chart@$layer"
+retry oras blob fetch --output "$b/chart/heals-chart-$cv.tgz" "$ns/heals-chart@$layer"
 [ "sha256:$(sha "$b/chart/heals-chart-$cv.tgz")" = "$layer" ] || { echo "chart: blob is not $layer" >&2; exit 1; }
 echo "packed heals-chart $cv: sha256:$chart_digest (signature verified)"
 

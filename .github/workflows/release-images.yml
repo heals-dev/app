@@ -359,6 +359,15 @@ jobs:
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # Reading the public images logged in: Docker Hub limits anonymous pulls
+      # from shared runners (v0.1.7's bundles failed on "too many requests").
+      # Read-only use of the same secrets as the release job.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       # The bundle reads the public images: the first docker.io namespace.
       - id: plan
         env:
