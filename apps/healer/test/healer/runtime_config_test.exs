@@ -5,7 +5,8 @@ defmodule Healer.RuntimeConfigTest do
   @vars ~w(HEALS_KILL_SWITCH HEALS_AUTONOMY HEALS_INGEST_TOKENS HEALS_INTENT_LOG_ANCHOR
             HEALS_INTENT_LOG_KEY HEALS_INSECURE_LOOPBACK HEALS_INGEST_INSECURE_LOOPBACK
             HEALS_APPROVALS_TRUSTED_PROXIES HEALS_INGEST_TRUSTED_PROXIES
-            HEALS_APPROVALS_FORWARDED_HEADER HEALS_INGEST_FORWARDED_HEADER)
+            HEALS_APPROVALS_FORWARDED_HEADER HEALS_INGEST_FORWARDED_HEADER
+            HEALS_GRANT_MAX_DAYS HEALS_GRANT_MAX_HEALS)
 
   setup do
     saved = Map.new(@vars, &{&1, System.get_env(&1)})
@@ -154,6 +155,27 @@ defmodule Healer.RuntimeConfigTest do
 
       refute Exception.message(e) =~ "sss"
       refute inspect(e) =~ "sss"
+    end
+  end
+
+  test "HEALS_GRANT_MAX_DAYS and HEALS_GRANT_MAX_HEALS: bounded whole numbers or the healer stops" do
+    assert healer(%{"HEALS_GRANT_MAX_DAYS" => "90", "HEALS_GRANT_MAX_HEALS" => " 1000 "})[
+             Healer.Grants
+           ] == [max_days: 90, max_heals: 1000]
+
+    for {var, bad} <- [
+          {"HEALS_GRANT_MAX_DAYS", "0"},
+          {"HEALS_GRANT_MAX_DAYS", "366"},
+          {"HEALS_GRANT_MAX_DAYS", "30d"},
+          {"HEALS_GRANT_MAX_HEALS", "10001"},
+          {"HEALS_GRANT_MAX_HEALS", "-1"},
+          {"HEALS_GRANT_MAX_HEALS", ""}
+        ] do
+      Enum.each(~w(HEALS_GRANT_MAX_DAYS HEALS_GRANT_MAX_HEALS), &System.delete_env/1)
+
+      assert_raise ArgumentError, ~r/#{var} must be a whole number/, fn ->
+        healer(%{var => bad})
+      end
     end
   end
 end

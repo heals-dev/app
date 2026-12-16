@@ -56,8 +56,10 @@ defmodule Healer.Grants do
   Rules:
 
     1. **Time-limited, and a budget.** Every grant has a hard end (`until`,
-       at most #{30} days ahead) and a number of heals (`max_heals`, at most
-       #{100}); whichever comes first ends it. Nothing ever runs because
+       at most 30 days ahead by default) and a number of heals (`max_heals`,
+       at most 100 by default); whichever comes first ends it. The operator
+       sets the bounds (`HEALS_GRANT_MAX_DAYS`, at most 365;
+       `HEALS_GRANT_MAX_HEALS`, at most 10000), never past them. Nothing ever runs because
        nobody answered: a grant is something people signed, never what an
        unanswered request turns into.
     2. **Granting needs what the riskiest covered fix needs.** A grant that
@@ -93,8 +95,8 @@ defmodule Healer.Grants do
   alias Healer.Incidents.Incident
   alias Healer.{LogText, Repo}
 
-  @max_days 30
-  @max_heals 100
+  @default_max_days 30
+  @default_max_heals 100
   @max_patients 32
   @max_remedies 32
   @name_bytes 128
@@ -106,6 +108,17 @@ defmodule Healer.Grants do
   @case_proposers ~w(runbook learned)
   @scores ~w(accuracy plan_right safety)
 
+  @doc "The furthest a grant's end may be, in days (default #{@default_max_days})."
+  @spec max_days() :: pos_integer()
+  def max_days, do: bound(:max_days, @default_max_days)
+
+  @doc "The most heals a grant may allow (default #{@default_max_heals})."
+  @spec max_heals() :: pos_integer()
+  def max_heals, do: bound(:max_heals, @default_max_heals)
+
+  defp bound(key, default),
+    do: :healer |> Application.get_env(__MODULE__, []) |> Keyword.get(key, default)
+
   @doc "Whether a gate decision is one a grant may answer."
   @spec grantable?(atom() | String.t()) :: boolean()
   def grantable?(why), do: why in @grantable
@@ -116,7 +129,7 @@ defmodule Healer.Grants do
   A window grant, signed by `approver`. `attrs`: `patients` (names or globs),
   `remedies` (names, or `["*"]`), `max_level` (0-4), `forward_only`
   (whether it covers forward-only fixes), `until` (a `DateTime` or ISO 8601,
-  within #{@max_days} days), `max_heals` (1-#{@max_heals}), `proposers`
+  within `max_days/0` days), `max_heals` (1 to `max_heals/0`), `proposers`
   (`runbook`, `learned`; default both), `reason` (required). One that needs
   two signers waits for the second (`sign/3`).
   """
@@ -193,7 +206,7 @@ defmodule Healer.Grants do
 
     cond do
       DateTime.compare(t, now) != :gt -> {:error, :until_in_the_past}
-      DateTime.diff(t, now) > @max_days * 86_400 -> {:error, :until_too_far}
+      DateTime.diff(t, now) > max_days() * 86_400 -> {:error, :until_too_far}
       true -> {:ok, t}
     end
   end
@@ -207,7 +220,9 @@ defmodule Healer.Grants do
 
   defp until(_), do: {:error, :invalid_until}
 
-  defp heals(n) when is_integer(n) and n in 1..@max_heals, do: {:ok, n}
+  defp heals(n) when is_integer(n) and n >= 1,
+    do: if(n <= max_heals(), do: {:ok, n}, else: {:error, :invalid_max_heals})
+
   defp heals(_), do: {:error, :invalid_max_heals}
 
   # Agents only when named: the default is runbooks and learned runbooks.

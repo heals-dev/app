@@ -160,6 +160,18 @@ if expiry = System.get_env("HEALS_APPROVAL_EXPIRY_MS") do
   config :healer, :approvals, expiry_ms: String.to_integer(expiry)
 end
 
+# Grant bounds (Healer.Grants): the furthest end and the largest budget a
+# grant may have. Defaults 30 days and 100 heals; ceilings 365 and 10000.
+if days = System.get_env("HEALS_GRANT_MAX_DAYS") do
+  config :healer, Healer.Grants,
+    max_days: Healer.RuntimeConfig.grant_bound(days, "HEALS_GRANT_MAX_DAYS", 365)
+end
+
+if heals = System.get_env("HEALS_GRANT_MAX_HEALS") do
+  config :healer, Healer.Grants,
+    max_heals: Healer.RuntimeConfig.grant_bound(heals, "HEALS_GRANT_MAX_HEALS", 10_000)
+end
+
 # Health contracts from a JSON file, after config :healer, :contracts. A bad
 # contract stops the healer (Healer.Healing.Contracts).
 if file = System.get_env("HEALS_CONTRACTS_FILE") do

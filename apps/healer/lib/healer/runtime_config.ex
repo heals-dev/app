@@ -106,4 +106,17 @@ defmodule Healer.RuntimeConfig do
       end
     end)
   end
+
+  @doc """
+  `HEALS_GRANT_MAX_DAYS` (1-365) and `HEALS_GRANT_MAX_HEALS` (1-10000): the
+  furthest end and the largest budget a grant may have (`Healer.Grants`).
+  Anything else stops the healer: a grant is never open-ended.
+  """
+  @spec grant_bound(String.t(), String.t(), pos_integer()) :: pos_integer()
+  def grant_bound(value, name, ceiling) do
+    case Integer.parse(String.trim(value)) do
+      {n, ""} when n >= 1 and n <= ceiling -> n
+      _ -> raise ArgumentError, "#{name} must be a whole number from 1 to #{ceiling}"
+    end
+  end
 end

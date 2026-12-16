@@ -92,6 +92,29 @@ defmodule Healer.GrantsTest do
                Grants.create(window([p], %{"until" => DateTime.to_iso8601(later())}), alice)
     end
 
+    test "the operator sets the bounds", %{patient: p} do
+      alice = approver!("alice")
+      saved = Application.get_env(:healer, Grants)
+      on_exit(fn -> restore(Grants, saved) end)
+      Application.put_env(:healer, Grants, max_days: 90, max_heals: 500)
+      in_60_days = DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), 60 * 86_400))
+      in_91_days = DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), 91 * 86_400))
+
+      assert {:ok, %{max_heals: 500}} =
+               Grants.create(window([p], %{"until" => in_60_days, "max_heals" => 500}), alice)
+
+      assert {:error, :until_too_far} =
+               Grants.create(window([p], %{"until" => in_91_days}), alice)
+
+      assert {:error, :invalid_max_heals} =
+               Grants.create(window([p], %{"max_heals" => 501}), alice)
+
+      Application.put_env(:healer, Grants, max_days: 7, max_heals: 5)
+      in_8_days = DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), 8 * 86_400))
+      assert {:error, :until_too_far} = Grants.asked(%{"until" => in_8_days, "max_heals" => 5})
+      assert {:error, :invalid_max_heals} = Grants.asked(%{"until" => later(), "max_heals" => 6})
+    end
+
     test "a signer needs the approve role for each patient or glob", %{patient: p} do
       approver!("dan", ["*=deny"])
       approver!("erin", ["#{p}=approve"])
@@ -584,4 +607,7 @@ defmodule Healer.GrantsTest do
     for why <- [:security, :security_freeze, :operator_proposed, :budget, :flapping, :frozen],
         do: refute(Grants.grantable?(why))
   end
+
+  defp restore(key, nil), do: Application.delete_env(:healer, key)
+  defp restore(key, value), do: Application.put_env(:healer, key, value)
 end
