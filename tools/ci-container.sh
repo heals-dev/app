@@ -16,7 +16,7 @@ image="elixir@sha256:f24f6348953c1e7d2df22cf33c8290f1471c759fa081d2f8f7d21e7556d
 
 exec docker run --rm \
   --network "${HEALS_CI_NETWORK:-host}" \
-  -e MIX_ENV=test -e HEALS_DB_PORT="${HEALS_DB_PORT:-5433}" \
+  -e MIX_ENV=test -e HEALS_DB_PORT="${HEALS_DB_PORT:-5433}" -e GITHUB_ACTIONS \
   -e MIX_HOME=/work/.ci/mix -e HEX_HOME=/work/.ci/hex \
   -v "$PWD:/work" -w /work \
   "$image" \
