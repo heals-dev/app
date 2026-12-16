@@ -401,8 +401,14 @@ defmodule Healer.GrantsTest do
 
     defp crash(p), do: {:ok, _} = Healer.Triage.ingest(signal(p, %{kind: :crash, source: "e2e"}))
 
+    # A treatment is stored "void" first and given its state just after:
+    # wait for that, or a read in between sees "void".
     defp first_treatment(p) do
-      eventually(fn -> Healing.treatments(p) != [] end, 5_000)
+      eventually(
+        fn -> match?([%{state: s} | _] when s != "void", Healing.treatments(p)) end,
+        5_000
+      )
+
       hd(Healing.treatments(p))
     end
 
