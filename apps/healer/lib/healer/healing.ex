@@ -102,7 +102,7 @@ defmodule Healer.Healing do
   import Ecto.Query
 
   alias Healer.Approvals
-  alias Healer.Approvals.{Channel, Request}
+  alias Healer.Approvals.{Approvers, Channel, Request}
   alias Healer.Grants
 
   alias Healer.Healing.{
@@ -129,7 +129,9 @@ defmodule Healer.Healing do
   @waiting ~w(awaiting_approval suggested)
   # Ended without running, by people or by time: the incident waits out the
   # cooldown from when that happened before a new proposal.
-  @unrun ~w(denied expired void)
+  # Never ran: refused, unanswered, void, or a dry run (heal mode dry_run:
+  # what would have run is recorded, nothing is sent).
+  @unrun ~w(denied expired void dry_run)
   @events [[:healer, :incident, :opened], [:healer, :incident, :updated]]
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -1212,8 +1214,10 @@ defmodule Healer.Healing do
 
     stored = stored_steps(steps, descriptors)
 
+    dry? = dry_run?(incident.patient)
+
     {decision, why, grant} =
-      granted({decision, why}, %{
+      maybe_granted(dry?, {decision, why}, %{
         patient: incident.patient,
         incident: incident,
         executor: Runbooks.dump_executor(plan.executor),
@@ -1262,13 +1266,13 @@ defmodule Healer.Healing do
         advice: advice,
         security: security?,
         evidence: evidence,
-        grant: grant_entry(grant)
+        grant: grant_entry(grant),
+        heal_mode: heal_mode(dry?)
       })
 
     case proposed do
       :ok ->
-        t = set_state!(t, state_for(decision))
-        proposed(t, incident, plan, {decision, why}, advice, {descriptors, ctx.verdict})
+        recorded(dry?, t, incident, plan, {decision, why}, advice, {descriptors, ctx.verdict})
 
       :error ->
         Logger.error(
@@ -1278,6 +1282,86 @@ defmodule Healer.Healing do
 
         set_state!(t, "void", "intent_log_unavailable")
     end
+  end
+
+  # Heal mode dry_run (docs/22, M3): for a patient matching a
+  # `heal_modes` entry (config :healing, `%{"glob" => "dry_run"}`), a
+  # treatment is planned and gated as usual and then recorded as what would
+  # have happened: who would have let it run (the gate alone, or people:
+  # how many), and each step checked against what the bound probe offers.
+  # Nothing is sent, nobody is asked, no grant is used, no budget counted.
+  defp dry_run?(patient) do
+    Enum.any?(cfg(:heal_modes) || %{}, fn {scope, mode} ->
+      to_string(mode) == "dry_run" and Approvers.scope_matches?(scope, patient)
+    end)
+  end
+
+  # Once the proposal is in the intent log: a dry run (unless refused), or
+  # on its way (run, people asked, or refused).
+  defp recorded(true, t, _incident, _plan, {decision, why}, _advice, {descriptors, _verdict})
+       when decision != :deny,
+       do: dry_run(t, {decision, why}, descriptors)
+
+  defp recorded(_dry?, t, incident, plan, {decision, why}, advice, gate) do
+    t = set_state!(t, state_for(decision))
+    proposed(t, incident, plan, {decision, why}, advice, gate)
+  end
+
+  defp heal_mode(true), do: "dry_run"
+  defp heal_mode(false), do: "in_place"
+
+  # A dry run asks no grant: nothing will run.
+  defp maybe_granted(true, {decision, why}, _plan), do: {decision, why, nil}
+  defp maybe_granted(false, decision, plan), do: granted(decision, plan)
+
+  defp dry_run(t, {decision, why}, descriptors) do
+    checks =
+      Enum.map(t.steps, fn st ->
+        d = descriptors[st["remedy"]]
+
+        %{
+          remedy: st["remedy"],
+          offered: d != nil,
+          level: d && d.level,
+          reversibility: d && Atom.to_string(d.reversibility),
+          params: is_map(st["params"])
+        }
+      end)
+
+    reversible? = Enum.all?(t.steps, &(&1["reversibility"] != "forward_only"))
+
+    would =
+      case decision do
+        :auto ->
+          "run without asking"
+
+        :approve ->
+          "ask #{elem(Approvals.requirement(t.patient, t.level || 0, reversible?), 0)} approver(s)"
+
+        :suggest ->
+          "suggest it to people"
+      end
+
+    ok? = Enum.all?(checks, &(&1.offered and &1.params))
+
+    _ =
+      append(t.id, "dry_run", %{
+        decision: decision,
+        why: why,
+        would: would,
+        checks: checks,
+        valid: ok?
+      })
+
+    Logger.info(
+      "healer: #{LogText.quoted(t.patient)} dry run: would #{would} (#{why}); nothing sent"
+    )
+
+    set_state!(
+      t,
+      "dry_run",
+      "dry run: would #{would}#{if ok?, do: "", else: "; a step would be refused"}"
+    )
   end
 
   # The steps as a treatment keeps them, with each one's reversibility.
