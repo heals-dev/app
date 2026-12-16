@@ -513,6 +513,9 @@ defmodule Healer.Healing.EdgesTest do
     _ = :sys.get_state(Healing)
 
     assert %{state: "interrupted"} = Repo.get!(Treatment, t.id)
+
+    assert [%{data: %{"was" => "applying", "reason" => "healer_restarted"}}] =
+             Enum.filter(IntentLog.for_treatment(t.id), &(&1.event == "interrupted"))
   end
 
   test "approving something that isn't waiting", %{patient: p} do

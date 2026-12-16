@@ -124,6 +124,7 @@ defmodule Healer.Healing do
   alias Healer.LogText
   alias Healer.ProbeLink.TLS
   alias Healer.Repo
+  alias Heals.V1
 
   @active ~w(approved applying verifying rolling_back)
   @waiting ~w(awaiting_approval suggested)
@@ -902,11 +903,82 @@ defmodule Healer.Healing do
 
   # Treatments a previous run of the healer left mid-flight: nobody knows what
   # state the probe is in, so they freeze the patient (`interrupted`).
+  # At boot, a treatment still active was cut off by the healer stopping:
+  # interrupted, and said so in its intent log (with the state it was in).
   defp interrupt_leftovers do
-    from(t in Treatment, where: t.state in @active)
+    cut = Repo.all(from(t in Treatment, where: t.state in @active, select: {t.id, t.state}))
+    ids = Enum.map(cut, &elem(&1, 0))
+
+    from(t in Treatment, where: t.id in ^ids and t.state in @active)
     |> Repo.update_all(set: [state: "interrupted", reason: "the healer stopped mid-treatment"])
+
+    for {id, was} <- cut,
+        do: IntentLog.append(id, "interrupted", %{was: was, reason: "healer_restarted"})
+
+    :ok
   rescue
     _ -> :ok
+  end
+
+  @doc """
+  A treatment step's result that reached no executor, sent again by a 1.4
+  probe after a reconnect (`Healer.ProbeLink.Session`): when the healer
+  restarted mid-treatment, the treatment was interrupted and its executor is
+  gone, but the probe still says what became of the step.
+
+  It is recorded, never acted on: in the intent log (`result_after_restart`:
+  step, outcome, undo ref, who reported it) and in the treatment's reason,
+  so a person can see that a step was applied and roll it back. Only for an
+  interrupted treatment of the probe's own patient, and only when the result
+  names the session the treatment was bound to (a session id is given to
+  that one connection alone); once per step.
+  """
+  @spec result_after_restart(V1.TreatmentResult.t(), String.t(), String.t() | nil) ::
+          :recorded | :ignored
+  def result_after_restart(%V1.TreatmentResult{} = r, patient, principal) do
+    with {:ok, id} <- Ecto.UUID.cast(r.treatment_id),
+         %Treatment{state: "interrupted", patient: ^patient, session_id: sid} = t
+         when is_binary(sid) and sid == r.session_id <- Repo.get(Treatment, id),
+         false <- reported?(id, r.step_index) do
+      outcome =
+        r.outcome |> to_string() |> String.replace_prefix("OUTCOME_", "") |> String.downcase()
+
+      {:ok, _} =
+        IntentLog.append(id, "result_after_restart", %{
+          step: r.step_index,
+          outcome: outcome,
+          undo_ref: LogText.cap(r.undo_ref, 128),
+          detail: LogText.cap(r.detail, 255),
+          reported_by: principal
+        })
+
+      reason =
+        "the healer stopped mid-treatment; after it restarted the probe reported step " <>
+          "#{r.step_index} #{outcome}" <>
+          if(outcome == "applied",
+            do: ": it was not verified, check it and roll it back if needed",
+            else: ""
+          )
+
+      t |> Ecto.Changeset.change(reason: LogText.cap(reason, 255)) |> Repo.update!()
+
+      Logger.warning(
+        "heals: treatment #{t.id} (#{patient}): a result came after the healer restarted: " <>
+          "step #{r.step_index} #{outcome}"
+      )
+
+      :recorded
+    else
+      _ -> :ignored
+    end
+  rescue
+    _ -> :ignored
+  end
+
+  defp reported?(id, step) do
+    id
+    |> IntentLog.for_treatment()
+    |> Enum.any?(&(&1.event == "result_after_restart" and &1.data["step"] == step))
   end
 
   # In a task (Healer.Healing.Tasks): the heavy part of considering an

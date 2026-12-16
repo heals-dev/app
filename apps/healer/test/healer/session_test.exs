@@ -2,6 +2,7 @@ defmodule Healer.ProbeLink.SessionTest do
   use Healer.DataCase, async: false
 
   alias HealCore.Remedy
+  alias Healer.Healing.{IntentLog, Treatment}
   alias Healer.Incidents
   alias Healer.Ingest.Throttle
   alias Healer.ProbeLink.{Codec, Session}
@@ -860,6 +861,42 @@ defmodule Healer.ProbeLink.SessionTest do
       Session.handle(msg({:treatment_result, %{r | step_index: 1, session_id: sid}}), s)
 
     assert_received {:treatment_result, ^sid, %V1.TreatmentResult{step_index: 1}}
+  end
+
+  test "a result for a treatment the healer lost in a restart is recorded, never acted on",
+       %{patient: p} do
+    t =
+      Repo.insert!(%Treatment{
+        patient: p,
+        runbook: "lost",
+        level: 2,
+        steps: [%{"remedy" => "bump", "params" => %{}}],
+        state: "interrupted",
+        decision: "auto",
+        session_id: "before-restart"
+      })
+
+    r = %V1.TreatmentResult{
+      treatment_id: t.id,
+      step_index: 0,
+      outcome: :OUTCOME_APPLIED,
+      undo_ref: "u-0",
+      session_id: "before-restart"
+    }
+
+    # Acknowledged so the probe stops keeping it; recorded once.
+    s = ready(p)
+    {:cont, [%{body: {:result_ack, _}}], s} = Session.handle(msg({:treatment_result, r}), s)
+    {:cont, [%{body: {:result_ack, _}}], _} = Session.handle(msg({:treatment_result, r}), s)
+
+    assert [entry] =
+             t.id
+             |> IntentLog.for_treatment()
+             |> Enum.filter(&(&1.event == "result_after_restart"))
+
+    assert %{"step" => 0, "outcome" => "applied", "undo_ref" => "u-0"} = entry.data
+    assert %{state: "interrupted", reason: reason} = Repo.get!(Treatment, t.id)
+    assert reason =~ "step 0 applied"
   end
 
   test "a treatment result's evidence is handed on, rebuilt", %{patient: p} do

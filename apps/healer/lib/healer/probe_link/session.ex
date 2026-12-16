@@ -73,6 +73,7 @@ defmodule Healer.ProbeLink.Session do
   require Logger
 
   alias Healer.Copy
+  alias Healer.Healing
   alias Healer.Ingest.Throttle
   alias Healer.LogText
   alias Healer.ProbeLink.Codec
@@ -210,6 +211,19 @@ defmodule Healer.ProbeLink.Session do
           case step(s.results, r) do
             {:new, results} ->
               send(executor, hand_on(r, s))
+              %{s | results: results}
+
+            :seen ->
+              s
+          end
+
+        # No executor: the healer may have restarted mid-treatment, which
+        # left it interrupted. A result sent again for it (1.4) is recorded,
+        # never acted on (Healer.Healing.result_after_restart/3).
+        [] when r.session_id != "" ->
+          case step(s.results, r) do
+            {:new, results} ->
+              Healing.result_after_restart(result(r), s.patient, s.principal)
               %{s | results: results}
 
             :seen ->
