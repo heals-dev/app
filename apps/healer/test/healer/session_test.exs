@@ -449,13 +449,17 @@ defmodule Healer.ProbeLink.SessionTest do
   end
 
   test "a multi-patient probe is one sender for triage's per-sender cap", %{patient: p} do
+    # Its own probe id: a sender's signal bucket and open incidents are
+    # shared by every test that reports as it (other tests use "k8s"), so
+    # with a shared id an earlier test could leave it short of 5 tokens.
+    probe = "k8s-#{System.unique_integer([:positive])}"
     link = Application.fetch_env!(:healer, :probe_link)
     triage = Application.fetch_env!(:healer, :triage)
 
     Application.put_env(
       :healer,
       :probe_link,
-      Keyword.put(link, :multi_patient_probes, %{"k8s" => :any})
+      Keyword.put(link, :multi_patient_probes, %{probe => :any})
     )
 
     Application.put_env(:healer, :triage, Keyword.put(triage, :max_open_per_principal, 2))
@@ -472,16 +476,16 @@ defmodule Healer.ProbeLink.SessionTest do
       patient = "#{p}-made-up-#{i}"
 
       {:cont, [%{body: {:welcome, _}}], s} =
-        Session.handle(hello(patient), Session.new(nil, {:probe, "k8s"}))
+        Session.handle(hello(patient), Session.new(nil, {:probe, probe}))
 
-      assert s.principal == "probe:k8s"
+      assert s.principal == "probe:" <> probe
       {:cont, [], _} = Session.handle(batch([signal(patient)]), s)
       Session.close(s)
     end
 
     by_probe =
       Registry.count_select(Healer.IncidentRegistry, [
-        {{:_, :_, :"$1"}, [{:==, :"$1", "probe:k8s"}], [true]}
+        {{:_, :_, :"$1"}, [{:==, :"$1", "probe:" <> probe}], [true]}
       ])
 
     assert by_probe == 5
