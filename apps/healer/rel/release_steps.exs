@@ -1,7 +1,8 @@
 defmodule Healer.ReleaseSteps do
   @moduledoc false
   # Release steps shared by the healer's two builds: apps/healer (the
-  # default image) and apps/heal_agents (the image with the agents).
+  # default image) and heals-dev/agents (the image with the agents), which
+  # loads this file from its app checkout.
 
   # The healer refuses an OTP without known security fixes, and reads the
   # full OTP version (28.5.0.10, not just 28) from

@@ -1,9 +1,9 @@
 defmodule Healer.Agents do
   @moduledoc """
   What the healer itself knows of the Phase 3 agents (`docs/25-agents.md`).
-  The agents run in their own application, `heal_agents`, which only the
-  `heals-healer-agents` image carries; the default healer has none of their
-  dependencies. The healer keeps their config (`config :healer, :agents`),
+  The agents live in their own repository (heals-dev/agents: `heal_agents`,
+  on `agent_kit`), which only the `heals-healer-agents` image carries; the
+  default healer has none of their dependencies. The healer keeps their config (`config :healer, :agents`),
   their runs (`Healer.Agents.Run`) and the label of the model in force, which
   grants for agent fixes check eval scores against (`Healer.Grants`).
   """
@@ -24,20 +24,20 @@ defmodule Healer.Agents do
 
   @doc """
   The model in force: `{module, opts}` from `config :healer, :agents, model:
-  [...]`. The module is the agents' own (`HealAgents.Model.OpenAI` unless
-  `module:` says otherwise); the healer only names it.
+  [...]`; the module is `nil` unless `module:` names one (the agents then
+  use their default). The healer only names it.
   """
-  @spec model() :: {module(), keyword()}
+  @spec model() :: {module() | nil, keyword()}
   def model do
     cfg = config()[:model] || []
-    {Keyword.get(cfg, :module, HealAgents.Model.OpenAI), cfg}
+    {Keyword.get(cfg, :module), cfg}
   end
 
   @doc """
   The name runs and eval scores record for a model: its `name:`, else the
   model it asks for (`"qwen2.5:7b"`), else its module.
   """
-  @spec model_label({module(), keyword()}) :: String.t()
+  @spec model_label({module() | nil, keyword()}) :: String.t()
   def model_label({mod, opts}), do: opts[:name] || opts[:model] || inspect(mod)
 
   @doc """

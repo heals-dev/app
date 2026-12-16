@@ -15,9 +15,11 @@ defmodule Healer.AgentsConfigTest do
     assert Healer.Agents.model_label({M, []}) == "M"
   end
 
-  test "the configured model defaults to the agents' OpenAI-compatible module" do
+  test "the configured model: the module it names, else none (the agents' default)" do
     Application.put_env(:healer, :agents, model: [model: "m"])
-    assert {HealAgents.Model.OpenAI, [model: "m"]} = Healer.Agents.model()
+    assert {nil, [model: "m"]} = Healer.Agents.model()
+    Application.put_env(:healer, :agents, model: [module: M, model: "m"])
+    assert {M, _} = Healer.Agents.model()
   end
 
   test "agents switched on in a build without them are logged at boot" do

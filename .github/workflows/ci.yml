@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [libs/heal_core, libs/heal_probe, libs/heal_protocol, apps/healer, apps/heal_agents, apps/heals_cli, patients/patient_zero]
+        project: [libs/heal_core, libs/heal_probe, libs/heal_protocol, apps/healer, apps/heals_cli, patients/patient_zero]
     # Used by apps/healer: a throwaway Postgres for this job only, with the
     # fallback password of apps/healer/config/config.exs (no HEALS_DB_PASSWORD
     # here; tools/dev/compose.yml makes a random one for development).

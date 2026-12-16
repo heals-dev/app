@@ -55,7 +55,7 @@ defmodule Healer.Application do
 
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
-    # Phase 3 agents live in heal_agents (its own application, docs/25-agents.md).
+    # Phase 3 agents live in heals-dev/agents (the heal_agents application, docs/25-agents.md).
     :ok = Healer.Agents.warn_if_missing()
     # The policy file (HEALS_POLICY_FILE) first: its runbooks, rules and
     # modes replace the compiled-in ones, and are checked below as they are.
