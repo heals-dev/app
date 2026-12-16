@@ -19,7 +19,6 @@ defmodule Healer.Application do
       │                               (then policy_loaded: Healer.Healing.PolicyFile)
       ├── Healer.ExecutorSupervisor   one Healer.Healing.Executor per running treatment
       ├── Healer.Learning.Server      reports, runbook candidates, learned runbooks' records
-      ├── Healer.Agents.Runner        Phase 3 agents on incidents, when enabled
       ├── Healer.Approvals.TaskSupervisor  webhook delivery attempts
       ├── Healer.Approvals.Webhook.Sender  the bounded webhook delivery queue
       ├── Healer.Approvals.ActiveTokens  ids of the active personal tokens
@@ -56,6 +55,8 @@ defmodule Healer.Application do
 
     :ok = check(Webhook.load())
     :ok = check(OIDC.check())
+    # Phase 3 agents live in heal_agents (its own application, docs/25-agents.md).
+    :ok = Healer.Agents.warn_if_missing()
     # The policy file (HEALS_POLICY_FILE) first: its runbooks, rules and
     # modes replace the compiled-in ones, and are checked below as they are.
     :ok = PolicyFile.load()
@@ -92,8 +93,6 @@ defmodule Healer.Application do
         {Registry, keys: :unique, name: Healer.TreatmentRegistry},
         {DynamicSupervisor, name: Healer.ExecutorSupervisor, strategy: :one_for_one},
         Healer.Learning.Server,
-        # Phase 3 agents: off unless configured (docs/25-agents.md).
-        Healer.Agents.Runner,
         Healer.Healing.Pending,
         {Task.Supervisor, name: Healer.Approvals.TaskSupervisor},
         Healer.Approvals.Webhook.Sender,

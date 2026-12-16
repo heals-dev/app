@@ -1,32 +1,4 @@
-defmodule Healer.Agents.Run do
-  @moduledoc "One run of an agent on an incident (`Healer.Agents.Runner`)."
-  use Ecto.Schema
-
-  @primary_key {:id, :binary_id, autogenerate: true}
-  @type t :: %__MODULE__{}
-
-  schema "agent_runs" do
-    field :incident_id, :binary_id
-    field :patient, :string
-    field :agent, :string
-    field :role, :string
-    field :mode, :string
-    field :model, :string
-    field :status, :string
-    field :error, :string
-    field :output, :map
-    field :input_tokens, :integer, default: 0
-    field :output_tokens, :integer, default: 0
-    field :tool_calls, :integer, default: 0
-    field :cost_usd, :float, default: 0.0
-    field :wall_ms, :integer, default: 0
-    field :treatment_id, :binary_id
-    field :comparison, :map
-    timestamps(type: :utc_datetime_usec)
-  end
-end
-
-defmodule Healer.Agents.Runner do
+defmodule HealAgents.Runner do
   @moduledoc """
   Runs the agents on incidents (`docs/25-agents.md`). Off unless
   `config :healer, :agents, enabled: true`:
@@ -58,7 +30,8 @@ defmodule Healer.Agents.Runner do
 
   require Logger
 
-  alias Healer.Agents.{Model, Run}
+  alias HealAgents.Model
+  alias Healer.Agents.Run
   alias Healer.Healing.Treatment
   alias Healer.Incidents.Incident
   alias Healer.{LogText, Repo}
@@ -121,16 +94,16 @@ defmodule Healer.Agents.Runner do
   Runs the agents on one incident now, whatever the config says about
   triggers (the shell, evals): `{:ok, %{diagnosis: run, plan: run}}`.
   Options: `model:` (`{module, opts}`), `mode:`, `diagnostician:`,
-  `planner:` (modules implementing `Healer.Agent`).
+  `planner:` (modules implementing `HealAgents.Agent`).
   """
   @spec run(Ecto.UUID.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def run(incident_id, opts \\ []) do
     with %Incident{} = i <- Repo.get(Incident, incident_id) || {:error, :not_found} do
       model = opts[:model] || Model.configured()
       mode = opts[:mode] || cfg(:mode, :shadow)
-      diag = opts[:diagnostician] || cfg(:diagnostician, Healer.Agents.Diagnostician)
+      diag = opts[:diagnostician] || cfg(:diagnostician, HealAgents.Diagnostician)
       d = timed(diag, %{incident: i}, %{model: model}, i, mode, model)
-      p = plan(d, opts[:planner] || Healer.Agents.Planner, i, mode, model)
+      p = plan(d, opts[:planner] || HealAgents.Planner, i, mode, model)
       {:ok, %{diagnosis: d, plan: p}}
     end
   end
@@ -161,7 +134,7 @@ defmodule Healer.Agents.Runner do
           {:error, why, usage} -> {"error", nil, inspect(why, limit: 5), usage}
         end
       rescue
-        e -> {"error", nil, Exception.message(e), Healer.Agent.zero()}
+        e -> {"error", nil, Exception.message(e), HealAgents.Agent.zero()}
       end
 
     label = Model.label(model)

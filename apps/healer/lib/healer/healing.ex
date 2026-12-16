@@ -306,7 +306,7 @@ defmodule Healer.Healing do
   runs on its own: an `:auto` decision becomes `:approve` (`operator_proposed`),
   so it waits for `approve/2`. Kept after approval, it becomes a runbook
   candidate (`Healer.Learning`). Phase 3's Planner proposes through here too,
-  with `origin: "agent"` (`Healer.Agents.Runner`): the gate turns its `:auto`
+  with `origin: "agent"` (`HealAgents.Runner`): the gate turns its `:auto`
   into `:approve` (`agent_proposed`), and no grant covers it.
   """
   @spec propose(Ecto.UUID.t(), [map()], keyword()) ::

@@ -9,7 +9,6 @@ defmodule Healer.GrantsTest do
   import Ecto.Query
   import Healer.ApprovalFixtures
 
-  alias Healer.Agents.Model
   alias Healer.{Approvals, Grants}
   alias Healer.Approvals.{Approvers, Channel, Decision, Request}
   alias Healer.Grants.Grant
@@ -532,7 +531,7 @@ defmodule Healer.GrantsTest do
     end
 
     defp record_scores(agents, scores) do
-      label = Model.label(Model.configured())
+      label = Healer.Agents.model_label(Healer.Agents.model())
       Application.put_env(:healer, :agents, Keyword.put(agents, :eval_scores, %{label => scores}))
     end
 

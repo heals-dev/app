@@ -1,4 +1,4 @@
-defmodule Healer.AgentsTest do
+defmodule HealAgentsTest do
   @moduledoc """
   Phase 3 agents with a scripted model: the Diagnostician's tool loop and
   grounding, the Planner's checks against the catalogue, the runner's
@@ -9,7 +9,8 @@ defmodule Healer.AgentsTest do
   import Ecto.Query
   import Healer.ApprovalFixtures
 
-  alias Healer.Agents.{Diagnostician, Model, Planner, Prompt, Run, Runner, Tools}
+  alias HealAgents.{Diagnostician, Model, Planner, Prompt, Runner, Tools}
+  alias Healer.Agents.Run
   alias Healer.{Grants, Healing}
   alias Healer.Healing.Treatment
   alias Healer.Incidents.Incident
@@ -404,7 +405,7 @@ defmodule Healer.AgentsTest do
   describe "runner triggers" do
     defmodule Boom do
       @moduledoc false
-      @behaviour Healer.Agent
+      @behaviour HealAgents.Agent
       def name, do: "boom"
       def role, do: :diagnose
       def run(_input, _ctx), do: raise("kaput")

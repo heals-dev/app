@@ -1,4 +1,4 @@
-defmodule Healer.Agents.Model do
+defmodule HealAgents.Model do
   @moduledoc """
   The model connection for agents (`docs/25-agents.md`, ADR-0005): one call,
   messages and tools in, text, tool calls and token usage out. Local first:
@@ -27,16 +27,13 @@ defmodule Healer.Agents.Model do
 
   @callback chat([message()], [tool()], keyword()) :: {:ok, reply()} | {:error, term()}
 
-  @doc "The configured model: `{module, opts}` from `config :healer, :agents, model: ...`."
+  @doc "The configured model: `{module, opts}` (`Healer.Agents.model/0`)."
   @spec configured() :: {module(), keyword()}
-  def configured do
-    cfg = Application.get_env(:healer, :agents, [])[:model] || []
-    {Keyword.get(cfg, :module, __MODULE__.OpenAI), cfg}
-  end
+  defdelegate configured(), to: Healer.Agents, as: :model
 
-  @doc "The name a run records for a model."
+  @doc "The name a run records for a model (`Healer.Agents.model_label/1`)."
   @spec label({module(), keyword()}) :: String.t()
-  def label({mod, opts}), do: opts[:name] || "#{inspect(mod)}:#{opts[:model] || "?"}"
+  defdelegate label(model), to: Healer.Agents, as: :model_label
 
   @doc """
   The cost of a reply's usage in US dollars, from `prices` (per million
@@ -52,7 +49,7 @@ defmodule Healer.Agents.Model do
   end
 end
 
-defmodule Healer.Agents.Model.OpenAI do
+defmodule HealAgents.Model.OpenAI do
   @moduledoc """
   Any OpenAI-compatible chat server, through req_llm. Options (`config
   :healer, :agents, model: [...]`):
@@ -64,7 +61,7 @@ defmodule Healer.Agents.Model.OpenAI do
     * `timeout_ms`: per call, default 120 000;
     * `temperature`: default 0.
   """
-  @behaviour Healer.Agents.Model
+  @behaviour HealAgents.Model
 
   @impl true
   def chat(messages, tools, opts) do
@@ -152,13 +149,13 @@ defmodule Healer.Agents.Model.OpenAI do
   end
 end
 
-defmodule Healer.Agents.Model.Scripted do
+defmodule HealAgents.Model.Scripted do
   @moduledoc """
   Replays answers: `opts[:script]` is a function of the messages so far
   (and the tools), or a list of replies taken in order. For tests and for
   eval replays, so the harness and the checks run without a model.
   """
-  @behaviour Healer.Agents.Model
+  @behaviour HealAgents.Model
 
   @impl true
   def chat(messages, tools, opts) do

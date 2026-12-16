@@ -1,7 +1,11 @@
 # The healer (apps/healer) as a release, built from the repository root:
 #
 #   docker build -f deploy/healer/Dockerfile -t heals/healer:dev .
-#   tools/release/build-images.sh          # both images, tagged with git describe
+#   tools/release/build-images.sh          # every image, tagged with git describe
+#
+# With --build-arg HEALS_APP=heal_agents it is the heals-healer-agents image:
+# the same healer with the Phase 3 agents (apps/heal_agents, docs/25-agents.md)
+# and their dependencies. The default image carries none of them.
 #
 # The image also carries the heals CLI (/usr/local/bin/heals, an escript on
 # the release's own ERTS), so heals init and heals doctor need nothing else:
@@ -21,15 +25,23 @@ FROM elixir@sha256:f24f6348953c1e7d2df22cf33c8290f1471c759fa081d2f8f7d21e7556d8e
 ENV MIX_ENV=prod LANG=C.UTF-8
 RUN mix local.hex --force && mix local.rebar --force
 WORKDIR /src
-# Path dependencies first, then the healer's lock, so deps are cached.
+# healer, or heal_agents: the healer with the agents (it depends on apps/healer).
+ARG HEALS_APP=healer
+RUN case "$HEALS_APP" in healer|heal_agents) ;; *) echo "HEALS_APP: healer or heal_agents" >&2; exit 1 ;; esac
+# Path dependencies first, then the locks, so deps are cached.
 COPY libs /src/libs
 COPY apps/healer/mix.exs apps/healer/mix.lock /src/apps/healer/
-WORKDIR /src/apps/healer
-RUN mix deps.get --only prod --check-locked && mix deps.compile
+COPY apps/healer/rel /src/apps/healer/rel
+COPY apps/heal_agents/mix.exs apps/heal_agents/mix.lock /src/apps/heal_agents/
+# heal_agents reads the healer's config (its config_path).
 COPY apps/healer/config /src/apps/healer/config
+WORKDIR /src/apps/$HEALS_APP
+# heal_agents: its path dependency, the healer, compiles once its source is in.
+RUN mix deps.get --only prod --check-locked \
+ && if [ "$HEALS_APP" = healer ]; then mix deps.compile; fi
 COPY apps/healer/lib /src/apps/healer/lib
 COPY apps/healer/priv /src/apps/healer/priv
-COPY apps/healer/rel /src/apps/healer/rel
+COPY apps/heal_agents/lib /src/apps/heal_agents/lib
 # The heals CLI: OTP and Elixir only, no deps at run time. HEALS_VERSION,
 # the release tag, is its version: heals init's Next: lines name the chart
 # and images by it (tools/release/build-images.sh, release-images.yml).
@@ -47,7 +59,9 @@ RUN mix compile --warnings-as-errors && mix release healer \
  # No compilers or dev tools in the image, and ERTS without debug symbols.
  && cd _build/prod/rel/healer/erts-* \
  && rm bin/erlc bin/dialyzer bin/typer bin/ct_run bin/yielding_c_fun \
- && strip --strip-unneeded bin/beam.smp
+ && strip --strip-unneeded bin/beam.smp \
+ # One place for the runtime stage to copy from, whichever app was built.
+ && mv /src/apps/$HEALS_APP/_build/prod/rel/healer /src/rel
 
 # Run: Debian 13 slim, the release and the shared libraries ERTS needs
 # (OpenSSL 3.5 for crypto and ssl, ncurses for the shell, libstdc++ for the JIT),
@@ -63,7 +77,7 @@ ENV LANG=C.UTF-8 \
     HOME=/app \
     RELEASE_TMP=/run/heals
 WORKDIR /app
-COPY --from=build --chown=root:root /src/apps/healer/_build/prod/rel/healer /app
+COPY --from=build --chown=root:root /src/rel /app
 COPY --chown=root:root --chmod=0755 deploy/healer/entrypoint.sh /app/bin/entrypoint.sh
 COPY --chown=root:root --chmod=0755 deploy/healer/heals.sh /usr/local/bin/heals
 USER 10001:10001

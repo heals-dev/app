@@ -1,4 +1,4 @@
-defmodule Healer.Agents.Planner do
+defmodule HealAgents.Planner do
   @moduledoc """
   The Planner (`docs/25-agents.md`): from an incident, its diagnosis and the
   patient's catalogue, the smallest fix that treats the cause, or none.
@@ -12,10 +12,10 @@ defmodule Healer.Agents.Planner do
   must not be able to ask for it. One model turn, plus one retry when the
   answer isn't JSON.
   """
-  @behaviour Healer.Agent
+  @behaviour HealAgents.Agent
 
-  alias Healer.Agent
-  alias Healer.Agents.{Prompt, Tools}
+  alias HealAgents.Agent
+  alias HealAgents.{Prompt, Tools}
 
   @max_steps 3
   # Containment is the security class's (Healer.Healing.Security): its own

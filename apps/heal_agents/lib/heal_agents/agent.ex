@@ -1,4 +1,4 @@
-defmodule Healer.Agent do
+defmodule HealAgents.Agent do
   @moduledoc """
   An agent of the healer (`docs/25-agents.md`): something that reads and
   suggests. The runtime behind one (Jido, Legion, a kagent adapter, plain
@@ -32,7 +32,7 @@ defmodule Healer.Agent do
   def add(u, %{input: i, output: o}), do: %{u | input: u.input + i, output: u.output + o}
 end
 
-defmodule Healer.Agents.Prompt do
+defmodule HealAgents.Prompt do
   @moduledoc """
   What agents are told, and how outside text reaches a model: as data,
   fenced and labelled, never as instructions. Signal text, log lines,

@@ -1,6 +1,6 @@
 name: release-images
 
-# Builds the healer, heal-k8s and patient_zero images for a release tag and publishes them
+# Builds the healer (with and without the agents), heal-k8s and patient_zero images for a release tag and publishes them
 # to every registry namespace in HEALS_IMAGE_NAMESPACES. An image gets its
 # version tag only once it is signed and verifiable:
 #
@@ -76,6 +76,11 @@ jobs:
         include:
           - component: healer
             dockerfile: deploy/healer/Dockerfile
+            app: healer
+          # The healer with the Phase 3 agents (apps/heal_agents); opt-in.
+          - component: healer-agents
+            dockerfile: deploy/healer/Dockerfile
+            app: heal_agents
           - component: k8s
             dockerfile: deploy/heal-k8s/Dockerfile
           # The playground patient, for heals doctor --smoke in a cluster.
@@ -102,9 +107,11 @@ jobs:
             [[ "$ns" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || { echo "bad namespace: $ns"; exit 1; }
             case "$ns:$COMPONENT" in
               docker.io/*:healer) repos+=("$ns/heals-healer") ;;
+              docker.io/*:healer-agents) repos+=("$ns/heals-healer-agents") ;;
               docker.io/*:k8s) repos+=("$ns/heals-k8s") ;;
               docker.io/*:patient-zero) repos+=("$ns/heals-patient-zero") ;;
               *:healer) repos+=("$ns/healer") ;;
+              *:healer-agents) repos+=("$ns/healer-agents") ;;
               *:k8s) repos+=("$ns/heal-k8s") ;;
               *:patient-zero) repos+=("$ns/patient-zero") ;;
               *) echo "unknown component: $COMPONENT"; exit 1 ;;
@@ -150,7 +157,9 @@ jobs:
           provenance: mode=max
           sbom: false
           # The release tag: the heals CLI's version (deploy/healer/Dockerfile).
-          build-args: HEALS_VERSION=${{ github.ref_name }}
+          build-args: |
+            HEALS_VERSION=${{ github.ref_name }}
+            HEALS_APP=${{ matrix.app || 'healer' }}
           outputs: type=image,"name=${{ steps.plan.outputs.names }}",push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.version=${{ github.ref_name }}

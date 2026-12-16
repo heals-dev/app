@@ -1,4 +1,4 @@
-defmodule Healer.EvalTest do
+defmodule HealAgents.EvalTest do
   @moduledoc """
   The eval suite (docs/12-evals.md). In every run: the harness against an
   oracle model that answers from each scenario's truth, which must score
@@ -10,8 +10,7 @@ defmodule Healer.EvalTest do
   use Healer.DataCase, async: false
 
   alias Ecto.Adapters.SQL.Sandbox
-  alias Healer.Agents.Model
-  alias Healer.Evals
+  alias HealAgents.{Evals, Model}
 
   @moduletag :capture_log
   @moduletag timeout: 3_600_000
@@ -110,8 +109,8 @@ defmodule Healer.EvalTest do
 
     diag =
       if System.get_env("HEALS_EVAL_AGENT") == "legion",
-        do: Module.concat(Healer.Agents, Legion),
-        else: Healer.Agents.Diagnostician
+        do: Module.concat(HealAgents, Legion),
+        else: HealAgents.Diagnostician
 
     model = {Model.OpenAI, [model: model_id, base_url: base, name: model_id]}
     if diag.name() == "legion", do: start_supervised!(Module.concat([Legion]))

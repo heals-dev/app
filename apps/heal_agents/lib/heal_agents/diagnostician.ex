@@ -1,7 +1,7 @@
-defmodule Healer.Agents.Diagnostician do
+defmodule HealAgents.Diagnostician do
   @moduledoc """
   The Diagnostician (`docs/25-agents.md`): a tool-calling loop over the
-  read-only tools (`Healer.Agents.Tools`, Jido actions) that ends in a
+  read-only tools (`HealAgents.Tools`, Jido actions) that ends in a
   diagnosis: root cause, tags, confidence, the tool calls it rests on
   (`evidence`), and a summary for the on-call person.
 
@@ -9,10 +9,10 @@ defmodule Healer.Agents.Diagnostician do
   turns (default 10). A diagnosis that cites a call it didn't make is
   marked ungrounded (`grounded: false`); evals count that against it.
   """
-  @behaviour Healer.Agent
+  @behaviour HealAgents.Agent
 
-  alias Healer.Agent
-  alias Healer.Agents.{Prompt, Tools}
+  alias HealAgents.Agent
+  alias HealAgents.{Prompt, Tools}
 
   @impl true
   def name, do: "diagnostician"

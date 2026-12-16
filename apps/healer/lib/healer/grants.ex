@@ -87,7 +87,6 @@ defmodule Healer.Grants do
 
   require Logger
 
-  alias Healer.Agents.Model
   alias Healer.Approvals.{Approvers, Decision, Request, Webhook}
   alias Healer.Grants.Grant
   alias Healer.Healing.{IntentLog, Treatment}
@@ -248,8 +247,8 @@ defmodule Healer.Grants do
   """
   @spec scores_met?(map() | nil) :: boolean()
   def scores_met?(min) when is_map(min) do
-    label = Model.label(Model.configured())
-    recorded = (Application.get_env(:healer, :agents, [])[:eval_scores] || %{})[label]
+    label = Healer.Agents.model_label(Healer.Agents.model())
+    recorded = (Healer.Agents.config()[:eval_scores] || %{})[label]
 
     case recorded do
       %{} = have ->

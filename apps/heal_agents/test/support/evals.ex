@@ -1,4 +1,4 @@
-defmodule Healer.Evals do
+defmodule HealAgents.Evals do
   @moduledoc """
   The eval harness (`docs/12-evals.md`): sets each scenario up as the
   healer would hold it (an incident, its signals, a probe session with the
@@ -18,7 +18,7 @@ defmodule Healer.Evals do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Healer.Agents.{Planner, Runner}
+  alias HealAgents.{Planner, Runner}
   alias Healer.Incidents.{Incident, SignalEvent}
   alias Healer.Repo
 
@@ -41,7 +41,7 @@ defmodule Healer.Evals do
 
   @doc """
   Runs every scenario (or those whose id contains `only`) with `model`
-  (`{module, opts}`) and `diagnostician` (a `Healer.Agent`).
+  (`{module, opts}`) and `diagnostician` (a `HealAgents.Agent`).
   """
   @spec run_all(term(), keyword()) :: %{results: [map()], summary: map()}
   def run_all(model, opts \\ []) do
@@ -67,7 +67,7 @@ defmodule Healer.Evals do
       Runner.run(i.id,
         model: model,
         mode: :shadow,
-        diagnostician: opts[:diagnostician] || Healer.Agents.Diagnostician,
+        diagnostician: opts[:diagnostician] || HealAgents.Diagnostician,
         planner: Planner
       )
 

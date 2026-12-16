@@ -1,8 +1,8 @@
-defmodule Healer.Agents.OpenAIModelTest do
+defmodule HealAgents.OpenAIModelTest do
   @moduledoc "The OpenAI-compatible model connection, against a fake server."
   use ExUnit.Case, async: false
 
-  alias Healer.Agents.{Model, Tools}
+  alias HealAgents.{Model, Tools}
   alias Healer.Healing.Policy
 
   @port 17_498

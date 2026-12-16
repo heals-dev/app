@@ -1,4 +1,4 @@
-defmodule Healer.Agents.Tools do
+defmodule HealAgents.Tools do
   @moduledoc """
   The read-only tools agents may call, as Jido actions (validated params,
   JSON Schema for the model). Each one reads the healer's own records or
@@ -6,12 +6,12 @@ defmodule Healer.Agents.Tools do
   writes, signs, approves or runs a remedy.
 
   An answer is JSON, cut to #{8_192} bytes, and handed to the model as data
-  from outside (`Healer.Agents.Prompt.data/2`): text in it is never an
+  from outside (`HealAgents.Prompt.data/2`): text in it is never an
   instruction. The context every tool gets: `incident` (the incident the
   run is about); a tool reads only that incident's patient.
   """
 
-  alias Healer.Agents.Tools
+  alias HealAgents.Tools
 
   @max_bytes 8_192
   @tools [
@@ -99,7 +99,7 @@ defmodule Healer.Agents.Tools do
   def cut(s, _n), do: s
 end
 
-defmodule Healer.Agents.Tools.Incident do
+defmodule HealAgents.Tools.Incident do
   @moduledoc false
   use Jido.Action,
     name: "incident",
@@ -125,7 +125,7 @@ defmodule Healer.Agents.Tools.Incident do
   end
 end
 
-defmodule Healer.Agents.Tools.Signals do
+defmodule HealAgents.Tools.Signals do
   @moduledoc false
   use Jido.Action,
     name: "signals",
@@ -135,7 +135,7 @@ defmodule Healer.Agents.Tools.Signals do
 
   import Ecto.Query
 
-  alias Healer.Agents.Tools
+  alias HealAgents.Tools
   alias Healer.Incidents.SignalEvent
   alias Healer.Repo
 
@@ -169,7 +169,7 @@ defmodule Healer.Agents.Tools.Signals do
   end
 end
 
-defmodule Healer.Agents.Tools.Health do
+defmodule HealAgents.Tools.Health do
   @moduledoc false
   use Jido.Action,
     name: "health",
@@ -177,7 +177,7 @@ defmodule Healer.Agents.Tools.Health do
       "The patient's health contract verdict now (healthy, degraded, unknown) and the rules behind it.",
     schema: []
 
-  alias Healer.Agents.Tools
+  alias HealAgents.Tools
   alias Healer.Healing.Health
 
   @impl true
@@ -187,7 +187,7 @@ defmodule Healer.Agents.Tools.Health do
   end
 end
 
-defmodule Healer.Agents.Tools.Introspect do
+defmodule HealAgents.Tools.Introspect do
   @moduledoc false
   use Jido.Action,
     name: "introspect",
@@ -209,7 +209,7 @@ defmodule Healer.Agents.Tools.Introspect do
       depth: [type: :integer, doc: "for supervision_tree, 1 or 2"]
     ]
 
-  alias Healer.Agents.Tools
+  alias HealAgents.Tools
 
   @queries ~w(vm top_processes process_info supervision_tree)
 
@@ -244,7 +244,7 @@ defmodule Healer.Agents.Tools.Introspect do
   defp introspect, do: Application.get_env(:healer, :agents, [])[:introspect] || Healer.Introspect
 end
 
-defmodule Healer.Agents.Tools.Similar do
+defmodule HealAgents.Tools.Similar do
   @moduledoc false
   use Jido.Action,
     name: "similar_incidents",
@@ -258,7 +258,7 @@ defmodule Healer.Agents.Tools.Similar do
   end
 end
 
-defmodule Healer.Agents.Tools.Catalogue do
+defmodule HealAgents.Tools.Catalogue do
   @moduledoc false
   use Jido.Action,
     name: "catalogue",
@@ -267,7 +267,7 @@ defmodule Healer.Agents.Tools.Catalogue do
         "A plan may only use these.",
     schema: []
 
-  alias Healer.Agents.Tools
+  alias HealAgents.Tools
 
   @impl true
   def run(_params, ctx), do: {:ok, %{remedies: catalogue(Tools.patient(ctx))}}
