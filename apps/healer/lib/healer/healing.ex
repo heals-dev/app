@@ -103,6 +103,7 @@ defmodule Healer.Healing do
 
   alias Healer.Approvals
   alias Healer.Approvals.{Channel, Request}
+  alias Healer.Grants
 
   alias Healer.Healing.{
     Evidence,
@@ -221,7 +222,11 @@ defmodule Healer.Healing do
   defp set_kill_switch(true, by, channel) do
     put_kill_switch(true)
     Logger.warning("healer: kill switch on, by #{LogText.quoted(by)}")
-    log_kill_switch(true, by, channel)
+    result = log_kill_switch(true, by, channel)
+    # Every grant ends with it: switched off again, people are asked again.
+    n = Grants.revoke_all(by)
+    if n > 0, do: Logger.warning("healer: kill switch revoked #{n} grants")
+    result
   end
 
   defp set_kill_switch(false, by, channel) do
@@ -341,6 +346,7 @@ defmodule Healer.Healing do
 
     cond do
       state in @finished ->
+        Grants.finished(t)
         :telemetry.execute([:healer, :treatment, :finished], %{}, %{treatment: t})
 
       # Ended without running: the incident's report may have waited for it.
@@ -552,6 +558,7 @@ defmodule Healer.Healing do
 
   defp sweep(s) do
     safely(&Approvals.sweep/0)
+    safely(&Grants.sweep/0)
     guarded("could not start a queued approval", fn -> drain(:all) end)
     schedule_sweep(s)
   end
@@ -1195,6 +1202,18 @@ defmodule Healer.Healing do
         frozen?: security? or Security.frozen?(incident.patient)
       })
 
+    stored = stored_steps(steps, descriptors)
+
+    {decision, why, grant} =
+      granted({decision, why}, %{
+        patient: incident.patient,
+        incident: incident,
+        executor: Runbooks.dump_executor(plan.executor),
+        level: Policy.level(known),
+        steps: stored,
+        origin: plan[:origin] || "runbook"
+      })
+
     advice = Map.get_lazy(plan, :advice, fn -> advice(incident) end)
 
     # Void until its proposed entry is written: a failed append leaves
@@ -1210,18 +1229,9 @@ defmodule Healer.Healing do
         principal: plan[:principal],
         namespace: plan[:namespace],
         level: Policy.level(known),
-        steps:
-          Enum.map(steps, fn st ->
-            d = descriptors[st.remedy]
-
-            %{
-              "remedy" => st.remedy,
-              "params" => st.params,
-              "reversibility" => d && Atom.to_string(d.reversibility)
-            }
-            |> then(&if(st[:added], do: Map.put(&1, "added", st.added), else: &1))
-          end),
+        steps: stored,
         security: security?,
+        grant_id: grant_id(grant),
         state: "void",
         session_id: session && session[:session_id],
         decision: Atom.to_string(decision),
@@ -1243,7 +1253,8 @@ defmodule Healer.Healing do
         by: t.proposed_by,
         advice: advice,
         security: security?,
-        evidence: evidence
+        evidence: evidence,
+        grant: grant_entry(grant)
       })
 
     case proposed do
@@ -1260,6 +1271,54 @@ defmodule Healer.Healing do
         set_state!(t, "void", "intent_log_unavailable")
     end
   end
+
+  # The steps as a treatment keeps them, with each one's reversibility.
+  defp stored_steps(steps, descriptors) do
+    Enum.map(steps, fn st ->
+      d = descriptors[st.remedy]
+
+      %{
+        "remedy" => st.remedy,
+        "params" => st.params,
+        "reversibility" => d && Atom.to_string(d.reversibility)
+      }
+      |> then(&if(st[:added], do: Map.put(&1, "added", st.added), else: &1))
+    end)
+  end
+
+  defp grant_id(nil), do: nil
+  defp grant_id(g), do: g.id
+
+  defp grant_entry(nil), do: nil
+
+  defp grant_entry(g),
+    do: %{
+      id: g.id,
+      kind: g.kind,
+      signed_by: Enum.map(g.signed_by, & &1["id"]),
+      heals: g.heals,
+      max_heals: g.max_heals
+    }
+
+  # A grant answers only who lets a treatment run: a decision for people in
+  # the patient's autonomy mode (Healer.Grants.grantable?/1), never a
+  # refusal, a security treatment or an operator's proposal. A patient the
+  # gate finds flapping is no longer covered by any grant.
+  defp granted({:approve, why}, plan) do
+    with true <- Grants.grantable?(why),
+         {:ok, g} <- Grants.cover(plan) do
+      {:auto, :grant, g}
+    else
+      _ -> {:approve, why, nil}
+    end
+  end
+
+  defp granted({:deny, :flapping}, plan) do
+    Grants.flapping(plan.patient)
+    {:deny, :flapping, nil}
+  end
+
+  defp granted({d, why}, _plan), do: {d, why, nil}
 
   # A security incident: it freezes the patient, and its treatment captures
   # evidence first where the bound probe offers it (Healer.Healing.Evidence).

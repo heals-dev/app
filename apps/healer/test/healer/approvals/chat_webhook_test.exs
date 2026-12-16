@@ -151,6 +151,47 @@ defmodule Healer.Approvals.ChatWebhookTest do
       next("/signed")
   end
 
+  test "a grant's life reaches the webhooks: made, a heal, narrowed, ended", %{patient: p} do
+    alias Healer.Grants
+
+    {:ok, g} =
+      Grants.create(
+        %{
+          "patients" => [p, "#{p}-b"],
+          "remedies" => ["risky"],
+          "max_level" => 3,
+          "until" => DateTime.add(DateTime.utc_now(), 3600),
+          "max_heals" => 5,
+          "reason" => "weekend"
+        },
+        approver!("alice")
+      )
+
+    {_, %{"text" => made}} = next("/chat")
+    assert made =~ "`alice` granted heals to act without asking for `#{p}`, `#{p}-b`"
+    assert made =~ "at most 5 heals"
+    assert made =~ "heals grant revoke #{g.id}"
+
+    {_, %{"type" => "dev.heals.grant.granted", "grant" => %{"id" => id}}} = next("/signed")
+    assert id == g.id
+
+    Grants.finished(%Healer.Healing.Treatment{grant_id: g.id, state: "kept", patient: p})
+    {_, %{"text" => heal}} = next("/chat")
+    assert heal =~ "acted on `#{p}` under grant `#{g.id}`"
+    {_, %{"type" => "dev.heals.grant.heal", "outcome" => "kept"}} = next("/signed")
+
+    Grants.finished(%Healer.Healing.Treatment{grant_id: g.id, state: "rolled_back", patient: p})
+    texts = for _ <- 1..2, do: next("/chat") |> elem(1) |> Map.fetch!("text")
+    assert Enum.any?(texts, &(&1 =~ "no longer covers `#{p}`: `treatment_rolled_back`"))
+    types = for _ <- 1..2, do: next("/signed") |> elem(1) |> Map.fetch!("type")
+    assert "dev.heals.grant.narrowed" in types
+
+    {:ok, _} = Grants.revoke(g.id, %{id: "alice"}, "done")
+    {_, %{"text" => ended}} = next("/chat")
+    assert ended =~ "ended (`revoked by alice: done`) after 0 heals. People are asked again."
+    {_, %{"type" => "dev.heals.grant.ended"}} = next("/signed")
+  end
+
   test "every way a request ends, and what a message leaves out when it isn't known" do
     base = %{"id" => "r1", "patient" => "shop", "proposer" => %{"runbook" => "shop/rb"}}
     ended = &Chat.request(:updated, Map.merge(base, &1))

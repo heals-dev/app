@@ -25,7 +25,21 @@ defmodule Healer.Approvals.Router do
       people again (`Healer.Healing.Security.lift/2`). `200` with
       `lifted: true`; `404` if the patient isn't frozen or the approver may
       not see it
-    * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch` role
+    * `POST /v1/approvals/<id>/approve` may carry `"grant": {"until": ISO
+      8601, "max_heals": n}`: this approver asks for a case grant ("act
+      yourself next time", `Healer.Grants`); it is made when every approval
+      the request needs asked for one
+    * `GET /v1/grants`: the grants of patients the approver may see;
+      `GET /v1/grants/<id>`: one, with its `digest` (what was done under it)
+    * `POST /v1/grants`: a window grant (`patients`, `remedies`,
+      `max_level`, `forward_only`, `until`, `max_heals`, `proposers`,
+      `reason`), for the approve role on every patient it covers; `201`.
+      One that needs two signers is `awaiting_signer` until
+      `POST /v1/grants/<id>/sign` by another approver
+    * `POST /v1/grants/<id>/revoke`: `{"reason": "..."}` (required): ends it
+      at once
+    * `POST /v1/kill-switch`: `{"on": true | false}`, for the `kill_switch`
+      role; switching it on revokes every grant
     * `POST /v1/policy/reload`: `{}`, for the `policy_reload` role: the
       healer reads its signed policy file again
       (`Healer.Healing.PolicyFile.reload/1`). `200` with `reloaded` (or
@@ -64,6 +78,7 @@ defmodule Healer.Approvals.Router do
 
   alias Healer.Approvals
   alias Healer.Approvals.{ActiveTokens, Approvers, Channel, OIDC, Webhook}
+  alias Healer.Grants
   alias Healer.Healing
   alias Healer.Healing.{PolicyFile, Security}
   alias Healer.HTTP.{Close, Deadline, Forwarded, Listener, Watchdog}
@@ -172,6 +187,67 @@ defmodule Healer.Approvals.Router do
 
   defp lift_reason(r) when is_binary(r) and r != "" and byte_size(r) <= 1_000, do: {:ok, r}
   defp lift_reason(_r), do: {:error, :reason_required}
+
+  get "/v1/grants" do
+    authed(conn, fn conn, a, _auth ->
+      json(conn, 200, %{grants: Enum.map(Grants.list(a), &Grants.present/1)})
+    end)
+  end
+
+  get "/v1/grants/:id" do
+    authed(conn, fn conn, a, _auth ->
+      case Grants.get(id, a) do
+        nil -> error(conn, :not_found)
+        g -> json(conn, 200, Map.put(Grants.present(g), :digest, Grants.digest(g)))
+      end
+    end)
+  end
+
+  post "/v1/grants" do
+    authed(conn, fn conn, a, auth ->
+      with {:ok, %{} = params, conn} <- body(conn),
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
+           {:ok, g} <- Grants.create(params, a, auth) do
+        json(conn, 201, Grants.present(g))
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  post "/v1/grants/:id/sign" do
+    authed(conn, fn conn, a, auth ->
+      with {:ok, %{}, conn} <- body(conn),
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
+           %{} <- Grants.get(id, a) || {:error, :not_found},
+           {:ok, g} <- Grants.sign(id, a, auth) do
+        json(conn, 200, Grants.present(g))
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
+
+  post "/v1/grants/:id/revoke" do
+    authed(conn, fn conn, a, auth ->
+      with {:ok, %{} = params, conn} <- body(conn),
+           %{} = a <-
+             Approvers.current(a.id, auth, auth[:group_roles] || []) || {:error, :forbidden},
+           {:ok, g} <- Grants.revoke(id, a, params["reason"]) do
+        json(conn, 200, Grants.present(g))
+      else
+        {:ok, _, conn} -> error(conn, :invalid)
+        {:error, why, conn} -> error(conn, why)
+        {:error, why} -> error(conn, why)
+      end
+    end)
+  end
 
   post "/v1/kill-switch" do
     authed(conn, fn conn, a, auth ->
@@ -422,6 +498,7 @@ defmodule Healer.Approvals.Router do
       with %{} <- visible(id, a) || {:error, :not_found},
            {:ok, %{} = p, conn} <- body(conn),
            :ok <- needs_hash(decision, p),
+           {:ok, grant} <- grant_asked(decision, p["grant"]),
            {:ok, answer} <-
              Channel.API.verify(%{
                approver: a,
@@ -431,7 +508,7 @@ defmodule Healer.Approvals.Router do
                steps_hash: str(p["steps_hash"]),
                reason: str(p["reason"])
              }),
-           {:ok, result} <- Healing.decide(answer) do
+           {:ok, result} <- Healing.decide(Map.put(answer, :grant, grant)) do
         json(conn, 200, result)
       else
         {:ok, _, conn} -> error(conn, :invalid)
@@ -440,6 +517,11 @@ defmodule Healer.Approvals.Router do
       end
     end)
   end
+
+  # A case grant asked with an approval: only with an approval.
+  defp grant_asked(_decision, nil), do: {:ok, nil}
+  defp grant_asked(:approve, g), do: Grants.asked(g)
+  defp grant_asked(:deny, _g), do: {:error, :invalid_grant}
 
   defp needs_hash(:approve, %{"steps_hash" => h}) when is_binary(h) and h != "", do: :ok
   defp needs_hash(:approve, _p), do: {:error, :steps_hash_required}
@@ -639,6 +721,20 @@ defmodule Healer.Approvals.Router do
     request_timeout: 408,
     steps_hash_required: 422,
     reason_required: 422,
+    invalid_grant: 422,
+    invalid_patients: 422,
+    invalid_remedies: 422,
+    invalid_max_level: 422,
+    invalid_until: 422,
+    until_in_the_past: 422,
+    until_too_far: 422,
+    invalid_max_heals: 422,
+    invalid_proposers: 422,
+    remedies_must_be_named: 422,
+    not_awaiting_signer: 409,
+    same_signer: 409,
+    not_active: 409,
+    ended: 409,
     busy: 503,
     not_recorded: 500
   }

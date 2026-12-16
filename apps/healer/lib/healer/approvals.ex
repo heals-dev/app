@@ -646,7 +646,11 @@ defmodule Healer.Approvals do
 
     r = finish(r, "approved", nil)
     Channel.notify(:updated, present(r))
-    {:ok, %{state: "approved", remaining: 0}}
+
+    case Healer.Grants.from_request(r, ids) do
+      {:ok, g} -> {:ok, %{state: "approved", remaining: 0, grant: g.id}}
+      :none -> {:ok, %{state: "approved", remaining: 0}}
+    end
   end
 
   # --- Queued approvals -----------------------------------------------------
@@ -731,7 +735,8 @@ defmodule Healer.Approvals do
         relayed: answer.relayed,
         auth: auth(answer),
         steps_hash: r.steps_hash,
-        reason: reason
+        reason: reason,
+        grant_asked: answer[:grant]
       })
 
     Repo.insert!(%Decision{
@@ -742,7 +747,8 @@ defmodule Healer.Approvals do
       channel: LogText.cap(answer.channel, 64),
       relayed: answer.relayed,
       credential: credential(answer),
-      at: DateTime.utc_now()
+      at: DateTime.utc_now(),
+      grant: if(event == "approval_denied", do: nil, else: answer[:grant])
     })
   end
 

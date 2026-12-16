@@ -58,7 +58,11 @@ defmodule Healer.Approvals.Webhook do
   (`notice/2`): a chat webhook as a message, any other as a signed delivery
   of type `dev.heals.patient.frozen` or `dev.heals.patient.lifted` with
   `patient`, `incident` (`id`, `kind`, `source`, `subject`) or `by` and
-  `reason`. Receivers should ignore types they don't know.
+  `reason`. Grants (`Healer.Grants`) send `dev.heals.grant.granted`,
+  `.heal` (a treatment it covered finished: `patient`, `outcome`),
+  `.narrowed` (a patient taken out: `patient`, `reason`) and `.ended`, each
+  with the `grant`; together they are the live digest of what heals did
+  under it. Receivers should ignore types they don't know.
 
   ## Callbacks
 
@@ -275,6 +279,22 @@ defmodule Healer.Approvals.Webhook do
   Never blocks.
   """
   @spec notice(:frozen | :lifted, map()) :: :ok
+  def notice(:grant, %{grant: g} = info) do
+    if Channel.on?(__MODULE__) do
+      patients = if info[:patient], do: [info.patient], else: g.patients
+
+      for h <- webhooks(), for_any?(h, patients) do
+        __MODULE__.Sender.enqueue(h, notice_payload(h, :grant, info), %{patient: hd(patients)})
+      end
+    end
+
+    :ok
+  rescue
+    e ->
+      Logger.warning("approvals: grant notice not sent: #{Exception.message(e)}")
+      :ok
+  end
+
   def notice(event, %{patient: patient} = info) do
     if Channel.on?(__MODULE__) do
       for h <- webhooks(), Enum.any?(h.patients, &Approvers.scope_matches?(&1, patient)) do
@@ -288,6 +308,13 @@ defmodule Healer.Approvals.Webhook do
       Logger.warning("approvals: freeze notice not sent: #{Exception.message(e)}")
       :ok
   end
+
+  # A hook for any of a grant's patients or globs (a glob matches itself).
+  defp for_any?(h, patients),
+    do: Enum.any?(h.patients, fn scope -> Enum.any?(patients, &scope_covers?(scope, &1)) end)
+
+  defp scope_covers?(scope, patient),
+    do: scope == patient or Approvers.scope_matches?(scope, patient)
 
   defp notice_payload(%{format: "chat"}, event, info),
     do: %{"text" => __MODULE__.Chat.notice(event, info)}
@@ -304,6 +331,18 @@ defmodule Healer.Approvals.Webhook do
         "source" => i.source,
         "subject" => i.subject
       }
+    }
+  end
+
+  defp notice_payload(h, :grant, %{what: what, grant: g} = info) do
+    %{
+      "type" => "dev.heals.grant.#{what}",
+      "webhook" => h.id,
+      "time" => DateTime.utc_now(),
+      "grant" => g,
+      "patient" => info[:patient],
+      "outcome" => info[:outcome],
+      "reason" => info[:reason]
     }
   end
 

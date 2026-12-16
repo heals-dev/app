@@ -57,6 +57,8 @@ defmodule Healer.Approvals.Decision do
     # subject), or nil: an approval counts only while it is not revoked.
     field :credential, :string
     field :at, :utc_datetime_usec
+    # A case grant this approval asked for (Healer.Grants.asked/1).
+    field :grant, :map
   end
 end
 

@@ -61,6 +61,8 @@ defmodule Healer.Healing.Treatment do
     # it never runs without a person's approval, and its first steps capture
     # evidence where the executor offers it.
     field :security, :boolean, default: false
+    # The grant that let it run without asking (Healer.Grants), if one did.
+    field :grant_id, :binary_id
     timestamps()
   end
 end

@@ -63,7 +63,19 @@ defmodule Heals.CLI do
     approvals [--patient <name>]          pending requests you may see
     show <id> [--full]                    one request; --full: the steps uncut
     approve <id> [--reason <text>] [--steps-hash <hash>] [--full]
+          [--grant-for <30m|8h|3d> --grant-heals <n>]
+                                          and ask heals to act without asking next time
+                                          (a case grant: the same case, for that long or
+                                          that many heals, made once every approval asked)
     deny <id> --reason <text>
+    grants                                grants of patients you may see
+    grant show <id>                       one grant, with what was done under it
+    grant create --patients <a,b,glob-*> --remedies <r1,r2|*> --max-level <0-4>
+          (--for <8h|3d> | --until <ISO 8601>) --max-heals <n> --reason <text>
+          [--forward-only]                a window grant: heals acts without asking within
+                                          it, until it ends (at most 30 days, 100 heals)
+    grant sign <id>                       the second signature a risky grant needs
+    grant revoke <id> --reason <text>     end a grant at once
     whoami
     kill-switch on|off
     freezes                               patients a security incident froze (you may see)
@@ -129,7 +141,16 @@ defmodule Heals.CLI do
     client_id: :string,
     idp_ca: :string,
     scope: :string,
-    send: :string
+    send: :string,
+    grant_for: :string,
+    grant_heals: :integer,
+    patients: :string,
+    remedies: :string,
+    max_level: :integer,
+    for: :string,
+    until: :string,
+    max_heals: :integer,
+    forward_only: :boolean
   ]
 
   @doc "The escript's entry point."
@@ -346,10 +367,12 @@ defmodule Heals.CLI do
          :ok <- if(cut?, do: {:error, cut_refusal(id)}, else: :ok),
          :ok <- pinned(opts[:steps_hash], r),
          :ok <- seen(opts[:steps_hash], r, ctx),
+         {:ok, grant} <- case_grant(opts),
          {:ok, result} <-
            call(ctx, :post, "/v1/approvals/#{seg(id)}/approve", %{
              steps_hash: r["steps_hash"],
-             reason: opts[:reason]
+             reason: opts[:reason],
+             grant: grant
            }) do
       shown = "Approved:\n" <> bound(r) <> steps(r) <> "\n  steps hash #{r["steps_hash"]}\n"
       {:ok, if(ctx.json, do: encode(result), else: shown <> outcome(result))}
@@ -389,6 +412,57 @@ defmodule Heals.CLI do
   defp command(["kill-switch", state], _opts, ctx) when state in ["on", "off"] do
     with {:ok, result} <- call(ctx, :post, "/v1/kill-switch", %{on: state == "on"}) do
       {:ok, "Kill switch #{onoff(result["kill_switch"])}."}
+    end
+  end
+
+  defp command(["grants"], _opts, ctx) do
+    with {:ok, %{"grants" => list} = body} <- call(ctx, :get, "/v1/grants") do
+      cond do
+        ctx.json -> {:ok, encode(body)}
+        list == [] -> {:ok, "No grants."}
+        true -> {:ok, Enum.map_join(list, "\n", &grant_line/1)}
+      end
+    end
+  end
+
+  defp command(["grant", "show", id], _opts, ctx) do
+    with {:ok, g} <- call(ctx, :get, "/v1/grants/#{seg(id)}") do
+      {:ok, if(ctx.json, do: encode(g), else: grant_text(g))}
+    end
+  end
+
+  defp command(["grant", "create"], opts, ctx) do
+    with {:ok, until} <- grant_end(opts[:for], opts[:until]),
+         {:ok, reason} <- needs(opts[:reason], "grant create needs --reason"),
+         {:ok, patients} <- needs(opts[:patients], "grant create needs --patients"),
+         {:ok, result} <-
+           call(ctx, :post, "/v1/grants", %{
+             patients: list(patients),
+             remedies: list(opts[:remedies] || "*"),
+             max_level: opts[:max_level],
+             forward_only: opts[:forward_only] || false,
+             until: until,
+             max_heals: opts[:max_heals],
+             reason: reason
+           }) do
+      {:ok, if(ctx.json, do: encode(result), else: "Grant made:\n" <> grant_text(result))}
+    end
+  end
+
+  defp command(["grant", "sign", id], _opts, ctx) do
+    with {:ok, g} <- call(ctx, :post, "/v1/grants/#{seg(id)}/sign", %{}) do
+      {:ok, if(ctx.json, do: encode(g), else: "Signed:\n" <> grant_text(g))}
+    end
+  end
+
+  defp command(["grant", "revoke", id], opts, ctx) do
+    with {:ok, reason} <- needs(opts[:reason], "grant revoke needs --reason"),
+         {:ok, g} <- call(ctx, :post, "/v1/grants/#{seg(id)}/revoke", %{reason: reason}) do
+      {:ok,
+       if(ctx.json,
+         do: encode(g),
+         else: "Revoked: heals asks people again for what grant #{g["id"]} covered."
+       )}
     end
   end
 
@@ -668,6 +742,11 @@ defmodule Heals.CLI do
     end)
   end
 
+  defp outcome(%{"state" => "approved", "grant" => g}) when is_binary(g),
+    do:
+      "Approved: the treatment starts now.\nCase grant #{g} made: heals acts without asking " <>
+        "when this case comes back, until it ends (heals grant show #{g})."
+
   defp outcome(%{"state" => "approved"}), do: "Approved: the treatment starts now."
 
   defp outcome(%{"state" => "queued"}),
@@ -680,4 +759,89 @@ defmodule Heals.CLI do
 
   defp outcome(%{"state" => "denied"}), do: "Denied: the treatment will not run."
   defp outcome(other), do: encode(other)
+
+  # --- Grants -----------------------------------------------------------------
+
+  defp needs(v, _msg) when is_binary(v) and v != "", do: {:ok, v}
+  defp needs(_v, msg), do: {:error, msg}
+
+  defp list(s), do: s |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+
+  # A case grant asked with an approval: both options, or neither.
+  defp case_grant(opts) do
+    case {opts[:grant_for], opts[:grant_heals]} do
+      {nil, nil} ->
+        {:ok, nil}
+
+      {f, n} when is_binary(f) and is_integer(n) ->
+        with {:ok, until} <- grant_end(f, nil), do: {:ok, %{until: until, max_heals: n}}
+
+      _ ->
+        {:error, "a case grant needs both --grant-for and --grant-heals"}
+    end
+  end
+
+  @doc false
+  # The end of a grant: a duration from now (30m, 8h, 3d) or an ISO 8601
+  # time, as ISO 8601. Exactly one of them.
+  def grant_end(nil, nil),
+    do: {:error, "a grant needs an end: --for <30m|8h|3d> or --until <ISO 8601>"}
+
+  def grant_end(f, u) when is_binary(f) and is_binary(u),
+    do: {:error, "give --for or --until, not both"}
+
+  def grant_end(nil, u), do: {:ok, u}
+
+  def grant_end(f, nil) do
+    case Regex.run(~r/\A(\d{1,4})([mhd])\z/, f) do
+      [_, n, unit] ->
+        seconds = String.to_integer(n) * %{"m" => 60, "h" => 3600, "d" => 86_400}[unit]
+        {:ok, DateTime.utc_now() |> DateTime.add(seconds) |> DateTime.to_iso8601()}
+
+      _ ->
+        {:error, "--for takes a number and m, h or d (30m, 8h, 3d)"}
+    end
+  end
+
+  defp grant_line(g) do
+    "#{g["id"]}  #{g["state"]}  #{g["kind"]}  #{Enum.map_join(g["patients"] || [], ",", &clean/1)}" <>
+      "  #{g["heals"]}/#{g["max_heals"]} heals  until #{g["until"]}"
+  end
+
+  defp grant_text(g) do
+    signed = Enum.map_join(g["signed_by"] || [], ", ", &clean(&1["id"]))
+
+    lines = [
+      "  grant        #{g["id"]} (#{g["kind"]}, #{g["state"]})",
+      "  patients     #{joined(g["patients"])}",
+      "  remedies     #{joined(g["remedies"])} up to level #{g["max_level"]}#{forward(g)}",
+      case_line(g["trigger"]),
+      "  until        #{g["until"]}, at most #{g["max_heals"]} heals (#{g["heals"]} so far)",
+      "  signed by    #{signed} (#{length(g["signed_by"] || [])} of #{g["required"]})",
+      "  reason       #{clean(g["reason"])}",
+      g["ended_reason"] && "  ended        #{clean(g["ended_reason"])}",
+      g["excluded"] not in [nil, []] && "  no longer    #{joined(g["excluded"])}"
+    ]
+
+    (lines |> Enum.filter(&is_binary/1) |> Enum.join("\n")) <> digest(g["digest"])
+  end
+
+  defp joined(list), do: Enum.map_join(list || [], ", ", &clean/1)
+  defp forward(%{"forward_only" => true}), do: ", forward-only included"
+  defp forward(_g), do: ""
+
+  defp case_line(%{} = t), do: "  case         #{clean(t["kind"])} from #{clean(t["source"])}"
+  defp case_line(_), do: nil
+
+  defp digest([_ | _] = d),
+    do:
+      "\n  done under it:\n" <>
+        Enum.map_join(d, "\n", fn x ->
+          "    #{x["at"]}  #{clean(x["patient"])}  #{clean(x["runbook"])}  #{x["state"]}"
+        end)
+
+  defp digest(_), do: ""
+
+  defp clean(nil), do: "-"
+  defp clean(s), do: Heals.Text.clean(to_string(s), @peer_text_chars)
 end

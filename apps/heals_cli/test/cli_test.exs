@@ -593,6 +593,189 @@ defmodule Heals.CLITest do
              run(["lift", "shop/a", "--reason", "false alarm"], answers)
 
     assert_received {:sent, :post, _, _, %{"reason" => "false alarm"}, _}
+
+    assert {:ok, json} = run(["lift", "shop/a", "--reason", "x", "--json"], answers)
+    assert JSON.decode!(json)["lifted"] == true
+  end
+
+  test "approve may ask for a case grant: both options, then the grant is named" do
+    id = @request["id"]
+
+    answers = %{
+      {:get, "/v1/approvals/#{id}"} => {200, @request},
+      {:post, "/v1/approvals/#{id}/approve"} =>
+        {200, %{"state" => "approved", "remaining" => 0, "grant" => "g-1"}}
+    }
+
+    assert {:error, "a case grant needs both" <> _} =
+             run(["approve", id, "--steps-hash", @hash, "--grant-for", "8h"], answers)
+
+    assert {:error, "--for takes" <> _} =
+             run(
+               [
+                 "approve",
+                 id,
+                 "--steps-hash",
+                 @hash,
+                 "--grant-for",
+                 "soon",
+                 "--grant-heals",
+                 "2"
+               ],
+               answers
+             )
+
+    assert {:ok, text} =
+             run(
+               ["approve", id, "--steps-hash", @hash, "--grant-for", "8h", "--grant-heals", "2"],
+               answers
+             )
+
+    assert text =~ "Case grant g-1 made"
+    assert_received {:sent, :post, _, _, %{"grant" => %{"max_heals" => 2, "until" => until}}, _}
+    {:ok, t, _} = DateTime.from_iso8601(until)
+    assert_in_delta DateTime.diff(t, DateTime.utc_now()), 8 * 3600, 60
+  end
+
+  test "grants: listed, shown with a digest, made, signed and revoked" do
+    g = %{
+      "id" => "g-1",
+      "kind" => "window",
+      "state" => "active",
+      "patients" => ["shop/*"],
+      "remedies" => ["restart_rollout"],
+      "max_level" => 2,
+      "forward_only" => false,
+      "until" => "2026-12-20T18:00:00Z",
+      "heals" => 1,
+      "max_heals" => 5,
+      "required" => 1,
+      "signed_by" => [%{"id" => "alice"}],
+      "reason" => "weekend\e[31m",
+      "excluded" => ["shop/b"],
+      "digest" => [
+        %{
+          "at" => "2026-12-16T10:00:00Z",
+          "patient" => "shop/a",
+          "runbook" => "rb",
+          "state" => "kept"
+        }
+      ]
+    }
+
+    answers = %{
+      {:get, "/v1/grants"} => {200, %{"grants" => [g]}},
+      {:get, "/v1/grants/g-1"} => {200, g},
+      {:post, "/v1/grants"} => {201, Map.delete(g, "digest")},
+      {:post, "/v1/grants/g-1/sign"} => {200, g},
+      {:post, "/v1/grants/g-1/revoke"} => {200, %{g | "state" => "revoked"}}
+    }
+
+    assert {:ok, line} = run(["grants"], answers)
+    assert line =~ "g-1  active  window  shop/*  1/5 heals  until 2026-12-20T18:00:00Z"
+
+    assert {:ok, "No grants."} =
+             run(["grants"], %{{:get, "/v1/grants"} => {200, %{"grants" => []}}})
+
+    assert {:ok, text} = run(["grant", "show", "g-1"], answers)
+    assert text =~ "restart_rollout up to level 2"
+    assert text =~ "no longer    shop/b"
+    assert text =~ "shop/a  rb  kept"
+    refute text =~ "\e"
+
+    assert {:error, "a grant needs an end" <> _} =
+             run(
+               ["grant", "create", "--patients", "shop/*", "--reason", "x", "--max-heals", "5"],
+               answers
+             )
+
+    assert {:error, "give --for or --until" <> _} =
+             run(["grant", "create", "--for", "3d", "--until", "2026-12-20T18:00:00Z"], answers)
+
+    assert {:error, "grant create needs --reason"} =
+             run(["grant", "create", "--for", "3d"], answers)
+
+    assert {:error, "grant create needs --patients"} =
+             run(["grant", "create", "--for", "3d", "--reason", "x"], answers)
+
+    assert {:ok, "Grant made:" <> _} =
+             run(
+               [
+                 "grant",
+                 "create",
+                 "--patients",
+                 "shop/a, shop/b",
+                 "--remedies",
+                 "restart_rollout",
+                 "--max-level",
+                 "2",
+                 "--until",
+                 "2026-12-20T18:00:00Z",
+                 "--max-heals",
+                 "5",
+                 "--reason",
+                 "weekend"
+               ],
+               answers
+             )
+
+    assert_received {:sent, :post, _, _,
+                     %{
+                       "patients" => ["shop/a", "shop/b"],
+                       "remedies" => ["restart_rollout"],
+                       "forward_only" => false,
+                       "max_heals" => 5
+                     }, _}
+
+    assert {:ok, "Signed:" <> _} = run(["grant", "sign", "g-1"], answers)
+    assert {:error, "grant revoke needs --reason"} = run(["grant", "revoke", "g-1"], answers)
+
+    assert {:ok, "Revoked: heals asks people again" <> _} =
+             run(["grant", "revoke", "g-1", "--reason", "back"], answers)
+
+    assert {:ok, json} = run(["grant", "show", "g-1", "--json"], answers)
+    assert JSON.decode!(json)["id"] == "g-1"
+
+    for args <- [
+          ["grants"],
+          ["grant", "sign", "g-1"],
+          ["grant", "revoke", "g-1", "--reason", "x"],
+          [
+            "grant",
+            "create",
+            "--patients",
+            "a",
+            "--for",
+            "3d",
+            "--reason",
+            "x",
+            "--max-heals",
+            "1"
+          ]
+        ] do
+      assert {:ok, json} = run(args ++ ["--json"], answers)
+      assert is_map(JSON.decode!(json))
+    end
+
+    # A case grant over a forward-only fix, without a reason.
+    case_grant =
+      g
+      |> Map.merge(%{
+        "kind" => "case",
+        "forward_only" => true,
+        "reason" => nil,
+        "trigger" => %{"kind" => "crash", "source" => "deployment/x"},
+        "excluded" => [],
+        "digest" => []
+      })
+
+    assert {:ok, text} =
+             run(["grant", "show", "g-1"], %{{:get, "/v1/grants/g-1"} => {200, case_grant}})
+
+    assert text =~ "forward-only included"
+    assert text =~ "case         crash from deployment/x"
+    assert text =~ "reason       -"
+    refute text =~ "done under it"
   end
 
   test "policy reload: reloaded, unchanged, refused with the healer's reason" do

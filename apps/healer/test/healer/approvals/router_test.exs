@@ -47,6 +47,116 @@ defmodule Healer.Approvals.RouterTest do
 
   defp json(conn), do: Jason.decode!(conn.resp_body)
 
+  describe "grants" do
+    defp later, do: DateTime.utc_now() |> DateTime.add(7200) |> DateTime.to_iso8601()
+
+    defp grant_body(patients, extra \\ %{}),
+      do:
+        Map.merge(
+          %{
+            "patients" => patients,
+            "remedies" => ["risky"],
+            "max_level" => 3,
+            "until" => later(),
+            "max_heals" => 2,
+            "reason" => "weekend"
+          },
+          extra
+        )
+
+    test "made, listed with a digest, and revoked by the patient's people" do
+      alice = token("alice", ["shop/*=approve"])
+      other = token("other", ["elsewhere=approve"])
+
+      conn = call(:post, "/v1/grants", alice, grant_body(["shop/a"]))
+      assert conn.status == 201
+      %{"id" => id, "state" => "active", "signed_by" => [%{"id" => "alice"}]} = json(conn)
+
+      assert %{"grants" => [%{"id" => ^id}]} = call(:get, "/v1/grants", alice) |> json()
+      assert %{"grants" => []} = call(:get, "/v1/grants", other) |> json()
+      assert %{"id" => ^id, "digest" => []} = call(:get, "/v1/grants/#{id}", alice) |> json()
+      assert call(:get, "/v1/grants/#{id}", other).status == 404
+
+      assert call(:post, "/v1/grants/#{id}/revoke", alice, %{}).status == 422
+      assert call(:post, "/v1/grants/#{id}/revoke", other, %{"reason" => "x"}).status == 404
+
+      assert %{"state" => "revoked"} =
+               call(:post, "/v1/grants/#{id}/revoke", alice, %{"reason" => "back"}) |> json()
+
+      assert call(:post, "/v1/grants/#{id}/revoke", alice, %{"reason" => "again"}).status == 409
+    end
+
+    test "checked: forbidden outside one's patients, bounded, two signers when risky" do
+      alice = token("alice", ["shop/*=approve"])
+      bob = token("bob", ["shop/*=approve"])
+      deny = token("dan", ["*=deny"])
+
+      assert call(:post, "/v1/grants", deny, grant_body(["shop/a"])).status == 403
+      assert call(:post, "/v1/grants", alice, grant_body(["other"])).status == 403
+
+      assert %{"error" => "until_too_far"} =
+               call(
+                 :post,
+                 "/v1/grants",
+                 alice,
+                 grant_body(["shop/a"], %{
+                   "until" =>
+                     DateTime.utc_now() |> DateTime.add(40 * 86_400) |> DateTime.to_iso8601()
+                 })
+               )
+               |> json()
+
+      assert call(:post, "/v1/grants", alice, "nope").status in [400, 422]
+
+      conn = call(:post, "/v1/grants", alice, grant_body(["shop/a"], %{"forward_only" => true}))
+      %{"id" => id, "state" => "awaiting_signer"} = json(conn)
+      assert call(:post, "/v1/grants/#{id}/sign", alice, %{}).status == 409
+      assert call(:post, "/v1/grants/#{id}/sign", deny, %{}).status in [403, 404]
+      assert %{"state" => "active"} = call(:post, "/v1/grants/#{id}/sign", bob, %{}) |> json()
+    end
+
+    test "odd bodies and unknown grants" do
+      alice = token("alice", ["shop/*=approve"])
+      unknown = Ecto.UUID.generate()
+      assert call(:post, "/v1/grants", alice, ["a"]).status == 400
+      assert call(:post, "/v1/grants/#{unknown}/sign", alice, %{}).status == 404
+      assert call(:post, "/v1/grants/#{unknown}/sign", alice, ["a"]).status == 400
+      assert call(:post, "/v1/grants/#{unknown}/revoke", alice, %{"reason" => "x"}).status == 404
+      assert call(:post, "/v1/grants/#{unknown}/revoke", alice, ["a"]).status == 400
+      assert call(:get, "/v1/grants/not-a-uuid", alice).status == 404
+      assert call(:get, "/v1/grants", nil).status == 401
+    end
+
+    test "an approval may ask for a case grant; a denial may not" do
+      alice = token("alice")
+      degraded("shop/c")
+      {_t, r} = waiting("shop/c", TestRemedies.Risky)
+
+      assert %{"error" => "invalid_grant"} =
+               call(:post, "/v1/approvals/#{r.id}/deny", alice, %{
+                 "reason" => "no",
+                 "grant" => %{"until" => later(), "max_heals" => 1}
+               })
+               |> json()
+
+      assert %{"error" => "invalid_max_heals"} =
+               call(:post, "/v1/approvals/#{r.id}/approve", alice, %{
+                 "steps_hash" => r.steps_hash,
+                 "grant" => %{"until" => later(), "max_heals" => 0}
+               })
+               |> json()
+
+      # An operator's proposal: approved, but no case grant is made for it.
+      assert %{"state" => "approved"} =
+               call(:post, "/v1/approvals/#{r.id}/approve", alice, %{
+                 "steps_hash" => r.steps_hash,
+                 "grant" => %{"until" => later(), "max_heals" => 1}
+               })
+               |> json()
+               |> Map.take(["state", "grant"])
+    end
+  end
+
   test "healthz needs nothing" do
     assert %{status: 200, resp_body: "ok"} = call(:get, "/healthz", nil)
     assert %{status: 404} = call(:get, "/nope", nil)

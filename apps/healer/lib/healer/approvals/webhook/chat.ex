@@ -67,6 +67,33 @@ defmodule Healer.Approvals.Webhook.Chat do
     |> finish()
   end
 
+  def notice(:grant, %{what: what, grant: g} = info) do
+    who = Enum.map_join(g.signed_by, ", ", &code(&1["id"]))
+    scope = g.patients |> Enum.take(@max_steps) |> Enum.map_join(", ", &code/1)
+
+    line =
+      case what do
+        :granted ->
+          "heals: #{who} granted heals to act without asking for #{scope}" <>
+            " (#{g.kind} grant, up to level #{g.max_level}, at most #{g.max_heals} heals) until #{time(g.until)}."
+
+        :heal ->
+          "heals: acted on #{code(info[:patient])} under grant `#{g.id}` (#{g.heals}/#{g.max_heals}): " <>
+            "#{code(info[:outcome])}."
+
+        :narrowed ->
+          "heals: grant `#{g.id}` no longer covers #{code(info[:patient])}: #{code(info[:reason])}."
+
+        :ended ->
+          "heals: grant `#{g.id}` for #{scope} ended (#{code(g.ended_reason, @reason_bytes)}) " <>
+            "after #{g.heals} heals. People are asked again."
+      end
+
+    [line, "Revoke: `heals grant revoke #{g.id} --reason \"...\"`"]
+    |> then(&if(what == :ended, do: [line], else: &1))
+    |> finish()
+  end
+
   defp approvals(1), do: "1 approval"
   defp approvals(n) when is_integer(n), do: "#{n} approvals, from different people"
   defp approvals(_), do: "approval"
