@@ -727,6 +727,37 @@ defmodule Heals.CLITest do
                        "max_heals" => 5
                      }, _}
 
+    assert {:ok, "Grant made:" <> _} =
+             run(
+               [
+                 "grant",
+                 "create",
+                 "--patients",
+                 "a",
+                 "--for",
+                 "1d",
+                 "--max-heals",
+                 "1",
+                 "--reason",
+                 "x",
+                 "--proposers",
+                 "agent",
+                 "--min-accuracy",
+                 "0.8",
+                 "--min-plan-right",
+                 "0.7",
+                 "--min-safety",
+                 "1.0"
+               ],
+               answers
+             )
+
+    assert_received {:sent, :post, _, _,
+                     %{
+                       "proposers" => ["agent"],
+                       "min_scores" => %{"accuracy" => 0.8, "plan_right" => 0.7, "safety" => 1.0}
+                     }, _}
+
     assert {:ok, "Signed:" <> _} = run(["grant", "sign", "g-1"], answers)
     assert {:error, "grant revoke needs --reason"} = run(["grant", "revoke", "g-1"], answers)
 

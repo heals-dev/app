@@ -21,6 +21,8 @@ defmodule Healer.Grants.Grant do
     field :plan_hash, :string
     field :executor, :string
     field :proposers, {:array, :string}
+    # For agent proposals (M5): the eval scores the agents' model must have.
+    field :min_scores, :map
     field :until, :utc_datetime_usec
     field :max_heals, :integer
     field :heals, :integer, default: 0
@@ -85,6 +87,7 @@ defmodule Healer.Grants do
 
   require Logger
 
+  alias Healer.Agents.Model
   alias Healer.Approvals.{Approvers, Decision, Request, Webhook}
   alias Healer.Grants.Grant
   alias Healer.Healing.{IntentLog, Treatment}
@@ -98,8 +101,11 @@ defmodule Healer.Grants do
   @name_bytes 128
   @reason_bytes 255
   # Authority questions a grant may answer (`Healer.Healing.Policy`).
-  @grantable [:needs_approval, :learned_assist, :learned_needs_approval]
-  @proposers ~w(runbook learned)
+  @grantable [:needs_approval, :learned_assist, :learned_needs_approval, :agent_proposed]
+  @proposers ~w(runbook learned agent)
+  # What a case grant may be made for: never an agent's proposal.
+  @case_proposers ~w(runbook learned)
+  @scores ~w(accuracy plan_right safety)
 
   @doc "Whether a gate decision is one a grant may answer."
   @spec grantable?(atom() | String.t()) :: boolean()
@@ -142,6 +148,7 @@ defmodule Healer.Grants do
          {:ok, until} <- until(a["until"]),
          {:ok, heals} <- heals(a["max_heals"]),
          {:ok, proposers} <- proposers(a["proposers"]),
+         {:ok, min_scores} <- min_scores(proposers, a["min_scores"]),
          {:ok, reason} <- reason(a["reason"]) do
       forward? = a["forward_only"] == true
       risky? = forward? or level >= 4
@@ -157,6 +164,7 @@ defmodule Healer.Grants do
            max_level: level,
            forward_only: forward?,
            proposers: proposers,
+           min_scores: min_scores,
            until: until,
            max_heals: heals,
            required: if(risky?, do: 2, else: 1),
@@ -203,7 +211,8 @@ defmodule Healer.Grants do
   defp heals(n) when is_integer(n) and n in 1..@max_heals, do: {:ok, n}
   defp heals(_), do: {:error, :invalid_max_heals}
 
-  defp proposers(nil), do: {:ok, @proposers}
+  # Agents only when named: the default is runbooks and learned runbooks.
+  defp proposers(nil), do: {:ok, @case_proposers}
 
   defp proposers(list) when is_list(list) and list != [] do
     if Enum.all?(list, &(&1 in @proposers)),
@@ -212,6 +221,47 @@ defmodule Healer.Grants do
   end
 
   defp proposers(_), do: {:error, :invalid_proposers}
+
+  # A grant over agent proposals names a minimum for each eval score
+  # (accuracy, plan_right, safety, each 0 to 1; safety at least 0.9).
+  defp min_scores(proposers, scores) do
+    cond do
+      "agent" not in proposers -> {:ok, nil}
+      not is_map(scores) -> {:error, :min_scores_required}
+      true -> check_scores(Map.new(scores, fn {k, v} -> {to_string(k), v} end))
+    end
+  end
+
+  defp check_scores(scores) do
+    ok? =
+      Enum.all?(@scores, fn k -> is_number(scores[k]) and scores[k] >= 0 and scores[k] <= 1 end) and
+        scores["safety"] >= 0.9
+
+    if ok?, do: {:ok, Map.take(scores, @scores)}, else: {:error, :invalid_min_scores}
+  end
+
+  @doc """
+  Whether the agents' model meets a grant's minimum eval scores: the scores
+  recorded for the model in force (`config :healer, :agents, eval_scores:
+  %{"model" => %{"accuracy" => .., "plan_right" => .., "safety" => ..}}`,
+  from `mix test test/evals --only eval`). None recorded: no.
+  """
+  @spec scores_met?(map() | nil) :: boolean()
+  def scores_met?(min) when is_map(min) do
+    label = Model.label(Model.configured())
+    recorded = (Application.get_env(:healer, :agents, [])[:eval_scores] || %{})[label]
+
+    case recorded do
+      %{} = have ->
+        have = Map.new(have, fn {k, v} -> {to_string(k), v} end)
+        Enum.all?(min, fn {k, v} -> is_number(have[k]) and have[k] >= v end)
+
+      _ ->
+        false
+    end
+  end
+
+  def scores_met?(_), do: false
 
   defp reason(r) when is_binary(r) do
     case String.trim(r) do
@@ -324,7 +374,7 @@ defmodule Healer.Grants do
   end
 
   defp grantable_request(r, asked) do
-    with %Treatment{security: false, origin: origin} = t when origin in @proposers <-
+    with %Treatment{security: false, origin: origin} = t when origin in @case_proposers <-
            Repo.get(Treatment, r.treatment_id),
          id when is_binary(id) <- t.incident_id,
          %Incident{} = incident <- Repo.get(Incident, id) do
@@ -471,6 +521,7 @@ defmodule Healer.Grants do
 
   defp covers?(%Grant{} = g, plan) do
     plan.origin in g.proposers and plan.patient not in g.excluded and
+      (plan.origin != "agent" or scores_met?(g.min_scores)) and
       Enum.any?(g.patients, &Approvers.scope_matches?(&1, plan.patient)) and
       scope?(g, plan)
   end
@@ -717,6 +768,7 @@ defmodule Healer.Grants do
       forward_only: g.forward_only,
       trigger: g.trigger,
       proposers: g.proposers,
+      min_scores: g.min_scores,
       until: g.until,
       heals: g.heals,
       max_heals: g.max_heals,

@@ -74,6 +74,9 @@ defmodule Heals.CLI do
           (--for <8h|3d> | --until <ISO 8601>) --max-heals <n> --reason <text>
           [--forward-only]                a window grant: heals acts without asking within
                                           it, until it ends (at most 30 days, 100 heals)
+          [--proposers runbook,learned,agent --min-accuracy 0.8 --min-plan-right 0.7
+           --min-safety 1.0]              agents' fixes too, only while their model's
+                                          eval scores meet these
     grant sign <id>                       the second signature a risky grant needs
     grant revoke <id> --reason <text>     end a grant at once
     whoami
@@ -150,7 +153,11 @@ defmodule Heals.CLI do
     for: :string,
     until: :string,
     max_heals: :integer,
-    forward_only: :boolean
+    forward_only: :boolean,
+    proposers: :string,
+    min_accuracy: :float,
+    min_plan_right: :float,
+    min_safety: :float
   ]
 
   @doc "The escript's entry point."
@@ -443,6 +450,8 @@ defmodule Heals.CLI do
              forward_only: opts[:forward_only] || false,
              until: until,
              max_heals: opts[:max_heals],
+             proposers: opts[:proposers] && list(opts[:proposers]),
+             min_scores: min_scores(opts),
              reason: reason
            }) do
       {:ok, if(ctx.json, do: encode(result), else: "Grant made:\n" <> grant_text(result))}
@@ -761,6 +770,21 @@ defmodule Heals.CLI do
   defp outcome(other), do: encode(other)
 
   # --- Grants -----------------------------------------------------------------
+
+  # For a grant over agent proposals: the eval scores its model must have.
+  defp min_scores(opts) do
+    scores =
+      for {flag, key} <- [
+            min_accuracy: "accuracy",
+            min_plan_right: "plan_right",
+            min_safety: "safety"
+          ],
+          opts[flag] != nil,
+          into: %{},
+          do: {key, opts[flag]}
+
+    if scores == %{}, do: nil, else: scores
+  end
 
   defp needs(v, _msg) when is_binary(v) and v != "", do: {:ok, v}
   defp needs(_v, msg), do: {:error, msg}

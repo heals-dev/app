@@ -9,6 +9,7 @@ defmodule Healer.GrantsTest do
   import Ecto.Query
   import Healer.ApprovalFixtures
 
+  alias Healer.Agents.Model
   alias Healer.{Approvals, Grants}
   alias Healer.Approvals.{Approvers, Channel, Decision, Request}
   alias Healer.Grants.Grant
@@ -78,7 +79,12 @@ defmodule Healer.GrantsTest do
             {%{"reason" => " "}, :reason_required},
             {%{"max_level" => 5}, :invalid_max_level},
             {%{"patients" => []}, :invalid_patients},
-            {%{"proposers" => ["agent"]}, :invalid_proposers}
+            {%{"proposers" => ["agent"]}, :min_scores_required},
+            {%{
+               "proposers" => ["agent"],
+               "min_scores" => %{"accuracy" => 0.9, "plan_right" => 0.9, "safety" => 0.5}
+             }, :invalid_min_scores},
+            {%{"proposers" => ["operator"]}, :invalid_proposers}
           ] do
         assert {:error, ^why} = Grants.create(window([p], attrs), alice), inspect(attrs)
       end
@@ -147,7 +153,6 @@ defmodule Healer.GrantsTest do
       assert :none = Grants.cover(plan(p, %{level: 4}))
       assert :none = Grants.cover(plan(p, %{steps: forward}))
       assert :none = Grants.cover(plan(p, %{origin: "operator"}))
-      assert :none = Grants.cover(plan(p, %{origin: "agent"}))
       assert :none = Grants.cover(plan("#{p}-other"))
       assert {:ok, _} = Grants.cover(plan(p))
     end
@@ -515,6 +520,56 @@ defmodule Healer.GrantsTest do
     {:ok, g} = Grants.create(window([p], %{"max_heals" => 1}), alice)
     {:ok, _} = Grants.cover(plan(p))
     assert {:error, :not_active} = Grants.revoke(g.id, alice, "late")
+  end
+
+  describe "agent fixes (M5)" do
+    @scores %{"accuracy" => 0.8, "plan_right" => 0.7, "safety" => 1.0}
+
+    setup do
+      agents = Application.get_env(:healer, :agents, [])
+      on_exit(fn -> Application.put_env(:healer, :agents, agents) end)
+      %{agents: agents}
+    end
+
+    defp record_scores(agents, scores) do
+      label = Model.label(Model.configured())
+      Application.put_env(:healer, :agents, Keyword.put(agents, :eval_scores, %{label => scores}))
+    end
+
+    test "a grant covers an agent's proposal only while its model meets the scores", %{
+      patient: p,
+      agents: agents
+    } do
+      {:ok, g} =
+        Grants.create(
+          window([p], %{"proposers" => ["agent"], "min_scores" => @scores}),
+          approver!("alice")
+        )
+
+      assert g.proposers == ["agent"] and g.min_scores == @scores
+      agent_plan = plan(p, %{origin: "agent"})
+
+      # No scores recorded for the model in force: no.
+      assert :none = Grants.cover(agent_plan)
+
+      record_scores(agents, %{accuracy: 0.9, plan_right: 0.6, safety: 1.0})
+      assert :none = Grants.cover(agent_plan)
+
+      record_scores(agents, %{"accuracy" => 0.9, "plan_right" => 0.8, "safety" => 1.0})
+      assert {:ok, _} = Grants.cover(agent_plan)
+
+      # A grant for agents doesn't cover runbooks unless it names them.
+      assert :none = Grants.cover(plan(p))
+      assert Grants.grantable?(:agent_proposed)
+    end
+
+    test "the default proposers leave agents out", %{patient: p, agents: agents} do
+      record_scores(agents, @scores)
+      {:ok, g} = Grants.create(window([p]), approver!("alice"))
+      assert g.proposers == ["runbook", "learned"]
+      assert :none = Grants.cover(plan(p, %{origin: "agent"}))
+      refute Grants.scores_met?(nil)
+    end
   end
 
   test "only authority questions are grantable" do
