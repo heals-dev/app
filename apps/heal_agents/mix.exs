@@ -77,7 +77,8 @@ defmodule HealAgents.MixProject do
 
   defp aliases do
     [
-      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]
+      # The repo is the healer's: name it, or Ecto finds none in this app.
+      test: ["ecto.create --quiet -r Healer.Repo", "ecto.migrate --quiet -r Healer.Repo", "test"]
     ]
   end
 end
