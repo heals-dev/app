@@ -303,7 +303,9 @@ defmodule Healer.Healing do
   The policy gate decides as for a runbook's treatment, except that it never
   runs on its own: an `:auto` decision becomes `:approve` (`operator_proposed`),
   so it waits for `approve/2`. Kept after approval, it becomes a runbook
-  candidate (`Healer.Learning`). Phase 3's Planner proposes through here too.
+  candidate (`Healer.Learning`). Phase 3's Planner proposes through here too,
+  with `origin: "agent"` (`Healer.Agents.Runner`): the gate turns its `:auto`
+  into `:approve` (`agent_proposed`), and no grant covers it.
   """
   @spec propose(Ecto.UUID.t(), [map()], keyword()) ::
           {:ok, Treatment.t()}
@@ -806,6 +808,10 @@ defmodule Healer.Healing do
       {:reply, {:error, :not_recorded}, s}
   end
 
+  # Who proposes through propose/3: a person, or an agent (Phase 3).
+  defp proposer("agent"), do: "agent"
+  defp proposer(_), do: "operator"
+
   defp operator_proposal(incident_id, steps, opts) do
     with {:ok, by} <- by(opts[:by]),
          {:ok, steps} <- operator_steps(steps),
@@ -814,13 +820,15 @@ defmodule Healer.Healing do
       if in_flight?(incident.patient, executor) do
         {:error, :busy}
       else
+        origin = proposer(opts[:origin])
+
         plan = %{
-          name: "(operator)",
+          name: "(#{origin})",
           reason: "proposed by #{by}",
           steps: steps,
           executor: executor,
           senders: senders,
-          origin: "operator",
+          origin: origin,
           by: by,
           state: nil
         }

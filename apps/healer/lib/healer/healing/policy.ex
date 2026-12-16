@@ -110,6 +110,8 @@ defmodule Healer.Healing.Policy do
   The gate's rules (`decide/2`) stay authoritative; this only turns `:auto`
   into `:approve`:
 
+    * a treatment an agent proposed (`origin: "agent"`, Phase 3) waits for
+      approval (`:agent_proposed`), as an operator's does;
     * a treatment a human proposed (`origin: "operator"`) waits for approval
       (`:operator_proposed`), as an agent's will;
     * a learned runbook in `assist` never runs without approval
@@ -122,6 +124,7 @@ defmodule Healer.Healing.Policy do
   """
   @spec tighten({decision(), atom() | String.t()}, map()) :: {decision(), atom() | String.t()}
   def tighten({:auto, _why}, %{origin: "operator"}), do: {:approve, :operator_proposed}
+  def tighten({:auto, _why}, %{origin: "agent"}), do: {:approve, :agent_proposed}
   def tighten({:auto, _why}, %{state: "assist"}), do: {:approve, :learned_assist}
 
   def tighten({:auto, _why}, %{state: "auto", level: level, reversible?: rev})

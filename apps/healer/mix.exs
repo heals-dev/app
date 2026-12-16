@@ -21,6 +21,11 @@ defmodule Healer.MixProject do
           Healer.FakeIdP,
           Healer.FakeIdP.Endpoint,
           ~r/^Healer\.TestRemedies/,
+          # Test support: the eval harness and its fake probe.
+          ~r/^Healer\.Evals/,
+          # The Legion trial (dev and test only, not in the release): it runs
+          # only against a real model, in the opt-in evals (test/evals).
+          ~r/^Healer\.Agents\.Legion/,
           ~r/^Opentelemetry\.Proto\./
         ]
       ],
@@ -51,6 +56,13 @@ defmodule Healer.MixProject do
       {:bandit, "~> 1.6"},
       {:plug, "~> 1.16"},
       {:telemetry, "~> 1.3"},
+      # Phase 3 agents (Healer.Agents, docs/25-agents.md): read-only tools as
+      # Jido actions, models through jido_ai's req_llm. Off unless configured.
+      {:jido_action, "~> 2.4"},
+      {:jido_ai, "~> 2.4"},
+      # The Legion trial (A4): a Diagnostician that writes sandboxed Elixir
+      # against read-only bindings. Not in the release until it wins.
+      {:legion, "~> 0.7.0", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
