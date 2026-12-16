@@ -154,6 +154,29 @@ defmodule Healer.Ingest.ParsersTest do
       assert String.valid?(s.data["body"])
     end
 
+    test "a generic exception type is told apart by its message's shape" do
+      generic = fn msg ->
+        Map.put(@error, "attributes", [
+          %{"key" => "exception.type", "value" => %{"stringValue" => "*errors.errorString"}},
+          %{"key" => "exception.message", "value" => %{"stringValue" => msg}}
+        ])
+      end
+
+      {[a, b, c], 0} =
+        OTLP.logs(
+          logs(resource([{"service.name", "checkout"}]), [
+            generic.("stock lookup for sku 1234 timed out"),
+            generic.("stock lookup for sku 98 timed out"),
+            generic.("card declined")
+          ])
+        )
+
+      assert a.subject == "*errors.errorString: stock lookup for sku <n> timed out"
+      assert a.subject == b.subject
+      assert c.subject == "*errors.errorString: card declined"
+      refute HealCore.Signal.fingerprint(a) == HealCore.Signal.fingerprint(c)
+    end
+
     test "info and warnings are skipped; FATAL is critical; service.name is the fallback patient" do
       info = %{@error | "severityNumber" => 9}
       fatal = Map.merge(@error, %{"severityNumber" => 21, "attributes" => []})

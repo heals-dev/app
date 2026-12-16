@@ -87,7 +87,7 @@ func TestCatalogueAndDescriptors(t *testing.T) {
 			t.Errorf("%s: incomplete descriptor", d.GetName())
 		}
 	}
-	if strings.Join(names, ",") != "capture_evidence,deny_egress,isolate_workload,quarantine_pod,restart_rollout,rollback_rollout,scale,set_flag" {
+	if strings.Join(names, ",") != "capture_evidence,deny_egress,isolate_workload,quarantine_pod,restart_rollout,revert_configmap,rollback_rollout,scale,set_flag" {
 		t.Fatalf("catalogue: %v", names)
 	}
 }

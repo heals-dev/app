@@ -54,10 +54,12 @@ rules:
     # patch: the heals.dev/known-good annotation on a revision whose pods
     # ran Ready for 5 minutes; rollback_rollout returns only to one.
     verbs: [list, patch]
-  # set_flag
+  # set_flag, revert_configmap; patch: the heals.dev/known-good copy kept on
+  # a patient ConfigMap once the patient ran Ready for 5 minutes with it,
+  # which revert_configmap returns to.
   - apiGroups: [""]
     resources: [configmaps]
-    verbs: [get, list, update]
+    verbs: [get, list, update, patch]
   # isolate_workload and deny_egress: the pod it isolates on its own gets a
   # label, a deployment's pods are listed (to check other policies against
   # their own labels), and the policy it makes is listed (to refuse a second

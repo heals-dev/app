@@ -11,7 +11,7 @@ defmodule HealProtocol do
     * `HealProtocol.Admission`: the ordered checks a probe runs before any remedy.
   """
 
-  @version "1.3"
+  @version "1.4"
   # The oldest probe protocol a healer serves: 1.3 binds every signed step to
   # its session, and an older probe would admit a step from another session.
   @min_served {1, 3}
@@ -29,6 +29,18 @@ defmodule HealProtocol do
     case parse(peer) do
       {major, minor} -> {major, minor} >= @min_served and major == elem(@min_served, 0)
       nil -> false
+    end
+  end
+
+  @doc """
+  Whether a peer's `protocol_version` is at least `{major, minor}` within our
+  major version: `at_least?("1.4", {1, 4})`. Unparseable is false.
+  """
+  @spec at_least?(String.t(), {non_neg_integer(), non_neg_integer()}) :: boolean()
+  def at_least?(peer, {major, _} = min) when is_binary(peer) do
+    case parse(peer) do
+      {^major, _} = v -> v >= min
+      _ -> false
     end
   end
 

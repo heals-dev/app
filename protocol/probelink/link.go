@@ -14,6 +14,21 @@
 // reported as dropped. They live in
 // memory, so a restart of the operator loses them.
 //
+// Treatment results: every result carries the session its step arrived on
+// (TreatmentResult.session_id), set here for refusals and remedies alike.
+// When the healer acknowledges results (protocol 1.4, announced in Welcome)
+// each result is kept, from when it is made, until a ResultAck for its
+// treatment and step: one sent on a session that then drops, one that could
+// not be sent, and one that finishes while the link is down. After a
+// reconnect, right after Welcome and before any batch, the kept results go
+// out again, oldest first and unchanged (session_id still the old session);
+// the healer takes them only from the same sender, for the same patient.
+// Kept results are bounded (MaxUnackedResults, none older than
+// MaxUnackedResultAge): past the count a kept refusal is given up first,
+// then the oldest result; past the age the oldest. Each is logged. They
+// live in memory too. With an older healer nothing is kept: a result goes
+// out only on its own session, while it lives, and a lost one is no answer.
+//
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange); its certificate names the probe
 // (spiffe://heals.dev/patient/<name> for an SDK probe, spiffe://heals.dev/probe/<id> for a multi-patient one). Without it the link is plaintext, which the
@@ -67,7 +82,7 @@ const (
 const MaxInboundPerMinute = 1200
 
 // ProtocolVersion is the probe protocol version this link speaks.
-const ProtocolVersion = "1.3"
+const ProtocolVersion = "1.4"
 
 // Bounds of one connection: connecting (TCP and TLS) and waiting for the
 // Welcome each have a deadline; one send to the healer must complete within
@@ -95,6 +110,14 @@ const (
 	// batches (Config.MaxBufferBytes, Config.MaxPendingBytes).
 	MaxBufferBytes  = 4 << 20
 	MaxPendingBytes = 8 << 20
+)
+
+// Bounds of the treatment results kept until the healer acknowledges them
+// (protocol 1.4): at most MaxUnackedResults, each at most MaxUnackedResultAge
+// from when it was kept. Past either the oldest is given up.
+const (
+	MaxUnackedResults   = 16
+	MaxUnackedResultAge = 10 * time.Minute
 )
 
 // Config for one patient's link.
@@ -161,6 +184,16 @@ type Link struct {
 
 	refusals uint64 // Hellos refused, for the log's rate
 
+	// Treatment results kept until acknowledged (see the package doc), oldest
+	// first. keepResults is whether the last healer welcomed acknowledges
+	// them; it stays set while the link is down, so a result made then is
+	// kept for the next session. resultsReady wakes the session's main loop
+	// for a result just kept. now is the clock (a field for tests).
+	keepResults  bool
+	unacked      []*unackedResult
+	resultsReady chan struct{}
+	now          func() time.Time
+
 	// slots holds one token for each treatment step running (MaxTreatments).
 	slots chan struct{}
 }
@@ -202,7 +235,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, sizes: map[uint64]int{}, resend: map[uint64]bool{}, attempts: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, sizes: map[uint64]int{}, resend: map[uint64]bool{}, attempts: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments), resultsReady: make(chan struct{}, 1), now: time.Now}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
@@ -248,13 +281,14 @@ type Stats struct {
 	Dropped  uint64
 	Sent     uint64
 	Pending  int // batches awaiting an ack
+	Unacked  int // treatment results awaiting an ack (protocol 1.4)
 }
 
 // Stats returns a snapshot.
 func (l *Link) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent, Pending: len(l.pending)}
+	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent, Pending: len(l.pending), Unacked: len(l.unacked)}
 }
 
 // Run connects and keeps reconnecting until ctx is done.
@@ -348,9 +382,17 @@ func (l *Link) session(ctx context.Context) error {
 	l.setStatus("ready", session)
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
+	l.keepResults = atLeast(w.GetProtocolVersion(), 1, 4)
+	if !l.keepResults {
+		l.unacked = nil
+	}
 	l.mu.Unlock()
 	// From here every send is bounded: one that stalls cancels the session.
 	out := bounded{stream, cancel, l.cfg.SendTimeout}
+	// Results kept from earlier sessions first, then the pending batches.
+	if err := l.sendUnacked(out, session); err != nil {
+		return err
+	}
 	if err := l.resendPending(out); err != nil {
 		return err
 	}
@@ -363,7 +405,8 @@ func (l *Link) session(ctx context.Context) error {
 
 	recvErr := make(chan error, 1)
 	// Treatment results go out through the main loop: a gRPC stream must not
-	// be written from two goroutines.
+	// be written from two goroutines. Kept results (1.4) go from the link's
+	// store when resultsReady wakes it, the others through results.
 	results := make(chan *healsv1.TreatmentResult, 8)
 	go func() {
 		refused := refusedSteps{}
@@ -383,6 +426,9 @@ func (l *Link) session(ctx context.Context) error {
 			}
 			if a := m.GetBatchAck(); a != nil {
 				l.ack(a)
+			}
+			if a := m.GetResultAck(); a != nil {
+				l.resultAck(a)
 			}
 			if req := m.GetTreatment(); req != nil {
 				if err := l.dispatch(sctx, session, refused, req.GetEnvelope(), results); err != nil {
@@ -408,6 +454,10 @@ func (l *Link) session(ctx context.Context) error {
 		case res := <-results:
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: res}}
 			if err := out.Send(msg); err != nil {
+				return err
+			}
+		case <-l.resultsReady:
+			if err := l.sendUnacked(out, session); err != nil {
 				return err
 			}
 		case <-beat.C:
@@ -563,13 +613,14 @@ type refusedSteps map[[sha256.Size]byte]struct{}
 // envelope in refused: sent again in the session it is answered as a replay.
 // If the results queue is full an answer is dropped (the healer times the
 // step out). Results are handed over only while the session lives, so
-// nothing blocks after it ends. The error ends the session: more than
+// nothing blocks after it ends; with a healer that acknowledges results they
+// are kept instead (deliver). The error ends the session: more than
 // MaxRefused envelopes refused in it.
 func (l *Link) dispatch(sctx context.Context, session string, refused refusedSteps, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) error {
 	digest := sha256.Sum256(env.GetPayload())
 	if _, again := refused[digest]; again {
 		l.cfg.Log.Debug("treatment refused: refused before in this session", "patient", l.cfg.Patient)
-		answer(results, refuseStep(env, healsv1.RejectReason_REJECT_REASON_REPLAY))
+		l.deliver(sctx, session, refuseStep(env, healsv1.RejectReason_REJECT_REASON_REPLAY), results, false)
 		return nil
 	}
 	select {
@@ -577,7 +628,7 @@ func (l *Link) dispatch(sctx context.Context, session string, refused refusedSte
 	default:
 		l.cfg.Log.Debug("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments)
 		refused[digest] = struct{}{}
-		answer(results, refuseStep(env, healsv1.RejectReason_REJECT_REASON_RATE_LIMITED))
+		l.deliver(sctx, session, refuseStep(env, healsv1.RejectReason_REJECT_REASON_RATE_LIMITED), results, false)
 		if len(refused) > MaxRefused {
 			return errTooManyRefused
 		}
@@ -589,12 +640,30 @@ func (l *Link) dispatch(sctx context.Context, session string, refused refusedSte
 		if r == nil {
 			return
 		}
-		select {
-		case results <- r:
-		case <-sctx.Done():
-		}
+		l.deliver(sctx, session, r, results, true)
 	}()
 	return nil
+}
+
+// deliver labels a result with the session its step arrived on and hands it
+// to that session's main loop. With a healer that acknowledges results it is
+// kept (keepResult), and sent from there, even when its session has ended.
+// Otherwise it goes through results while the session lives: a step's
+// result (wait) waits for the main loop, a refusal is dropped when the
+// queue is full (answer).
+func (l *Link) deliver(sctx context.Context, session string, r *healsv1.TreatmentResult, results chan<- *healsv1.TreatmentResult, wait bool) {
+	r.SessionId = session
+	if l.keepResult(r) {
+		return
+	}
+	if !wait {
+		answer(results, r)
+		return
+	}
+	select {
+	case results <- r:
+	case <-sctx.Done():
+	}
 }
 
 // answer hands a refusal to the session without waiting: if the results
@@ -633,6 +702,116 @@ func (l *Link) treat(ctx context.Context, session string, env *healsv1.SignedEnv
 func acknowledges(version string) bool {
 	major, _, _ := strings.Cut(ProtocolVersion, ".")
 	return version != "" && strings.HasPrefix(version, major+".")
+}
+
+// atLeast reports whether a Welcome's protocol version is major.minor or
+// later, compared as numbers; an empty or malformed one is not (a 1.1 healer
+// leaves it empty).
+func atLeast(version string, major, minor int) bool {
+	a, b, ok := strings.Cut(version, ".")
+	if !ok {
+		return false
+	}
+	b, _, _ = strings.Cut(b, ".") // a patch number, if any, doesn't count
+	ma, err1 := strconv.Atoi(a)
+	mi, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma > major || ma == major && mi >= minor
+}
+
+// unackedResult is a treatment result kept until the healer acknowledges
+// it: when it was kept, and the session it was last sent on ("" if none).
+type unackedResult struct {
+	res    *healsv1.TreatmentResult
+	at     time.Time
+	sentOn string
+}
+
+// keepResult keeps a result until its ResultAck, when the last healer
+// welcomed acknowledges results, and wakes the session's main loop to send
+// it; false (nothing kept) otherwise. Past MaxUnackedResults one is given
+// up: the oldest refusal, else the oldest result, so refusals (a step past
+// MaxTreatments is refused unchecked) can't push out a step that ran.
+func (l *Link) keepResult(r *healsv1.TreatmentResult) bool {
+	l.mu.Lock()
+	if !l.keepResults {
+		l.mu.Unlock()
+		return false
+	}
+	now := l.now()
+	l.expireResults(now)
+	l.unacked = append(l.unacked, &unackedResult{res: r, at: now})
+	for len(l.unacked) > MaxUnackedResults {
+		i := 0
+		for j, k := range l.unacked {
+			if k.res.GetOutcome() == healsv1.Outcome_OUTCOME_REJECTED {
+				i = j
+				break
+			}
+		}
+		l.giveUpResult(i, "treatment result given up: too many unacknowledged")
+	}
+	l.mu.Unlock()
+	select {
+	case l.resultsReady <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// expireResults gives up the kept results older than MaxUnackedResultAge.
+// Callers hold mu.
+func (l *Link) expireResults(now time.Time) {
+	for len(l.unacked) > 0 && now.Sub(l.unacked[0].at) > MaxUnackedResultAge {
+		l.giveUpResult(0, "treatment result given up: unacknowledged for too long")
+	}
+}
+
+// giveUpResult forgets the i-th kept result. Callers hold mu.
+func (l *Link) giveUpResult(i int, why string) {
+	r := l.unacked[i].res
+	l.unacked = append(l.unacked[:i:i], l.unacked[i+1:]...)
+	l.cfg.Log.Warn(why, "patient", l.cfg.Patient, "treatment", LogString(r.GetTreatmentId()), "step", r.GetStepIndex(), "outcome", r.GetOutcome())
+}
+
+// resultAck forgets the oldest kept result for the ack's treatment and step.
+func (l *Link) resultAck(a *healsv1.ResultAck) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, k := range l.unacked {
+		if k.res.GetTreatmentId() == a.GetTreatmentId() && k.res.GetStepIndex() == a.GetStepIndex() {
+			l.unacked = append(l.unacked[:i:i], l.unacked[i+1:]...)
+			return
+		}
+	}
+}
+
+// sendUnacked sends, oldest first, every kept result not yet sent on this
+// session: after Welcome those kept from earlier sessions, later each result
+// just kept. A result goes unchanged, still naming the session its step
+// arrived on. One whose send fails stays kept for the next session.
+func (l *Link) sendUnacked(stream linkStream, session string) error {
+	l.mu.Lock()
+	l.expireResults(l.now())
+	var due []*unackedResult
+	for _, k := range l.unacked {
+		if k.sentOn != session {
+			due = append(due, k)
+		}
+	}
+	l.mu.Unlock()
+	for _, k := range due {
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: k.res}}
+		if err := stream.Send(msg); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		k.sentOn = session
+		l.mu.Unlock()
+	}
+	return nil
 }
 
 // keep gives the batch an id and holds it until acknowledged, when the

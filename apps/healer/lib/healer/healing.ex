@@ -354,6 +354,17 @@ defmodule Healer.Healing do
     t
   end
 
+  @doc """
+  Binds a treatment that is running to another session of its probe: a
+  result its probe sent again after a reconnect (protocol 1.4) came on
+  `to`. Written to the intent log before it takes effect.
+  """
+  @spec rebind_running!(Treatment.t(), String.t(), String.t()) :: Treatment.t()
+  def rebind_running!(%Treatment{} = t, to, reason) do
+    {:ok, _} = IntentLog.append(t.id, "rebound", %{from: t.session_id, to: to, reason: reason})
+    t |> Ecto.Changeset.change(session_id: to) |> Repo.update!()
+  end
+
   @doc false
   def update_step!(%Treatment{} = t, index, changes) do
     steps = List.update_at(t.steps, index, &Map.merge(&1, changes))

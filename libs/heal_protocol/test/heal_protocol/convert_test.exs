@@ -198,8 +198,18 @@ defmodule HealProtocol.ConvertTest do
     assert {:error, :bad_signature} = Envelope.verify(env, %{"k" => pin(keys)})
   end
 
+  test "at_least? compares major.minor within the major version" do
+    assert HealProtocol.at_least?("1.4", {1, 4})
+    assert HealProtocol.at_least?("1.10", {1, 4})
+    assert HealProtocol.at_least?("1.4.2", {1, 4})
+    refute HealProtocol.at_least?("1.3", {1, 4})
+    refute HealProtocol.at_least?("2.5", {1, 4})
+    refute HealProtocol.at_least?("", {1, 4})
+    refute HealProtocol.at_least?("x.y", {1, 4})
+  end
+
   test "protocol version compatibility is by major version" do
-    assert HealProtocol.version() == "1.3"
+    assert HealProtocol.version() == "1.4"
     assert HealProtocol.compatible?("1.0")
     assert HealProtocol.compatible?("1.7")
     refute HealProtocol.compatible?("2.0")

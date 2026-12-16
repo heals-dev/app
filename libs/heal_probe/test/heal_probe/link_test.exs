@@ -45,6 +45,9 @@ defmodule HealProbe.LinkTest do
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
             {:cont, nil}
 
+          {_, results} when results in [:results, :results_ack] ->
+            results(body, results, stream)
+
           {{:hello, h}, :treat} ->
             w = %V1.Welcome{session_id: sid(h, "t"), max_batch_size: 500, heartbeat_seconds: 60}
             GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
@@ -66,6 +69,27 @@ defmodule HealProbe.LinkTest do
         end
       end)
     end
+
+    # A 1.4 healer: results are acknowledged only in :results_ack.
+    defp results({:hello, h}, _mode, stream) do
+      w = %V1.Welcome{
+        session_id: sid(h, "r#{System.unique_integer([:positive])}"),
+        max_batch_size: 500,
+        heartbeat_seconds: 60,
+        protocol_version: "1.4"
+      }
+
+      GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:welcome, w}})
+      {:cont, nil}
+    end
+
+    defp results({:treatment_result, r}, :results_ack, stream) do
+      a = %V1.ResultAck{treatment_id: r.treatment_id, step_index: r.step_index}
+      GRPC.Server.send_reply(stream, %V1.HealerMessage{body: {:result_ack, a}})
+      {:cont, nil}
+    end
+
+    defp results(_body, _mode, _stream), do: {:cont, nil}
 
     # The healer's session id: the hex of the probe's nonce, ".", a suffix.
     defp sid(%V1.Hello{probe_nonce: nonce}, suffix),
@@ -348,6 +372,102 @@ defmodule HealProbe.LinkTest do
              outcome: :OUTCOME_REJECTED,
              reject_reason: :REJECT_REASON_UNKNOWN_REMEDY
            } = results[1]
+  end
+
+  describe "treatment results after a reconnect (1.4)" do
+    defp done(id, i \\ 0),
+      do:
+        send(
+          Process.whereis(HealProbe.Link),
+          {:treatment_done,
+           %V1.TreatmentResult{treatment_id: id, step_index: i, outcome: :OUTCOME_APPLIED}}
+        )
+
+    defp kept, do: HealProbe.Link.status().kept_results
+
+    # The first message after the Hellos (a failed connect may send one more).
+    defp after_hellos do
+      receive do
+        {:healer_got, {:hello, _}} -> after_hellos()
+        {:healer_got, body} -> body
+      after
+        5_000 -> flunk("nothing after the Hello")
+      end
+    end
+
+    test "a result carries its session and is kept until the healer acknowledges it" do
+      mode(:results_ack)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+      session = HealProbe.Link.status().session_id
+
+      done("t-ack")
+      assert_receive {:healer_got, {:treatment_result, r}}, 2_000
+      assert %{treatment_id: "t-ack", session_id: ^session} = r
+      wait_until(fn -> kept() == 0 end)
+    end
+
+    test "an unacknowledged result goes again after a reconnect, unchanged, before batches" do
+      mode(:results)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+      old = HealProbe.Link.status().session_id
+
+      done("t-again")
+      assert_receive {:healer_got, {:treatment_result, %{treatment_id: "t-again"}}}, 2_000
+      assert kept() == 1
+
+      stop_supervised!(:fake_healer)
+      wait_until(fn -> HealProbe.Link.status().status != :ready end)
+      HealProbe.Collector.push(signal())
+      mode(:results_ack)
+      start_healer()
+
+      assert {:treatment_result, %{treatment_id: "t-again", session_id: ^old}} = after_hellos()
+      refute HealProbe.Link.status().session_id == old
+      wait_until(fn -> kept() == 0 end)
+    end
+
+    test "a result that finished while disconnected is sent after the reconnect" do
+      mode(:results)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      stop_supervised!(:fake_healer)
+      wait_until(fn -> HealProbe.Link.status().status != :ready end)
+      done("t-down")
+      wait_until(fn -> kept() == 1 end)
+
+      mode(:results_ack)
+      start_healer()
+      assert_receive {:healer_got, {:treatment_result, %{treatment_id: "t-down"}}}, 5_000
+      wait_until(fn -> kept() == 0 end)
+    end
+
+    test "at most 16 are kept, one per step" do
+      mode(:results)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      for i <- 1..20, do: done("t-many", i)
+      done("t-many", 20)
+      wait_until(fn -> kept() == 16 end)
+    end
+
+    test "a healer older than 1.4 gets results as before, and nothing is kept" do
+      mode(:ack)
+      start_healer()
+      start_probe()
+      wait_until(fn -> HealProbe.Link.status().status == :ready end)
+
+      done("t-old")
+      assert_receive {:healer_got, {:treatment_result, %{treatment_id: "t-old"}}}, 2_000
+      assert kept() == 0
+    end
   end
 
   describe "delivery acknowledgements" do

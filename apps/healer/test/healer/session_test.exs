@@ -574,7 +574,8 @@ defmodule Healer.ProbeLink.SessionTest do
     assert {:cont, [%{body: {:heartbeat, %V1.Heartbeat{at: %{}}}}], s} =
              Session.handle(msg({:heartbeat, %V1.Heartbeat{}}), s)
 
-    assert {:cont, [], _} = Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
+    assert {:cont, [%{body: {:result_ack, _}}], _} =
+             Session.handle(msg({:treatment_result, %V1.TreatmentResult{}}), s)
   end
 
   defp with_probe_link(changes) do
@@ -805,7 +806,7 @@ defmodule Healer.ProbeLink.SessionTest do
 
     assert length(big.__unknown_fields__) == 1_000
 
-    {:cont, [], s} = Session.handle(msg({:treatment_result, big}), s)
+    {:cont, [%{body: {:result_ack, _}}], s} = Session.handle(msg({:treatment_result, big}), s)
     sid = s.session_id
     assert_received {:treatment_result, ^sid, r}
     assert r.__unknown_fields__ == []
@@ -814,10 +815,51 @@ defmodule Healer.ProbeLink.SessionTest do
     assert byte_size(r.undo_ref) <= 256 and :binary.referenced_byte_size(r.undo_ref) <= 256
 
     # The same step again: not handed on. Another step: handed on.
-    {:cont, [], s} = Session.handle(msg({:treatment_result, big}), s)
+    {:cont, [%{body: {:result_ack, _}}], s} = Session.handle(msg({:treatment_result, big}), s)
     refute_received {:treatment_result, _, _}
-    {:cont, [], _} = Session.handle(msg({:treatment_result, %{big | step_index: 1000}}), s)
+
+    {:cont, [%{body: {:result_ack, _}}], _} =
+      Session.handle(msg({:treatment_result, %{big | step_index: 1000}}), s)
+
     assert_received {:treatment_result, ^sid, %V1.TreatmentResult{step_index: 1000}}
+  end
+
+  test "a 1.4 probe's result is acknowledged, a 1.3 probe's is not", %{patient: p} do
+    id = "t-#{System.unique_integer([:positive])}"
+    r = %V1.TreatmentResult{treatment_id: id, step_index: 3, outcome: :OUTCOME_APPLIED}
+
+    assert {:cont, [%{body: {:result_ack, %V1.ResultAck{treatment_id: ^id, step_index: 3}}}], _} =
+             Session.handle(msg({:treatment_result, r}), ready(p))
+
+    {:cont, _, old} = Session.handle(hello(p, %{protocol_version: "1.3"}), Session.new())
+    assert {:cont, [], _} = Session.handle(msg({:treatment_result, r}), old)
+  end
+
+  test "a result naming another session goes on as redelivered, with this session and sender",
+       %{patient: p} do
+    s = ready(p)
+    id = "t-#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.register(Healer.TreatmentRegistry, id, p)
+
+    r = %V1.TreatmentResult{
+      treatment_id: id,
+      step_index: 0,
+      outcome: :OUTCOME_APPLIED,
+      session_id: "earlier"
+    }
+
+    {:cont, [%{body: {:result_ack, _}}], s} = Session.handle(msg({:treatment_result, r}), s)
+    sid = s.session_id
+    principal = s.principal
+
+    assert_received {:redelivered_result, ^sid, ^principal,
+                     %V1.TreatmentResult{session_id: "earlier"}}
+
+    # Naming this session, it is an ordinary result.
+    {:cont, _, _} =
+      Session.handle(msg({:treatment_result, %{r | step_index: 1, session_id: sid}}), s)
+
+    assert_received {:treatment_result, ^sid, %V1.TreatmentResult{step_index: 1}}
   end
 
   test "a treatment result's evidence is handed on, rebuilt", %{patient: p} do
@@ -833,7 +875,7 @@ defmodule Healer.ProbeLink.SessionTest do
       evidence: evidence
     }
 
-    {:cont, [], s} = Session.handle(msg({:treatment_result, r}), s)
+    {:cont, [%{body: {:result_ack, _}}], s} = Session.handle(msg({:treatment_result, r}), s)
     sid = s.session_id
     assert_received {:treatment_result, ^sid, got}
 

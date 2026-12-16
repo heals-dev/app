@@ -45,7 +45,24 @@ func (k KnownGood) Run(ctx context.Context) {
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	configs := &KnownGoodConfigs{CS: k.CS, Namespaces: k.Namespaces, StableFor: k.StableFor}
+	configsOn := true
 	for {
+		if configsOn {
+			n, forbidden, errs := configs.Mark(ctx, time.Now())
+			for _, err := range errs {
+				k.warn("known-good configmaps", "err", err)
+			}
+			if n > 0 && k.Log != nil {
+				k.Log.Info("configmaps known good", "marked", n)
+			}
+			if forbidden {
+				// Without patch on ConfigMaps revert_configmap has nothing
+				// to revert to; revisions are still marked.
+				k.warn("can't keep known-good configmaps (no patch on configmaps): revert_configmap will refuse")
+				configsOn = false
+			}
+		}
 		if _, forbidden := k.mark(ctx, time.Now()); forbidden {
 			// Without patch on ReplicaSets (heal-k8s only watching, or
 			// remedies not bound) nothing is marked, and rollback_rollout

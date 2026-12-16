@@ -12,7 +12,9 @@ defmodule Healer.Healing.Executor do
      the treatment is bound to (the one whose descriptors the policy gate
      decided on). If that session is gone, the step is not sent anywhere else.
   3. Wait for that session's `TreatmentResult`; results from any other session
-     are ignored. Applied: record the undo ref and go on. Rejected or failed:
+     are ignored, except one its probe sent again after a reconnect
+     (protocol 1.4): it names the bound session and comes from the same
+     sender, and the treatment is bound to the new session (`rebound`). Applied: record the undo ref and go on. Rejected or failed:
      roll back. No answer in time: the step's outcome is `unknown` (the probe
      may still apply it), and the treatment rolls back what it knows of.
   4. After the last step, wait a short grace (the change taking effect, e.g. a
@@ -100,7 +102,10 @@ defmodule Healer.Healing.Executor do
        unknown: %{},
        late_timer: nil,
        contained: [],
-       reason: nil
+       reason: nil,
+       # Who the bound session's sender is: a result sent again on another
+       # session is taken only from the same sender.
+       principal: principal_of(t)
      }}
   end
 
@@ -176,6 +181,23 @@ defmodule Healer.Healing.Executor do
   # An unexpected result, or one from a session this treatment isn't bound to.
   def handle_info({:treatment_result, _session_id, _r}, s), do: {:noreply, s}
 
+  # A result the probe sent again after a reconnect (protocol 1.4): it names
+  # the session its step arrived on. Taken only when that is the bound
+  # session and it came from the same sender, and only when it settles
+  # something (the step waited for, or one whose outcome is unknown). The
+  # treatment is then bound to the new session, so its next steps and any
+  # rollback go to the probe that ran the earlier ones.
+  def handle_info({:redelivered_result, to, principal, %V1.TreatmentResult{} = r}, s)
+      when is_binary(to) do
+    if is_binary(s.principal) and principal == s.principal and
+         r.session_id == s.t.session_id and wanted?(s, r.step_index) do
+      t = Healing.rebind_running!(s.t, to, "result_redelivered")
+      handle_info({:treatment_result, to, r}, %{s | t: t})
+    else
+      {:noreply, s}
+    end
+  end
+
   def handle_info({:step_timeout, i}, %{waiting: {i, _, sent?}} = s) do
     s = %{s | waiting: nil}
 
@@ -228,6 +250,18 @@ defmodule Healer.Healing.Executor do
       log(s, "not_healthy", %{verdict: Atom.to_string(verdict), rules: evidence(e)})
       {:noreply, rollback(s, "verdict #{verdict} after the settle window")}
     end
+  end
+
+  defp wanted?(%{waiting: {i, _, _}}, i), do: true
+  defp wanted?(%{unknown: unknown}, i), do: Map.get(unknown, i) == :pending
+
+  # The sender (Healer.ProbeLink.Session.principal/2) of the bound session.
+  defp principal_of(%Treatment{session_id: nil}), do: nil
+
+  defp principal_of(%Treatment{patient: patient, session_id: sid}) do
+    Healer.SessionRegistry
+    |> Registry.lookup(patient)
+    |> Enum.find_value(fn {_pid, meta} -> if meta[:session_id] == sid, do: meta[:principal] end)
   end
 
   # Whether an applied step is a containment remedy.

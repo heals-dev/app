@@ -21,6 +21,13 @@ defmodule HealProbe.Link do
   #{5} times (the first send and the resends), then given up the same way. They live in memory, so
   a restart of the patient loses them.
 
+  **Results.** When the healer speaks 1.4, every treatment result carries
+  the session its step arrived on and is kept until the healer's
+  `ResultAck`, also one that finished while the link was down. After a
+  reconnect the kept results go again, unchanged and oldest first, right
+  after the `Welcome` and before the pending batches. At most #{16} are kept,
+  none for more than #{10} minutes; past either the oldest is given up.
+
   With `tls: [certfile:, keyfile:, cacertfile:]` the link uses mutual TLS: the
   certificate names this probe's patient, and the CA pins the healer. Without
   TLS nothing proves the healer is the healer, so plaintext needs an explicit
@@ -77,6 +84,9 @@ defmodule HealProbe.Link do
   @query_timeout 2_000
   @max_backoff 30_000
   @max_pending 64
+  # Treatment results kept until the healer acknowledges them (protocol 1.4).
+  @max_kept_results 16
+  @kept_result_ms 10 * 60_000
   @max_pending_bytes 8 * 1024 * 1024
   @max_batch_attempts 5
   @max_queries_per_minute 60
@@ -210,7 +220,10 @@ defmodule HealProbe.Link do
        max_pending: Keyword.get(opts, :max_pending, @max_pending),
        max_pending_bytes: Keyword.get(opts, :max_pending_bytes, @max_pending_bytes),
        # The encoded bytes of each pending batch's signals, by batch id.
-       pending_bytes: %{}
+       pending_bytes: %{},
+       # Results kept until acknowledged (1.4): {{treatment_id, step}, kept_at, result}, oldest first.
+       result_acks?: false,
+       kept_results: []
      }}
   end
 
@@ -256,8 +269,13 @@ defmodule HealProbe.Link do
   def handle_call(:status, _from, s),
     do:
       {:reply,
-       %{status: s.status, session_id: s.session_id, acks: s.acks?, pending: map_size(s.pending)},
-       s}
+       %{
+         status: s.status,
+         session_id: s.session_id,
+         acks: s.acks?,
+         pending: map_size(s.pending),
+         kept_results: length(Map.get(s, :kept_results, []))
+       }, s}
 
   @impl true
   def handle_info({:connect, tag}, %{status: :disconnected, connect_tag: tag} = s) do
@@ -345,6 +363,12 @@ defmodule HealProbe.Link do
     if own_session?(w.session_id, s.probe_nonce),
       do: welcome(w, s),
       else: foreign_welcome(w, s)
+  end
+
+  def handle_info({:reply, {:result_ack, ack}}, s) do
+    key = {ack.treatment_id, ack.step_index}
+    kept = Enum.reject(Map.get(s, :kept_results, []), &(elem(&1, 0) == key))
+    {:noreply, Map.put(s, :kept_results, kept)}
   end
 
   def handle_info({:reply, {:batch_ack, ack}}, s) do
@@ -460,13 +484,21 @@ defmodule HealProbe.Link do
   def handle_info({:treatment_done, :unknown}, s), do: {:noreply, s}
 
   def handle_info({:treatment_done, result}, %{status: :ready} = s) do
+    result = stamped(result, s.session_id)
+    s = keep_result(s, result)
+
     case transmit(s, {:treatment_result, result}) do
       {:ok, s} -> {:noreply, s}
       {:error, _reason, s} -> {:noreply, s}
     end
   end
 
+  # Kept for the next session when the healer speaks 1.4; otherwise lost.
   # Bounded like refusals: a session can end with many results still queued.
+  def handle_info({:treatment_done, result}, %{result_acks?: true} = s) do
+    {:noreply, keep_result(s, stamped(result, s.session_id))}
+  end
+
   def handle_info({:treatment_done, result}, s) do
     {:noreply,
      log_limited(
@@ -561,7 +593,8 @@ defmodule HealProbe.Link do
 
     {pid, _ref} =
       spawn_monitor(fn ->
-        send(link, {:treatment_done, HealProbe.Executor.handle(envelope, session_id, live?)})
+        result = HealProbe.Executor.handle(envelope, session_id, live?)
+        send(link, {:treatment_done, stamped(result, session_id)})
       end)
 
     {:noreply, %{s | treatments: MapSet.put(s.treatments, pid)}}
@@ -624,6 +657,8 @@ defmodule HealProbe.Link do
         acks?: w.protocol_version != "" and HealProtocol.compatible?(w.protocol_version)
     }
 
+    s = Map.put(s, :result_acks?, HealProtocol.at_least?(w.protocol_version, {1, 4}))
+
     # A new session: nothing it refused is remembered yet. The backoff is
     # reset only once the session has lasted (retry/2), so a peer that
     # welcomes and then misbehaves at once doesn't get fast reconnects.
@@ -631,7 +666,8 @@ defmodule HealProbe.Link do
      s
      |> Map.put(:refused, MapSet.new())
      |> Map.put(:welcomed_at, System.monotonic_time(:millisecond))
-     |> resend_pending()}
+     |> resend_results()
+     |> then(&if(&1.status == :ready, do: resend_pending(&1), else: &1))}
   end
 
   defp foreign_welcome(w, s) do
@@ -851,6 +887,44 @@ defmodule HealProbe.Link do
       end)
 
     {s, Enum.reverse(out)}
+  end
+
+  # The session a result's step arrived on (1.4); kept if already set.
+  defp stamped(%V1.TreatmentResult{session_id: sid} = r, session)
+       when sid in [nil, ""] and is_binary(session),
+       do: %{r | session_id: session}
+
+  defp stamped(r, _session), do: r
+
+  # Keeps a result until its ResultAck (1.4): one per step, at most
+  # @max_kept_results, none older than @kept_result_ms.
+  defp keep_result(s, r) do
+    if Map.get(s, :result_acks?, false) do
+      key = {r.treatment_id, r.step_index}
+      now = System.monotonic_time(:millisecond)
+      kept = s |> Map.get(:kept_results, []) |> fresh(now) |> Enum.reject(&(elem(&1, 0) == key))
+      Map.put(s, :kept_results, Enum.take(kept ++ [{key, now, r}], -@max_kept_results))
+    else
+      s
+    end
+  end
+
+  defp fresh(kept, now), do: Enum.filter(kept, fn {_, at, _} -> now - at < @kept_result_ms end)
+
+  # After a Welcome: kept results go again, unchanged, before any batch. A
+  # healer older than 1.4 acknowledges none, so nothing is kept for it.
+  defp resend_results(s) do
+    kept =
+      if Map.get(s, :result_acks?, false),
+        do: fresh(Map.get(s, :kept_results, []), System.monotonic_time(:millisecond)),
+        else: []
+
+    Enum.reduce_while(kept, Map.put(s, :kept_results, kept), fn {_, _, r}, acc ->
+      case transmit(acc, {:treatment_result, r}) do
+        {:ok, acc} -> {:cont, acc}
+        {:error, _reason, acc} -> {:halt, acc}
+      end
+    end)
   end
 
   # After Welcome: everything still pending goes again, oldest first. A healer

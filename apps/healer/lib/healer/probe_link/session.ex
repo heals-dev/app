@@ -57,6 +57,10 @@ defmodule Healer.ProbeLink.Session do
       capped at #{1024} and #{256} bytes), so the receiver's mailbox never
       holds a decoded message whose elements went back to the decode budget
       (`Healer.ProbeLink.Codec`).
+    * A result sent again after a reconnect (1.4) names the session its step
+      arrived on; it is handed on as `:redelivered_result` with this
+      session's id and sender, and the executor decides. A probe whose Hello
+      says 1.4 or later gets a `ResultAck` for every result, wanted or not.
     * The warnings a sender's sessions write are rate limited together
       (`log_lines_per_second`, bursts of `log_lines_burst`); the rest are
       counted and dropped.
@@ -84,6 +88,10 @@ defmodule Healer.ProbeLink.Session do
   @ref_bytes 256
   @error_bytes 1024
   @steps_kept 32
+  # A session id is 32 hex, a ".", and 32 hex.
+  @session_bytes 65
+  # Treatment ids are UUIDs; an ack echoes at most this much of one.
+  @id_bytes 64
   @answers_kept 16
 
   defstruct state: :awaiting_hello,
@@ -106,7 +114,9 @@ defmodule Healer.ProbeLink.Session do
             # What was handed on (`hand_on/3`): the treatment results'
             # {treatment_id, step indices}, the query answers' ids.
             results: {nil, MapSet.new()},
-            answers: []
+            answers: [],
+            # The probe speaks 1.4+: its results are acknowledged (ResultAck).
+            result_acks: false
 
   @type t :: %__MODULE__{}
   @type result :: {:cont, [V1.HealerMessage.t()], t()} | {:halt, [V1.HealerMessage.t()], t()}
@@ -187,21 +197,30 @@ defmodule Healer.ProbeLink.Session do
   # executor takes it only from the session the treatment is bound to. At
   # most one result for each step of a treatment is handed on, as a fresh
   # struct (`result/1`).
+  #
+  # A result sent again after a reconnect (1.4) names the session its step
+  # arrived on, not this one: it goes on as `:redelivered_result`, with this
+  # session's id and sender, and the executor takes it only if that names
+  # its bound session and the sender is the same. A 1.4 probe gets a
+  # ResultAck for every result, wanted or not, so it stops keeping it.
   defp dispatch(%V1.ProbeMessage{body: {:treatment_result, r}}, s) do
-    case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
-      [{executor, patient}] when patient == s.patient ->
-        case step(s.results, r) do
-          {:new, results} ->
-            send(executor, {:treatment_result, s.session_id, result(r)})
-            {:cont, [], %{s | results: results}}
+    s =
+      case Registry.lookup(Healer.TreatmentRegistry, r.treatment_id) do
+        [{executor, patient}] when patient == s.patient ->
+          case step(s.results, r) do
+            {:new, results} ->
+              send(executor, hand_on(r, s))
+              %{s | results: results}
 
-          :seen ->
-            {:cont, [], s}
-        end
+            :seen ->
+              s
+          end
 
-      _ ->
-        {:cont, [], s}
-    end
+        _ ->
+          s
+      end
+
+    {:cont, result_ack(r, s), s}
   end
 
   defp dispatch(%V1.ProbeMessage{}, s), do: {:cont, [], s}
@@ -316,8 +335,25 @@ defmodule Healer.ProbeLink.Session do
   defp step(_results, %V1.TreatmentResult{treatment_id: id, step_index: i}),
     do: {:new, {:binary.copy(id), MapSet.new([i])}}
 
+  defp hand_on(%V1.TreatmentResult{session_id: sid} = r, s) do
+    if sid == "" or sid == s.session_id,
+      do: {:treatment_result, s.session_id, result(r)},
+      else: {:redelivered_result, s.session_id, s.principal, result(r)}
+  end
+
+  defp result_ack(_r, %{result_acks: false}), do: []
+
+  defp result_ack(r, _s),
+    do: [
+      reply(
+        {:result_ack,
+         %V1.ResultAck{treatment_id: capped(r.treatment_id, @id_bytes), step_index: r.step_index}}
+      )
+    ]
+
   defp result(%V1.TreatmentResult{} = r) do
     %V1.TreatmentResult{
+      session_id: capped(r.session_id, @session_bytes),
       treatment_id: :binary.copy(r.treatment_id),
       step_index: r.step_index,
       outcome: r.outcome,
@@ -420,7 +456,8 @@ defmodule Healer.ProbeLink.Session do
            session_id: id,
            patient: h.patient,
            probe_kind: h.probe_kind,
-           remedies: Enum.map(remedies, & &1.name)
+           remedies: Enum.map(remedies, & &1.name),
+           result_acks: HealProtocol.at_least?(h.protocol_version, {1, 4})
        }}
     else
       {:refuse, reason, detail} -> refuse(s, reason, detail)

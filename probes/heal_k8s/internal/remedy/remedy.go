@@ -99,7 +99,7 @@ func Catalogue(cs kubernetes.Interface, ps patients.Set, opts ...Option) map[str
 	}
 	all := []Remedy{&RollbackRollout{cs, ps}, &Scale{cs, ps}, &RestartRollout{cs, ps}, &SetFlag{cs, ps},
 		&IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation}, &IsolateWorkload{cs: cs, ps: ps, cfg: o.isolation, egressOnly: true},
-		&QuarantinePod{cs, ps}, &CaptureEvidence{cs: cs, ps: ps, logs: o.evidenceLogs}}
+		&QuarantinePod{cs, ps}, &CaptureEvidence{cs: cs, ps: ps, logs: o.evidenceLogs}, &RevertConfigMap{cs, ps}}
 	if o.smoke {
 		all = append(all, &SmokeNoop{ps: ps, log: o.smokeLog})
 	}

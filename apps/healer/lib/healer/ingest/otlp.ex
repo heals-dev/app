@@ -20,13 +20,16 @@ defmodule Healer.Ingest.OTLP do
   The patient is the resource attribute `heals.patient`, or else
   `service.name`; a resource that repeats either is skipped. The source is the service name. The subject is the
   exception type when one is recorded, else the span name, so one kind of
-  failure becomes one incident. Bodies and messages are cut to 200 bytes;
+  failure becomes one incident; for a generic type (Go's
+  `*errors.errorString`, Python's `Exception`...) the type and the message's
+  shape (`Healer.Ingest.Subject`). Bodies and messages are cut to 200 bytes;
   attributes are not copied, since they often carry request data.
 
   Skipped records are counted, not stored.
   """
 
   alias HealCore.Signal
+  alias Healer.Ingest.Subject
   alias Healer.{LogText, Triage}
 
   @limit 200
@@ -241,7 +244,12 @@ defmodule Healer.Ingest.OTLP do
         patient: patient,
         kind: :log,
         source: service,
-        subject: record_attrs["exception.type"] || record_attrs["event.name"],
+        subject:
+          Subject.of(
+            record_attrs["exception.type"],
+            record_attrs["exception.message"],
+            record_attrs["event.name"]
+          ),
         severity: if((record["severityNumber"] || 0) >= 21, do: :critical, else: :error),
         at: nanos(record["timeUnixNano"] || record["observedTimeUnixNano"]),
         data: %{
@@ -263,7 +271,8 @@ defmodule Healer.Ingest.OTLP do
         patient: patient,
         kind: :telemetry,
         source: service,
-        subject: ex_attrs["exception.type"] || span["name"],
+        subject:
+          Subject.of(ex_attrs["exception.type"], ex_attrs["exception.message"], span["name"]),
         severity: :error,
         at: nanos(span["endTimeUnixNano"] || span["startTimeUnixNano"]),
         data: %{

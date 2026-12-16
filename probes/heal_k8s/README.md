@@ -4,7 +4,7 @@ The heals probe for Kubernetes. It watches pods and deployments labelled
 `heals.dev/patient=<name>`, streams their symptoms to the healer (crash loops,
 OOM kills, start failures, readiness, stuck rollouts), and runs the remedies
 the healer signs: `rollback_rollout`, `scale`, `restart_rollout`, `set_flag`,
-`isolate_workload`, and for security incidents `capture_evidence`,
+`revert_configmap`, `isolate_workload`, and for security incidents `capture_evidence`,
 `quarantine_pod` and `deny_egress` (below).
 
 ```sh
@@ -143,9 +143,24 @@ from a cluster-wide binding: `kubectl apply` doesn't remove it, so run
   the patient. Apply and the undo (up to 24 hours later) read it again by
   name and refuse it unless it has the same UID and still carries the
   patient label: one deleted and made again under that name, or relabelled,
-  is left alone. The undo of `scale`, `rollback_rollout` and `set_flag` also
-  refuses when the field it set was changed again since (scaled again, a new
-  deploy, the flag set again): that later change stays.
+  is left alone. The undo of `scale`, `rollback_rollout`, `set_flag` and
+  `revert_configmap` also refuses when the field it set was changed again
+  since (scaled again, a new deploy, the flag set again, the ConfigMap
+  edited): that later change stays.
+- **`revert_configmap` returns to a known-good version.** heal-k8s keeps a
+  copy of each patient ConfigMap on the ConfigMap itself (annotations
+  `heals.dev/known-good`, `-digest`, `-data`, gzipped, at most 192 KiB) once
+  its contents stayed the same for 5 minutes while every deployment of the
+  patient in that namespace ran stable (all replicas updated and Ready for 5
+  minutes, as for revisions). `revert_configmap` (params `configmap`,
+  `namespace`) writes that copy back, checked against its digest, and
+  refuses a ConfigMap already at its known-good version: the failure has
+  another cause. Pods read a ConfigMap as environment variables only at
+  start and as a volume after the kubelet's sync, so the applied result says
+  so; a `restart_rollout` step after it applies it now. Known good means the
+  patient ran Ready with the contents in place: a change pods read only at
+  start may be marked before it was tried. It needs `patch` on ConfigMaps
+  (`deploy/rbac.yaml`); without it nothing is marked and the remedy refuses.
 - **An unknown outcome is not answered.** A step that overruns its deadline,
   or whose Kubernetes call times out or loses its connection, may have taken
   effect or not. It is not reported as failed (the healer would record the
