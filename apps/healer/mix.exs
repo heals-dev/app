@@ -66,8 +66,8 @@ defmodule Healer.MixProject do
     [
       healer: [
         include_executables_for: [:unix],
-        # inets: loaded only, for the heals CLI the image also carries.
-        applications: [healer: :permanent, inets: :load],
+        # inets: the reporter's webhook sink uses it, so it starts with the release.
+        applications: [healer: :permanent, reporter: :permanent, inets: :permanent],
         strip_beams: true,
         steps: [
           :assemble,
