@@ -105,7 +105,7 @@ defmodule Healer.Application do
         # Closes incidents that went quiet while the healer was down and
         # resumes the other open ones (their quiet timers); runs once.
         {Task, &__MODULE__.close_stale_on_start/0}
-      ] ++ probe_link() ++ http_ingest() ++ approvals_api()
+      ] ++ probe_link() ++ http_ingest() ++ approvals_api() ++ Healer.Reporting.children()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Healer.Supervisor)
   end

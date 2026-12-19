@@ -9,7 +9,8 @@ defmodule Healer.ProbeLinkTest do
   alias Heals.V1
 
   @moduletag :capture_log
-  @port 17_443
+  # HEALS_TEST_PROBE_LINK_PORT moves the test listener off a port something else holds.
+  @port String.to_integer(System.get_env("HEALS_TEST_PROBE_LINK_PORT", "17443"))
 
   setup do
     # The endpoint as the healer starts it.

@@ -39,6 +39,7 @@ defmodule Healer.MixProject do
   defp deps do
     [
       {:heal_core, path: "../../libs/heal_core"},
+      {:reporter, path: "../../libs/reporter"},
       {:heal_protocol, path: "../../libs/heal_protocol"},
       {:heal_probe, path: "../../libs/heal_probe", only: :test},
       {:x509, "~> 0.8", only: :test},
