@@ -254,7 +254,10 @@ config :healer, :healing,
   kill_switch: false,
   # Health verdict window, settle window after a treatment, per-step deadline.
   window_ms: 60_000,
+  # How long a fix is watched before its verdict (HEALS_SETTLE_MS in runtime.exs; :infinity keeps watching).
   settle_ms: 30_000,
+  # With no settle limit: how often the health is recorded, and the fix is kept.
+  observe_ms: 60_000,
   # Failures in the first grace_ms after the last step don't count: a rollout
   # takes a moment, and the old pods can still report one more crash.
   grace_ms: 10_000,

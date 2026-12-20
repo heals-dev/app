@@ -123,9 +123,32 @@ defmodule Healer.Healing.Executor do
 
   def handle_info(:next, s) do
     grace = cfg(:grace_ms) || 0
-    log(s, "verifying", %{grace_ms: grace, settle_ms: cfg(:settle_ms)})
-    Process.send_after(self(), :verify, grace + cfg(:settle_ms))
-    {:noreply, %{s | t: Healing.set_state!(s.t, "verifying"), applied_at: DateTime.utc_now()}}
+    settle = cfg(:settle_ms)
+    log(s, "verifying", %{grace_ms: grace, settle_ms: settle})
+
+    case settle_plan(settle, grace, observe_ms()) do
+      {:verify, after_ms} ->
+        Process.send_after(self(), :verify, after_ms)
+        {:noreply, %{s | t: Healing.set_state!(s.t, "verifying"), applied_at: DateTime.utc_now()}}
+
+      {:observe, after_ms} ->
+        Process.send_after(self(), :observe, after_ms)
+        why = "observing with no settle limit: the fix stays in place"
+        {:noreply, %{s | t: Healing.set_state!(s.t, "verifying", why), applied_at: DateTime.utc_now()}}
+    end
+  end
+
+  # With no settle limit, the fix is never rolled back on a timer. Each observe tick
+  # records the health verdict and carries on, so a team sees what is happening.
+  def handle_info(:observe, s) do
+    since = DateTime.add(s.applied_at, cfg(:grace_ms) || 0, :millisecond)
+    senders = Runbooks.verifiers(s.t.senders, s.t.executor)
+    opts = [since: since, senders: senders] ++ required(s.t)
+    e = Health.evaluate(s.t.patient, opts)
+
+    log(s, "observed", %{verdict: Atom.to_string(e.verdict), rules: evidence(e)})
+    Process.send_after(self(), :observe, observe_ms())
+    {:noreply, s}
   end
 
   def handle_info(:verify, s) do
@@ -597,4 +620,12 @@ defmodule Healer.Healing.Executor do
   end
 
   defp cfg(key), do: Application.fetch_env!(:healer, :healing)[key]
+
+  defp observe_ms, do: cfg(:observe_ms) || 60_000
+
+  @doc false
+  # The verdict after a settle window, or, with no limit (:infinity), observation
+  # ticks that never roll back. Pure, so it can be tested.
+  def settle_plan(:infinity, grace, observe), do: {:observe, grace + observe}
+  def settle_plan(settle, grace, _observe), do: {:verify, grace + settle}
 end

@@ -249,3 +249,15 @@ if issuer = System.get_env("HEALS_OIDC_ISSUER") do
     # Config merges keyword lists: the other oidc settings stay.
     oidc: [providers: [provider]]
 end
+
+# HEALS_SETTLE_MS: how long a fix is watched before its verdict. Milliseconds, or
+# none / off / unlimited to keep watching with no verdict: the fix stays in place.
+if settle = System.get_env("HEALS_SETTLE_MS") do
+  value =
+    if settle in ["none", "off", "unlimited"],
+      do: :infinity,
+      else: String.to_integer(settle)
+
+  healing = Application.get_env(:healer, :healing, [])
+  config :healer, :healing, Keyword.put(healing, :settle_ms, value)
+end
