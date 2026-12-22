@@ -23,7 +23,10 @@ defmodule Healer.Reporting.Server do
     settings = Keyword.get(opts, :sinks, [])
 
     case Reporter.open(settings) do
-      {:ok, sinks} -> {:ok, %{sinks: sinks}}
+      {:ok, sinks} ->
+        # Listen for the healer's events once the sinks are open, so the server hears them.
+        Healer.Reporting.attach()
+        {:ok, %{sinks: sinks}}
       {:error, reason} -> {:stop, {:reporting_settings, reason}}
     end
   end
