@@ -45,7 +45,28 @@ defmodule Healer.Reporting.Mapper do
     }
   end
 
+  # The stack a report carries: the healer's version, and the components the team
+  # listed in HEALS_STACK_COMPONENTS (for example "golang=1.22,postgres=17").
   defp stack do
-    %{"heals" => to_string(Application.spec(:healer, :vsn) || "dev")}
+    Map.merge(
+      %{"heals" => to_string(Application.spec(:healer, :vsn) || "dev")},
+      components(System.get_env("HEALS_STACK_COMPONENTS"))
+    )
+  end
+
+  @doc false
+  def components(nil), do: %{}
+  def components(""), do: %{}
+
+  def components(text) do
+    text
+    |> String.split(",", trim: true)
+    |> Enum.flat_map(fn pair ->
+      case String.split(String.trim(pair), "=", parts: 2) do
+        [name, version] when name != "" and version != "" -> [{String.trim(name), String.trim(version)}]
+        _ -> []
+      end
+    end)
+    |> Map.new()
   end
 end
