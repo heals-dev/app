@@ -44,7 +44,20 @@ defmodule Reporter.Sink.Webhook do
   def init(_opts), do: {:error, :missing_url}
 
   defp settings(url, opts) do
-    %{url: url, secret: Map.get(opts, :secret), timeout: Map.get(opts, :timeout, 5_000)}
+    %{url: url, secret: Map.get(opts, :secret), signing: signing(opts), timeout: Map.get(opts, :timeout, 5_000)}
+  end
+
+  # A key file (`signing_key`) makes the sink sign with the install's enrolment key
+  # instead of the shared secret. A key that cannot be read is refused at start.
+  defp signing(opts) do
+    case Map.get(opts, :signing_key) do
+      nil -> nil
+      path ->
+        case Reporter.Signing.read_key_file(path) do
+          {:ok, keys} -> keys
+          {:error, _} -> raise ArgumentError, "reporter signing key is unreadable: #{path}"
+        end
+    end
   end
 
   @impl true
@@ -59,6 +72,10 @@ defmodule Reporter.Sink.Webhook do
 
   @doc "The headers for a body, given the sink's settings. Exposed for tests."
   @spec headers(binary(), map()) :: [{String.t(), String.t()}]
+  def headers(body, %{signing: %{public_key: _, private_key: _} = keys}) do
+    [{"content-type", "application/json"}, {"user-agent", "heals-reporter"} | Reporter.Signing.headers(body, keys)]
+  end
+
   def headers(_body, %{secret: nil}),
     do: [{"content-type", "application/json"}, {"user-agent", "heals-reporter"}]
 

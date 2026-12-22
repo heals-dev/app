@@ -35,7 +35,8 @@ defmodule Healer.Reporting do
     * `HEALS_REPORTING_METRICS_PATH`, `HEALS_REPORTING_METRICS_DETAIL`
     * `HEALS_REPORTING_RSS_PATH`, `HEALS_REPORTING_RSS_DETAIL`
     * `HEALS_REPORTING_OSV_DIR`, `HEALS_REPORTING_OSV_DETAIL`
-    * `HEALS_REPORTING_WEBHOOK_URL`, `HEALS_REPORTING_WEBHOOK_SECRET`,
+    * `HEALS_REPORTING_WEBHOOK_URL`, `HEALS_REPORTING_WEBHOOK_SIGNING_KEY` (a key file, signs with the install's enrolment key),
+      `HEALS_REPORTING_WEBHOOK_SECRET`,
       `HEALS_REPORTING_WEBHOOK_DETAIL`, `HEALS_REPORTING_WEBHOOK_ALLOW_HTTP`
   """
   @spec settings(map()) :: [map()]
@@ -108,10 +109,15 @@ defmodule Healer.Reporting do
         %{
           url: url,
           secret: env["HEALS_REPORTING_WEBHOOK_SECRET"],
+          signing_key: blank_to_nil(env["HEALS_REPORTING_WEBHOOK_SIGNING_KEY"]),
           allow_http: env["HEALS_REPORTING_WEBHOOK_ALLOW_HTTP"] == "true"
         }
     end
   end
+
+  defp blank_to_nil(nil), do: nil
+  defp blank_to_nil(""), do: nil
+  defp blank_to_nil(value), do: value
 
   @doc "Whether any reporter sink is switched on in the environment."
   @spec enabled?() :: boolean()
